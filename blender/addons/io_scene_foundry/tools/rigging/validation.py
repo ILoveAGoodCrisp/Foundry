@@ -4,9 +4,9 @@
 
 import bpy
 import math
-from mathutils import Matrix
 from ...tools.rigging import HaloRig
 from ... import utils
+from .apply_transforms import NWO_OT_ApplyArmatureTransforms, is_identity
 import random
 
 class NWO_ValidateRig(bpy.types.Operator):
@@ -70,7 +70,7 @@ class NWO_ValidateRig(bpy.types.Operator):
         return validated
     
     def armature_transforms_valid(self, rig):
-        return rig.matrix_world == Matrix.Identity(4)
+        return is_identity(rig.matrix_world)
             
     def complete_validation(self):
         if self.rig_was_unselectable:
@@ -213,11 +213,9 @@ class NWO_ValidateRig(bpy.types.Operator):
         else:
             scene_nwo.armature_has_parent = False
         
-        # if self.armature_transforms_valid(self.rig):
-        #     scene_nwo.armature_bad_transforms = False
-        # else:
-        #     scene_nwo.armature_bad_transforms = True
-        #     self.report({'WARNING'}, 'Rig has bad transforms')
+        scene_nwo.armature_bad_transforms = not self.armature_transforms_valid(self.rig)
+        if scene_nwo.armature_bad_transforms:
+            self.report({'WARNING'}, 'Rig has non-identity transforms. Use Apply Armature Transforms to fix the rig and its animations')
         
         self.rig_was_unselectable = self.rig.hide_select
         self.rig_was_hidden = self.rig.hide_get()
@@ -373,18 +371,9 @@ class NWO_FixRootBone(bpy.types.Operator):
         scene_nwo.invalid_root_bone = False
         return {'FINISHED'}
     
-class NWO_FixArmatureTransforms(bpy.types.Operator):
+class NWO_FixArmatureTransforms(NWO_OT_ApplyArmatureTransforms):
     bl_idname = 'nwo.fix_armature_transforms'
-    bl_label = ''
-    bl_description = 'Sets the model armature to a location, scale, and rotation of 0,0,0'
-    bl_options = {'UNDO'}
-    
-    def execute(self, context):
-        scene = context.scene
-        arm = utils.get_rig(context)
-        arm.matrix_world = Matrix.Identity(4)
-        utils.get_scene_props().armature_bad_transforms = False
-        return {'FINISHED'}
+    bl_label = 'Apply Armature Transforms'
     
 class NWO_OT_AddAimDisplay(bpy.types.Operator):
     bl_idname = 'nwo.add_aim_display'

@@ -10,6 +10,7 @@ from ...tools.rigging import (
     eye_track_constraint_name,
     fk_collection_name,
     foundry_armature_constraint_name,
+    foot_roll_target_bone_name,
     gun_copy_transforms_constraint_name,
     choose_eye_bone_names,
     find_deform_pose_bone_name_by_suffix,
@@ -295,7 +296,8 @@ def bake_control_rig_actions(context, arm: bpy.types.Object, actions):
                 arm.data.edit_bones[name].use_connect = False
             bpy.ops.object.mode_set(mode='OBJECT', toggle=False)
 
-        control_bone_names = {pb.name for pb in arm.pose.bones if is_control_bone_name(pb.name)}
+        control_bone_names = {pb.name for pb in arm.pose.bones if is_control_bone_name(pb.name)
+                              and pb.bone.get('foundry_foot_roll') != 'mechanism'}
         for pb in arm.pose.bones:
             pb.select = pb.name in control_bone_names
 
@@ -1100,6 +1102,12 @@ def snap_ik_contexts_frame(
         keyframe_settings_prop(settings_bone, prop_name, frame)
 
 def ik_snap_target_matrix(fkb: bpy.types.PoseBone, ikb: bpy.types.PoseBone, remove_scale=False) -> Matrix:
+    roll_target = ikb.id_data.pose.bones.get(foot_roll_target_bone_name(fkb.name))
+    if roll_target is not None:
+        # Place the foot control so its rolled ankle, rather than its unrolled
+        # origin, matches the FK foot. This also preserves nonzero roll on snaps.
+        roll_offset = ikb.matrix.inverted_safe() @ roll_target.matrix
+        return fkb.matrix @ roll_offset.inverted_safe()
     if is_finger_ik_source_name(fkb.name):
         matrix = pose_matrix_without_scale(ikb.matrix) if remove_scale else ikb.matrix.copy()
         matrix.translation = fkb.tail.copy()

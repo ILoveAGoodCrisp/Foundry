@@ -168,7 +168,7 @@ finger_ik_endpoint_bone_suffixes = ("index3", "thumb3", "pinky3", "ring3", "midd
 hand_ik_source_bone_suffixes = ("hand", "wriste")
 ik_endpoint_bone_suffixes = ("foot", "tarsus", *hand_ik_source_bone_suffixes, "toe_atr_u", *finger_ik_endpoint_bone_suffixes)
 generate_new_finger_ik_controls = False
-generate_new_foot_roll_controls = False
+generate_new_foot_roll_controls = True
 
 head_bone_name = '_head'
 eyes_bone_name = '_eye'
@@ -238,7 +238,7 @@ class HaloRig:
             pedestal = utils.get_pose_bone(self.rig_ob, pedestal_name)
         elif isinstance(pedestal, str):
             pedestal = self.rig_ob.pose.bones.get(pedestal)
-        shape_scale, pedestal_translation = root_control_shape_transform(self.rig_ob, pedestal, reach_fp_fix)
+        shape_scale, pedestal_translation = root_control_shape_transform(self.rig_ob, pedestal, reach_fp_fix, fallback_scale=self.shape_scale)
         if not aim_control_only:
             if pedestal is not None:
                 shape_ob = bpy.data.objects.get(pedestal_shape_name)
@@ -953,6 +953,7 @@ class HaloRig:
         ik_bone_names = []
         fk_bones_for_ik = []
         settings_bone_name = None
+        foot_contacts = foot_roll_contacts(self.rig_ob)
         
         processed_bones = set()
         
@@ -1048,6 +1049,7 @@ class HaloRig:
                         edit_bones,
                         deform_fk_mapping,
                         create_missing=generate_new_foot_roll_controls,
+                        contacts=foot_contacts,
                     ))
 
                 align_x_mirror_control_bone_rolls(edit_bones, (*fk_bone_names, *ik_bone_names))
@@ -1264,6 +1266,7 @@ class HaloRig:
                 self.rig_data.edit_bones,
                 deform_fk_mapping,
                 create_missing=generate_new_foot_roll_controls,
+                contacts=foot_contacts,
             ))
 
             align_x_mirror_control_bone_rolls(self.rig_data.edit_bones, (*fk_bone_names, *ik_bone_names))
@@ -1343,7 +1346,8 @@ class HaloRig:
             ikb = self.rig_pose.bones[ikb_name]
             ptb = self.rig_pose.bones.get(pt_name) if pt_name is not None else None
             foot_rollb = self.rig_pose.bones.get(foot_roll_control_bone_name(fkb_name)) if is_foot_roll_source_name(fkb_name) else None
-            foot_roll_pivotb = self.rig_pose.bones.get(foot_roll_pivot_bone_name(fkb_name)) if is_foot_roll_source_name(fkb_name) else None
+            foot_roll_target = self.rig_pose.bones.get(foot_roll_target_bone_name(fkb_name)) if foot_rollb else None
+            ik_target_name = foot_roll_target.name if foot_roll_target is not None else ikb_name
             
             fkb.color.palette = 'THEME07'
             ikb.color.palette = 'THEME01'
@@ -1362,19 +1366,7 @@ class HaloRig:
             ikb.custom_shape_rotation_euler = ik_shape_rotation_for_source(ikb, source_deform or fkb)
 
             if foot_rollb is not None:
-                foot_rollb.color.palette = 'THEME01'
-                foot_rollb.rotation_mode = 'XYZ'
-                foot_rollb.lock_location = (True, True, True)
-                foot_rollb.lock_rotation = (True, True, False)
-                foot_rollb.lock_scale = (True, True, True)
-                foot_rollb.custom_shape = ik_shape
-                foot_rollb.custom_shape_wire_width = 2.5
-                foot_rollb.custom_shape_rotation_euler = ik_shape_rotation_for_source(foot_rollb, source_deform or fkb)
-                if foot_roll_pivotb is not None:
-                    foot_roll_pivotb.rotation_mode = 'XYZ'
-                    foot_roll_pivotb.bone.hide = True
-                    foot_roll_pivotb.bone.hide_select = True
-                    add_foot_roll_pivot_driver(foot_roll_pivotb, self.rig_ob, foot_rollb.name, ikb)
+                configure_foot_roll(self.rig_ob, fkb_name)
 
             if ptb is not None:
                 ptb.custom_shape = pole_shape
@@ -1428,22 +1420,7 @@ class HaloRig:
                             invert=True,
                         ))
 
-            if foot_rollb is not None:
-                follow_target_bone = foot_roll_pivotb or foot_rollb
-                set_foundry_armature_constraint_targets(follow_target_bone, self.rig_ob, ik_target_specs)
-                set_foundry_armature_constraint_targets(ikb, self.rig_ob, [])
-                if foot_roll_pivotb is not None:
-                    set_foundry_armature_constraint_targets(foot_rollb, self.rig_ob, [])
-                setup_foot_roll_toe_counter_constraint(
-                    self.rig_pose.bones.get(source_deform_name) if source_deform_name is not None else None,
-                    foot_rollb,
-                    ikb,
-                    self.rig_ob,
-                    fkb_name,
-                    settings_pb is not None and not reverse_controls,
-                )
-            else:
-                set_foundry_armature_constraint_targets(ikb, self.rig_ob, ik_target_specs)
+            set_foundry_armature_constraint_targets(ikb, self.rig_ob, ik_target_specs)
             if ptb is not None:
                 set_foundry_armature_constraint_targets(
                     ptb,
@@ -1463,7 +1440,7 @@ class HaloRig:
                 con = cast(bpy.types.Constraint, fkb.constraints.new('IK'))
                 con.name = ik_constraint_name
                 con.target = self.rig_ob
-                con.subtarget = ikb_name
+                con.subtarget = ik_target_name
                 con.chain_count = fk_ik_chain_count(fkb)
                 con.use_tail = is_finger_ik
 
@@ -1471,6 +1448,17 @@ class HaloRig:
                     con.pole_target = self.rig_ob
                     con.pole_subtarget = pt_name
                     con.pole_angle = angle
+                con.influence = 0.0
+                if settings_pb is not None:
+                    add_ik_control_prop_driver(con, self.rig_ob, ik_blend_property_name(fkb_name))
+
+            clear_matching_constraints(fkb, ik_copy_location_constraint_name, 'COPY_LOCATION', self.rig_ob)
+            if not reverse_controls and foot_roll_target is not None:
+                # The leg solver has a positional tolerance. Pin the ankle to
+                # the roll result so that tolerance cannot lift/sink the sole.
+                con = fkb.constraints.new('COPY_LOCATION')
+                con.name = ik_copy_location_constraint_name
+                con.target, con.subtarget = self.rig_ob, ik_target_name
                 con.influence = 0.0
                 if settings_pb is not None:
                     add_ik_control_prop_driver(con, self.rig_ob, ik_blend_property_name(fkb_name))
@@ -1486,7 +1474,7 @@ class HaloRig:
                 con = cast(bpy.types.Constraint, fkb.constraints.new('COPY_ROTATION'))
                 con.name = ik_copy_rotation_constraint_name
                 con.target = self.rig_ob
-                con.subtarget = ikb_name
+                con.subtarget = ik_target_name
                 con.influence = 0.0
                 if settings_pb is not None:
                     add_ik_control_prop_driver(con, self.rig_ob, ik_blend_property_name(fkb_name))
@@ -2072,6 +2060,10 @@ def align_edit_bone_roll_to_source(target_bone: bpy.types.EditBone, source_bone:
 def align_x_mirror_control_bone_rolls(edit_bones, bone_names):
     seen = set()
     for name in bone_names:
+        bone = edit_bones.get(name)
+        if bone is not None and bone.get('foundry_foot_roll'):
+            # Roll axes are defined by the sole, with the same sign on both feet.
+            continue
         if name in seen or not name.startswith(("FK_", "IK_")) or not name.endswith(".L"):
             continue
 
@@ -2085,6 +2077,13 @@ def align_x_mirror_control_bone_rolls(edit_bones, bone_names):
             continue
 
         align_edit_bone_roll_to_x_mirror(mirror_bone, source_bone)
+
+    for name in bone_names:
+        bone = edit_bones.get(name)
+        if bone is not None and bone.get('foundry_foot_roll') == 'mechanism' and '_roll_target' in name:
+            source = edit_bones.get(name.replace('_roll_target', ''))
+            if source is not None:
+                copy_edit_bone_transform(bone, source)
 
 def align_edit_bone_roll_to_x_mirror(target_bone: bpy.types.EditBone, source_bone: bpy.types.EditBone):
     target_y = target_bone.y_axis.copy()
@@ -2320,7 +2319,7 @@ def fit_shape_to_bounds(pbone: bpy.types.PoseBone, bounds: tuple[Vector, Vector]
     pbone.use_custom_shape_bone_size = False
     pbone.custom_shape_transform = None
 
-def root_control_shape_transform(arm: bpy.types.Object, pedestal: bpy.types.PoseBone | None = None, reach_fp_fix=False) -> tuple[float, Vector]:
+def root_control_shape_transform(arm: bpy.types.Object, pedestal: bpy.types.PoseBone | None = None, reach_fp_fix=False, *, fallback_scale=1.0) -> tuple[float, Vector]:
     """Derive a shared footprint-based multiplier for pedestal and aim shapes.
 
     The pedestal template's circular portion has unit radius; its arrow extends
@@ -2336,11 +2335,13 @@ def root_control_shape_transform(arm: bpy.types.Object, pedestal: bpy.types.Pose
             update_bounds(bounds, 'root', inverse @ matrix @ vert.co)
     if 'root' not in bounds:
         for bone in arm.data.bones:
-            if bone.use_deform and not is_control_bone_name(bone.name):
+            # Root and aim tails describe controls, not the character's footprint.
+            # A newly created rig has only these bones and must stay at its origin.
+            if bone.use_deform and not is_control_bone_name(bone.name) and utils.remove_node_prefix(bone.name).lower() not in special_bones:
                 update_bounds(bounds, 'root', inverse @ bone.head_local)
                 update_bounds(bounds, 'root', inverse @ bone.tail_local)
     if 'root' not in bounds:
-        return 1.0, Vector((0.0, 0.0, 0.0))
+        return fallback_scale, Vector((0.0, 0.0, 0.0))
 
     minimum, maximum = bounds['root']
     size = maximum - minimum
@@ -2363,9 +2364,6 @@ def fit_control_shapes_to_mesh(arm: bpy.types.Object, deform_fk_mapping: dict[st
             names.append(ik_name)
             if is_foot_ik_source_name(ik_name):
                 floor_controls.add(ik_name)
-                roll_name = foot_roll_control_bone_name(fk_name)
-                names.append(roll_name)
-                floor_controls.add(roll_name)
             if pole_name is not None:
                 pole_sources[pole_name] = ik_name
         for name in names:
@@ -2537,61 +2535,197 @@ def copy_finger_ik_edit_bone_transform(target: bpy.types.EditBone, source: bpy.t
     target.tail = target.head + direction * max(source.length * 0.5, 0.01)
     target.roll = source.roll
 
-def ensure_foot_roll_control_bones(edit_bones, deform_fk_mapping: dict[str, str], create_missing=True):
+def foot_roll_contacts(arm: bpy.types.Object):
+    """Fit a sole profile in a level, toe-facing frame, independent of bone axes."""
+    frames = {}
+    sources = {}
+    up = Vector((0, 0, 1))
+    for bone in arm.data.bones:
+        if not bone.use_deform or not is_foot_roll_source_name(bone.name):
+            continue
+        toe = find_foot_roll_toe_edit_bone(bone)
+        if toe is None:
+            continue
+        forward = projected_axis(toe.head_local - bone.head_local, up)
+        if forward is None:
+            continue
+        side = forward.cross(up)
+        frame = Matrix((side, forward, up)).transposed().to_4x4()
+        frame.translation = bone.head_local
+        frames[bone.name] = frame
+        sources[bone.name] = {bone.name, *(child.name for child in bone.children_recursive if child.use_deform)}
+
+    points = {name: [] for name in frames}
+    inverses = {name: frame.inverted_safe() for name, frame in frames.items()}
+    bone_names = {bone.name for bone in arm.data.bones if bone.use_deform}
+    lookup = deform_bone_vertex_group_lookup(bone_names)
+    for ob, vertices, matrix in rig_mesh_vertices(arm) if frames else ():
+        groups = {g.index: deform_bone_name_from_vertex_group(g.name, bone_names, lookup) for g in ob.vertex_groups}
+        for vertex in vertices:
+            for name, names in sources.items():
+                weight = sum(g.weight for g in vertex.groups if groups.get(g.group) in names)
+                rigid = ob.parent == arm and ob.parent_type == 'BONE' and ob.parent_bone in names
+                if weight >= .5 or rigid:
+                    points[name].append(inverses[name] @ matrix @ vertex.co)
+
+    contacts = {}
+    for name, frame in frames.items():
+        bone = arm.data.bones[name]
+        toe = find_foot_roll_toe_edit_bone(bone)
+        length = (toe.head_local - bone.head_local).length
+        coords = points[name]
+        if coords:
+            # The lower convex hull follows rounded boot soles without floating
+            # above the floor when the contact moves off the flat heel/toe patch.
+            profile = []
+            for point in sorted({(float(v.y), float(v.z)) for v in coords}):
+                while len(profile) > 1:
+                    a, b = profile[-2:]
+                    if (b[0]-a[0])*(point[1]-a[1]) - (b[1]-a[1])*(point[0]-a[0]) > 0:
+                        break
+                    profile.pop()
+                profile.append(point)
+            floor = min(v.z for v in coords)
+            heel_y, toe_y = min(v.y for v in coords), max(v.y for v in coords)
+            width = max(v.x for v in coords) - min(v.x for v in coords)
+        else:
+            # Skeleton-only rigs have no sole to measure; the toe joint supplies
+            # a useful fallback until geometry is imported and the rig rebuilt.
+            floor = -abs((inverses[name] @ toe.head_local).z)
+            heel_y, toe_y, width = -length * .4, length * 1.35, length * .7
+            profile = [(heel_y, floor), (toe_y, floor)]
+        contacts[name] = frame, heel_y, toe_y, floor, width, profile
+    return contacts
+
+
+def ensure_foot_roll_control_bones(edit_bones, deform_fk_mapping: dict[str, str], create_missing=True, contacts=None):
     foot_roll_names = []
     for deform_name, fk_name in deform_fk_mapping.items():
         if not is_foot_roll_source_name(fk_name):
             continue
 
         control_name = foot_roll_control_bone_name(fk_name)
-        pivot_name = foot_roll_pivot_bone_name(fk_name)
-        if not create_missing:
-            if edit_bones.get(pivot_name) is not None:
-                foot_roll_names.append(pivot_name)
-            if edit_bones.get(control_name) is not None:
-                foot_roll_names.append(control_name)
+        if not create_missing and edit_bones.get(control_name) is None:
             continue
 
         foot_bone = edit_bones.get(deform_name)
         toe_bone = find_foot_roll_toe_edit_bone(foot_bone)
         ik_bone = edit_bones.get(fk_name.replace("FK_", "IK_", 1))
-        if foot_bone is None or toe_bone is None or ik_bone is None:
+        contact = (contacts or {}).get(deform_name)
+        if foot_bone is None or toe_bone is None or ik_bone is None or contact is None:
             continue
-
-        pivot_bone = ensure_control_bone(edit_bones, pivot_name)
-        copy_edit_bone_transform(pivot_bone, toe_bone)
-        pivot_bone.length = max(toe_bone.length, foot_bone.length * 0.35, 0.01)
-        align_foot_roll_control_bone_roll(pivot_bone)
-        pivot_bone.parent = None
-        pivot_bone.use_connect = False
-        pivot_bone.use_deform = False
-
+        frame, heel_y, toe_y, floor, width, profile = contact
+        forward, hinge = frame.to_3x3().col[1], -frame.to_3x3().col[0]
+        length = max((toe_y - heel_y) * .3, foot_bone.length * .1)
+        ik_bone.parent = None
+        heel = ensure_control_bone(edit_bones, foot_roll_heel_bone_name(fk_name))
+        pivot_bone = ensure_control_bone(edit_bones, foot_roll_pivot_bone_name(fk_name))
         control_bone = ensure_control_bone(edit_bones, control_name)
-        copy_edit_bone_transform(control_bone, toe_bone)
-        control_bone.length = max(toe_bone.length, foot_bone.length * 0.35, 0.01)
-        align_foot_roll_control_bone_roll(control_bone)
-        ik_bone.parent = pivot_bone
-        ik_bone.use_connect = False
+        for bone, y in ((heel, heel_y), (pivot_bone, toe_y), (control_bone, (heel_y + toe_y) * .5)):
+            bone.head = frame @ Vector((0, y, floor))
+            bone.tail = bone.head + forward * length
+            bone.align_roll(hinge)
+            bone['foundry_foot_roll'] = 'control' if bone == control_bone else 'mechanism'
+        heel.parent = ik_bone
+        pivot_bone.parent = heel
         control_bone.parent = ik_bone
-        control_bone.use_connect = False
-        control_bone.use_deform = False
-        foot_roll_names.append(pivot_bone.name)
-        foot_roll_names.append(control_bone.name)
+        control_bone['foundry_foot_width'] = width
+        control_bone['foundry_foot_length'] = toe_y - heel_y
+        heel['foundry_sole_profile'] = [component for point in profile for component in point]
+        heel['foundry_sole_floor'] = floor
+        heel['foundry_sole_heel'] = heel_y
+        heel['foundry_sole_toe'] = toe_y
+        target = ensure_control_bone(edit_bones, foot_roll_target_bone_name(fk_name))
+        copy_edit_bone_transform(target, ik_bone)
+        target.parent = pivot_bone
+        target['foundry_foot_roll'] = 'mechanism'
+        foot_roll_names.extend((heel.name, pivot_bone.name, control_bone.name, target.name))
 
     return foot_roll_names
 
-def align_foot_roll_control_bone_roll(control_bone: bpy.types.EditBone):
-    toe_axis = control_bone.y_axis.copy()
-    if toe_axis.length < 1e-6:
-        return
 
-    toe_axis.normalize()
-    hinge_axis = toe_axis.cross(Vector((0.0, 0.0, 1.0)))
-    if hinge_axis.length < 1e-6:
-        return
+def configure_foot_roll(arm, fk_name):
+    control = arm.pose.bones[foot_roll_control_bone_name(fk_name)]
+    heel = arm.pose.bones[foot_roll_heel_bone_name(fk_name)]
+    toe = arm.pose.bones[foot_roll_pivot_bone_name(fk_name)]
+    target = arm.pose.bones[foot_roll_target_bone_name(fk_name)]
+    control.rotation_mode = 'XYZ'
+    control.lock_location = control.lock_scale = (True, True, True)
+    control.lock_rotation = (True, True, False)
+    control.color.palette = 'THEME09'
+    control.custom_shape = get_or_create_shape('foot_roll_shape',
+        [(sin(a), cos(a), 0) for a in [radians(-65 + i * 130 / 24) for i in range(25)]]
+        + [(-.65, .55, 0), (-1.05, .55, 0), (.65, .55, 0), (1.05, .55, 0)],
+        [(i, i+1) for i in range(24)] + [(0,25),(0,26),(24,27),(24,28)])
+    control.use_custom_shape_bone_size = False
+    length = control.bone['foundry_foot_length']
+    control.custom_shape_scale_xyz = (length * .65,) * 3
+    control.custom_shape_translation = (length * .7, 0, control.bone['foundry_foot_width'] * (.8 if fk_name.endswith('.L') else -.8))
+    control.custom_shape_rotation_euler = (0, 0, -radians(90))
+    control.custom_shape_wire_width = 2.5
 
-    hinge_axis.normalize()
-    control_bone.align_roll(hinge_axis)
+    def driver(bone, path, index, expression, inputs=()):
+        try:
+            if index is None:
+                bone.driver_remove(path)
+            else:
+                bone.driver_remove(path, index)
+        except (TypeError, ValueError, RuntimeError):
+            pass
+        drv = (bone.driver_add(path) if index is None else bone.driver_add(path, index)).driver
+        drv.type = 'SCRIPTED'
+        var = drv.variables.new()
+        var.name, var.type = 'roll', 'SINGLE_PROP'
+        var.targets[0].id = arm
+        var.targets[0].data_path = control.path_from_id('rotation_euler') + '[2]'
+        for i, input_path in enumerate(inputs):
+            var = drv.variables.new()
+            var.name, var.type = f'v{i}', 'SINGLE_PROP'
+            var.targets[0].id = arm
+            var.targets[0].data_path = heel.path_from_id() + input_path
+        drv.expression = expression
+
+    for bone in (heel, toe, target):
+        bone.rotation_mode = 'XYZ'
+        bone.bone.hide = bone.bone.hide_select = True
+        bone.custom_shape = None
+        for con in list(bone.constraints):
+            if con.name.startswith('Foundry '):
+                bone.constraints.remove(con)
+    # Remove the previous toe-counter system: this roll moves the whole sole.
+    for bone in arm.pose.bones:
+        for con in list(bone.constraints):
+            if con.name.startswith((foot_roll_toe_counter_constraint_name, legacy_foot_roll_constraint_name)) and getattr(con, 'subtarget', '') == control.name:
+                bone.constraints.remove(con)
+    driver(heel, 'rotation_euler', 2, 'min(roll, 0)')
+    driver(toe, 'rotation_euler', 2, 'max(roll, 0)')
+    profile = list(heel.bone['foundry_sole_profile'])
+    floor = heel.bone['foundry_sole_floor']
+    heel_y, toe_y = heel.bone['foundry_sole_heel'], heel.bone['foundry_sole_toe']
+    for key in list(heel.keys()):
+        if key.startswith('sole_height_'):
+            heel.driver_remove(f'["{key}"]')
+            del heel[key]
+    heights = []
+    def height(expression, inputs=()):
+        key = f'sole_height_{len(heights)}'
+        heel[key] = 0.0
+        path = f'["{key}"]'
+        driver(heel, path, None, expression, inputs)
+        heights.append(path)
+        return path
+    paths = [height(f'({z-floor:.9g})*cos(roll)-({y:.9g})*sin(roll)')
+             for y, z in zip(profile[::2], profile[1::2])]
+    # Blender limits expressions to 256 characters. Small reduction drivers
+    # keep even detailed soles in the safe, built-in expression evaluator.
+    while len(paths) > 24:
+        paths = [height('min(' + ','.join(f'v{i}' for i in range(len(chunk))) + ')' if len(chunk) > 1 else 'v0', chunk)
+                 for chunk in (paths[i:i+24] for i in range(0, len(paths), 24))]
+    minimum = ','.join(f'v{i}' for i in range(len(paths)))
+    minimum = f'min({minimum})' if len(paths) > 1 else 'v0'
+    driver(heel, 'location', 0,
+           f'-({minimum})-({toe_y:.9g} if roll>0 else {heel_y:.9g})*sin(roll)', paths)
+
 
 def find_foot_roll_toe_edit_bone(foot_bone: bpy.types.EditBone | None) -> bpy.types.EditBone | None:
     if foot_bone is None:
@@ -2607,46 +2741,6 @@ def find_foot_roll_toe_edit_bone(foot_bone: bpy.types.EditBone | None) -> bpy.ty
 
     return None
 
-def setup_foot_roll_toe_counter_constraint(
-    foot_bone: bpy.types.PoseBone | None,
-    roll_bone: bpy.types.PoseBone,
-    ik_bone: bpy.types.PoseBone,
-    rig_ob: bpy.types.Object,
-    fkb_name: str,
-    add_driver: bool,
-):
-    toe_bone = find_foot_roll_toe_pose_bone(foot_bone)
-    if toe_bone is None:
-        return
-
-    for con in reversed(toe_bone.constraints):
-        if con.name == legacy_foot_roll_constraint_name or con.name.startswith(f"{legacy_foot_roll_constraint_name}."):
-            toe_bone.constraints.remove(con)
-    clear_matching_constraints(
-        toe_bone,
-        foot_roll_toe_counter_constraint_name,
-        'COPY_ROTATION',
-        rig_ob,
-        roll_bone.name,
-    )
-
-    axis_name, axis_index = foot_roll_hinge_info(roll_bone)
-    con = cast(bpy.types.Constraint, toe_bone.constraints.new('COPY_ROTATION'))
-    con.name = foot_roll_toe_counter_constraint_name
-    con.target = rig_ob
-    con.subtarget = roll_bone.name
-    con.target_space = 'LOCAL_OWNER_ORIENT'
-    con.owner_space = 'LOCAL'
-    con.mix_mode = 'ADD'
-    con.use_x = axis_name == "x"
-    con.use_y = False
-    con.use_z = axis_name == "z"
-    invert_rotation = foot_roll_pivot_driver_sign(roll_bone, ik_bone) > 0.0
-    con.invert_x = axis_name == "x" and invert_rotation
-    con.invert_y = False
-    con.invert_z = axis_name == "z" and invert_rotation
-    con.influence = 0.0
-    add_foot_roll_toe_counter_driver(con, rig_ob, roll_bone.name, fkb_name, axis_index, add_driver)
 
 def find_foot_roll_toe_pose_bone(foot_bone: bpy.types.PoseBone | None) -> bpy.types.PoseBone | None:
     if foot_bone is None:
@@ -2662,77 +2756,9 @@ def find_foot_roll_toe_pose_bone(foot_bone: bpy.types.PoseBone | None) -> bpy.ty
 
     return None
 
-def foot_roll_hinge_info(roll_bone: bpy.types.PoseBone) -> tuple[str, int]:
-    return "z", 2
 
-def add_foot_roll_toe_counter_driver(
-    con: bpy.types.Constraint,
-    rig_ob: bpy.types.Object,
-    roll_bone_name: str,
-    fkb_name: str,
-    axis_index: int,
-    use_ik_multiplier: bool,
-):
-    try:
-        con.driver_remove("influence")
-    except (TypeError, ValueError, RuntimeError):
-        pass
 
-    driver = con.driver_add("influence").driver
-    driver.type = 'SCRIPTED'
 
-    roll_var = driver.variables.new()
-    roll_var.name = "roll_angle"
-    roll_var.type = 'SINGLE_PROP'
-    roll_target = roll_var.targets[0]
-    roll_target.id = rig_ob
-    roll_target.data_path = f'pose.bones["{roll_bone_name}"].rotation_euler[{axis_index}]'
-
-    expression = f"min(max(-roll_angle / {radians(5.0):.6f}, 0.0), 1.0)"
-    if use_ik_multiplier:
-        ik_var = driver.variables.new()
-        ik_var.name = "ik_value"
-        ik_var.type = 'SINGLE_PROP'
-        ik_target = ik_var.targets[0]
-        ik_target.id = rig_ob
-        ik_target.data_path = f'pose.bones["{settings_control_name}"]["{ik_blend_property_name(fkb_name)}"]'
-        expression = f"({expression}) * min(max(ik_value, 0.0), 1.0)"
-
-    driver.expression = expression
-
-def add_foot_roll_pivot_driver(
-    pivot_bone: bpy.types.PoseBone,
-    rig_ob: bpy.types.Object,
-    roll_bone_name: str,
-    ik_bone: bpy.types.PoseBone,
-):
-    try:
-        pivot_bone.driver_remove("rotation_euler", 2)
-    except (TypeError, ValueError, RuntimeError):
-        pass
-
-    driver = pivot_bone.driver_add("rotation_euler", 2).driver
-    driver.type = 'SCRIPTED'
-
-    roll_var = driver.variables.new()
-    roll_var.name = "roll_angle"
-    roll_var.type = 'SINGLE_PROP'
-    roll_target = roll_var.targets[0]
-    roll_target.id = rig_ob
-    roll_target.data_path = f'pose.bones["{roll_bone_name}"].rotation_euler[2]'
-    driver.expression = f"roll_angle * {foot_roll_pivot_driver_sign(pivot_bone, ik_bone):.6f}"
-
-def foot_roll_pivot_driver_sign(
-    pivot_bone: bpy.types.PoseBone,
-    ik_bone: bpy.types.PoseBone,
-) -> float:
-    hinge_axis = bone_local_axis(pivot_bone.bone, Vector((0.0, 0.0, 1.0)))
-    foot_offset = ik_bone.bone.head_local - pivot_bone.bone.head_local
-    if foot_offset.length < 1e-6:
-        foot_offset = ik_bone.matrix.translation - pivot_bone.matrix.translation
-
-    lift = hinge_axis.cross(foot_offset).dot(Vector((0.0, 0.0, 1.0)))
-    return 1.0 if lift >= 0.0 else -1.0
 
 def match_edit_bone_length(target: bpy.types.EditBone, source: bpy.types.EditBone):
     target.length = max(source.length, 0.01)
@@ -2936,6 +2962,12 @@ def foot_roll_pivot_bone_name(fkb_name: str) -> str:
         name = name[:-2]
 
     return f"{name}_pivot{side}"
+
+def foot_roll_heel_bone_name(fkb_name: str) -> str:
+    return foot_roll_pivot_bone_name(fkb_name).replace('_pivot', '_heel')
+
+def foot_roll_target_bone_name(fkb_name: str) -> str:
+    return foot_roll_pivot_bone_name(fkb_name).replace('_pivot', '_target')
 
 def finger_ik_hand_follow_property_name(fkb_name: str) -> str:
     return f"{finger_ik_control_property_name(fkb_name)} follows IK hand"
