@@ -154,6 +154,7 @@ def control_rig_bake_state(context, arm: bpy.types.Object):
     original_blend = animation_data.action_blend_type
     original_influence = animation_data.action_influence
     original_nla = animation_data.use_nla
+    original_pose_position = arm.data.pose_position
     original_frame = context.scene.frame_current
     original_subframe = context.scene.frame_subframe
     original_mode = context.mode
@@ -169,6 +170,7 @@ def control_rig_bake_state(context, arm: bpy.types.Object):
         animation_data.use_nla = False
         animation_data.action_blend_type = 'REPLACE'
         animation_data.action_influence = 1.0
+        arm.data.pose_position = 'POSE'
         yield
     finally:
         utils.set_object_mode(context)
@@ -179,6 +181,7 @@ def control_rig_bake_state(context, arm: bpy.types.Object):
         animation_data.action_blend_type = original_blend
         animation_data.action_influence = original_influence
         animation_data.use_nla = original_nla
+        arm.data.pose_position = original_pose_position
         for pb in arm.pose.bones:
             pb.select = selected_bones.get(pb.name, False)
             if pb.name in pose_basis:
@@ -255,6 +258,18 @@ def control_rig_action_bakes(arm: bpy.types.Object, actions):
     return bakes
 
 
+def assign_control_rig_bake_action(arm: bpy.types.Object, action, slot):
+    """Evaluate each clip from rest, including channels it does not key.
+
+    Assigning an action does not clear the preceding action's unkeyed channels.
+    Target correction must use the same starting pose as the initial FK bake.
+    """
+    for pb in arm.pose.bones:
+        pb.matrix_basis = Matrix.Identity(4)
+    arm.animation_data.action = action
+    arm.animation_data.action_slot = slot
+
+
 def bake_control_rig_actions(context, arm: bpy.types.Object, actions):
     bakes = control_rig_action_bakes(arm, actions)
     if not bakes or not armature_has_control_rig(arm):
@@ -302,10 +317,7 @@ def bake_control_rig_actions(context, arm: bpy.types.Object, actions):
         for action, slot, start, end in bakes:
             print(f"Baking action: {action.name}")
 
-            for pb in arm.pose.bones:
-                pb.matrix_basis = Matrix.Identity(4)
-            arm.animation_data.action = action
-            arm.animation_data.action_slot = slot
+            assign_control_rig_bake_action(arm, action, slot)
             anim_utils.bake_action(arm, action=action, frames=range(start, end + 1), bake_options=options)
             baked_count += 1
 
@@ -522,8 +534,7 @@ def correct_baked_ik_target_actions(context, arm: bpy.types.Object, actions):
     with control_rig_bake_state(context, arm):
         try:
             for action, slot, start, end in bakes:
-                arm.animation_data.action = action
-                arm.animation_data.action_slot = slot
+                assign_control_rig_bake_action(arm, action, slot)
 
                 for prop_name, _fkb, ikb, ptb, _chain in contexts:
                     remove_settings_prop_fcurve(action, arm, prop_name)
@@ -585,8 +596,7 @@ def correct_baked_head_look_target_actions(context, arm: bpy.types.Object, actio
         try:
             muted_constraints = mute_constraints_by_name(arm, (head_track_constraint_name, eye_track_constraint_name))
             for action, slot, start, end in bakes:
-                arm.animation_data.action = action
-                arm.animation_data.action_slot = slot
+                assign_control_rig_bake_action(arm, action, slot)
 
                 for control_bone, _source_bones, _axis_index, _distance in contexts:
                     remove_pose_bone_transform_fcurves(action, arm, control_bone.name)
@@ -647,8 +657,7 @@ def correct_baked_pole_target_actions(context, arm: bpy.types.Object, actions):
 
     with control_rig_bake_state(context, arm):
         for action, slot, start, end in bakes:
-            arm.animation_data.action = action
-            arm.animation_data.action_slot = slot
+            assign_control_rig_bake_action(arm, action, slot)
 
             for _fkb, ptb, _chain in contexts:
                 remove_pose_bone_transform_fcurves(action, arm, ptb.name)
