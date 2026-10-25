@@ -2029,6 +2029,7 @@ valid_mesh_types = (
     "_connected_geometry_mesh_type_structure",
     '_connected_geometry_mesh_type_collision',
     '_connected_geometry_mesh_type_object_instance',
+    '_connected_geometry_mesh_type_water_surface',
 )
 
 def has_face_props(ob) -> bool:
@@ -2307,7 +2308,6 @@ class ProjectJSON():
                 return print_warning(f"{project_root} is not a valid Halo project. Expected tool.exe in the project root")
             game = identify_game(tool_path)
             settings = read_kit_settings(self.project_json, Path(project_root).name, bpy.app.binary_path)
-            write_kit_settings(self.project_json, settings)
         except (OSError, ValueError) as ex:
             return print_warning(f"Failed to load Foundry project settings in {project_root}: {ex}")
         self.name = settings['name']
@@ -2359,7 +2359,6 @@ def setup_projects_list(report=None):
             if report is not None:
                 report({'WARNING'}, warning)
     if records:
-        write_projects_list(records)
         # Refreshing the list is not a user selection; preserve the saved scene.
         set_project_list_index(prefs, max(0, min(prefs.current_project_index, len(prefs.projects) - 1)))
         return prefs.projects
@@ -2886,7 +2885,9 @@ def calc_light_intensity(light_data, scale):
         return light_data.energy
 
     if is_corinth():
-        return light_data.energy * (scale ** 2) / 10
+        from .lighting import corinth_light_intensity
+        return corinth_light_intensity(light_data.energy, light_data.type, scale,
+                                       light_data.nwo.light_physically_correct)
     else:
         return light_data.energy * (scale ** 2) / 100
 
@@ -2898,7 +2899,9 @@ def calc_light_energy(light_data, intensity, scale):
         return intensity
 
     if is_corinth():
-        return intensity / (scale ** 2) * 10
+        from .lighting import corinth_light_energy
+        return corinth_light_energy(intensity, light_data.type, scale,
+                                    light_data.nwo.light_physically_correct)
     else:
         return intensity / (scale ** 2) * 100
 
@@ -3450,7 +3453,17 @@ def reset_control_rig_props(armature: bpy.types.Object):
         return
 
     for key in settings_bone.keys():
-        settings_bone[key] = 0.0
+        value = settings_bone[key]
+        if isinstance(value, bool):
+            settings_bone[key] = False
+        elif isinstance(value, int):
+            settings_bone[key] = 0
+        elif isinstance(value, float):
+            settings_bone[key] = 0.0
+    for pb in armature.pose.bones:
+        if pb.bone.get('foundry_foot_roll') == 'control':
+            for key in ('Bank', 'Heel Swivel', 'Toe Swivel', 'Toe Bend'):
+                if key in pb: pb[key] = 0.0
 
 def asset_path_from_blend_location() -> str | None:
     blend_path = bpy.data.filepath.lower()
@@ -3915,6 +3928,7 @@ def transform_scene(context: bpy.types.Context, scale_factor, rotation, old_forw
                 camera.ortho_scale *= scale_factor
                 camera.dof.focus_distance *= scale_factor
                 
+            from .corinth_lighting import GROUP_NAMES
             for light in lights:
                 light.nwo.light_far_attenuation_start *= scale_factor
                 light.nwo.light_far_attenuation_end *= scale_factor
@@ -3924,10 +3938,15 @@ def transform_scene(context: bpy.types.Context, scale_factor, rotation, old_forw
                 light.nwo.light_directional_hotspot *= scale_factor
                 light.nwo.light_directional_falloff *= scale_factor
                 for node in light.node_tree.nodes:
-                    if node.type == 'GROUP' and node.node_tree and node.node_tree.name == 'Halo Light':
+                    if node.type == 'GROUP' and node.node_tree and node.node_tree.name in GROUP_NAMES:
+                        node.inputs['Scene Scale'].default_value *= scale_factor
+                    if node.type == 'GROUP' and node.node_tree and (node.node_tree.name == 'Halo Light'
+                            or node.node_tree.get('foundry_h2_source_group') == 'Halo Light'):
                         units = node.inputs.get('Scene Units Per WU')
                         if units is not None:
                             units.default_value *= scale_factor
+                        if node.node_tree.get('foundry_h2_source_group') == 'Halo Light':
+                            node.inputs['H2 Near Width'].default_value *= scale_factor
                 light.shadow_soft_size *= scale_factor
                 if scale_light_energy and light.type != 'SUN':
                     light.energy *= energy_factor
@@ -4551,7 +4570,7 @@ def area_light_to_emissive(light_ob: bpy.types.Object, corinth: bool):
     prop.material_lighting_attenuation_cutoff = light_nwo.light_far_attenuation_end
     prop.material_lighting_attenuation_falloff = light_nwo.light_far_attenuation_start
     prop.material_lighting_emissive_focus = light.spread
-    prop.material_lighting_emissive_per_unit = light.normalize
+    prop.material_lighting_emissive_per_unit = not light.normalize
     if light.use_custom_distance:
         intensity = light_nwo.light_intensity
     else:
@@ -4561,7 +4580,7 @@ def area_light_to_emissive(light_ob: bpy.types.Object, corinth: bool):
         
     prop.material_lighting_emissive_quality = light_nwo.light_quality
     prop.material_lighting_use_shader_gel = light_nwo.light_use_shader_gel
-    prop.material_lighting_bounce_ratio = plane_ob.nwo.light_bounce_ratio
+    prop.material_lighting_bounce_ratio = light_ob.nwo.light_bounce_ratio
     
     return plane_ob
 
@@ -6266,25 +6285,28 @@ def update_classic_emissive_material(material, game, *, arrange_nodes=True):
 
 
 def material_add_visibility(material, *, arrange_nodes=True):
-    """Force a helper material invisible through the shared visibility group."""
+    """Force helper materials invisible; lightmap regions use the full Foundry Node."""
     material.use_nodes = True
     tree = material.node_tree
+    standard_name = material.get('foundry_standard_material', material.name).split('.')[0]
+    group_names = (('Foundry Node',) if standard_name == 'LightmapRegion'
+                   else ('Foundry Visibility', 'Foundry Visibiliity'))
     outputs = [n for n in tree.nodes if n.type == 'OUTPUT_MATERIAL']
     output = next((n for n in outputs if n.is_active_output), None)
     if output is None:
         output = outputs[0] if outputs else tree.nodes.new('ShaderNodeOutputMaterial')
     node = next((n for n in tree.nodes if n.type == 'GROUP' and n.node_tree
-                 and n.node_tree.name in {'Foundry Visibility', 'Foundry Visibiliity'}), None)
+                 and n.node_tree.name in group_names), None)
     if node is None:
-        group = add_node_from_resources('shared_nodes', 'Foundry Visibility')
-        if group is None:
+        group = add_node_from_resources('shared_nodes', group_names[0])
+        if group is None and len(group_names) > 1:
             # The bundled library currently spells the group with an extra i.
-            group = add_node_from_resources('shared_nodes', 'Foundry Visibiliity')
+            group = add_node_from_resources('shared_nodes', group_names[1])
         if group is None:
-            raise ValueError('Foundry Visibility is missing from shared_nodes.blend')
+            raise ValueError(f'{group_names[0]} is missing from shared_nodes.blend')
         node = tree.nodes.new('ShaderNodeGroup')
         node.node_tree = group
-        node.label = 'Foundry Visibility'
+        node.label = group_names[0]
     surface = output.inputs['Surface']
     if not surface.is_linked or surface.links[0].from_node != node:
         upstream = node.inputs['Shader'].links[0].from_socket if node.inputs['Shader'].is_linked else None
@@ -6307,7 +6329,7 @@ def material_add_visibility(material, *, arrange_nodes=True):
     return node
 
 
-def update_foundry_material(material, game=None, *, arrange_nodes=True):
+def update_foundry_material(material, game=None, *, arrange_nodes=True, group_override=None):
     """Insert the shared Foundry Node and reset all material overrides."""
     if (getattr(material.nwo, 'SpecialMaterial', False)
             or getattr(material.nwo, 'ConventionMaterial', False)):
@@ -6339,13 +6361,16 @@ def update_foundry_material(material, game=None, *, arrange_nodes=True):
     if output is None:
         output = outputs[0] if outputs else tree.nodes.new('ShaderNodeOutputMaterial')
     node = next((n for n in tree.nodes if n.type == 'GROUP' and n.node_tree
-                 and n.node_tree.name == 'Foundry Node'), None)
+                 and (n.node_tree.name == 'Foundry Node'
+                      or n.node_tree.get('foundry_h2_source_group') == 'Foundry Node')), None)
     if node is None:
-        group = add_node_from_resources('shared_nodes', 'Foundry Node')
+        group = group_override or add_node_from_resources('shared_nodes', 'Foundry Node')
         if group is None:
             raise ValueError('Foundry Node is missing from shared_nodes.blend')
         node = tree.nodes.new('ShaderNodeGroup')
         node.node_tree = group
+    elif group_override is not None:
+        node.node_tree = group_override
     surface = output.inputs['Surface']
     if not surface.is_linked or surface.links[0].from_node != node:
         upstream = node.inputs['Shader'].links[0].from_socket if node.inputs['Shader'].is_linked else None
@@ -6899,6 +6924,13 @@ def make_halo_emissive(data: bpy.types.Mesh, primary_scale="", secondary_scale="
     pass
 
 def make_blender_light(data: bpy.types.Light):
+    if data.get('foundry_h2_specular_light') is not None:
+        from .tags.halo2_light import remove_specular
+        remove_specular(data)
+    if is_corinth():
+        from .corinth_lighting import preview_node
+        if preview_node(data) is not None and (data.nwo.light_physically_correct or data.type == 'SUN'):
+            data.nwo.light_intensity = calc_light_intensity(data, get_import_scale(bpy.context))
     if data.type == 'SUN':
         return
 
@@ -6928,11 +6960,14 @@ def make_blender_light(data: bpy.types.Light):
     tree.links.new(emission.outputs[0], output.inputs[0])
     
     
-def make_halo_light(data: bpy.types.Light, primary_scale="", secondary_scale="", color_node_tree=None, strength_node_tree=None, gobo_image=None, intensity_from_power=False, *, game=None, model=None) -> bpy.types.Node:
-    
+def make_halo_light(data: bpy.types.Light, primary_scale="", secondary_scale="", color_node_tree=None, strength_node_tree=None, gobo_image=None, intensity_from_power=False, *, game=None, model=None, group_override=None, new_import=False) -> bpy.types.Node:
+    if data.get('foundry_h2_specular_light') is not None:
+        from .tags.halo2_light import remove_specular
+        remove_specular(data)
     game = game or get_game()
     h3 = game in {'halo3', 'halo3odst'}
-    if data.type == 'SUN' and not h3:
+    corinth = game in {'halo4', 'halo2a'}
+    if data.type == 'SUN' and not (h3 or corinth):
         return
     
     # data.use_nodes = True
@@ -6940,7 +6975,15 @@ def make_halo_light(data: bpy.types.Light, primary_scale="", secondary_scale="",
     tree = data.node_tree
     tree.nodes.clear()
     light_node = tree.nodes.new('ShaderNodeGroup')
-    light_node.node_tree = add_node_from_resources("shared_nodes", 'Halo Light')
+    if group_override is not None:
+        light_node.node_tree = group_override
+    elif corinth:
+        from .corinth_lighting import node_group
+        # The new H4 model is only selected when an importer creates a light.
+        # Normal conversions retain the previous model; no update path exists.
+        light_node.node_tree = node_group(game if new_import else None)
+    else:
+        light_node.node_tree = add_node_from_resources("shared_nodes", 'Halo Light')
     
     output_node = tree.nodes.new('ShaderNodeOutputLight')
     
@@ -6979,6 +7022,11 @@ def make_halo_light(data: bpy.types.Light, primary_scale="", secondary_scale="",
     
     if intensity_from_power:
         data.nwo.light_intensity = calc_light_intensity(data, scale)
+
+    if corinth:
+        from .corinth_lighting import configure
+        configure(data, light_node)
+        return light_node
     
     # data.energy = 10 * (scale ** 2)
     if is_corinth():
