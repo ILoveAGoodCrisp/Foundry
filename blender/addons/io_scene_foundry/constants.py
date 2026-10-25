@@ -235,6 +235,18 @@ face_mode_items = (
     'lightmap_only',
 )
 
+# Water properties describe the rendered surface, never its physics volume.
+WATER_SURFACE_FACE_PROPS = frozenset({
+    'face_sides', 'transparent', 'draw_distance', 'decal_offset', 'no_shadow',
+    'precise_position', 'uncompressed', 'additional_compression', 'no_pvs',
+    'mesh_tessellation_density', 'no_lightmap', 'lightmap_resolution_scale',
+    'lightmap_ignore_default_resolution_scale', 'lightmap_chart_group',
+    'lightmap_type', 'lightmap_additive_transparency',
+    'lightmap_transparency_override', 'lightmap_analytical_bounce_modifier',
+    'lightmap_general_bounce_modifier', 'lightmap_translucency_tint_color',
+    'lightmap_lighting_from_both_sides', 'lightmap_photon_fidelity', 'emissive',
+})
+
 # Blender stores these enum numbers in .blend files. Keep them stable and never
 # reuse removed values (6 was collision_type). Give new properties new numbers.
 face_prop_type_items = [
