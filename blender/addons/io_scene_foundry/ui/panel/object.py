@@ -11,7 +11,7 @@ from gpu_extras.batch import batch_for_shader
 from mathutils import Matrix
 import numpy as np
 
-from ...constants import VALID_MESHES, face_prop_type_items, face_prop_descriptions, face_mode_items
+from ...constants import VALID_MESHES, WATER_SURFACE_FACE_PROPS, face_prop_type_items, face_prop_descriptions, face_mode_items
 
 from ...icons import get_icon_id
 from ... import utils, face_attributes
@@ -335,6 +335,9 @@ class NWO_MT_FaceAttributeAddMenu(bpy.types.Menu):
 
         available_items = {}
         for name, display_name, mask, _ in face_prop_type_items:
+            if (context.object.data.nwo.mesh_type == '_connected_geometry_mesh_type_water_surface'
+                    and name not in WATER_SURFACE_FACE_PROPS):
+                continue
             games, asset_types = mask.split(":")
             games = games.split(",")
             asset_types = asset_types.split(",")
@@ -615,6 +618,11 @@ class NWO_OT_FaceAttributeAdd(bpy.types.Operator):
         nwo = mesh.nwo
         scene_nwo = utils.get_scene_props()
         
+        if (nwo.mesh_type == '_connected_geometry_mesh_type_water_surface'
+                and self.options not in WATER_SURFACE_FACE_PROPS):
+            self.report({'WARNING'}, "Water surfaces only support render and lighting properties")
+            return {'CANCELLED'}
+
         kind = 'face_mode' if self.options in face_mode_items else self.options
         selection = None
         if ob.type == 'MESH' and context.mode == 'EDIT_MESH':
