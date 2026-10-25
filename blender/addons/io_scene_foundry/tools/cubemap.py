@@ -20,10 +20,10 @@ class Cubemap:
         self.z = z
         self.checksum_pair = self._registration_points()
         
-    def _registration_points(self):
-        rpx = self._calculate_checksum()
-        rpy = rpx >> 0x10
-        return str(rpx), str(rpy)
+    def _registration_points(self) -> tuple[int, int]:
+        checksum = self._calculate_checksum()
+        # The checksum occupies two signed 16-bit registration-point components.
+        return ctypes.c_int16(checksum).value, ctypes.c_int16(checksum >> 16).value
     
     def _calculate_checksum(self) -> int:
         x, y, z = int(self.x * 10), int(self.y * 10), int(self.z * 10)
@@ -38,6 +38,7 @@ class Cubemap:
 
 class CubemapFarm:
     def __init__(self, scenario_path) -> None:
+        self.game = utils.get_game()
         self.scenario_path = scenario_path
         self.scenario_path_no_ext = str(Path(scenario_path).with_suffix(""))
         self.project_dir = Path(utils.get_project_path())
@@ -55,8 +56,9 @@ class CubemapFarm:
     
     def launch_game(self):
         executable = self.get_tagplay_exe()
+        init_filename = "init.txt" if self.game in {"halo3", "halo3odst"} else "bonobo_init.txt"
         try:
-            with open(Path(self.project_dir, "bonobo_init.txt"), "w") as init:
+            with open(Path(self.project_dir, init_filename), "w") as init:
                 if utils.is_corinth():
                     init.write("prune_globals 1\n")
                 else:
@@ -70,7 +72,7 @@ class CubemapFarm:
                 init.write('events_debug_spam_render 0\n')
                 init.write("motion_blur 0\n")
         except:
-            print("Unable to replace bonobo_init.txt. It is currently read only")
+            print(f"Unable to replace {init_filename}. It is currently read only")
         
         utils.update_debug_menu(update_type=utils.DebugMenuType.CUBEMAP)
         
@@ -94,7 +96,6 @@ class CubemapFarm:
     def write_cubemap_bitmaps(self):
         if not self.cubemaps_dir.exists():
             return f"No cubemap source files found at {str(Path(self.project_dir, 'cubemaps'))}"
-        cubemaps: list[Cubemap] = []
         index_map = self._bsp_cubemap_index_map()
         if not index_map or not any(index_map.values()):
             return f"No valid cubemap source files found at {str(Path(self.project_dir, 'cubemaps'))}"
@@ -102,13 +103,17 @@ class CubemapFarm:
             positions = scenario.cubemap_positions()
             if not positions:
                 return "Scenario has no cubemaps"
-            cubemaps.extend(Cubemap(*position) for position in positions)
         
             print("--- Generating cubemap bitmap tag")
             utils.run_tool(["cubemaps", self.scenario_path_no_ext, self.cubemaps_dir])
+            bitmap_references = scenario.set_cubemap_bitmap_references()
+            if self.game in {"halo3", "halo3odst"}:
+                return ""
+
+            cubemaps = [Cubemap(*position) for position in positions]
             print("\n--- Fixing up cubemap bitmap checksums")
                 
-            for bsp_index, _, bitmap_reference in scenario.set_cubemap_bitmap_references():
+            for bsp_index, _, bitmap_reference in bitmap_references:
                 bitmap_path = Path(bitmap_reference.Filename)
                 if bitmap_path.exists():   
                     with BitmapTag(path=bitmap_path) as bitmap:
