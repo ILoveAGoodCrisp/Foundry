@@ -303,6 +303,7 @@ class NWO_ExportScene(Operator, ExportHelper):
         self.failed = False
         self.fail_explanation = ""
         self._process_results = []
+        self._armature_transform_warning = None
         nwo.export_in_progress = True
         try:
             result = self._execute_export(context)
@@ -319,7 +320,7 @@ class NWO_ExportScene(Operator, ExportHelper):
             return result
         finally:
             nwo.export_in_progress = False
-            warning_count = sum(len(getattr(item, 'warnings', ())) +
+            warning_count = bool(self._armature_transform_warning) + sum(len(getattr(item, 'warnings', ())) +
                                 len(getattr(getattr(item, 'virtual_scene', None), 'warnings', ()))
                                 for item in self._process_results if item is not None)
             if 'FINISHED' in result:
@@ -442,6 +443,12 @@ class NWO_ExportScene(Operator, ExportHelper):
         self.failed = False
         self.fail_explanation = ""
         foundry_failed = False
+
+        from ..tools.rigging.apply_transforms import armature_transform_warning
+        self._armature_transform_warning = armature_transform_warning(context, scene_nwo.asset_type)
+        if self._armature_transform_warning:
+            print_warning(self._armature_transform_warning)
+            self.report({'WARNING'}, self._armature_transform_warning)
         
         if scene_nwo.asset_type == 'camera_track_set':
             scene_nwo.export_gr2s = False
