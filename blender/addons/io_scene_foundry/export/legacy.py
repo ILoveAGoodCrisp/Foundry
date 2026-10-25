@@ -33,6 +33,10 @@ from .legacy_materials import material_variant
 from .halo2_water import water_plane_height
 from .cleanup import ANIMATION_EXTENSIONS, prune_intermediates
 from .shader_collections import ShaderCollections, halo1_shader_lookup
+from .halo3_shader_paths import (Halo3ShaderPaths,
+                                manifest_path as halo3_shader_manifest_path,
+                                shader_import_paths as halo3_shader_import_paths,
+                                repair_shader_references as repair_halo3_shader_references)
 from ..legacy import jms_format as jms
 from ..legacy import ass_format as ass
 from ..legacy.seam_geometry import ass_seam_triangles
@@ -224,6 +228,7 @@ class LegacyExportScene(ExportScene):
         self.halo2_water_settings = {}
         self.jms_version, self.ass_version, self.jma_version = VERSIONS[self.target_game]
         self.shader_collections = ShaderCollections(self.tags_dir, self.target_game)
+        self.halo3_shader_paths = Halo3ShaderPaths(self.tags_dir, self.target_game)
         self.granny_textures = False
         self.warned_shader_paths = set()
         self.shader_name_cache = {}
@@ -446,6 +451,11 @@ class LegacyExportScene(ExportScene):
         if len({str(path).casefold() for path, _ in outputs}) != len(outputs):
             raise ExportCancelled('Legacy output names collide; rename the affected BSP, permutation or animation')
         auxiliary_outputs = []
+        if self.target_game in {'halo3', 'halo3odst'}:
+            for path, asset in outputs:
+                if isinstance(asset, (jms.JMS, ass.ASS)):
+                    auxiliary_outputs.append((halo3_shader_manifest_path(path),
+                                              self.halo3_shader_paths.manifest(asset.materials)))
         if self.shader_collections.dirty:
             auxiliary_outputs.append((self.shader_collections.path, self.shader_collections.text()))
         write_outputs(outputs, maya_order=self.export_settings.legacy_maya_order,
@@ -478,7 +488,11 @@ class LegacyExportScene(ExportScene):
                 for role in ('collision', 'physics'):
                     if role in roles:
                         directories[root / role] = {'.jms', '.ass'}
-            if {'structure', 'design'} <= roles:
+            # Prefabs only export structure. Scenarios share this directory
+            # with design geometry, so both roles must be included to prune it.
+            structure_roles = ({'structure'} if self.asset_type.name in {'PREFAB', 'MULTI_PREFAB'}
+                               else {'structure', 'design'})
+            if structure_roles <= roles:
                 directories[root / 'structure'] = {'.jms', '.ass'}
                 if self.target_game == 'halo1':
                     directories[root / 'models'] = {'.jms'}
@@ -490,7 +504,11 @@ class LegacyExportScene(ExportScene):
                 for child in root.iterdir():
                     if child.is_dir() and not child.is_symlink() and not any(child.glob('*.sidecar.xml')):
                         directories[child / 'render'] = {'.jms'}
-        prune_intermediates(root, expected, directories)
+        removed = prune_intermediates(root, expected, directories)
+        if self.target_game in {'halo3', 'halo3odst'}:
+            for source in removed:
+                if source.suffix.lower() in {'.jms', '.ass'}:
+                    halo3_shader_manifest_path(source).unlink(missing_ok=True)
 
     def _run_import_tool(self, tool_args, **kwargs):
         """Build patches for the executable this invocation actually selects."""
@@ -626,7 +644,10 @@ class LegacyExportScene(ExportScene):
                 tool_failed = False
                 try:
                     shaders = (self.ensure_halo1_shaders([source], 'shader_environment')
-                               if self.target_game == 'halo1' else nullcontext({}))
+                               if self.target_game == 'halo1' else
+                               halo3_shader_import_paths(self.tags_dir, [source], self.target_game)
+                               if self.target_game in {'halo3', 'halo3odst'} and not is_design
+                               else nullcontext({}))
                     with shaders as expected:
                         self._run_import_tool(
                             command,
@@ -645,6 +666,11 @@ class LegacyExportScene(ExportScene):
                             # only after successfully compiling this BSP.
                             write_water_definition(destination, self.tags_dir,
                                                    self.halo2_water_settings.get(source.stem))
+                        elif self.target_game in {'halo3', 'halo3odst'} and not is_design:
+                            destination = Path(self.tags_dir, self.asset_path_relative,
+                                               source.stem).with_suffix('.scenario_structure_bsp')
+                            repair_halo3_shader_references(
+                                destination, self.tags_dir, self.target_game, expected)
                 except subprocess.CalledProcessError:
                     tool_failed = True
                     raise
@@ -682,16 +708,13 @@ class LegacyExportScene(ExportScene):
                                                          game=self.target_game, must_exist=True) as design:
                                 design.set_water_properties(properties)
             if self.target_game in {'halo3', 'halo3odst'} and structure_sources:
-                # Seams are a level-wide input, including BSPs outside a
-                # selected export. Tool reads ASS directly, before any BSPs.
-                level_sources = [source for source in sources
-                                 if not self.structure_source_assignment(source)[1]]
-                if self.prepare_structure_seams(level_sources):
-                    # A changed shared seam can invalidate the other side's
-                    # indices too. Compile the level once using the new tag.
-                    if set(level_sources) != set(structure_sources):
-                        print('--- Seam changes require rebuilding the other BSPs in this level', flush=True)
-                    structure_sources = level_sources
+                # Shared seam changes can invalidate both BSP sides. A selected
+                # import must reuse existing seams instead of rebuilding the level.
+                if self.limit_bsps_to_selection:
+                    print('--- Keeping existing structure seams; export All BSPs to update seams', flush=True)
+                else:
+                    with halo3_shader_import_paths(self.tags_dir, structure_sources, self.target_game):
+                        self.prepare_structure_seams(structure_sources)
             for source in [*structure_sources, *design_sources]:
                 compile_source(source)
             self.write_classic_scenario_tag(structure_sources, design_sources)
@@ -751,33 +774,46 @@ class LegacyExportScene(ExportScene):
                                        **halo1_tool_options)
             else:
                 sources = {}
+                render_sources = []
                 for role in ('render', 'collision', 'physics'):
                     directory = Path(self.asset_path, role)
-                    sources[role] = directory.is_dir() and any(
-                        path.is_file() and path.suffix.lower() in {'.jms', '.ass'}
-                        for path in directory.iterdir())
-                if all(sources.values()):
-                    command = ('bulk-import-model-folder'
-                               if self.target_game == 'halo2' or self.export_settings.lightmap_structure
-                               else 'bulk-import-model-folder-draft')
-                    self._run_import_tool([command, self.asset_path_relative],
-                                   event_level=self.export_settings.event_level)
-                else:
-                    # Bulk import attempts all three components even when a
-                    # source folder is empty or absent, producing Tool errors.
-                    for role, present in sources.items():
-                        if not present:
-                            continue
-                        command = [role, self.asset_path_relative]
-                        if role == 'render' and self.target_game in {'halo3', 'halo3odst'}:
-                            command.append('final' if self.export_settings.lightmap_structure else 'draft')
-                        self._run_import_tool(command, event_level=self.export_settings.event_level)
-                    # Individual imports only create component tags; bulk
-                    # import would also create and link the parent model tag.
-                    model_path = Path(self.tags_dir, self.asset_path_relative,
-                                      self.asset_name).with_suffix('.model')
-                    with ModelTag(path=model_path) as model:
-                        model.set_asset_paths()
+                    role_sources = sorted(
+                        path for path in directory.iterdir()
+                        if path.is_file() and path.suffix.lower() in {'.jms', '.ass'}
+                    ) if directory.is_dir() else []
+                    sources[role] = bool(role_sources)
+                    if role == 'render':
+                        render_sources = role_sources
+                destination = Path(self.tags_dir, self.asset_path_relative,
+                                   self.asset_name).with_suffix('.render_model')
+                with halo3_shader_import_paths(self.tags_dir, render_sources, self.target_game) as expected:
+                    if all(sources.values()):
+                        command = ('bulk-import-model-folder'
+                                   if self.target_game == 'halo2' or self.export_settings.lightmap_structure
+                                   else 'bulk-import-model-folder-draft')
+                        self._run_import_tool([command, self.asset_path_relative],
+                                       event_level=self.export_settings.event_level)
+                        repair_halo3_shader_references(
+                            destination, self.tags_dir, self.target_game, expected)
+                    else:
+                        # Bulk import attempts all three components even when a
+                        # source folder is empty or absent, producing Tool errors.
+                        for role, present in sources.items():
+                            if not present:
+                                continue
+                            command = [role, self.asset_path_relative]
+                            if role == 'render' and self.target_game in {'halo3', 'halo3odst'}:
+                                command.append('final' if self.export_settings.lightmap_structure else 'draft')
+                            self._run_import_tool(command, event_level=self.export_settings.event_level)
+                            if role == 'render':
+                                repair_halo3_shader_references(
+                                    destination, self.tags_dir, self.target_game, expected)
+                        # Individual imports only create component tags; bulk
+                        # import would also create and link the parent model tag.
+                        model_path = Path(self.tags_dir, self.asset_path_relative,
+                                          self.asset_name).with_suffix('.model')
+                        with ModelTag(path=model_path) as model:
+                            model.set_asset_paths()
 
         animation_dir = Path(self.asset_path, 'animations')
         has_animation_sources = (animation_dir.is_dir() and any(
@@ -1358,7 +1394,8 @@ class LegacyExportScene(ExportScene):
                 scenario.retain_structure_bsps(bsp_paths)
             if design_paths:
                 scenario.set_structure_designs(design_paths)
-            if self.target_game in {'halo3', 'halo3odst'} and structure_sources:
+            if (self.target_game in {'halo3', 'halo3odst'} and structure_sources
+                    and not self.limit_bsps_to_selection):
                 seams = destination.with_suffix('.structure_seams')
                 if seams.is_file() and getattr(self, 'structure_seams_present', True):
                     scenario.set_reference(scenario.tag.root(), 'structure seams',
@@ -1495,7 +1532,11 @@ class LegacyExportScene(ExportScene):
         if path in self.shader_name_cache:
             return self.shader_name_cache[path]
         try:
-            name = self.shader_collections.material_name(path)
+            lookup_path = (self.halo3_shader_paths.resolve(path)
+                           if self.target_game in {'halo3', 'halo3odst'}
+                           and self.asset_type.name in {'SCENARIO', 'MODEL', 'SKY', 'MULTI_MODEL'}
+                           else path)
+            name = self.shader_collections.material_name(lookup_path)
         except ValueError as exc:
             if path not in self.warned_shader_paths:
                 self.warnings.append(f'{mat.name}: {exc}. Using ' + ('invalid shader' if self.target_game == 'halo1' else 'material name'))
