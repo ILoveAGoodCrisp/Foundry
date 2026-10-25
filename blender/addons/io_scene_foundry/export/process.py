@@ -68,7 +68,7 @@ from ..granny_export import (ExportBackend, ExportDataError, backend_for_export,
     build_export_file, write_minimal_file, write_rust_file)
 from .. import utils
 from ..coordinate_system import CoordinateSystem
-from ..constants import GENERAL_OBJECTS, IK_INFLUENCE_ROUNDING_TOLERANCE, VALID_MESHES, VALID_OBJECTS, WU_SCALAR, face_prop_game_supported
+from ..constants import GENERAL_OBJECTS, IK_INFLUENCE_ROUNDING_TOLERANCE, VALID_MESHES, VALID_OBJECTS, WATER_SURFACE_FACE_PROPS, WU_SCALAR, face_prop_game_supported
 from ..tools.asset_types import AssetType
 
 MAXIMUM_CINEMATIC_SHOTS = 64
@@ -825,6 +825,10 @@ class ExportScene:
                             self.temp_meshes.add(copy_ob.data)
                             
                         case ObjectCopy.WATER_PHYSICS:
+                            # The surface's mesh/material properties must not
+                            # become properties of the generated physics volume.
+                            for key in mesh_props:
+                                copy_props.pop(key, None)
                             if copy_ob.eval_ob is not None:
                                 copy_ob.data = bpy.data.meshes.new_from_object(
                                     copy_ob.eval_ob,
@@ -1257,12 +1261,10 @@ class ExportScene:
                             case 'BOTH':
                                 copy = ObjectCopy.WATER_PHYSICS
                             case 'PHYSICS':
-                                if self.processed_meshes.get(ob.data):
-                                    copy = ObjectCopy.WATER_PHYSICS
-                                    skip = True
-                                else:
-                                    mesh_type = '_connected_geometry_mesh_type_water_physics_volume'
-                                    self._setup_water_physics_props(nwo, props)
+                                # Keep physics separate even when this is the
+                                # first object using a shared water mesh.
+                                copy = ObjectCopy.WATER_PHYSICS
+                                skip = True
                                 
                     case "_connected_geometry_mesh_type_poop_vertical_rain_sheet" | "_connected_geometry_mesh_type_poop_rain_blocker":
                         mesh_props["bungie_face_mode"] = FaceMode.render_only.value
@@ -1620,6 +1622,7 @@ class ExportScene:
     def _setup_mesh_level_props(self, ob: bpy.types.Object, region: str, mesh_props: dict, mesh_type_value: int, props: dict):
         mesh = ob.data
         data_nwo: NWO_MeshPropertiesGroup = mesh.nwo
+        water_surface = mesh_type_value == MeshType.water_surface.value
         scenario_collision = (self.asset_type == AssetType.SCENARIO
                               and data_nwo.mesh_type == '_connected_geometry_mesh_type_collision')
         face_props = []
@@ -1664,6 +1667,8 @@ class ExportScene:
                 face_props.extend(data_nwo.face_props)
         
         for prop in face_props:
+            if water_surface and prop.type not in WATER_SURFACE_FACE_PROPS:
+                continue
             if not face_prop_game_supported(prop.type, self.project_game, prop.face_mode if prop.type == 'face_mode' else None):
                 continue
             if scenario_collision and prop.type == 'face_mode' and prop.face_mode not in {'collision_only', 'sphere_collision_only'}:
