@@ -10,7 +10,7 @@ from .tools.decorator_exporter import export_decorators
 from .tools.airprobe_exporter import export_airprobes
 from .tools.scenario.metadata import export_scenario_metadata
 
-from . import utils
+from . import utils, runtime_state
 
 # -----------------------------------------------------------------------------
 # Globals
@@ -50,59 +50,42 @@ def subscribe(owner):
 # -----------------------------------------------------------------------------
 
 def load_projects():
-    """Restore scene projects, falling back to the last export's name and game."""
+    """Read project configurations and restore only the runtime UI selection."""
     projects = utils.setup_projects_list()
     if not getattr(bpy.context, "scene", None):
         return projects
-
-    blend_path = bpy.data.filepath
-    for scene in bpy.data.scenes:
-        nwo = scene.nwo
-        project = utils.resolve_scene_project(projects, nwo.scene_project_id,
-                                             nwo.scene_project, nwo.scene_project_snapshot)
-        if project is None:
-            name = nwo.export_project or nwo.scene_project
-            if name:
-                project = next((p for p in projects if p.name == name), None)
-        if project is None and nwo.export_game:
-            project = next((p for p in projects if p.game == nwo.export_game), None)
-        if project is None and not nwo.scene_project_id and not nwo.scene_project and not blend_path and projects:
-            project = projects[0]
-        if project is not None:
-            utils.set_scene_project(nwo, project)
-
+    nwo = bpy.context.scene.nwo
+    project = utils.resolve_scene_project(projects, nwo.scene_project_id,
+                                         nwo.scene_project, nwo.scene_project_snapshot)
+    utils.sync_project_selection(nwo, project)
     return projects
 
 @persistent
 def load_set_output_state(dummy):
-    utils.get_export_props().show_output = utils.foundry_output_state
+    utils.foundry_output_state = utils.get_export_props().show_output
 
 
-@persistent
-def import_handler(import_context):
-    """Handles adding region / permutations and instance proxies"""
-
-    proxies = []
-
-    for item in import_context.import_items:
-        id = item.id
+def add_imported_sets(items):
+    """Explicitly register the sets used by appended objects and collections."""
+    for id in items:
         if id is None or id.id_type is None:
             continue
 
         match id.id_type:
             case 'OBJECT':
-                if id.nwo.region_name:
-                    utils.add_region(id.nwo.region_name)
-                if id.nwo.permutation_name:
-                    utils.add_permutation(id.nwo.permutation_name)
+                # RNA getters fall back to an existing table entry. Read the
+                # authored names so appended sets can actually be recovered.
+                region = id.nwo.get('region_name', '')
+                permutation = id.nwo.get('permutation_name', '')
+                if region:
+                    utils.add_region(region)
+                if permutation:
+                    utils.add_permutation(permutation)
 
                 if id.type == 'MESH':
                     for prop in id.data.nwo.face_props:
-                        if prop.type == 'region' and prop.region_name:
-                            utils.add_region(prop.region_name)
-
-                    if id.nwo.proxy_type:
-                        proxies.append(id)
+                        if prop.type == 'region' and prop.region:
+                            utils.add_region(prop.region)
 
             case 'COLLECTION':
                 match id.nwo.type:
@@ -113,29 +96,15 @@ def import_handler(import_context):
                         if id.nwo.permutation:
                             utils.add_permutation(id.nwo.permutation)
 
-    if proxies:
-        for ob in proxies:
-            utils.unlink(ob)
-
-
 @persistent
 def load_handler(dummy):
-    """Main scene initialization on file load"""
+    """Restore runtime state without changing saved scenes or graphs."""
 
     global load_handler_complete, _subscription_owner
 
     load_handler_complete = False
-    context = bpy.context
-    nwo = utils.get_scene_props()
-
-    if not nwo.is_main_scene:
-        nwo.is_main_scene = True
-
-    nwo.export_in_progress = False
-    nwo.camera_sync_active = False
-
+    runtime_state.clear()
     load_projects()
-
     # -------------------------------------------------------------------------
     # Resolve module reference
     # -------------------------------------------------------------------------
@@ -146,10 +115,19 @@ def load_handler(dummy):
             utils.module = m
             break
 
-    # -------------------------------------------------------------------------
-    # Ensure default tables
-    # -------------------------------------------------------------------------
+    if not bpy.app.background:
+        if _subscription_owner is None:
+            _subscription_owner = object()
+        bpy.msgbus.clear_by_owner(_subscription_owner)
+        subscribe(_subscription_owner)
+    load_handler_complete = True
 
+
+def initialize_scene_defaults(scene):
+    """Create missing metadata only for explicit setup or asset creation."""
+    nwo = scene.nwo
+    if not any(s.nwo.is_main_scene for s in bpy.data.scenes):
+        nwo.is_main_scene = True
     if not nwo.regions_table:
         r = nwo.regions_table.add()
         r.old = "default"
@@ -162,42 +140,21 @@ def load_handler(dummy):
 
     if not nwo.cinematic_scenes:
         c = nwo.cinematic_scenes.add()
-        c.name = "default"
+        c.name = "010"
         c.scene = nwo.id_data
-
-    # -------------------------------------------------------------------------
-    # Runtime-only logic (skip in background)
-    # -------------------------------------------------------------------------
-
-    if not bpy.app.background:
-
-        # Cleanup proxy leftovers
-        if nwo.instance_proxy_running:
-            for ob in context.view_layer.objects:
-                if ob.nwo.proxy_type:
-                    utils.unlink(ob)
-
-        nwo.instance_proxy_running = False
-
-        # Msgbus subscription (persistent owner)
-        if _subscription_owner is None:
-            _subscription_owner = object()
-            subscribe(_subscription_owner)
-
-    load_handler_complete = True
 
 
 def initialize_foundry(context):
     """Apply the same scene setup for explicit launch and project creation."""
     load_handler(context)
+    initialize_scene_defaults(utils.get_scene_props().id_data)
     load_set_output_state(context)
-    save_object_positions_to_tags(context)
     if context.space_data and context.space_data.type == 'VIEW_3D':
         context.space_data.show_region_ui = True
     bpy.app.timers.register(utils.set_foundry_panel_active, first_interval=0.01)
     nwo = utils.get_scene_props()
     projects = utils.get_prefs().projects
-    if projects and not nwo.scene_project and not bpy.data.filepath:
+    if projects and not nwo.scene_project and not nwo.scene_project_id and not bpy.data.filepath:
         utils.set_scene_project(nwo, projects[0])
 
 
