@@ -4768,8 +4768,7 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         nwo = self.scene_nwo
         workflow.draw_asset_checks(self.box, self.context)
         shader_type = "Material" if self.h4 else "Shader"
-        self.draw_expandable_box(self.box.box(), nwo, "asset_shaders", f"Material Batches ({shader_type}s)")
-        self.draw_expandable_box(self.box.box(), nwo, "camera_sync")
+        self.draw_expandable_box(self.box.box(), nwo, "asset_shaders", "Materials")
         self.draw_expandable_box(self.box.box(), nwo, "animation_tools")
         self.draw_expandable_box(self.box.box(), nwo, "scenario_tools", "Level Tools")
         self.draw_expandable_box(self.box.box(), nwo, "cache_tools", "Game and Cache Tools")

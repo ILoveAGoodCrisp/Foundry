@@ -3506,7 +3506,7 @@ def reset_control_rig_props(armature: bpy.types.Object):
     for key in settings_bone.keys():
         value = settings_bone[key]
         if isinstance(value, bool):
-            settings_bone[key] = False
+            settings_bone[key] = bool(settings_bone.id_properties_ui(key).as_dict().get('default', False))
         elif isinstance(value, int):
             settings_bone[key] = 0
         elif isinstance(value, float):
