@@ -742,8 +742,14 @@ class GR2Importer:
         frames = [i for i, props in enumerate(bone_props)
                   if not has_object_types or self.enum('object_type', props.get('bungie_object_type'),
                                                       enums.ObjectType, default='none') == 'frame']
-        root = next((i for i in frames if skeleton['bones'][i]['parent'] == -1 and (
-            bone_props[i].get('bungie_frame_world') or canonical_name(skeleton['bones'][i]['name']) == canonical_name(skeleton['name']))), None)
+        # Rigid meshes can have a singleton skeleton named for the mesh with no
+        # object-type metadata. Its self-binding follows the object transform,
+        # even when a Halo header excludes this untyped entry from the frames.
+        root = next((i for i, bone in enumerate(skeleton['bones'])
+                     if bone['parent'] == -1
+                     and (i in frames or not has_value(bone_props[i].get('bungie_object_type')))
+                     and (bone_props[i].get('bungie_frame_world')
+                         or canonical_name(bone['name']) == canonical_name(skeleton['name']))), None)
         if root is not None and self.bone_name(skeleton['bones'][root]['name']) is None:
             self.object_roots.add(canonical_name(skeleton['bones'][root]['name']))
         if self.armature is not None or not frames or self.geometry_only:
@@ -757,7 +763,8 @@ class GR2Importer:
             arm['gr2_object_root'] = source['name']
             arm['gr2_object_root_rest'] = json.dumps(np.asarray(source['matrix']).tolist())
             arm['gr2_properties'] = json.dumps(bone_props[root])
-            frames.remove(root)
+            if root in frames:
+                frames.remove(root)
         inverse = arm.matrix_world.inverted_safe()
         context = self.owner.context
         utils.set_object_mode(context)
@@ -821,7 +828,7 @@ class GR2Importer:
                 scalar = import_transform.scale_factor(self.scene_nwo)
                 self.set_property(light.nwo, 'light_far_attenuation_end', end * scalar)
                 self.set_property(light.nwo, 'light_far_attenuation_start', start * scalar)
-                utils.make_halo_light(light)
+                utils.make_halo_light(light, new_import=True)
         ob.matrix_world = import_transform.object_matrix(world, self.scene_nwo)
         return ob
 

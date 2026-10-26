@@ -403,6 +403,29 @@ class GrannyReader:
             samples.append(sample)
         return samples
 
+    def read_skeletons(self, path):
+        """Read only bone identity/hierarchy metadata, without decoding meshes or curves."""
+        path = Path(path)
+        file = self.dll.GrannyReadEntireFile(str(path).encode('utf-8'))
+        if not file:
+            raise ValueError(f'Could not read GR2 {path}')
+        try:
+            pointer = self.dll.GrannyGetFileInfo(file)
+            if not pointer:
+                raise ValueError('GR2 has no file info')
+            info = pointer.contents
+            skeletons = []
+            for i in range(checked_count(info.skeleton_count, 100_000)):
+                skeleton = info.skeletons[i].contents
+                bones = [dict(name=decode_string(skeleton.bones[j].name),
+                              parent=skeleton.bones[j].parent_index,
+                              props=self.variant(skeleton.bones[j].extended_data))
+                         for j in range(checked_count(skeleton.bone_count, 100_000))]
+                skeletons.append(dict(name=decode_string(skeleton.name), bones=bones))
+            return skeletons
+        finally:
+            self.dll.GrannyFreeFile(file)
+
     def read(self, path, animations=True, *, source_game=None, convert_scale=True):
         path = Path(path)
         if not path.is_file():
