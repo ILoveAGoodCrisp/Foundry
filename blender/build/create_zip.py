@@ -1,6 +1,7 @@
 from zipfile import ZipFile, ZIP_DEFLATED
 import os
 import re
+import sys
 from pathlib import Path
 
 def main():
@@ -8,6 +9,10 @@ def main():
     abs_file = Path(__file__).absolute()
     sln_dir_path = abs_file.parent.parent.parent
     extension_path = Path(sln_dir_path, "blender", "addons", "io_scene_foundry")
+
+    # Store the package's build time, not a launch time or installed file mtime.
+    sys.path.insert(0, str(extension_path))
+    from build_metadata import package_build
     
     zip_path = Path(sln_dir_path, "site", "api", "v1", "extensions", "io_scene_foundry.zip")
     zip_dir = zip_path.parent
@@ -15,7 +20,7 @@ def main():
     if not zip_dir.exists():
         zip_dir.mkdir(parents=True, exist_ok=True)
     
-    with ZipFile(zip_path, mode='w', compression=ZIP_DEFLATED, compresslevel=9) as zip:
+    with package_build(extension_path), ZipFile(zip_path, mode='w', compression=ZIP_DEFLATED, compresslevel=9) as zip:
         zip.write(Path(sln_dir_path, "LICENSE"), Path("LICENSE"))
         zip.write(Path(sln_dir_path, "README.md"), Path("README.md"))
 
