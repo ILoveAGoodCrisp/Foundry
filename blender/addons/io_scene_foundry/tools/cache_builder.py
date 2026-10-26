@@ -241,7 +241,9 @@ class CacheBuilder:
         farm = ImposterFarm(str(self.scenario.with_suffix(".scenario")))
         farm.launch_game(True)
         start = time.perf_counter()
-        farm.process_imposter()
+        error = farm.process_imposter()
+        if error:
+            raise RuntimeError(error)
         end = time.perf_counter()
         print("\n-----------------------------------------------------------------------")
         print(f"Imposters generated in {utils.human_time(end - start, True)}")
@@ -253,7 +255,9 @@ class CacheBuilder:
         farm.ensure_cubemap_points()
         farm.launch_game()
         start = time.perf_counter()
-        farm.write_cubemap_bitmaps()
+        error = farm.write_cubemap_bitmaps()
+        if error:
+            raise RuntimeError(error)
         end = time.perf_counter()
         print("\n-----------------------------------------------------------------------")
         print(f"Cubemaps generated in {utils.human_time(end - start, True)}")
