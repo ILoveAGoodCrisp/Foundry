@@ -113,8 +113,25 @@ def register():
         name="Halo Mesh Properties",
         description="Set Halo Properties",
     )
+    from ..tools.texture_source import source_index, set_source_index
+    for node_type in (bpy.types.ShaderNodeTexImage, bpy.types.ShaderNodeTexEnvironment):
+        node_type.nwo_texture_source = bpy.props.EnumProperty(
+            name="Texture Source",
+            description="Source for this texture input when writing the Halo shader tag",
+            items=(
+                ('BITMAP', "Bitmap", "Use this node's image as the exported bitmap"),
+                ('GAME_CAMERA', "Game Camera (in-game only)",
+                 "Use Halo's active texture camera in-game; Blender continues to preview the image, if assigned"),
+            ),
+            default='BITMAP',
+            get=source_index,
+            set=set_source_index,
+            options=set(),
+        )
     
 def unregister():
+    del bpy.types.ShaderNodeTexImage.nwo_texture_source
+    del bpy.types.ShaderNodeTexEnvironment.nwo_texture_source
     del bpy.types.Scene.nwo
     del bpy.types.Object.nwo
     del bpy.types.Light.nwo
