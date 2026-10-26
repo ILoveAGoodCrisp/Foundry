@@ -1,0 +1,661 @@
+"""Transient HaloScript controls; no connection state is stored in a blend."""
+from pathlib import Path
+from contextlib import contextmanager
+from dataclasses import dataclass
+import time
+import bpy
+
+from .. import reach_remote, remote_camera, utils
+from . import camera_sync, haloscript_model, haloscript_cinematic
+
+_enum_cache = {}  # Keep every returned string alive until unregister.
+_empty_items = [('NONE', 'No launched tools', 'Launch a supported tool with HaloScript Connection enabled', 0, 0)]
+_unselected_items = [('NONE', 'Select a tool', 'Select a launched tool for this project', 0, 0)]
+_project_selections = {}  # Runtime only, like the connections themselves.
+_running = {}  # id(operator) -> resources that survive Blender removing its RNA.
+_had_sessions = False
+CAMERA_SYNC_INTERVAL = 0.1
+
+
+@dataclass
+class _RunningOperation:
+    operator: object
+    pid: str
+    wm: object
+    timer: object
+    future: object
+    window: object
+    continuous: bool
+
+    def close(self, *, cancel=False):
+        if cancel and self.future is not None:
+            self.future.cancel()
+        if self.timer is not None:
+            try:
+                self.wm.event_timer_remove(self.timer)
+            except (ReferenceError, RuntimeError, ValueError):
+                pass  # Blender may already have removed the window/timer.
+            self.timer = None
+
+
+def _operations():
+    for key, operation in tuple(_running.items()):
+        try:
+            valid = bool(operation.operator.as_pointer())
+        except ReferenceError:
+            valid = False
+        if not valid:
+            # A modal callback can be removed by Blender without cancel().
+            # Release resources without touching the invalid operator again.
+            operation.close(cancel=True)
+            _running.pop(key, None)
+            continue
+        yield operation
+
+
+def _active_operations():
+    return tuple(operation.operator for operation in _operations())
+
+
+def _busy(pid):
+    try:
+        if getattr(reach_remote.get_session(pid), '_farm_running', False):
+            return True
+    except (ConnectionError, ValueError):
+        pass
+    return any(operation.pid == str(pid) for operation in _operations())
+
+
+def _project_path():
+    project = utils.get_project()
+    return project.project_path if project and project.game in {'halo2', 'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'} else None
+
+
+def _session_items(self, context):
+    project = _project_path()
+    active = reach_remote.sessions(project) if project else []
+    # RNA stores the integer value, not the identifier. Keep it stable when a
+    # different process exits, so removing an item cannot retarget a command.
+    items = [_enum_cache.setdefault((s.pid, s.executable),
+            (str(s.pid), f'{Path(s.executable).stem} ({s.pid})', s.executable,
+             0, len(_enum_cache) + 1)) for s in active]
+    return _unselected_items + items if items else _empty_items
+
+
+def _get_session(self):
+    project = _project_path()
+    if project is None:
+        return 0
+    value = _project_selections.get(reach_remote._project_key(project), 0)
+    # A closed tool must not silently redirect commands to another process.
+    return value if any(item[4] == value for item in _session_items(self, None)) else 0
+
+
+def _set_session(self, value):
+    project = _project_path()
+    if project is not None:
+        _project_selections[reach_remote._project_key(project)] = value
+
+
+def _selected(context):
+    project = _project_path()
+    if project is None:
+        raise ConnectionError('Select a Halo 2, Halo 3, ODST, Reach, Halo 4 or 2AMP project first')
+    selected = context.window_manager.nwo_haloscript.session
+    if not selected.isdecimal():
+        raise ConnectionError('Select a launched tool')
+    return reach_remote.get_session(int(selected), project_path=project)
+
+
+def _expression_updated(self, context):
+    # Only the sidebar field supplies this context. Python assignments and file
+    # loading must not submit commands. INVOKE_DEFAULT supplies Blender's event
+    # so confirming with Enter can be distinguished from clicking away or Tab.
+    if (context.window and getattr(context, 'haloscript_input', None) == self
+            and bpy.ops.nwo.haloscript_execute.poll()):
+        bpy.ops.nwo.haloscript_execute('INVOKE_DEFAULT', from_field=True)
+
+
+class NWO_HaloScriptProperties(bpy.types.PropertyGroup):
+    session: bpy.props.EnumProperty(name='Tool', items=_session_items,
+                                    get=_get_session, set=_set_session, options={'SKIP_SAVE'})
+    expression: bpy.props.StringProperty(name='HaloScript', default='(+ 1 2)', options={'SKIP_SAVE'},
+                                         update=_expression_updated,
+                                         description='A HaloScript expression; press Enter to run in the selected tool')
+    result: bpy.props.StringProperty(options={'SKIP_SAVE'})
+    result_session: bpy.props.StringProperty(options={'SKIP_SAVE'})
+    model: bpy.props.PointerProperty(type=haloscript_model.NWO_HaloScriptModelProperties, options={'SKIP_SAVE'})
+    cinematic: bpy.props.PointerProperty(type=haloscript_cinematic.NWO_HaloScriptCinematicProperties, options={'SKIP_SAVE'})
+    camera_target: bpy.props.EnumProperty(name='Blender View', options={'SKIP_SAVE'}, items=(
+        ('VIEWPORT', 'Viewport', 'Sync the current 3D viewport'),
+        ('CAMERA', 'Scene Camera', 'Sync the active scene camera; create one when reading if needed')),
+        default='VIEWPORT')
+    camera_continuous: bpy.props.BoolProperty(name='Continuous to Game', default=False,
+        options={'SKIP_SAVE'}, description='Keep sending changes from Blender until stopped; Game to Blender always runs once')
+
+
+class _HaloScriptOperation:
+    def _start(self, context, session, future):
+        props = context.window_manager.nwo_haloscript
+        self._pid = str(session.pid)
+        self._future = future
+        props.result = 'Waiting for the tool…'
+        props.result_session = self._pid
+        self._wm = context.window_manager
+        self._timer = self._wm.event_timer_add(CAMERA_SYNC_INTERVAL, window=context.window)
+        self._wm.modal_handler_add(self)
+        _running[id(self)] = _RunningOperation(self, self._pid, self._wm, self._timer,
+            future, context.window, getattr(self, '_continuous', False))
+        return {'RUNNING_MODAL'}
+
+    def _finish(self):
+        operation = _running.pop(id(self), None)
+        if operation is not None:
+            operation.close()
+        self._timer = None
+
+    def _set_future(self, future):
+        self._future = future
+        _running[id(self)].future = future
+
+    def modal(self, context, event):
+        if id(self) not in _running:
+            return {'CANCELLED'}
+        if event.type != 'TIMER' or not self._future.done():
+            return {'PASS_THROUGH'}
+        self._finish()
+        context.window_manager.nwo_haloscript.result_session = self._pid
+        try:
+            result = self._future.result()
+            text = self._completed(context, result)
+        except Exception as exc:
+            context.window_manager.nwo_haloscript.result = str(exc)[:1024]
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        context.window_manager.nwo_haloscript.result = text[:1024]
+        self.report({'INFO'}, f'HaloScript: {text[:200]}')
+        return {'FINISHED'}
+
+    def _completed(self, context, result):
+        return result if isinstance(result, str) else 'Completed' if result.type_id == 4 else repr(result.value)
+
+    def cancel(self, context):
+        self._future.cancel()  # Already-sent requests are allowed to finish, never replayed.
+        self._finish()
+
+
+class NWO_OT_HaloScriptExecute(_HaloScriptOperation, bpy.types.Operator):
+    bl_idname = 'nwo.haloscript_execute'
+    bl_label = 'Run HaloScript'
+    bl_description = 'Execute the expression in the selected tool without blocking Blender'
+    bl_options = {'INTERNAL'}
+
+    from_field: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    @classmethod
+    def poll(cls, context):
+        try:
+            session = _selected(context)
+        except (OSError, ValueError):
+            return False
+        return (session.info().state == 'connected'
+                and bool(context.window_manager.nwo_haloscript.expression.strip())
+                and not _busy(session.pid))
+
+    def invoke(self, context, event):
+        if self.from_field and (event.type not in {'RET', 'NUMPAD_ENTER'}
+                                or event.value != 'PRESS' or event.is_repeat):
+            return {'CANCELLED'}
+        return self.execute(context)
+
+    def execute(self, context):
+        try:
+            session = _selected(context)
+            future = session.submit(context.window_manager.nwo_haloscript.expression)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        return self._start(context, session, future)
+
+
+class NWO_OT_HaloScriptModelAction(_HaloScriptOperation, bpy.types.Operator):
+    bl_idname = 'nwo.haloscript_model_action'
+    bl_label = 'Preview Model in Tool'
+    bl_description = 'Execute model drop, appearance or damage commands in the selected tool'
+    bl_options = {'INTERNAL'}
+    action: bpy.props.EnumProperty(items=(('DROP', 'Drop Object', ''),
+        ('VARIANT', 'Apply Variant', ''), ('PERMUTATIONS', 'Apply Permutations', ''),
+        ('DAMAGE', 'Apply Damage', '')), options={'SKIP_SAVE'})
+
+    def execute(self, context):
+        try:
+            session = _selected(context)
+            if session.info().state != 'connected':
+                raise ConnectionError('Wait for the selected tool to connect')
+            if _busy(session.pid):
+                raise RuntimeError('Wait for the current command to finish')
+            future = haloscript_model.start(context, session, self.action)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        return self._start(context, session, future)
+
+
+class NWO_OT_HaloScriptCinematicAction(_HaloScriptOperation, bpy.types.Operator):
+    bl_idname = 'nwo.haloscript_cinematic_action'
+    bl_label = 'Cinematic Control'
+    bl_description = 'Control cinematic playback in the selected tool'
+    bl_options = {'INTERNAL'}
+    action: bpy.props.EnumProperty(items=(('PLAY', 'Play Cinematic', ''),
+        ('CHECKED', 'Play Checked', ''), ('CURRENT_SCENE', 'Play Current Scene', ''),
+        ('CURRENT_SHOT', 'Play Current Shot', ''), ('STOP', 'Stop', ''), ('PAUSE', 'Pause / Resume', ''),
+        ('STEP', 'Step', ''), ('SHOW_SHOT', 'Show Current Shot', ''),
+        ('REBUILD_LIGHTING', 'Rebuild Lighting', '')), options={'SKIP_SAVE'})
+
+    @classmethod
+    def poll(cls, context):
+        try:
+            session = _selected(context)
+        except (OSError, ValueError):
+            return False
+        return (session.info().state == 'connected' and not _busy(session.pid)
+                and session.protocol.game in haloscript_cinematic.remote_cinematic.SUPPORTED_GAMES)
+
+    @classmethod
+    def description(cls, context, properties):
+        if properties.action == 'PLAY':
+            return 'Play the full cinematic, resetting the map first if Reset is checked; load its scenario in the selected tool first'
+        if properties.action == 'CHECKED':
+            return 'Play checked scenes and shots in order, resetting the map first if Reset is checked; a checked scene with no checked shots plays in full'
+        if properties.action == 'CURRENT_SCENE':
+            return 'Play the active Blender cinematic scene in the selected tool, using the Reset and Loop options'
+        if properties.action == 'CURRENT_SHOT':
+            return 'Play the current timeline shot of the active Blender cinematic scene, using the Reset and Loop options'
+        if properties.action == 'PAUSE':
+            return 'Pause/resume the cinematic; older games pause simulation with game_speed and restore its previous speed'
+        if properties.action == 'SHOW_SHOT':
+            return 'Display the current cinematic scene and shot in the selected tool'
+        if properties.action == 'REBUILD_LIGHTING':
+            return 'Rebuild cinematic spherical-harmonic lighting (SH only) in the selected tool'
+        return cls.bl_description
+
+    def execute(self, context):
+        try:
+            session = _selected(context)
+            if session.info().state != 'connected' or _busy(session.pid):
+                raise RuntimeError('Wait for the tool connection and its current command')
+            future = haloscript_cinematic.start(context, session, self.action)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        return self._start(context, session, future)
+
+
+class _CameraSyncOperation(_HaloScriptOperation):
+    @classmethod
+    def poll(cls, context):
+        try:
+            session = _selected(context)
+        except (OSError, ValueError):
+            return False
+        return (context.window is not None and session.info().state == 'connected'
+                and not _busy(session.pid))
+
+    def _prepare(self, context):
+        session = _selected(context)
+        if session.info().state != 'connected':
+            raise ConnectionError('Wait for the selected tool to connect')
+        if _busy(session.pid):
+            raise RuntimeError('Wait for the current command to finish')
+        self._target = context.window_manager.nwo_haloscript.camera_target
+        if self._target == 'VIEWPORT':
+            camera_sync.viewport_region_3d(context)
+        self._scene = context.scene
+        self._camera = context.scene.camera
+        self._window, self._area, self._space = context.window, context.area, context.space_data
+        self._project = session.project_path
+        self._session = session
+        return session
+
+    @contextmanager
+    def _view_context(self, context):
+        # An asynchronous operation belongs to the original editor and scene.
+        if not any(w == self._window for w in context.window_manager.windows):
+            raise RuntimeError('The camera sync window was closed; sync again')
+        if not any(a == self._area for a in self._window.screen.areas):
+            raise RuntimeError('The camera sync editor was closed; sync again')
+        with context.temp_override(window=self._window, area=self._area):
+            if (context.scene != self._scene or _project_path() is None
+                    or reach_remote._project_key(_project_path()) != self._project):
+                raise RuntimeError('The project or scene changed during camera sync; sync again')
+            if self._target == 'VIEWPORT' and context.space_data != self._space:
+                raise RuntimeError('The viewport changed during camera sync; sync again')
+            if self._target == 'CAMERA' and context.scene.camera != self._camera:
+                raise RuntimeError('The active scene camera changed during camera sync; sync again')
+            yield context
+
+
+class NWO_OT_CameraSyncFromGame(_CameraSyncOperation, bpy.types.Operator):
+    bl_idname = 'nwo.camera_sync_from_game'
+    bl_label = 'Game to Blender'
+    bl_description = 'Copy the connected tool camera into the selected Blender view once'
+    bl_options = {'INTERNAL'}
+
+    def execute(self, context):
+        try:
+            session = self._prepare(context)
+            future = remote_camera.read(session)
+        except (OSError, ValueError, RuntimeError, camera_sync.CameraSyncError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        return self._start(context, session, future)
+
+    def _completed(self, context, result):
+        with self._view_context(context):
+            state = camera_sync.state_from_text(result)
+            if self._target == 'VIEWPORT':
+                camera_sync.apply_to_viewport(context, state)
+            else:
+                camera_sync.apply_to_scene_camera(context, state)
+        return 'Blender viewport updated' if self._target == 'VIEWPORT' else 'Blender scene camera updated'
+
+
+class NWO_OT_CameraSyncToGame(_CameraSyncOperation, bpy.types.Operator):
+    bl_idname = 'nwo.camera_sync_to_game'
+    bl_label = 'Blender to Game'
+    bl_description = 'Send the Blender view once, or start/stop sending changes with Continuous to Game enabled'
+    bl_options = {'INTERNAL'}
+
+    @classmethod
+    def poll(cls, context):
+        return _live_camera(context) is not None or super().poll(context)
+
+    def _camera_text(self, context):
+        state = (camera_sync.viewport_camera_state(context) if self._target == 'VIEWPORT'
+                 else camera_sync.scene_camera_state(context))
+        return camera_sync.state_to_text(state)
+
+    def execute(self, context):
+        live = _live_camera(context)
+        if live is not None:
+            live.cancel(context)
+            context.window_manager.nwo_haloscript.result = 'Continuous camera sync stopped'
+            return {'FINISHED'}
+        try:
+            session = self._prepare(context)
+            self._continuous = context.window_manager.nwo_haloscript.camera_continuous
+            self._connections = session.info().connections
+            self._last_text = self._camera_text(context)
+            future = remote_camera.write(session, self._last_text)
+            self._next_update = time.monotonic() + CAMERA_SYNC_INTERVAL
+        except (OSError, ValueError, RuntimeError, camera_sync.CameraSyncError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        return self._start(context, session, future)
+
+    def modal(self, context, event):
+        if not self._continuous:
+            return super().modal(context, event)
+        # Stop clicks remove the timer immediately, but Blender may still
+        # deliver a final event to this modal handler.
+        if id(self) not in _running:
+            return {'CANCELLED'}
+        if event.type != 'TIMER':
+            return {'PASS_THROUGH'}
+        props = context.window_manager.nwo_haloscript
+        try:
+            # bpy.types.Event exposes no timer identity. Other add-ons' timer
+            # events also reach this handler; use elapsed time to cap updates.
+            now = time.monotonic()
+            if now < self._next_update:
+                return {'PASS_THROUGH'}
+            self._next_update = now + CAMERA_SYNC_INTERVAL
+            with self._view_context(context):
+                info = self._session.info()
+                if (_selected(context) is not self._session or info.state != 'connected'
+                        or info.connections != self._connections):
+                    raise RuntimeError('Camera sync stopped because the tool or connection changed; start it again when ready')
+                if self._future is not None:
+                    if not self._future.done():
+                        return {'PASS_THROUGH'}
+                    self._future.result()
+                    self._set_future(None)
+                # At most one request in flight. Sample the latest view after
+                # completion, coalescing movement instead of queuing old poses.
+                text = self._camera_text(context)
+                if text != self._last_text:
+                    self._set_future(remote_camera.write(self._session, text))
+                    self._last_text = text
+            props.result_session = self._pid
+            props.result = 'Continuous camera sync active'
+        except Exception as exc:
+            self.cancel(context)
+            props.result_session = self._pid
+            props.result = str(exc)[:1024]
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        return {'PASS_THROUGH'}
+
+    def cancel(self, context):
+        if self._future is not None:
+            self._future.cancel()
+        self._finish()
+
+    def _completed(self, context, result):
+        return 'Game camera command completed'
+
+
+def _live_camera(context):
+    return next((operation.operator for operation in _operations()
+                 if operation.continuous and operation.window == context.window), None)
+
+
+class NWO_OT_HaloScriptReconnect(bpy.types.Operator):
+    bl_idname = 'nwo.haloscript_reconnect'
+    bl_label = 'Reconnect'
+    bl_description = 'Restore the HaloScript connection without restarting the tool or replaying commands'
+    bl_options = {'INTERNAL'}
+
+    def execute(self, context):
+        try:
+            _selected(context).reconnect()
+        except (OSError, ValueError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+class NWO_OT_HaloScriptDisconnect(bpy.types.Operator):
+    bl_idname = 'nwo.haloscript_disconnect'
+    bl_label = 'Disconnect'
+    bl_description = 'Stop the HaloScript connection and leave the tool open'
+    bl_options = {'INTERNAL'}
+
+    def execute(self, context):
+        try:
+            _selected(context).disconnect()
+        except (OSError, ValueError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+def draw(layout, context):
+    props = context.window_manager.nwo_haloscript
+    box = layout.column()
+    box.prop(props, 'session')
+    try:
+        session = _selected(context)
+    except (OSError, ValueError) as exc:
+        box.label(text=str(exc))
+        return
+    info = session.info()
+    box.label(text=info.state.replace('_', ' ').title())
+    if info.state != 'connected':
+        box.label(text=info.detail[:85])
+    row = box.row(align=True)
+    row.operator('nwo.haloscript_reconnect', icon='FILE_REFRESH')
+    row.operator('nwo.haloscript_disconnect', icon='UNLINKED')
+    field = box.row()
+    field.context_pointer_set('haloscript_input', props)
+    field.prop(props, 'expression', text='')
+    row = box.row()
+    row.enabled = info.state == 'connected' and not _busy(session.pid)
+    row.operator('nwo.haloscript_execute', icon='PLAY').from_field = False
+    if props.result and props.result_session == str(session.pid):
+        box.label(text=f'Result: {props.result[:100]}')
+
+
+class NWO_PT_HaloScript(bpy.types.Panel):
+    bl_idname = 'NWO_PT_HaloScript'
+    bl_label = 'Live HaloScript'
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = 'HaloScript'
+
+    @classmethod
+    def poll(cls, context):
+        project = _project_path()
+        # Keep recovery controls available during reconnects and intentional
+        # disconnects while the launched tool is still open.
+        return project is not None and any(
+            session.state in {'connecting', 'connected', 'reconnecting', 'disconnected'}
+            for session in reach_remote.sessions(project))
+
+    def draw(self, context):
+        draw(self.layout, context)
+
+
+class NWO_PT_HaloScriptModel(bpy.types.Panel):
+    bl_idname = 'NWO_PT_HaloScriptModel'
+    bl_label = 'Objects'
+    bl_parent_id = 'NWO_PT_HaloScript'
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = 'HaloScript'
+
+    @classmethod
+    def poll(cls, context):
+        return (utils.get_scene_props().asset_type in {'model', 'animation', 'single_animation', 'scenario'}
+                and NWO_PT_HaloScript.poll(context))
+
+    def draw(self, context):
+        try:
+            session = _selected(context)
+        except (OSError, ValueError):
+            session = None
+        busy = session is not None and _busy(session.pid)
+        haloscript_model.draw(self.layout, context, session, busy)
+
+
+class NWO_PT_HaloScriptCinematic(bpy.types.Panel):
+    bl_idname = 'NWO_PT_HaloScriptCinematic'
+    bl_label = 'Cinematic Controls'
+    bl_parent_id = 'NWO_PT_HaloScript'
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = 'HaloScript'
+    bl_order = 1
+
+    @classmethod
+    def poll(cls, context):
+        project = utils.get_project()
+        return (utils.get_scene_props().asset_type == 'cinematic'
+                and project and project.game in haloscript_cinematic.remote_cinematic.SUPPORTED_GAMES
+                and NWO_PT_HaloScript.poll(context))
+
+    def draw(self, context):
+        try:
+            session = _selected(context)
+        except (OSError, ValueError):
+            session = None
+        haloscript_cinematic.draw(self.layout, context, session, session is not None and _busy(session.pid))
+
+
+def draw_camera_sync(layout, context):
+    props = context.window_manager.nwo_haloscript
+    live = _live_camera(context)
+    settings = layout.column()
+    settings.enabled = live is None
+    settings.prop(props, 'camera_target')
+    settings.prop(props, 'camera_continuous')
+    row = layout.row(align=True)
+    row.operator('nwo.camera_sync_from_game', icon='IMPORT')
+    row.operator('nwo.camera_sync_to_game',
+                 text='Stop Sync' if live else 'Start Sync' if props.camera_continuous else 'Blender to Game',
+                 icon='PAUSE' if live else 'EXPORT')
+    project = utils.get_project()
+    if project and project.game in {'halo3', 'halo3odst'}:
+        layout.label(text='Match scene render aspect to the game display')
+
+
+class NWO_PT_HaloScriptCamera(bpy.types.Panel):
+    bl_idname = 'NWO_PT_HaloScriptCamera'
+    bl_label = 'Camera Sync'
+    bl_parent_id = 'NWO_PT_HaloScript'
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = 'HaloScript'
+    bl_order = 2
+
+    @classmethod
+    def poll(cls, context):
+        return (utils.get_scene_props().asset_type == 'scenario'
+                and NWO_PT_HaloScript.poll(context))
+
+    def draw(self, context):
+        draw_camera_sync(self.layout, context)
+
+
+def _redraw():
+    global _had_sessions
+    _active_operations()  # Also release timers if Blender removed a modal handler.
+    active = bool(reach_remote.sessions())
+    project = _project_path()
+    if project and reach_remote.sessions(project):
+        haloscript_model.sync(bpy.context)
+        haloscript_cinematic.sync(bpy.context)
+    # Redraw once after the last session ends so its sidebar tab disappears.
+    if active or _had_sessions:
+        for window in bpy.context.window_manager.windows:
+            if window.screen:
+                for area in window.screen.areas:
+                    if area.type == 'VIEW_3D':
+                        area.tag_redraw()
+    _had_sessions = active
+    return 0.5
+
+
+_classes = (*haloscript_model.property_classes, *haloscript_cinematic.property_classes,
+            NWO_HaloScriptProperties, NWO_OT_HaloScriptExecute,
+            NWO_OT_HaloScriptModelAction, *haloscript_model.operator_classes,
+            NWO_OT_HaloScriptCinematicAction, *haloscript_cinematic.operator_classes,
+            NWO_OT_CameraSyncFromGame, NWO_OT_CameraSyncToGame,
+            NWO_OT_HaloScriptReconnect, NWO_OT_HaloScriptDisconnect,
+            NWO_PT_HaloScript, NWO_PT_HaloScriptModel, NWO_PT_HaloScriptCinematic, NWO_PT_HaloScriptCamera)
+
+
+def register():
+    for cls in _classes:
+        bpy.utils.register_class(cls)
+    bpy.types.WindowManager.nwo_haloscript = bpy.props.PointerProperty(
+        type=NWO_HaloScriptProperties, options={'SKIP_SAVE'})
+    bpy.app.timers.register(_redraw, first_interval=0.5, persistent=True)
+
+
+def unregister():
+    global _had_sessions
+    if bpy.app.timers.is_registered(_redraw):
+        bpy.app.timers.unregister(_redraw)
+    for operation in tuple(_running.values()):
+        operation.close(cancel=True)
+    _running.clear()
+    reach_remote.shutdown()
+    del bpy.types.WindowManager.nwo_haloscript
+    for cls in reversed(_classes):
+        bpy.utils.unregister_class(cls)
+    _enum_cache.clear()
+    _project_selections.clear()
+    haloscript_model.clear()
+    haloscript_cinematic.clear()
+    _had_sessions = False
