@@ -265,11 +265,14 @@ class MaterialTag(ShaderTag):
             element.SelectField('color').Data = RealArgbColor(*argb_color)
         if mapping.get(self.scale_u) is not None:
             element.SelectField('real').Data = mapping.get(self.scale_u)
-        if mapping.get(self.scale_v) is not None:
-            if mapping.get(self.translation_u) is not None:
-                element.SelectField('vector').Data = RealVector3d(mapping.get(self.scale_v), mapping.get(self.translation_u), mapping.get(self.translation_v))
-            else:
-                element.SelectField('vector').Data = RealVector3d(mapping.get(self.scale_v), 0, 0)
+        vector_keys = (self.scale_v, self.translation_u, self.translation_v)
+        if any(mapping.get(key) is not None for key in vector_keys):
+            # Animated source transforms omit the driven components. Preserve
+            # their authored values instead of zeroing them or writing None.
+            field = element.SelectField('vector')
+            original = tuple(field.Data)
+            field.Data = RealVector3d(*(mapping[key] if mapping.get(key) is not None else value
+                                       for key, value in zip(vector_keys, original)))
         
         value = mapping.get('value')
         if value is not None:
@@ -481,6 +484,8 @@ class MaterialTag(ShaderTag):
             from .material_source_io import make_instance, populate
             make_instance(tree, group_node)
             populate(self, group_node, material_parameters_true)
+            from .material_detail_mips import setup_material_detail_fade
+            setup_material_detail_fade(self, tree, group_node, material_parameters_true)
             output = nodes.new('ShaderNodeOutputMaterial')
             tree.links.new(group_node.outputs['Shader'], output.inputs['Surface'])
             if group_node.outputs.get('Displacement') is not None:
@@ -566,6 +571,8 @@ class MaterialTag(ShaderTag):
 
         from .material_vectors import setup_material_vectors
         setup_material_vectors(self, tree, group_node, material_parameters, material_parameters_true)
+        from .material_detail_mips import setup_material_detail_fade
+        setup_material_detail_fade(self, tree, group_node, material_parameters_true)
 
         # Make the Output
         node_output = nodes.new(type='ShaderNodeOutputMaterial')
