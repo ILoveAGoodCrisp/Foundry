@@ -38,15 +38,15 @@ scenario = NWOAsset("scenario", "Scenario", "scenario", False, scenario_descript
 sky = NWOAsset("sky", "Sky", "sky", False, sky_description)
 decorator_set = NWOAsset("decorator_set", "Decorator Set", "decorator", False, decorator_set_description)
 particle_model = NWOAsset("particle_model", "Particle Model", "particle_model", False, particle_model_description)
-polyart = NWOAsset("polyart", "Polyart", "MESH_DATA", True, polyart_description)
+polyart = NWOAsset("polyart", "Polyart", "polyart", True, polyart_description)
 animation = NWOAsset("animation", "Animation Graph", "animation", False, animation_description)
-camera_track_set = NWOAsset("camera_track_set", "Camera Track Set", 'CON_CAMERASOLVER', False, camera_track_set_description)
+camera_track_set = NWOAsset("camera_track_set", "Camera Track Set", "camera_track_set", False, camera_track_set_description)
 resource = NWOAsset("resource", "Resource", "LINKED", False, resource_description)
-cinematic = NWOAsset("cinematic", "Cinematic", "VIEW_CAMERA_UNSELECTED", False, cinematic_description)
+cinematic = NWOAsset("cinematic", "Cinematic", "cinematic", False, cinematic_description)
 prefab = NWOAsset("prefab", "Prefab", "prefab", True, prefab_description)
-single_animation = NWOAsset("single_animation", "Single Animation", "ACTION", False, single_animation_description)
-multi_model = NWOAsset("multi_model", "Crates", "crate", False, multi_model_description)
-multi_prefab = NWOAsset("multi_prefab", "Multiple Prefabs", "prefab", True, multi_prefab_description)
+single_animation = NWOAsset("single_animation", "Single Animation", "animation_single", False, single_animation_description)
+multi_model = NWOAsset("multi_model", "Crates", "crates", False, multi_model_description)
+multi_prefab = NWOAsset("multi_prefab", "Multiple Prefabs", "prefabs", True, multi_prefab_description)
 
 asset_types = [model, scenario, sky, decorator_set, particle_model, animation, camera_track_set, resource, cinematic, prefab, single_animation, multi_model, multi_prefab, polyart]
 
