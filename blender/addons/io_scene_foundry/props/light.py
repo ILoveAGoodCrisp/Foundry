@@ -5,16 +5,54 @@ from .. import utils
 
 class NWO_LightPropertiesGroup(bpy.types.PropertyGroup):
     # LIGHTS #
+    light_tag_runtime: bpy.props.BoolProperty(default=False, options={'HIDDEN'},
+        description="Imported standalone light uses the dynamic preview unless its instance overrides the mode")
+
+    # Valid driver paths even while a user changes a point/sun into a spot.
+    # Getters do not create or migrate saved properties.
+    def get_h4_preview_cone_angle(self):
+        return getattr(self.id_data, 'spot_size', 0.0)
+
+    def get_h4_preview_cone_blend(self):
+        return getattr(self.id_data, 'spot_blend', 0.0)
+
+    h4_preview_cone_angle: bpy.props.FloatProperty(get=get_h4_preview_cone_angle, options={'HIDDEN'})
+    h4_preview_cone_blend: bpy.props.FloatProperty(get=get_h4_preview_cone_blend, options={'HIDDEN'})
+
+    def update_corinth_controls(self, context):
+        if utils.is_corinth():
+            from ..corinth_lighting import sync_controls
+            sync_controls(self.id_data)
+
+    def update_corinth_mode(self, context):
+        if utils.is_corinth():
+            from ..corinth_lighting import update_mode
+            update_mode(self.id_data)
+
+    def update_h4_sun(self, context):
+        from ..corinth_lighting import H4_GROUP_NAME, preview_node, sync_controls
+        node = preview_node(self.id_data)
+        if node is not None and node.node_tree.name == H4_GROUP_NAME:
+            sync_controls(self.id_data)
+
+    light_use_authored_attenuation: bpy.props.BoolProperty(
+        name="Use Authored Range", default=False, options=set(),
+        description="Preserve the authored falloff and cutoff when exporting this light")
+
     def update_preview_model(self, context):
         light = self.id_data
         tree = light.node_tree
         if tree is None:
             return
         node = next((n for n in tree.nodes if n.type == 'GROUP' and n.node_tree
-                     and n.node_tree.name == 'Halo Light'), None)
+                     and (n.node_tree.name == 'Halo Light'
+                          or n.node_tree.get('foundry_h2_source_group') == 'Halo Light')), None)
         if node is not None:
             from ..lighting_preview import configure_light
             configure_light(light, node, utils.get_game())
+            if node.node_tree.get('foundry_h2_source_group') == 'Halo Light':
+                from ..tags.halo2_light import sync_specular
+                sync_specular(light)
 
     light_preview_model: bpy.props.EnumProperty(
         name="Lighting Model", options=set(), default='AUTO', update=update_preview_model,
@@ -292,8 +330,9 @@ class NWO_LightPropertiesGroup(bpy.types.PropertyGroup):
     
     light_physically_correct: bpy.props.BoolProperty(
         name="Light Physically Correct",
-        description="Light uses power to determine light falloff and cutoff. This works very poorly for static lightmap lights and is not recommended. Results are more accurate for dynamic lights, however they have no specular influence",
+        description="Use inverse-square lighting with a linear cutoff window. Baked lighting remains an approximation in the Blender preview",
         options=set(),
+        update=update_corinth_mode,
     )
     
     light_dynamic_shadow_quality: bpy.props.EnumProperty(
@@ -320,6 +359,7 @@ class NWO_LightPropertiesGroup(bpy.types.PropertyGroup):
         options=set(),
         description="",
         default=True,
+        update=update_corinth_controls,
     )
 
     light_amplification_factor: bpy.props.FloatProperty(
@@ -479,6 +519,7 @@ class NWO_LightPropertiesGroup(bpy.types.PropertyGroup):
         options=set(),
         description="",
         default=True,
+        update=update_corinth_controls,
     )
 
     light_sub_type: bpy.props.EnumProperty(
@@ -509,6 +550,7 @@ class NWO_LightPropertiesGroup(bpy.types.PropertyGroup):
         options=set(),
         description="",
         default=True,
+        update=update_corinth_controls,
     )
 
     light_destroy_after: bpy.props.FloatProperty(
@@ -527,7 +569,8 @@ class NWO_LightPropertiesGroup(bpy.types.PropertyGroup):
         options=set(),
         description="",
         default=0,
-        subtype='ANGLE'
+        subtype='ANGLE',
+        update=update_corinth_controls,
     )
 
     light_jitter_quality: bpy.props.EnumProperty(
@@ -566,6 +609,7 @@ class NWO_LightPropertiesGroup(bpy.types.PropertyGroup):
     is_sun: bpy.props.BoolProperty(
         name="Is Sun",
         description="Specifies this light as a sun light",
+        update=update_h4_sun,
         options=set(),
     )
 
