@@ -39,7 +39,7 @@ class CinematicImportDocument(TagDocument):
                 if (ref := self.reference(entry, 'name')) is not None
                 and tag_path_key(ref.RelativePathWithExtension) == target]
 
-    def cinematic_environment(self, cinematic, requested_index=-1, recovered=False):
+    def cinematic_environment(self, cinematic, requested_index=-1, recovered=False, *, zone_set=''):
         root = self.tag.root()
         field = root.field('zone sets')
         zones = field.as_block() if field is not None else ()
@@ -48,8 +48,13 @@ class CinematicImportDocument(TagDocument):
         matching = [i for i, zone in enumerate(zones)
                     if zone.field('cinematic zones') is not None
                     and int(self.value(zone, 'cinematic zones')) & cinematic_mask]
+        if zone_set:
+            selected = [i for i, zone in enumerate(zones) if self.value(zone, 'name') == zone_set][:1]
+            if not selected:
+                return CinematicEnvironment(str(self.system_path), bsp_mask=0,
+                    warning=f'{self.path}: zone set {zone_set!r} does not exist; skipping BSP import')
         # An index in a missing scenario cannot be assumed to index its replacement.
-        if not recovered and 0 <= requested_index < len(zones):
+        elif not recovered and 0 <= requested_index < len(zones):
             selected = [requested_index]
         else:
             # Prefer the matching zone set with the most active BSPs. max keeps
@@ -65,11 +70,11 @@ class CinematicImportDocument(TagDocument):
         name = self.value(zones[selected[0]], 'name') if len(selected) == 1 else ''
         return CinematicEnvironment(str(self.system_path), name, mask)
 
-    def resolve_environment(self, scenario_reference, zone_index):
+    def resolve_environment(self, scenario_reference, zone_index, *, zone_set=''):
         if self.path_exists(scenario_reference):
             with CinematicImportDocument(scenario_reference, tags_root=self.tags_root,
                     game=self.game, definitions=self.definitions, must_exist=True) as scenario:
-                return scenario.cinematic_environment(self.path, zone_index)
+                return scenario.cinematic_environment(self.path, zone_index, zone_set=zone_set)
         if scenario_reference is None:
             return CinematicEnvironment(None, warning=f'{self.path}: no scenario reference to resolve')
         directory = Path(scenario_reference.Filename).parent
@@ -81,7 +86,7 @@ class CinematicImportDocument(TagDocument):
                 with CinematicImportDocument(candidate, tags_root=self.tags_root,
                         game=self.game, definitions=self.definitions, must_exist=True) as scenario:
                     if scenario.cinematic_indices(self.path):
-                        return scenario.cinematic_environment(self.path, zone_index, recovered=True)
+                        return scenario.cinematic_environment(self.path, zone_index, recovered=True, zone_set=zone_set)
             except (OSError, ValueError, RuntimeError) as error:
                 failures.append(f'{candidate.name}: {error}')
         detail = '; '.join(failures)

@@ -97,6 +97,9 @@ class DynamicLight(CinematicLight):
             data = light.to_blender()
             
         ob = bpy.data.objects.new(light_name, data)
+        if utils.is_corinth():
+            from ..corinth_lighting import configure_object
+            configure_object(ob)
         parent_marker = marker if self.use_marker else None
         if self.follow_object:
             if parent_marker is not None:

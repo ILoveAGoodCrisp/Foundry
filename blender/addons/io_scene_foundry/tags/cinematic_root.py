@@ -111,64 +111,8 @@ class CinematicScenarioDocument(TagDocument):
                 return
 
     def update_cinematic_resource(self):
-        root = self.tag.root()
-        resources = self.block(root, 'scenario resources')
-        if not len(resources):
-            return
-        split_resources = self.block(resources[0], 'new split resources')
-        if not len(split_resources):
-            return
-        reference = self.reference(split_resources[0], 'cutscene data resource')
-        if not self.path_exists(reference):
-            return
-        with TagDocument(reference, tags_root=self.tags_root, game=self.game,
-                         definitions=self.definitions,
-                         must_exist=True) as resource:
-            destination = resource.tag.root()
-            if destination.field('cinematics') is None:
-                # Serialized older resources have no cinematics field, even
-                # when the current editing kit exposes it. Upgrade the layout
-                # before adding entries, preserving all existing shared data.
-                schema = resource.definitions / resource.definitions_profile / 'scenario_cinematics_resource.json'
-                upgraded = resource.api.TagFile.new(schema)
-                self._copy_resource_fields(destination, upgraded.root())
-                resource._tag = upgraded
-                destination = resource.tag.root()
-            # Older H3/ODST resources contain only flags, camera points and
-            # recorded animations. Their flags also use fixed strings instead
-            # of string IDs and omit editor folders. Copy values into the
-            # resource's own layout rather than assuming identical blocks.
-            for target_name, source_name in (('cinematics', 'cinematics'),
-                                             ('flags', 'cutscene flags')):
-                target = resource.block(destination, target_name)
-                source = self.block(root, source_name)
-                target.clear()
-                for entry in source:
-                    element = target[target.add()]
-                    self._copy_resource_fields(entry, element)
-            resource.tag_has_changes = True
-
-    @classmethod
-    def _copy_resource_fields(cls, source, destination):
-        for field in destination.fields():
-            source_field = source.field(field.name) if field.name else None
-            if source_field is None:
-                continue
-            if field.type_name == 'block':
-                target = field.as_block()
-                for entry in source_field.as_block():
-                    cls._copy_resource_fields(entry, target[target.add()])
-            elif field.type_name == 'struct':
-                cls._copy_resource_fields(source_field.as_struct(), field.as_struct())
-            elif field.type_name == 'array':
-                for entry, target in zip(source_field.as_array(), field.as_array()):
-                    cls._copy_resource_fields(entry, target)
-            elif field.type_name in {'byte flags', 'word flags', 'long flags'}:
-                source_names = source_field.options().names
-                for name in field.options().names:
-                    field.set_flag(name, name in source_names and source_field.get_flag(name))
-            else:
-                field.set(source_field.value)
+        """Schedule synchronization with the main scenario's successful save."""
+        self.tag_has_changes = True
 
     def scenario_type(self):
         return self.value(self.tag.root(), 'type')
@@ -311,6 +255,12 @@ class NativeCinematicTag(CinematicTag):
         settings = self.required_field(self.tag.root(), 'scenario and zone set').as_struct()
         return self.reference(settings, 'scenario'), self.value(settings, 'zone set')
 
+    def resolve_environment(self, zone_set=''):
+        reference, index = self.scenario_reference()
+        with CinematicImportDocument(self.path, tags_root=self.tags_root,
+                game=self.game, definitions=self.definitions, must_exist=True) as document:
+            return document.resolve_environment(reference, index, zone_set=zone_set)
+
     def playback_bsp_zone_flags(self):
         playback = self.required_field(self.tag.root(), 'cinematic playback').as_struct()
         if playback is None:
@@ -318,7 +268,7 @@ class NativeCinematicTag(CinematicTag):
         field = playback.field('bsp zone flags')
         return field.value if field is not None else None
 
-    def to_blender(self, film_aperture, import_scenario=False, specific_scene=''):
+    def to_blender(self, film_aperture, import_scenario=False, specific_scene='', *, zone_set=''):
         root = self.tag.root()
         settings = self.scene_nwo
         channel = self.required_field(root, 'channel type')
@@ -340,13 +290,10 @@ class NativeCinematicTag(CinematicTag):
         settings.cinematic_bink_movie = bink.RelativePathWithExtension if bink is not None else ''
         flags = root.field('flags')
         settings.cinematic_outro = bool(flags is not None and flags.get_flag('Outro'))
-        scenario_path, zone_set = None, ''
         self.scenario_bsp_mask = None
         # Scenario metadata supplies placement even when scenery is not imported.
-        reference, index = self.scenario_reference()
-        with CinematicImportDocument(self.path, tags_root=self.tags_root,
-                game=self.game, definitions=self.definitions, must_exist=True) as document:
-            environment = document.resolve_environment(reference, index)
+        reference, _ = self.scenario_reference()
+        environment = self.resolve_environment(zone_set)
         scenario_path, zone_set = environment.scenario, environment.zone_set
         self.scenario_bsp_mask = environment.bsp_mask
         if environment.warning:
