@@ -2387,8 +2387,27 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
         update=light_lens_flare_clean_tag_path,
     )
     
+    def get_light_preview_dynamic(self):
+        if self.is_cinematic_light:
+            return 1.0
+        if not self.is_property_set('light_mode'):
+            data = getattr(self.id_data, 'data', None)
+            if isinstance(data, bpy.types.Light) and data.nwo.light_tag_runtime:
+                return 1.0
+        return float(self.light_mode == '_connected_geometry_light_mode_dynamic')
+
+    # Read per instance by the shader so linked data can be used for both a
+    # baked light and a dynamic light without modifying the other instance.
+    light_preview_dynamic: bpy.props.FloatProperty(
+        get=get_light_preview_dynamic, options={'HIDDEN'})
+
+    def update_h4_light_mode(self, context):
+        from ..corinth_lighting import update_instance
+        update_instance(self.id_data)
+
     light_mode: bpy.props.EnumProperty(
         name="Light Mode",
+        update=update_h4_light_mode,
         options=set(),
         description="Type of light to export. Static and Analytic must be lightmapped to be visible, dynamic is always visible",
         default="_connected_geometry_light_mode_static",
@@ -2409,6 +2428,7 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
     
     is_cinematic_light: bpy.props.BoolProperty(
         name="Cinematic Light",
+        update=update_h4_light_mode,
         description="This light will be exported as cinematic light",
         options=set()
     )
