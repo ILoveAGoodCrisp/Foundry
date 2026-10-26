@@ -64,6 +64,7 @@ class BlamLightDefinition:
         # export_scale = utils.get_export_scale(bpy.context)
         unit_factor = utils.get_unit_conversion_factor(bpy.context)
         corinth = utils.is_corinth()
+        h4 = utils.get_game() == 'halo4'
         h3 = utils.get_game() in {'halo3', 'halo3odst'}
         # Only Reach stores attenuation distances at 100 times world units.
         atten_scalar = 100 if utils.get_game() == 'reach' else 1
@@ -95,7 +96,8 @@ class BlamLightDefinition:
                 self.hotspot_cutoff = data.spot_size
                 self.hotspot_size = data.spot_size * (1 - data.spot_blend)
             else:
-                self.hotspot_cutoff = min(degrees(data.spot_size), 160)
+                # Faux accepts the full cone angle, including cones above 160°.
+                self.hotspot_cutoff = degrees(data.spot_size) if h4 else min(degrees(data.spot_size), 160)
                 self.hotspot_size = self.hotspot_cutoff * (1 - data.spot_blend)
         elif h3 and light_type == 'SUN':
             self.hotspot_size = nwo.light_directional_hotspot * WU_SCALAR * unit_factor
@@ -113,17 +115,17 @@ class BlamLightDefinition:
             self.use_near_attenuation = nwo.light_use_near_attenuation
             self.use_far_attenuation = bool(data.use_custom_distance and nwo.light_use_far_attenuation)
         
-        if data.use_custom_distance:
+        if corinth and nwo.light_physically_correct:
+            intensity = utils.calc_light_intensity(data, utils.get_import_scale(bpy.context))
+        elif data.use_custom_distance:
             intensity = nwo.light_intensity
+        else:
+            intensity = utils.calc_light_intensity(data, utils.get_import_scale(bpy.context))
+
+        if data.use_custom_distance or (corinth and nwo.light_use_authored_attenuation):
             self.far_attenuation_start = nwo.light_far_attenuation_start * atten_scalar * WU_SCALAR * unit_factor
             self.far_attenuation_end = nwo.light_far_attenuation_end * atten_scalar * WU_SCALAR * unit_factor
         else:
-            if corinth and nwo.light_physically_correct and data.type != 'SUN':
-                intensity = data.energy * unit_factor ** -2 * WU_SCALAR
-                self.lighting_mode = 0
-            else:
-                intensity = utils.calc_light_intensity(data, utils.get_import_scale(bpy.context))
-                
             falloff, cutoff = utils.calc_attenuation(data.energy * unit_factor ** 2)
             self.far_attenuation_start = falloff * atten_scalar * WU_SCALAR
             self.far_attenuation_end = cutoff * atten_scalar * WU_SCALAR
@@ -156,7 +158,8 @@ class BlamLightDefinition:
         # Static only props
         self.indirect_amp = nwo.light_amplification_factor
         self.jitter_sphere = data.shadow_soft_size * WU_SCALAR * unit_factor
-        self.jitter_angle = degrees(nwo.light_jitter_angle)
+        # H4's raw real field is consumed as radians by Faux's direction jitter.
+        self.jitter_angle = nwo.light_jitter_angle if h4 else degrees(nwo.light_jitter_angle)
         self.jitter_quality = 0
         if nwo.light_jitter_quality == '_connected_geometry_light_jitter_quality_medium':
             self.jitter_quality = 1
