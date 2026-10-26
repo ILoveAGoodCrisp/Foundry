@@ -43,6 +43,8 @@ from .animation.generate_aim_look_overlays import NWO_OT_GenerateAimLookOverlays
 from .animation.overlay_groups import NWO_OT_PreviewOverlayGroups
 from .animation.generate_frames import NWO_OT_GenerateFrames
 from .rigging.convert_to_halo_rig import NWO_OT_ConvertToHaloRig
+from .rigging.apply_transforms import NWO_OT_ApplyArmatureTransforms
+from .rigging.animator import classes as control_rig_animator_classes
 from .rigging.create_rig import NWO_OT_AddRig, NWO_OT_BakeIKControl, NWO_OT_BakeToControl, NWO_OT_BuildControlRig, NWO_OT_ClearControlRig, NWO_OT_ClearControlRigKeyframes, NWO_OT_ClearPoseControlKeyframes, NWO_OT_InvertAimControl, NWO_OT_InvertControlRig, NWO_OT_KeyframeControlRigSettings, NWO_OT_SelectArmature
 from .rigging.validation import NWO_AddPoseBones, NWO_FixArmatureTransforms, NWO_FixPoseBones, NWO_FixRootBone, NWO_ValidateRig,NWO_OT_AddAimDisplay
 from .scene_scaler import NWO_ScaleScene, NWO_TransformSelected
@@ -67,7 +69,8 @@ from .get_tag_list import NWO_GetTagsList, NWO_MT_ShaderTags, NWO_TagExplore
 from .halo_launcher import NWO_HaloLauncher_Data, NWO_HaloLauncher_Foundation, NWO_HaloLauncher_Granny, NWO_HaloLauncher_Sapien, NWO_HaloLauncher_TagTest, NWO_HaloLauncher_Tags, NWO_OpenFoundationTag
 from .shader_builder import NWO_ListMaterialShaders, NWO_Shader_BuildSingle, NWO_ShaderPropertiesGroup
 from .halo_launcher import NWO_HaloLauncherPropertiesGroup, NWO_MaterialGirl
-from .imposter_farm import NWO_OT_InstanceImposterGenerate
+from .imposter_farm import NWO_ImposterBSP, NWO_OT_InstanceImposterGenerate
+from .object_imposter import NWO_OT_ObjectImposterGenerate
 from .file_split import NWO_OT_FileAggregate, NWO_OT_FileSplit, NWO_OT_OpenLinkedCollection
 from .barebones_model_format import NWO_OT_ExportBMF
 from .new_user_debug import NWO_OT_DebugNewUserExperience, restore_new_user_debug
@@ -158,6 +161,7 @@ classes = (
     NWO_OT_InvertAimControl,
     NWO_OT_BakeToControl,
     NWO_OT_BakeIKControl,
+    *control_rig_animator_classes,
     NWO_OT_KeyframeControlRigSettings,
     NWO_OT_ClearControlRigKeyframes,
     NWO_OT_ClearPoseControlKeyframes,
@@ -178,6 +182,7 @@ classes = (
     NWO_FixRootBone,
     NWO_FixPoseBones,
     NWO_FixArmatureTransforms,
+    NWO_OT_ApplyArmatureTransforms,
     NWO_OT_GeneratePoses,
     NWO_OT_GenerateBlendScreenPoses,
     NWO_OT_ConvertLegacyPoseOverlays,
@@ -280,7 +285,9 @@ classes = (
     NWO_OT_LockChildBoneLocation,
     NWO_OT_LockChildBoneRotation,
     NWO_OT_LockChildBoneScale,
+    NWO_ImposterBSP,
     NWO_OT_InstanceImposterGenerate,
+    NWO_OT_ObjectImposterGenerate,
     NWO_OT_FileSplit,
     NWO_OT_OpenLinkedCollection,
     NWO_OT_FileAggregate,
@@ -304,6 +311,8 @@ def register():
         bpy.utils.register_class(cls)
     from .asset_wizard_ui import register as register_asset_wizard
     register_asset_wizard()
+    from . import haloscript
+    haloscript.register()
         
     bpy.types.Scene.nwo_shader_build = bpy.props.PointerProperty(
         type=NWO_ShaderPropertiesGroup,
@@ -318,6 +327,10 @@ def register():
     )
     
 def unregister():
+    from . import tag_farm
+    tag_farm.shutdown()
+    from . import haloscript
+    haloscript.unregister()
     from .asset_wizard_ui import unregister as unregister_asset_wizard
     unregister_asset_wizard()
     restore_new_user_debug()
