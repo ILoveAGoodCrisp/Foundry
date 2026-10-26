@@ -57,8 +57,16 @@ class CubemapFarm:
     def write_cubemap_bitmaps(self):
         if not self.cubemaps_dir.exists():
             return f"No cubemap source files found at {str(Path(self.project_dir, 'cubemaps'))}"
-        index_map = self._bsp_cubemap_index_map()
-        if not index_map or not any(index_map.values()):
+        is_halo3 = self.game in {"halo3", "halo3odst"}
+        index_map = {}
+        if is_halo3:
+            # H3/ODST write DDS faces directly into cubemaps, without BSP folders.
+            has_sources = any(path.is_file() and path.stat().st_size
+                              for path in self.cubemaps_dir.glob("cubemap_*.dds"))
+        else:
+            index_map = self._bsp_cubemap_index_map()
+            has_sources = any(index_map.values())
+        if not has_sources:
             return f"No valid cubemap source files found at {str(Path(self.project_dir, 'cubemaps'))}"
         with ScenarioMetadataTag(path=self.scenario_path) as scenario:
             positions = scenario.cubemap_positions()
@@ -68,7 +76,7 @@ class CubemapFarm:
             print("--- Generating cubemap bitmap tag")
             utils.run_tool(["cubemaps", self.scenario_path_no_ext, self.cubemaps_dir])
             bitmap_references = scenario.set_cubemap_bitmap_references()
-            if self.game in {"halo3", "halo3odst"}:
+            if is_halo3:
                 return ""
 
             cubemaps = [Cubemap(*position) for position in positions]
