@@ -34,12 +34,11 @@ def region_definition(name):
     return (words[-1] if words else 'default', words[-2] if len(words) > 1 else 'default', lod)
 
 class HaloSceneConverter:
-    def __init__(self, importer, is_model, *, bsp_name="", top_level_bsps=False,
+    def __init__(self, importer, is_model, *, top_level_bsps=False,
                  apply_special_materials=False):
         self.owner = importer
         self.is_model = is_model
         self.top_level_bsps = top_level_bsps and not is_model
-        self.bsp_name = '' if self.top_level_bsps else re.sub(r"\.(?:jms|ass)$", "", bsp_name.strip(), flags=re.I)
         # Conversion is always for the current project, never an import-source override.
         self.game = importer.target_game
         self.owner.game = self.game
@@ -102,9 +101,6 @@ class HaloSceneConverter:
         visit(scene.collection)
         result = {}
         for ob in objects:
-            if self.bsp_name:
-                result[ob] = self.bsp_name, None
-                continue
             sources = sorted((c for c in ob.users_collection if c in inherited),
                              key=lambda c: (c != self.owner.context.collection, c.name))
             bsp = next((inherited[c] for c in sources if inherited[c] is not None), None)
@@ -113,7 +109,7 @@ class HaloSceneConverter:
                 continue
             source = next((c for c in sources if c != scene.collection), None)
             # Toolset imports do not retain their source filepath. Named source
-            # collections are the best available identity; callers can override it.
+            # collections are the best available identity.
             name = source.name if source else Path(bpy.data.filepath).stem or 'default'
             name = re.sub(r'\.(?:jms|ass)$', '', name, flags=re.I)
             result[ob] = name, source
@@ -138,6 +134,12 @@ class HaloSceneConverter:
 
     def assign_bsps(self, converted, sources):
         scene = self.owner.context.scene
+        if not self.top_level_bsps:
+            regions = self.owner.scene_nwo.regions_table
+            default_bsp = regions[0].name if regions else 'default'
+            for ob in converted:
+                ob.nwo.region_name = default_bsp
+            return
         destinations = {}
         converted_set = set(converted)
         for ob in converted:
@@ -175,7 +177,7 @@ class HaloSceneConverter:
             self.prepare_top_level_bsps()
         if objects:
             self.transform_geometry(objects, convert_scale, convert_forward)
-        source_bsps = self.bsp_sources(objects) if not self.is_model else {}
+        source_bsps = self.bsp_sources(objects) if self.top_level_bsps else {}
         converted_bsps = {}
         parents = {ob.parent for ob in objects if ob.parent is not None}
         converted = []
