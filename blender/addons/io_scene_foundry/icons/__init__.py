@@ -11,6 +11,10 @@ foundry_icons = None
 icons_active = False
 _active_icons_dir = None
 _warned_messages = set()
+_loading_file = False
+_reload_pending = False
+_retry_remaining = 0
+_MAX_RETRIES = 5
 
 
 def _warn_once(message):
@@ -56,7 +60,18 @@ def _preview_icon_id(collection, key):
     try:
         if key not in collection:
             return 0
-        icon_id = int(getattr(collection[key], "icon_id", 0) or 0)
+        preview = collection[key]
+        # An icon ID only identifies the preview; it does not mean its deferred
+        # image load succeeded. Reading icon_size also completes that load before
+        # handing the icon to the UI, instead of relying on a background job that
+        # can be cancelled when another blend is opened.
+        width, height = preview.icon_size
+        if width <= 0 or height <= 0:
+            return 0
+        width, height = preview.image_size
+        if width <= 0 or height <= 0:
+            return 0
+        icon_id = int(preview.icon_id or 0)
         return icon_id if icon_id > 0 else 0
     except Exception:
         return 0
@@ -76,7 +91,7 @@ def _remove_collection():
 
 def _ensure_collection(recreate=False):
     global foundry_icons, icons_active
-    if bpy.app.background:
+    if bpy.app.background or _loading_file or _reload_pending:
         return None
 
     if recreate:
@@ -85,6 +100,7 @@ def _ensure_collection(recreate=False):
     if _is_collection_valid(foundry_icons):
         return foundry_icons
 
+    _remove_collection()
     try:
         foundry_icons = previews.new()
         preview_collections["foundry"] = foundry_icons
@@ -120,15 +136,15 @@ def _load_icon_into_collection(icon_id, icon_path):
             return 0
 
     try:
-        preview = collection.load(key, image_path, "IMAGE")
-        loaded_id = int(getattr(preview, "icon_id", 0) or 0)
+        collection.load(key, image_path, "IMAGE", force_reload=True)
+        loaded_id = _preview_icon_id(collection, key)
         if loaded_id > 0:
             return loaded_id
     except Exception as ex:
         _warn_once(f"Failed to load icon '{key}' from '{icon_path.name}': {ex}")
         return 0
 
-    _warn_once(f"Failed to load icon '{key}' from '{icon_path.name}': Blender returned icon_id 0")
+    _warn_once(f"Failed to load icon '{key}' from '{icon_path.name}': preview has no usable pixels or icon ID")
     return 0
 
 
@@ -137,25 +153,36 @@ def _load_builtin_icon(icon_name):
 
 
 def load_all_icons(force_reload=False):
-    global _active_icons_dir
-    if bpy.app.background:
-        return
+    """Load and validate the UI previews, returning whether all icons are ready."""
+    global _active_icons_dir, _reload_pending, _retry_remaining
+    if bpy.app.background or _loading_file:
+        return False
+
+    if force_reload:
+        _reload_pending = False
+        _retry_remaining = _MAX_RETRIES
 
     directory = _theme_icons_dir()
-    collection = _ensure_collection(recreate=force_reload or directory != _active_icons_dir)
-    if collection is None:
-        return
+    recreate = force_reload or directory != _active_icons_dir
     _active_icons_dir = directory
+    collection = _ensure_collection(recreate=recreate)
+    if collection is None:
+        return False
 
     names = {path.stem for path in icons_dir.glob("*.png")}
     if directory != icons_dir:
         names.update(path.stem for path in directory.glob("*.png"))
-    for name in names:
-        _load_builtin_icon(name)
+    complete = bool(names)
+    for name in sorted(names):
+        if not _load_builtin_icon(name):
+            complete = False
+    if complete:
+        _retry_remaining = 0
+    return complete
 
 
 def _tag_redraw():
-    window_manager = bpy.context.window_manager
+    window_manager = getattr(bpy.context, "window_manager", None)
     if window_manager is None:
         return
     for window in window_manager.windows:
@@ -165,17 +192,49 @@ def _tag_redraw():
 
 
 def _check_theme():
-    if _theme_icons_dir() != _active_icons_dir:
-        load_all_icons(force_reload=True)
-        _tag_redraw()
-    return 1.0
+    global _reload_pending, _retry_remaining
+    if _loading_file:
+        return 0.25
+    try:
+        # File-load handlers run before Blender has finished initializing editors.
+        # Keep the work queued until a UI window is available on the event loop.
+        window_manager = getattr(bpy.context, "window_manager", None)
+        if window_manager is None or not window_manager.windows:
+            return 0.25
+        if _theme_icons_dir() != _active_icons_dir and not _retry_remaining:
+            _reload_pending = True
+        if _reload_pending:
+            _reload_pending = False
+            load_all_icons(force_reload=True)
+            _tag_redraw()
+        elif _retry_remaining:
+            _retry_remaining -= 1
+            load_all_icons()
+            _tag_redraw()
+    except Exception as ex:
+        # A temporary context/redraw failure must not unregister this timer.
+        _warn_once(f"Could not refresh icons: {ex}")
+    return 0.25 if _retry_remaining or _reload_pending else 1.0
+
+
+def _start_timer():
+    if not bpy.app.timers.is_registered(_check_theme):
+        bpy.app.timers.register(_check_theme, first_interval=0.1, persistent=True)
+
+
+@persistent
+def _before_load(_dummy):
+    global _loading_file
+    # Do not create previews while Blender is tearing down the previous file.
+    _loading_file = True
 
 
 @persistent
 def _reload_icons(_dummy):
-    # Blender may discard preview image data on file load.
-    load_all_icons(force_reload=True)
-    _tag_redraw()
+    global _loading_file, _reload_pending
+    _loading_file = False
+    _reload_pending = True
+    _start_timer()
 
 
 def get_icon_id(id):
@@ -211,47 +270,38 @@ def get_icon_id_in_directory(thumnail_path):
     except Exception:
         key = str(thumbnail_path)
 
-    existing_id = _preview_icon_id(collection, key)
-    if existing_id:
-        return existing_id
-
-    if key in collection:
-        try:
-            del collection[key]
-        except Exception as ex:
-            _warn_once(f"Failed to release thumbnail icon '{thumbnail_path}': {ex}")
-            return 0
-
-    try:
-        preview = collection.load(key, str(thumbnail_path), "IMAGE")
-        loaded_id = int(getattr(preview, "icon_id", 0) or 0)
-        if loaded_id > 0:
-            return loaded_id
-    except Exception as ex:
-        _warn_once(f"Failed to load thumbnail icon '{thumbnail_path}': {ex}")
-    return 0
+    return _load_icon_into_collection(key, thumbnail_path)
 
 
 def register():
+    global _loading_file
     if bpy.app.background:
         return
 
+    _loading_file = False
     load_all_icons(force_reload=True)
-    if _reload_icons not in bpy.app.handlers.load_post:
-        bpy.app.handlers.load_post.append(_reload_icons)
-    if not bpy.app.timers.is_registered(_check_theme):
-        bpy.app.timers.register(_check_theme, first_interval=1.0, persistent=True)
+    for handlers, callback in (
+        (bpy.app.handlers.load_pre, _before_load),
+        (bpy.app.handlers.load_post, _reload_icons),
+        (bpy.app.handlers.load_post_fail, _reload_icons),
+    ):
+        if callback not in handlers:
+            handlers.append(callback)
+    _start_timer()
 
 
 def unregister():
     global foundry_icons, icons_active, _active_icons_dir
+    global _loading_file, _reload_pending, _retry_remaining
     if bpy.app.timers.is_registered(_check_theme):
         bpy.app.timers.unregister(_check_theme)
-    try:
-        if _reload_icons in bpy.app.handlers.load_post:
-            bpy.app.handlers.load_post.remove(_reload_icons)
-    except Exception:
-        pass
+    for handlers, callback in (
+        (bpy.app.handlers.load_pre, _before_load),
+        (bpy.app.handlers.load_post, _reload_icons),
+        (bpy.app.handlers.load_post_fail, _reload_icons),
+    ):
+        if callback in handlers:
+            handlers.remove(callback)
 
     for icon in list(preview_collections.values()):
         try:
@@ -263,3 +313,7 @@ def unregister():
     foundry_icons = None
     icons_active = False
     _active_icons_dir = None
+    _loading_file = False
+    _reload_pending = False
+    _retry_remaining = 0
+    _warned_messages.clear()
