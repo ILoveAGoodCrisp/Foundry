@@ -10,6 +10,7 @@ from ..constants import get_named_color
 from ..tools.asset_types import asset_type_items
 from ..icons import get_icon_id
 from .. import utils
+from ..runtime_state import scene_boolean
 from ..coordinate_system import CoordinateSystem, FORWARD_ITEMS
 from .. import game_capabilities as capabilities
 
@@ -3429,7 +3430,7 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
         description="Adds empty camera and atmosphere globals to the scenario if they do not exist. If a scenario template is in use then these will first be instead copied from the template scenario"
     )
     scenario_auto_bsp_by_origin: bpy.props.BoolProperty(
-        name="Auto BSP by Object Origin",
+        name="Assign BSP by Object Origin",
         default=False,
         options=set(),
         description="On export, assigns non-BSP-defining scenario objects to the BSP that contains their origin. Objects outside all BSPs use the default BSP only when automatic structure is being generated"
@@ -3542,6 +3543,14 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
     armature_controls_expanded: bpy.props.BoolProperty(default=True, options=set())
     bone_collections_expanded: bpy.props.BoolProperty(default=False, options=set())
     armature_pose_controls_expanded: bpy.props.BoolProperty(default=True, options=set())
+    rig_pose_ik_expanded: bpy.props.BoolProperty(default=True, options=set())
+    rig_pose_foot_l_expanded: bpy.props.BoolProperty(default=False, options=set())
+    rig_pose_foot_r_expanded: bpy.props.BoolProperty(default=False, options=set())
+    rig_pose_hand_l_expanded: bpy.props.BoolProperty(default=False, options=set())
+    rig_pose_hand_r_expanded: bpy.props.BoolProperty(default=False, options=set())
+    rig_pose_look_expanded: bpy.props.BoolProperty(default=False, options=set())
+    rig_pose_follow_expanded: bpy.props.BoolProperty(default=False, options=set())
+    rig_pose_other_expanded: bpy.props.BoolProperty(default=False, options=set())
     camera_shot_properties_expanded: bpy.props.BoolProperty(default=True, options=set())
     camera_screen_effect_expanded: bpy.props.BoolProperty(default=True, options=set())
     camera_user_input_expanded: bpy.props.BoolProperty(default=True, options=set())
@@ -3667,7 +3676,7 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
         options=set(),
         )
     
-    instance_proxy_running : bpy.props.BoolProperty(options=set())
+    instance_proxy_running : bpy.props.BoolProperty(**scene_boolean('instance_proxy_running'))
 
     # shader_sync_active : bpy.props.BoolProperty(
     #     name="Shader Sync",
@@ -3753,7 +3762,7 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
     camera_sync_active : bpy.props.BoolProperty(
         name="Camera Sync",
         description="",
-        options=set()
+        **scene_boolean('camera_sync_active'),
     )
 
     scene_project : bpy.props.StringProperty(
@@ -3888,7 +3897,7 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
         update=scale_update,
     )
     
-    export_in_progress: bpy.props.BoolProperty(options=set())
+    export_in_progress: bpy.props.BoolProperty(**scene_boolean('export_in_progress'))
     transforming: bpy.props.BoolProperty(options=set())
         
     def poll_camera_track_camera(self, object: bpy.types.Object):
