@@ -210,8 +210,14 @@ class TagDocument:
             raise RuntimeError('Cannot save tags during a read-only operation')
         if not self.valid:
             raise RuntimeError('Cannot save a closed tag')
-        self.system_path.parent.mkdir(parents=True, exist_ok=True)
-        self.tag.write_atomic(self.system_path)
+        resources = (self.tag.root().field('scenario resources')
+                     if self.system_path.suffix.lower() == '.scenario' else None)
+        if resources is not None and len(resources.as_block()):
+            from .scenario_resources import save_scenario
+            save_scenario(self)
+        else:
+            self.system_path.parent.mkdir(parents=True, exist_ok=True)
+            self.tag.write_atomic(self.system_path)
         self.tag_has_changes = False
 
     def required_field(self, struct: blam_tags.TagStruct, name: str) -> blam_tags.TagField:
