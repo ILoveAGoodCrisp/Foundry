@@ -47,7 +47,7 @@ from ..tags.sky_blender import SkyTag
 from .animation.generate_frames import FrameGenerator
 
 from ..legacy.jma import JMA
-from ..legacy.import_info import bsp_game_object_paths, bsp_shader_paths
+from ..legacy.import_info import add_shader_path, bsp_game_object_paths, bsp_shader_paths
 from ..ui.panel.cinematic import bake_vis_to_keyframes
 
 from ..tags.object import ObjectDocument, circular_aiming_for_graph
@@ -67,7 +67,7 @@ from ..tags.bitmap import bitmap_to_image, clear_path_cache
 from ..tags.camera_track import CameraTrackTag
 from ..tags.collision_blender import CollisionTag
 from ..tools.clear_duplicate_materials import clear_duplicate_materials
-from ..tools.property_apply import apply_props_material, apply_prefix_bulk
+from ..tools.property_apply import apply_props_material, apply_props_material_data, apply_prefix_bulk
 from ..tools.rigging import HaloRig, aim_pitch_name, aim_yaw_name, needs_reach_fp_ik_fix, pedestal_name
 from ..tools.rigging.create_rig import bake_imported_actions_to_control_rig
 from ..tools.shader_finder import find_shaders
@@ -802,6 +802,9 @@ def draw_render_model_import_sections(operator, layout):
 def draw_cinematic_import_sections(operator, layout, corinth):
     selection = import_options_box(layout, "Selection")
     selection.prop(operator, "tag_cinematic_scene")
+    zone_set = selection.row()
+    zone_set.enabled = operator.tag_cinematic_import_scenario
+    zone_set.prop(operator, "tag_zone_set")
     core_column, viewing_column = import_options_columns(layout)
     core = import_options_box(core_column, "Core")
     core.prop(operator, "tag_cinematic_import_scenario")
@@ -1727,12 +1730,9 @@ class NWO_OT_ConvertScene(bpy.types.Operator):
         name="Scene Type", default='auto',
         items=[('auto', "Auto", "Use the current asset type"),
                ('model', "Model", ""), ('scenario', "Scenario", "")])
-    bsp_name: bpy.props.StringProperty(
-        name="BSP Name",
-        description="Optional BSP name for scenario conversion; otherwise preserve BSP assignments or use source collection names")
     top_level_bsps: bpy.props.BoolProperty(
         name="Use Top-Level Collections as BSPs",
-        description="Use each direct child of Scene Collection as a BSP named after that collection, including hidden and empty collections; collection assignments apply even with Selected Only enabled",
+        description="Use each direct child of Scene Collection as a BSP named after that collection, including hidden and empty collections; collection assignments apply even with Selected Only enabled. When disabled, assign converted objects to the default Foundry BSP",
         default=False)
 
     @classmethod
@@ -1762,9 +1762,6 @@ class NWO_OT_ConvertScene(bpy.types.Operator):
         if self.jms_type == 'scenario' or (self.jms_type == 'auto' and
                 utils.get_scene_props().asset_type in {'scenario', 'prefab'}):
             self.layout.prop(self, 'top_level_bsps')
-            row = self.layout.row()
-            row.enabled = not self.top_level_bsps
-            row.prop(self, 'bsp_name')
 
     def execute(self, context):
         if not hasattr(bpy.types.Material, 'ass_jms') or not hasattr(bpy.types.Mesh, 'ass_jms'):
@@ -1793,7 +1790,7 @@ class NWO_OT_ConvertScene(bpy.types.Operator):
             context.scene.nwo.scale = 'max'
             context.scene.nwo.forward_direction = 'x'
         converter = HaloSceneConverter(NWOImporter(context, existing_scene=True), is_model,
-                                       bsp_name=self.bsp_name, top_level_bsps=self.top_level_bsps,
+                                       top_level_bsps=self.top_level_bsps,
                                        apply_special_materials=self.apply_special_materials)
         converted = converter.convert(objects, convert_scale=not self.keep_halo,
                                       convert_forward=not self.keep_halo)
@@ -2022,7 +2019,7 @@ class NWO_Import(bpy.types.Operator):
     tag_zone_set: bpy.props.StringProperty(
         name="Zone Set",
         options={'SKIP_SAVE'},
-        description="Optional field to declare a zone set to import. This will limit the scope of imported BSPs to those within the zone set. If this field is left blank, all BSPs will be imported"
+        description="Limits imported BSPs to this zone set. Leave blank to infer the zone set for a cinematic, or import all BSPs for a scenario"
     )
     
     tag_bsp: bpy.props.StringProperty(
@@ -2309,7 +2306,7 @@ class NWO_Import(bpy.types.Operator):
             self.tag_variant = ""
         if self.tag_permutation == "all_permutations":
             self.tag_permutation = ""
-        if self.tag_zone_set == "all_zone_sets":
+        if self.tag_zone_set in {"all_zone_sets", "automatic_zone_set"}:
             self.tag_zone_set = ""
         if self.decorator_type == "all_types":
             self.decorator_type = ""
@@ -2829,7 +2826,7 @@ class NWO_Import(bpy.types.Operator):
                     importer.graph_import_animations = True
                     
                     for file in cinematic_files:
-                        scene_datas, scenario, zone_set = importer.import_cinematic(file, film_aperture)
+                        scene_datas, scenario, zone_set = importer.import_cinematic(file, film_aperture, zone_set=self.tag_zone_set)
                         
                         if scenario:
                             scene_nwo.cinematic_scenario = scenario
@@ -5288,8 +5285,7 @@ class NWOImporter:
                     shader_paths = {}
                     for record in render_model.render_materials():
                         reference = record.render_method
-                        name, path = reference.ShortName.lower(), reference.RelativePathWithExtension
-                        shader_paths[name] = path if shader_paths.get(name, path) == path else ''
+                        add_shader_path(shader_paths, reference, self.game, include_aliases=True)
                     source_objects = self.try_import_gr2_sources(
                         file, tag_armature=armature, parent_collection=collection,
                         geometry_only=True,
@@ -5327,11 +5323,7 @@ class NWOImporter:
                     shader_paths = {}
                     for record in render_model.render_materials():
                         reference = record.render_method
-                        name = reference.ShortName.lower()
-                        path = reference.RelativePathWithExtension
-                        # A basename shared inside this tag is ambiguous; leave
-                        # it unresolved rather than assigning an arbitrary shader.
-                        shader_paths[name] = path if shader_paths.get(name, path) == path else ''
+                        add_shader_path(shader_paths, reference, self.game, include_aliases=True)
                     from ..legacy.jms_importer import TagBoneMappingError
                     try:
                         source_objects = self.import_jms_files(
@@ -6212,7 +6204,7 @@ class NWOImporter:
             if self.game in {'halo2', 'halo3', 'halo3odst'}:
                 with utils.TagImportMover(self.tags_dir, file) as mover:
                     with ScenarioStructureBspTag(path=mover.tag_path) as bsp:
-                        shader_paths = bsp_shader_paths(bsp)
+                        shader_paths = bsp_shader_paths(bsp, include_aliases=True)
                         game_object_paths = bsp_game_object_paths(bsp)
             bsp_objects = self.import_jms_files(source_files, 'bsp', parent_collection=scenario_collection,
                                                shader_paths=shader_paths, render_only=self.tag_bsp_render_only,
@@ -6519,7 +6511,7 @@ class NWOImporter:
         finally:
             bpy.ops.object.mode_set(mode='OBJECT')
 
-    def import_cinematic(self, file, film_aperture: float):
+    def import_cinematic(self, file, film_aperture: float, *, zone_set=''):
         self.for_cinematic = True
         self.tag_bsp_render_only = True
         self.tag_collision = False
@@ -6528,7 +6520,7 @@ class NWOImporter:
         utils.print_section(f"Importing Cinematic: {filename}")
         with utils.TagImportMover(self.tags_dir, file) as mover:
             with NativeCinematicTag(path=mover.tag_path) as cinematic:
-                scene_datas, scenario_path, zone_set = cinematic.to_blender(film_aperture, self.tag_cinematic_import_scenario, specific_scene=self.tag_cinematic_scene)
+                scene_datas, scenario_path, zone_set = cinematic.to_blender(film_aperture, self.tag_cinematic_import_scenario, specific_scene=self.tag_cinematic_scene, zone_set=zone_set)
                 self.cinematic_bsp_mask = cinematic.scenario_bsp_mask
                 
         if self.setup_as_asset:
@@ -7024,7 +7016,10 @@ class NWO_OT_ImportFromDrop(bpy.types.Operator):
     )
 
     def items_tag_zone_set(self, context):
-        items = [("all_zone_sets", "All Zone Sets", "All scenario bsps will be imported")]
+        if Path(self.filepath).suffix.lower() == '.cinematic':
+            items = [("automatic_zone_set", "Automatic", "Use the zone set inferred for each cinematic")]
+        else:
+            items = [("all_zone_sets", "All Zone Sets", "All scenario bsps will be imported")]
         for zs, bsps in zone_set_items.items():
             bsps_str = "\n".join(bsps)
             items.append((zs, zs, f"Includes BSPs:\n{bsps_str}"))
@@ -7452,21 +7447,23 @@ class NWO_OT_ImportFromDrop(bpy.types.Operator):
                             
             elif self.import_type == 'cinematic':
                 global cinematic_scene_items
+                zone_set_items = {}
+                sky_items = []
                 with NativeCinematicTag(path=self.filepath) as cinematic:
                     cinematic_scene_items = []
-                    scenario_path, _ = cinematic.scenario_reference()
+                    environment = cinematic.resolve_environment()
                     for cin_scene_path, _ in cinematic.scene_references():
                         if cinematic.path_exists(cin_scene_path):
                             cinematic_scene_items.append(cin_scene_path.RelativePathWithExtension)
                     
-                    if cinematic.path_exists(scenario_path):
-                        with TagDocument(scenario_path.Filename, tags_root=cinematic.tags_root,
-                                         game=cinematic.game, must_exist=True) as scenario:
-                            sky_items = []
-                            for element in scenario.block(scenario.tag.root(), 'skies'):
-                                sky = scenario.reference(element, 'sky')
-                                if sky and Path(sky.Filename).exists():
-                                    sky_items.append(sky.RelativePathWithExtension)
+                    if environment.scenario:
+                        with ScenarioMetadataTag(path=environment.scenario) as scenario:
+                            zone_set_items = scenario.get_zone_sets_dict()
+                            self.has_zone_sets = bool(zone_set_items)
+                            sky_items = scenario.get_sky_paths()
+                    cinematic_count = sum(Path(file.name).suffix.lower() == '.cinematic' for file in self.files)
+                    self.tag_zone_set = (environment.zone_set
+                        if cinematic_count <= 1 and environment.zone_set in zone_set_items else 'automatic_zone_set')
                         
             elif self.import_type == 'decorator_set':
                 global decorator_type_items
@@ -7937,6 +7934,13 @@ def merge_collection(collection: bpy.types.Collection, suffix="Marker"):
         bpy.data.collections.remove(child)
         
 def setup_materials(context: bpy.types.Context, importer: NWOImporter, starting_materials, imported_objects: list[bpy.types.Object], build_materials: bool, always_extract_bitmaps=False, emissive_meshes=None):
+    # Helper regions always need their display material, including source
+    # imports with empty slots and imports with shader generation disabled.
+    region_meshes = {ob.data for ob in imported_objects if ob.type == 'MESH'
+                     and ob.data.nwo.mesh_type == '_connected_geometry_mesh_type_lightmap_region'}
+    for mesh in region_meshes:
+        apply_props_material_data(mesh, 'LightmapRegion')
+        mesh.polygons.foreach_set('material_index', [0] * len(mesh.polygons))
     starting_materials = starting_materials if isinstance(starting_materials, set) else set(starting_materials)
     new_materials = [mat for mat in bpy.data.materials if mat not in starting_materials]
     source_project = utils.get_project(importer.scene_nwo.scene_project)
