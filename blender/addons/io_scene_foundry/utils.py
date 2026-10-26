@@ -857,7 +857,7 @@ def _popen_tool(command, cwd, stdout=None, stderr=None, tool_patches=None, stdin
     return process
 
 
-def _create_patched_tool_process(command, cwd, stdout, stderr, tool_patches, stdin=None):
+def _create_patched_tool_process(command, cwd, stdout, stderr, tool_patches, stdin=None, *, register_tool=True, mouse_plan=None, version_plan=None):
     kernel32, _ntdll = _windows_patch_api()
     startup = _STARTUPINFO()
     startup.cb = ctypes.sizeof(startup)
@@ -893,7 +893,8 @@ def _create_patched_tool_process(command, cwd, stdout, stderr, tool_patches, std
             ctypes.byref(startup),
             ctypes.byref(process_info),
         ))
-        foundry_output.register_tool_process_handle(process_info.hProcess)
+        if register_tool:
+            foundry_output.register_tool_process_handle(process_info.hProcess)
     except Exception:
         for handle in handles_to_close:
             if handle:
@@ -914,6 +915,12 @@ def _create_patched_tool_process(command, cwd, stdout, stderr, tool_patches, std
 
     try:
         _apply_tool_memory_patches(process_info.hProcess, Path(command[0]), tool_patches)
+        if mouse_plan is not None:
+            from .mouse_capture import install
+            install(process_info.hProcess, _get_remote_image_base(process_info.hProcess), mouse_plan)
+        if version_plan is not None:
+            from .build_version import install
+            install(process_info.hProcess, _get_remote_image_base(process_info.hProcess), version_plan)
         if kernel32.ResumeThread(process_info.hThread) == 0xFFFFFFFF:
             raise ctypes.WinError(ctypes.get_last_error())
     except Exception as e:
@@ -1478,7 +1485,8 @@ def set_project_in_registry(project=None):
     except (OSError, ET.ParseError):
         pass
 
-def run_ek_cmd(args: list, in_background=False):
+def run_ek_cmd(args: list, in_background=False, *, reach_remote=False, background_tool=None,
+               mouse_tool=None, start_mouse_unlocked=True, version_tool=None, snapshot_tool=None):
     """Executes a cmd line argument at the root editing kit directory"""
     project = get_project()
     if project is None or not getattr(project, 'available', True):
@@ -1489,12 +1497,55 @@ def run_ek_cmd(args: list, in_background=False):
     if not executable.is_absolute():
         executable = Path(project.project_path) / executable
     command = [str(executable), *content_directory_args(project, executable), *[str(arg) for arg in args[1:]]]
+    runtime_patches = []
+    mouse_plan = None
+    version_plan = None
+    if version_tool is not None:
+        if not in_background:
+            raise ValueError('Build labels require an asynchronous editor/game launch')
+        from .build_version import prepare
+        version_plan = prepare(executable, project.game, version_tool)
+    if mouse_tool is not None:
+        if not in_background:
+            raise ValueError('Mouse capture options require an asynchronous TagTest launch')
+        from .mouse_capture import prepare
+        mouse_plan = prepare(executable, project.game, mouse_tool, start_mouse_unlocked)
+    if background_tool is not None:
+        if not in_background:
+            raise ValueError('Run in Background requires an asynchronous editor/game launch')
+        from .game_runtime_patches import background_patch_records
+        runtime_patches.extend(background_patch_records(executable, project.game, background_tool))
+    if snapshot_tool is not None and project.game in {'reach', 'halo4'} and snapshot_tool in {'tag_test', 'sapien'}:
+        if not in_background:
+            raise ValueError('Snapshot fixes require an asynchronous editor/game launch')
+        from .object_snapshot_patch import patch_records
+        records = patch_records(executable, project.game, snapshot_tool)
+        if not records:
+            print_warning(f'No verified object_snapshot fix for {executable.name}; using its native behaviour')
+        runtime_patches.extend(records)
+    if reach_remote:
+        if project.game not in {'halo2', 'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'} or not in_background:
+            raise ValueError('HaloScript connections require an asynchronous Halo 2, Halo 3, ODST, Reach, Halo 4 or 2AMP tool launch')
+        from . import reach_remote as remote
+        runtime_options = {'mouse_plan': mouse_plan} if mouse_plan is not None else {}
+        if version_plan is not None:
+            runtime_options['version_plan'] = version_plan
+        return remote.launch(command, project.project_path, memory_patches=runtime_patches, game=project.game, **runtime_options)
     # Keep editor/game/watcher output out of Foundry's console. Tool retains
     # its output even when launched through this general editing-kit helper.
     output_stream = (foundry_output.child_stream()
                      if executable.stem.casefold() in {"tool", "tool_fast"}
                      else subprocess.DEVNULL)
     creationflags = _CREATE_NO_WINDOW if os.name == "nt" and output_stream is not None else 0
+    if runtime_patches or mouse_plan is not None or version_plan is not None:
+        # Editors are independent of import cancellation and must survive the
+        # import-console job being stopped, just like ordinary editor launches.
+        runtime_options = {'mouse_plan': mouse_plan} if mouse_plan is not None else {}
+        if version_plan is not None:
+            runtime_options['version_plan'] = version_plan
+        return _create_patched_tool_process(
+            command, project.project_path, output_stream, output_stream,
+            runtime_patches, register_tool=False, **runtime_options)
     # print(command)
     if in_background:
         return Popen(command, cwd=project.project_path, stdout=output_stream, stderr=output_stream, creationflags=creationflags)

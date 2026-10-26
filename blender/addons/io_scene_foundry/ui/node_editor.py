@@ -20,6 +20,19 @@ SEARCHABLE_SHADER_GAMES = {'halo2', 'halo4', 'halo2a'}
 _node_items = {}
 
 
+def draw_texture_source(self, context):
+    from ..tools.texture_source import SUPPORTED_GAMES, TEXTURE_NODES, is_camera
+    node = context.active_node
+    space = context.space_data
+    if (space is None or space.tree_type != 'ShaderNodeTree'
+            or space.shader_type != 'OBJECT' or node is None or node.type not in TEXTURE_NODES
+            or utils.get_game(context.scene.nwo.scene_project) not in SUPPORTED_GAMES):
+        return
+    self.layout.prop(node, 'nwo_texture_source')
+    if is_camera(node):
+        self.layout.label(text='Blender previews the image only', icon='INFO')
+
+
 def shader_node_items(context, *, refresh=False):
     if context is None:
         return []

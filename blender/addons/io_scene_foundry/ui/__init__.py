@@ -105,6 +105,8 @@ classes = [
     bar.NWO_HaloExport,
     bar.NWO_HaloExportPropertiesGroup,
     bar.NWO_OT_StartFoundry,
+    bar.NWO_OT_RegisterSceneSets,
+    bar.NWO_OT_UnlinkInstanceProxies,
     bar.NWO_OT_ReloadIcons,
     node_editor.NWO_OT_HaloMaterialNodes,
     node_editor.NWO_OT_HaloMaterialTilingNode,
@@ -288,6 +290,8 @@ classes = [
     object.NWO_OT_ShowWaterDirection,
     object.NWO_OT_HaloAttach,
     panel.NWO_FoundryPanelProps,
+    panel.NWO_PT_FoundryPoseControls,
+    panel.NWO_PT_FoundryBoneCollections,
     panel.NWO_FoundryPanelPopover,
     panel.NWO_ShaderEditorMaterialPanel,
     panel.NWO_HotkeyDescription,
@@ -357,6 +361,7 @@ def register():
     bpy.types.VIEW3D_MT_object_context_menu.append(viewport.object_context_sets)
     bpy.types.OUTLINER_MT_collection.append(viewport.collection_context)
     bpy.types.NODE_MT_add.append(node_editor.node_context_menu)
+    bpy.types.NODE_PT_active_node_properties.append(node_editor.draw_texture_source)
     bpy.types.UI_MT_button_context_menu.append(animation.animation_tag_property_context_menu)
     _start_foundry_toolbar_watchdog()
     # bpy.types.NODE_HT_header.append(bar.draw_foundry_nodes_toolbar)
@@ -396,6 +401,7 @@ def unregister():
     bpy.types.VIEW3D_MT_object.remove(viewport.add_make_meshes_editable)
     bpy.types.OUTLINER_HT_header.remove(viewport.create_halo_collection)
     bpy.types.NODE_MT_add.remove(node_editor.node_context_menu)
+    bpy.types.NODE_PT_active_node_properties.remove(node_editor.draw_texture_source)
     bpy.types.UI_MT_button_context_menu.remove(animation.animation_tag_property_context_menu)
     animation._animation_filter_settings.clear()
     bpy.types.OUTLINER_MT_collection.remove(viewport.collection_context)

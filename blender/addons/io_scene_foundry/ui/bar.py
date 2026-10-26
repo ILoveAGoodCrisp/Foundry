@@ -58,7 +58,7 @@ def display_fading_text(text, position=(200, 200), size=50, fade_in_start=1, fad
     
 class NWO_OT_StartFoundry(bpy.types.Operator):
     bl_idname = "nwo.launch_foundry"
-    bl_label = "Load Foundry Panel"
+    bl_label = "Initialize Foundry Scene"
     bl_description = "Initialize Foundry's scene defaults and open its panel"
     bl_options = {"UNDO"}
     
@@ -69,7 +69,34 @@ class NWO_OT_StartFoundry(bpy.types.Operator):
     def execute(self, context):
         startup.initialize_foundry(context)
         return {"FINISHED"}
-    
+
+
+class NWO_OT_RegisterSceneSets(bpy.types.Operator):
+    bl_idname = 'nwo.register_scene_sets'
+    bl_label = 'Register Imported Regions and Permutations'
+    bl_description = 'Add missing region and permutation names from this scene without changing its objects'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        collections = [context.scene.collection, *context.scene.collection.children_recursive]
+        startup.add_imported_sets([*context.scene.objects, *collections])
+        return {'FINISHED'}
+
+
+class NWO_OT_UnlinkInstanceProxies(bpy.types.Operator):
+    bl_idname = 'nwo.unlink_instance_proxies'
+    bl_label = 'Unlink Instance Proxy Objects'
+    bl_description = 'Unlink local proxy objects visible in this view layer from all collections; retain their datablocks'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        proxies = [ob for ob in context.view_layer.objects if ob.nwo.proxy_type and ob.library is None]
+        for ob in proxies:
+            utils.unlink(ob)
+        utils.get_scene_props().instance_proxy_running = False
+        self.report({'INFO'}, f'Unlinked {len(proxies)} proxy objects')
+        return {'FINISHED'}
+
 class NWO_OT_ReloadIcons(bpy.types.Operator):
     bl_idname = "nwo.reload_icons"
     bl_label = "Reload Foundry Icons"
@@ -82,14 +109,17 @@ class NWO_OT_ReloadIcons(bpy.types.Operator):
 
     def execute(self, context):
         try:
-            icons.load_all_icons(force_reload=True)
+            complete = icons.load_all_icons(force_reload=True)
             for window in context.window_manager.windows:
                 screen = window.screen
                 if not screen:
                     continue
                 for area in screen.areas:
                     area.tag_redraw()
-            self.report({"INFO"}, "Foundry icons reloaded")
+            if complete:
+                self.report({"INFO"}, "Foundry icons reloaded")
+            else:
+                self.report({"WARNING"}, "Some Foundry icons could not load; retrying automatically")
             return {"FINISHED"}
         except Exception as ex:
             self.report({"WARNING"}, f"Could not reload Foundry icons: {ex}")
@@ -194,8 +224,12 @@ class NWO_HaloLauncherGameSettings(bpy.types.Panel):
 
 def draw_game_launcher_settings(scene_nwo_halo_launcher, col):
     game = utils.project_game_for_mcc(bpy.context)
+    col.prop(scene_nwo_halo_launcher, 'run_in_background')
+    col.prop(scene_nwo_halo_launcher, 'start_mouse_unlocked')
     if game in LEGACY_SETTINGS:
         # Use the selected project, rather than the Reach/H4 engine split.
+        if game in {'Halo2', 'Halo3', 'Halo3ODST'}:
+            col.prop(scene_nwo_halo_launcher, 'enable_haloscript')
         for prop in ("use_play", "insertion_point_index", "initial_zone_set",
                      "custom_functions", "show_debugging", "run_game_scripts", "forge"):
             if prop in LEGACY_SETTINGS[game]:
@@ -203,6 +237,8 @@ def draw_game_launcher_settings(scene_nwo_halo_launcher, col):
         return
     row = col.row()
     row.prop(scene_nwo_halo_launcher, "use_play")
+    if game in {'HaloReach', 'Halo4', 'Halo2A'}:
+        col.prop(scene_nwo_halo_launcher, 'enable_haloscript')
     col.separator()
     col.prop(scene_nwo_halo_launcher, "insertion_point_index")
     col.prop(scene_nwo_halo_launcher, "initial_zone_set")
@@ -1666,3 +1702,6 @@ def menu_func_external_data(self, context):
     layout.separator()
     layout.operator_context = 'INVOKE_DEFAULT'
     layout.operator("nwo.find_foundry_shader_nodes")
+    layout.operator('nwo.launch_foundry')
+    layout.operator('nwo.register_scene_sets')
+    layout.operator('nwo.unlink_instance_proxies')

@@ -64,16 +64,28 @@ def _draw_event_data_recovery(layout, data, game):
             row.prop(data, prop, text='Unsupported ' + prop.removeprefix('flag_').replace('_', ' ').title() + ' (clear)')
 
 BONE_COLLECTION_UI_GROUPS = (
+    ("Controls", ("FK", "IK", "Other")),
     ("Deform", ("Free Deform Bones", "Controlled Deform Bones", "Helper Deform Bones", "Face Deform Bones")),
     ("Game Data", ("Pedestal Bones", "Aim Bones")),
-    ("Controls", ("FK", "IK", "Other")),
     ("Utility", ("Settings Control",)),
 )
+
+BONE_COLLECTION_UI_LABELS = {
+    "Free Deform Bones": "Free",
+    "Controlled Deform Bones": "Controlled",
+    "Helper Deform Bones": "Helpers",
+    "Face Deform Bones": "Face",
+    "Pedestal Bones": "Pedestal",
+    "Aim Bones": "Aim",
+    "Settings Control": "Settings",
+}
 
 POSE_CONTROL_UI_GROUPS = (
     ("Look", "VIEWZOOM"),
     ("Gun", "CONSTRAINT_BONE"),
     ("IK Blend", "CON_KINEMATIC"),
+    ("Limb Twist", "CON_ROTLIKE"),
+    ("Hand Posing", "VIEW_PAN"),
     ("Finger IK", "CON_KINEMATIC"),
     ("Finger Curl", "CON_ROTLIKE"),
     ("Finger IK Follow", "CON_CHILDOF"),
@@ -242,7 +254,12 @@ PANELS_PROPS = [
 ]
 
 def bone_collection_bone_names(collection) -> set[str]:
-    names = {bone.name for bone in collection.bones}
+    armature = collection.id_data
+    if armature.is_editmode:
+        # Collection.bones is unavailable while Blender uses edit bones.
+        names = {bone.name for bone in armature.edit_bones if collection.name in bone.collections}
+    else:
+        names = {bone.name for bone in collection.bones}
     for child in getattr(collection, "children", ()):
         names.update(bone_collection_bone_names(child))
 
@@ -269,6 +286,10 @@ def grouped_bone_collections(collections: list):
 
 def pose_control_group_name(prop_name: str) -> str:
     lower_name = prop_name.lower()
+    if lower_name.startswith('pole twist '):
+        return "Limb Twist"
+    if lower_name.startswith(('grip ', 'spread ', 'thumb opposition')):
+        return "Hand Posing"
     follows_root = is_root_follow_pose_control(prop_name)
     follows_ik = is_ik_pole_follow_pose_control(prop_name)
     is_ik = lower_name.startswith(("ik ", "ik_")) or lower_name.startswith("root_follow_ik")
@@ -343,7 +364,7 @@ def is_ik_blend_pose_control(prop_name: str) -> bool:
     )
 
 def has_snap_bake_pose_control(prop_name: str) -> bool:
-    return pose_control_group_name(prop_name) != "Other"
+    return pose_control_group_name(prop_name) not in {"Other", "Limb Twist", "Hand Posing"}
 
 def pose_control_label(prop_name: str) -> str:
     return utils.formalise_string(prop_name)
@@ -414,9 +435,10 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
             from ..bar import foundry_toolbar
             foundry_toolbar(layout, context, standalone=True)
             layout.separator()
-        if not utils.get_prefs().projects:
-            from ...preferences import draw_first_project_setup
-            draw_first_project_setup(layout)
+        if not utils.get_prefs().welcome_complete:
+            from ...preferences import draw_foundry_welcome
+            draw_foundry_welcome(layout)
+            return
         if not startup.load_handler_complete:
             layout.operator('nwo.launch_foundry')
             return
@@ -2211,6 +2233,7 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         row.operator("nwo.clear_control_rig", icon='TRASH')
         box.separator()
         box.operator("nwo.bake_to_control", icon='POSE_HLT')
+        box.operator("nwo.apply_armature_transforms", icon='OBJECT_ORIGIN')
         box.separator()
         self.draw_rig_validation(box, self.scene_nwo)
 
@@ -2220,32 +2243,43 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         if not collections:
             return
 
+        box.use_property_split = box.use_property_decorate = False
         selected_names = selected_armature_bone_names(arm)
-        for group_name, group_collections in grouped_bone_collections(collections):
-            section = box.box()
-            header = section.row(align=True)
-            header.label(text=group_name, icon='BONE_DATA')
-            rows = section.column(align=True)
+        icons = {'Controls': 'POSE_HLT', 'Deform': 'ARMATURE_DATA',
+                 'Game Data': 'FILE_3D', 'Utility': 'PREFERENCES'}
+        for index, (group_name, group_collections) in enumerate(grouped_bone_collections(collections)):
+            if index:
+                box.separator(factor=0.6)
+            box.label(text=group_name, icon=icons.get(group_name, 'GROUP_BONE'))
+            rows = box.column(align=True)
             for collection in group_collections:
                 bone_names = bone_collection_bone_names(collection)
                 all_selected = bool(bone_names) and bone_names.issubset(selected_names)
-                display_name = collection.name if collection.parent is None else f"  {collection.name}"
+                selected_count = len(bone_names.intersection(selected_names))
+                display_name = BONE_COLLECTION_UI_LABELS.get(collection.name, collection.name)
+                parent = collection.parent
+                while parent is not None:
+                    display_name = "  " + display_name
+                    parent = parent.parent
                 icon = 'HIDE_OFF' if collection.is_visible else 'HIDE_ON'
 
-                row = rows.row(align=True)
-                row.prop(collection, "is_visible", text="", icon=icon, toggle=True)
-                select_col = row.column(align=True)
+                row = rows.split(factor=0.78, align=True)
+                select_col = row.row(align=True)
+                select_col.alignment = 'LEFT'
                 select_col.enabled = bool(bone_names)
                 op = select_col.operator(
                     "nwo.toggle_bone_collection_selection",
-                    text="",
-                    icon='REMOVE' if all_selected else 'ADD',
+                    text=display_name,
+                    icon='CHECKBOX_HLT' if all_selected else 'CHECKBOX_DEHLT',
+                    emboss=False,
+                    depress=all_selected,
                 )
                 op.collection_name = collection.name
-                row.label(text=display_name)
-                count = row.column(align=True)
+                details = row.row(align=True)
+                count = details.row(align=True)
                 count.alignment = 'RIGHT'
-                count.label(text=str(len(bone_names)))
+                count.label(text=f"{selected_count}/{len(bone_names)}" if 0 < selected_count < len(bone_names) else str(len(bone_names)))
+                details.prop(collection, "is_visible", text="", icon=icon, emboss=False)
 
     def draw_armature_pose_controls(self, box: bpy.types.UILayout, arm: bpy.types.Object):
         settings_bone = arm.pose.bones.get("CTRL_settings")
@@ -2253,37 +2287,56 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
             box.label(text="No CTRL_settings bone")
             return
 
-        custom_props = sorted(key for key in settings_bone.keys() if not key.startswith("_"))
-        if custom_props:
-            row = box.row()
-            row.operator("nwo.keyframe_control_rig_settings", icon='KEY_HLT')
-            row.operator("nwo.clear_pose_control_keyframes", icon='KEY_DEHLT')
-        box.operator("nwo.clear_control_rig_keyframes", icon='KEY_DEHLT')
-
-        if not custom_props:
-            box.label(text="No custom pose controls")
-            return
-
+        from ...tools.rigging.animator import (
+            draw_animator_tools, draw_pose_section, draw_foot_controls,
+            draw_hand_attachment,
+        )
+        draw_animator_tools(box, arm)
+        custom_props = sorted(key for key in settings_bone.keys() if not key.startswith(("_", "Hand space")))
         grouped_props = {group_name: [] for group_name, _ in POSE_CONTROL_UI_GROUPS}
         for key in custom_props:
             grouped_props.setdefault(pose_control_group_name(key), []).append(key)
 
-        for group_name, icon in POSE_CONTROL_UI_GROUPS:
-            props = grouped_props.get(group_name)
-            if not props:
-                continue
-
-            section = box.box()
-            section.label(text=group_name, icon=icon)
-            col = section.column(align=True)
+        def draw_properties(layout, keys):
+            col = layout.column(align=True)
             col.use_property_split = True
-            for key in props:
+            for key in keys:
                 row = col.row(align=True)
                 row.prop(settings_bone, f'["{key}"]', text=key)
                 if has_snap_bake_pose_control(key):
                     op = row.operator("nwo.bake_ik_control", text="", icon='FILE_REFRESH')
                     op.prop_name = key
                     op.direction = 'TOGGLE'
+
+        def draw_groups(name, label, groups):
+            keys = [key for group in groups for key in grouped_props.get(group, ())]
+            if keys:
+                body = draw_pose_section(box, name, label)
+                if body is not None:
+                    draw_properties(body, keys)
+
+        draw_groups('ik', 'IK / FK', ('IK Blend',))
+        if any(pb.bone.get('foundry_foot_roll') == 'control' for pb in arm.pose.bones):
+            box.operator('nwo.plant_foot', text='Plant Foot…')
+            draw_foot_controls(box, arm)
+
+        hand_keys = [key for group in ('Hand Posing', 'Finger IK', 'Finger Curl')
+                     for key in grouped_props.get(group, ())]
+        if hand_keys or any(arm.pose.bones.get(name) for name in ('IK_hand.L', 'IK_hand.R', 'IK_wriste.L', 'IK_wriste.R')):
+            for side, label in (('L', 'Left Hand'), ('R', 'Right Hand')):
+                keys = [key for key in hand_keys if key.lower().endswith(('_'+side.lower(), '.'+side.lower()))]
+                if not keys and not any(arm.pose.bones.get(name) for name in ('IK_hand.'+side, 'IK_wriste.'+side)):
+                    continue
+                hand = draw_pose_section(box, 'hand_'+side.lower(), label)
+                if hand is not None:
+                    draw_hand_attachment(hand, arm, side)
+                    hand.operator('nwo.grip_pose', text='Apply / Save Hand Pose…').side = side
+                    draw_properties(hand, keys)
+            draw_properties(box, [key for key in hand_keys if not key.lower().endswith(('_l', '_r', '.l', '.r'))])
+
+        draw_groups('look', 'Look & Weapon', ('Look', 'Gun'))
+        draw_groups('follow', 'Follow & Twist', ('Limb Twist', 'IK Pole Follow', 'IK Root Follow', 'Root Follow', 'Finger IK Follow'))
+        draw_groups('other', 'Other Controls', ('Other',))
 
     def draw_cinematic_extra_cameras(self, box, settings):
         box = box.box()
@@ -2601,14 +2654,6 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
             
             self.draw_expandable_box(box.box(), self.scene_nwo, "armature_controls", ob=ob)
 
-            collections_all = getattr(ob.data, "collections_all", ob.data.collections)
-            if list(collections_all):
-                self.draw_expandable_box(box.box(), self.scene_nwo, "bone_collections", ob=ob)
-
-            settings_bone = ob.pose.bones.get("CTRL_settings")
-            if settings_bone is not None:
-                self.draw_expandable_box(box.box(), self.scene_nwo, "armature_pose_controls", ob=ob)
-            
             return
 
         if utils.ultimate_armature_parent(ob) is not None:
@@ -2625,6 +2670,9 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         if is_light:
             is_sun = data.type == 'SUN'
             halo_light = data.use_custom_distance and (not is_sun or utils.get_game() in {'halo3', 'halo3odst'})
+            if self.h4:
+                from ...corinth_lighting import preview_node
+                halo_light = halo_light or preview_node(data) is not None
             row.prop(data, "type", expand=True)
             col = box.column()
             col.use_property_split = True
@@ -2632,7 +2680,7 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
             
             nwo = data.nwo
             ob_nwo = ob.nwo
-            
+
             if not is_sun:
                 if halo_light:
                     col.operator("nwo.halo_light_toggle", text="Convert to Blender Light", icon='OUTLINER_OB_LIGHT').toggle_on = False
@@ -2643,9 +2691,12 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                 box_halo = box.box()
                 box_halo.use_property_split = True
                 box_halo.label(text="Halo Light Properties")
-                box_halo.prop(nwo, "light_intensity")
-                box_halo.prop(nwo, "light_far_attenuation_start", text="Light Falloff")
-                box_halo.prop(nwo, "light_far_attenuation_end", text="Light Cutoff")
+                if self.h4 and (nwo.light_physically_correct or is_sun):
+                    box_halo.prop(data, "energy", text="Power")
+                else:
+                    box_halo.prop(nwo, "light_intensity")
+                    box_halo.prop(nwo, "light_far_attenuation_start", text="Light Falloff")
+                    box_halo.prop(nwo, "light_far_attenuation_end", text="Light Cutoff")
                 if utils.get_game() in {'halo2', 'halo3', 'halo3odst'}:
                     box_halo.prop(nwo, "light_preview_model")
                     if nwo.light_preview_model == 'H3_DYNAMIC':
@@ -2758,6 +2809,13 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
             if self.h4:
                 row = col.row()
                 col.prop(nwo, "is_sun")
+                if not is_sun:
+                    col.prop(nwo, "light_physically_correct")
+                    if nwo.light_physically_correct:
+                        col.prop(nwo, "light_use_authored_attenuation")
+                        if nwo.light_use_authored_attenuation:
+                            col.prop(nwo, "light_far_attenuation_start", text="Light Falloff")
+                            col.prop(nwo, "light_far_attenuation_end", text="Light Cutoff")
                 if data.type == "SPOT":
                     col.separator()
                     row = col.row()
@@ -2802,8 +2860,6 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                     col.separator()
                     col.prop(nwo, "light_indirect_only")
                     col.prop(nwo, "light_static_analytic")
-                    if not data.use_custom_distance:
-                        col.prop(nwo, "light_physically_correct")
 
             else:
                 col.prop(nwo, "light_shape", text="Shape")
@@ -3018,6 +3074,8 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
             ):
                 if game == 'halo2':
                     draw_halo2_water(col, nwo)
+                    if utils.has_mesh_props(ob):
+                        self.draw_expandable_box(self.box.box(), self.scene_nwo, "mesh_properties", ob=ob)
                     return
                 row = col.row()
                 row.prop(nwo, "water_type", expand=True)
@@ -3565,6 +3623,8 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         self.draw_expandable_box(self.box.box(), self.scene_nwo, "instance_proxies", ob=ob)
         
     def draw_mesh_properties(self, box, ob):
+        if ob.data.nwo.mesh_type == '_connected_geometry_mesh_type_water_surface':
+            box.label(text="Applies to water surfaces only", icon='INFO')
         if ob.type == 'MESH' and utils.is_corinth(self.context) and ob.data.shape_keys:
             box.operator('nwo.setup_wrinkle_tension', icon='GEOMETRY_NODES')
         self.draw_face_material_properties(box, ob, False)
@@ -3653,6 +3713,10 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         col.use_property_split = True
         if props:
             item = props[active_prop_index]
+            if (not for_material and nwo.mesh_type == '_connected_geometry_mesh_type_water_surface'
+                    and item.type not in constants.WATER_SURFACE_FACE_PROPS):
+                col.label(text="This property does not apply to water surfaces", icon='INFO')
+                return
             col.separator()
             match item.type:
                 case 'face_sides':
@@ -3881,6 +3945,13 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                 row.operator("nwo.shader_finder_single", icon_value=get_icon_id("material_finder"), text="")
                 row.operator("nwo.get_tags_list", icon="VIEWZOOM", text="").list_type = "shader_path"
                 row.operator("nwo.tag_explore", text="", icon="FILE_FOLDER").prop = 'shader_path'
+                has_valid_path = nwo.shader_path and Path(utils.get_tags_path(), utils.relative_path(nwo.shader_path)).exists()
+                if has_valid_path:
+                    row.operator(
+                        "nwo.open_halo_material",
+                        icon_value=utils.get_tag_editor_icon_id(),
+                        text="",
+                    )
                 scene = utils.get_scene_props()
                 project = utils.get_project(scene.scene_project)
                 if project and project.game == 'halo1':
@@ -3890,15 +3961,7 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                             warning_row = col.row()
                             warning_row.alert = True
                             warning_row.label(text=line, icon='ERROR')
-                has_valid_path = nwo.shader_path and Path(utils.get_tags_path(), utils.relative_path(nwo.shader_path)).exists()
                 if has_valid_path:
-                    col.separator()
-                    # row.scale_y = 1.5
-                    col.operator(
-                        "nwo.open_halo_material",
-                        icon_value=utils.get_tag_editor_icon_id(),
-                        text=f"Open {txt} Tag"
-                    )
                     shader_path = mat.nwo.shader_path
                     full_path = Path(utils.get_tags_path(), shader_path)
                     if full_path.exists():
@@ -3938,12 +4001,6 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                         else:
                             col_props.prop(nwo, nwo.shader_type_property(), text="Shader Type")
 
-            project = utils.get_project(self.scene_nwo.scene_project)
-            if project and project.game in {'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'}:
-                col = box.column()
-                col.prop(nwo, "use_texture_camera")
-                if nwo.use_texture_camera:
-                    col.prop(nwo, "texture_camera_parameter")
             # TEXTURE PROPS
             # First validate if Material has images
             if mat.node_tree:
@@ -4725,6 +4782,7 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
             col.operator('nwo.cubemap', text='Cubemap Farm', icon_value=get_icon_id("cubemap"))
         if utils.supports_game_feature('imposter_farm'):
             col.operator('nwo.instance_imposter_generate', text='Imposter Farm', icon_value=get_icon_id('imposter'))
+            col.operator('nwo.object_imposter_generate', text='Object Imposter', icon_value=get_icon_id('imposter'))
         if utils.supports_game_feature('wetness'):
             col.operator('nwo.generate_wetness_data', text='Generate Wetness Data', icon='MOD_FLUIDSIM')
         project = utils.get_project(self.scene_nwo.scene_project)
@@ -4741,6 +4799,11 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
             col.operator("nwo.open_mod_folder", icon='FILE_FOLDER')
         
     def draw_camera_sync(self, box: bpy.types.UILayout, nwo):
+        if utils.get_game() in {'halo2', 'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'}:
+            from ...tools.haloscript import draw_camera_sync
+            box.label(text='Uses the tool selected in N > HaloScript')
+            draw_camera_sync(box, bpy.context)
+            return
         col = box.column(align=True)
         row = col.row(align=True)
         row.operator("nwo.camera_sync", text="Write Viewport", icon='VIEW_CAMERA').mode = "WRITE_VIEWPORT"
@@ -4767,7 +4830,7 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
             col.label(text='Armature is parented', icon='ERROR')
         if nwo.armature_bad_transforms:
             col.label(text='Armature has bad transforms', icon='ERROR')
-            col.operator('nwo.fix_armature_transforms', text='Fix Armature Transforms', icon='SHADERFX')
+            col.operator('nwo.apply_armature_transforms', icon='SHADERFX')
         if nwo.invalid_root_bone:
             col.label(text='Root Bone has non-standard transforms', icon='QUESTION')
             col.operator('nwo.fix_root_bone', text='Fix Root Bone', icon='SHADERFX')
@@ -5020,6 +5083,52 @@ class NWO_OT_ToggleBoneCollectionSelection(bpy.types.Operator):
         context.view_layer.update()
         return {'FINISHED'}
             
+class NWO_PT_FoundryPoseControls(bpy.types.Panel):
+    bl_label = "Pose Controls"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Foundry Pose Controls"
+
+    draw_armature_pose_controls = NWO_FoundryPanelProps.draw_armature_pose_controls
+
+    @classmethod
+    def poll(cls, context):
+        arm = context.object
+        return bool(
+            context.scene is not None and hasattr(context.scene, 'nwo')
+            and arm is not None and arm.type == 'ARMATURE'
+            and context.mode in {'OBJECT', 'POSE'}
+            and arm.pose.bones.get('CTRL_settings') is not None
+        )
+
+    def draw(self, context):
+        self.layout.label(text=context.object.name, icon='ARMATURE_DATA')
+        self.draw_armature_pose_controls(self.layout, context.object)
+
+
+class NWO_PT_FoundryBoneCollections(bpy.types.Panel):
+    bl_label = "Bone Collections"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Foundry Pose Controls"
+    bl_order = 1
+    bl_options = {'DEFAULT_CLOSED'}
+
+    draw_bone_collections = NWO_FoundryPanelProps.draw_bone_collections
+
+    @classmethod
+    def poll(cls, context):
+        arm = context.object
+        return bool(
+            context.scene is not None and hasattr(context.scene, 'nwo')
+            and arm is not None and arm.type == 'ARMATURE'
+            and getattr(arm.data, 'collections_all', arm.data.collections)
+        )
+
+    def draw(self, context):
+        self.draw_bone_collections(self.layout, context.object)
+
+
 class NWO_ShaderEditorMaterialPanel(bpy.types.Panel):
     bl_label = "Material Properties"
     bl_idname = "NWO_PT_ShaderEditorMaterialPanel"
