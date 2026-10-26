@@ -20,6 +20,13 @@ scene_props = ('template_render_model', 'template_collision_model', 'template_ph
 
 event_data_props = 'event_sound_tag', 'event_effect_tag', 'event_model'
 attachment_props = ('attachment_type',)
+mantini_tag_fields = {
+    'mantini_character': ('character', '.character'),
+    'mantini_weapon': ('weapon', '.weapon'),
+    'mantini_secondary_weapon': ('secondary_weapon', '.weapon'),
+    'mantini_vehicle': ('vehicle', '.vehicle'),
+    'mantini_objective_scenario': ('objective_scenario', '.scenario'),
+}
 
 def active_actor_attachment(context):
     ob = context.object
@@ -95,6 +102,9 @@ class NWO_GetTagsList(bpy.types.Operator):
 
     # Menu buttons avoid resolving the dynamic enum once for every shader.
     tag_path: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    mantini_squad_index: bpy.props.IntProperty(default=-1, options={'HIDDEN', 'SKIP_SAVE'})
+    mantini_squad_name: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    mantini_project_path: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
     
     def execute(self, context):
         if not utils.require_project(self):
@@ -104,6 +114,11 @@ class NWO_GetTagsList(bpy.types.Operator):
             return bpy.ops.nwo.haloscript_browse_model(filepath=tag_path)
         if self.list_type == 'haloscript_cinematic':
             return bpy.ops.nwo.haloscript_browse_cinematic(filepath=tag_path)
+        if self.list_type in mantini_tag_fields:
+            return bpy.ops.nwo.mantini_browse(
+                kind=mantini_tag_fields[self.list_type][0], filepath=tag_path,
+                squad_index=self.mantini_squad_index, squad_name=self.mantini_squad_name,
+                project_path=self.mantini_project_path)
         scene_nwo = get_scene_props()
         if self.list_type == 'sky_path':
             if not scene_nwo.scenario_skies:
@@ -140,6 +155,15 @@ class NWO_GetTagsList(bpy.types.Operator):
     def invoke(self, context, event):
         if not utils.require_project(self):
             return {'CANCELLED'}
+        if self.list_type in mantini_tag_fields:
+            from . import haloscript_mantini
+            try:
+                self.mantini_project_path = str(Path(haloscript_mantini._project().project_path).resolve())
+                if self.mantini_squad_index >= 0:
+                    self.mantini_squad_name = haloscript_mantini._props(context).squads[self.mantini_squad_index].name
+            except Exception as exc:
+                self.report({'ERROR'}, str(exc))
+                return {'CANCELLED'}
         if self.list_type == 'shader_path':
             # Enum search popups ignore item descriptions; menu search supports tooltips.
             bpy.ops.wm.search_single_menu('INVOKE_DEFAULT', menu_idname='NWO_MT_ShaderTags')
@@ -148,6 +172,8 @@ class NWO_GetTagsList(bpy.types.Operator):
         return {"FINISHED"}
     
 def extensions_from_type(list_type):
+    if list_type in mantini_tag_fields:
+        return (mantini_tag_fields[list_type][1],)
     project = get_project()
     halo1 = project is not None and project.game == 'halo1'
     match list_type:
