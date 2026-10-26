@@ -1,0 +1,111 @@
+"""Camera transfers over a tool's existing HaloScript session; no Blender API.
+
+The native save function supplies camera data through a uniquely named file.
+Never reuse the legacy debug-menu file or accept another request's output.
+"""
+import math
+from pathlib import Path
+import time
+import uuid
+
+from .reach_remote_command import PROTOCOLS, encode_expression
+
+NAMED_GAMES = frozenset({'halo2', 'halo3', 'halo3odst'})
+SIMPLE_GAMES = frozenset({'reach', 'halo4', 'halo2a'})
+
+
+class CameraTransferError(RuntimeError):
+    pass
+
+
+def camera_values(text):
+    try:
+        values = tuple(float(v) for v in text.lstrip('\ufeff').split())
+    except ValueError as exc:
+        raise CameraTransferError('The camera contains invalid numbers') from exc
+    if len(values) != 10 or not all(math.isfinite(v) for v in values):
+        raise CameraTransferError('The camera needs ten finite position, facing, up and FOV values')
+    forward, up = values[3:6], values[6:9]
+    if not 0 < values[9] < math.pi:
+        raise CameraTransferError('The camera field of view must be between 0 and 180 degrees')
+    cross = (forward[1] * up[2] - forward[2] * up[1],
+             forward[2] * up[0] - forward[0] * up[2],
+             forward[0] * up[1] - forward[1] * up[0])
+    if (abs(sum(v * v for v in forward) - 1) > 0.001
+            or abs(sum(v * v for v in up) - 1) > 0.001
+            or abs(sum(a * b for a, b in zip(forward, up))) > 0.001
+            or sum(v * v for v in cross) < 1e-12):
+        raise CameraTransferError('The camera needs perpendicular unit facing and up vectors')
+    return values
+
+
+def _game(session):
+    game = session.protocol.game
+    if game not in NAMED_GAMES | SIMPLE_GAMES:
+        raise CameraTransferError('Camera Sync requires a supported H2+ connection')
+    return game
+
+
+def write(session, text, timeout=5.0):
+    game = _game(session)
+    values = camera_values(text)
+    # Reformat parsed numbers so camera text can never inject script syntax.
+    command = '(debug_camera_load_text "' + ' '.join(f'{v:.9g}' for v in values) + '")'
+    encode_expression(command, PROTOCOLS[game])
+    return session.submit(command, timeout=timeout)
+
+
+def read(session, timeout=5.0):
+    game = _game(session)
+    root = Path(session.project_path).resolve()
+    name = f'foundry_camera_{session.pid}_{uuid.uuid4().hex}'
+    function = 'debug_camera_save_name' if game in NAMED_GAMES else 'debug_camera_save_simple_name'
+    command = f'({function} "{name}")'
+    encode_expression(command, PROTOCOLS[game])
+
+    def candidates():
+        paths = {root / f'{name}.txt', root / f'camera_{name}.txt'}
+        if game in NAMED_GAMES:
+            paths.update(root.glob(f'{name}_*.txt'))
+            paths.update(root.glob(f'camera_{name}_*.txt'))
+        return [p for p in paths if p.is_file() and not p.is_symlink() and p.resolve().parent == root]
+
+    def operation(client, deadline):
+        # UUID collisions must never authorize replacing an existing file.
+        if candidates():
+            raise CameraTransferError('Camera transfer filename already exists; try again')
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise CameraTransferError('Camera sync expired before it was sent; try again')
+            client.request(command, remaining)
+            while time.monotonic() < deadline:
+                if client.socket.fileno() < 0:
+                    raise ConnectionError('Disconnected while reading the game camera')
+                paths = candidates()
+                if len(paths) > 1:
+                    raise CameraTransferError('The tool produced more than one camera snapshot')
+                if paths:
+                    # Completion normally follows fclose. Never fall back to an
+                    # old file if the native command failed to produce a camera.
+                    try:
+                        with paths[0].open('r', encoding='utf-8-sig') as stream:
+                            text = stream.read(4097)
+                    except (OSError, UnicodeError) as exc:
+                        raise CameraTransferError(f'Cannot read the camera snapshot: {exc}') from exc
+                    if len(text) > 4096:
+                        raise CameraTransferError('The camera snapshot is too large')
+                    camera_values(text)
+                    return text
+                time.sleep(min(0.02, max(0, deadline - time.monotonic())))
+            raise CameraTransferError('No camera snapshot was produced; load a scenario and check the tool console')
+        finally:
+            # Only this operation's unpredictable filenames are eligible. A late
+            # file after a timeout is left alone and cannot match a later request.
+            for path in candidates():
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+
+    return session._submit_operation(operation, timeout)
