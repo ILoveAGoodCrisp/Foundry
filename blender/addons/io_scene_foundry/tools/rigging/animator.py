@@ -288,10 +288,31 @@ def associated_settings(arm, names):
     return result
 
 
+def pose_mirror_reflection(arm):
+    """Find the rest symmetry plane from paired limb roots in armature space."""
+    for stem in ('upperarm', 'thigh', 'upper_leg', 'clavicle', 'hand', 'foot'):
+        left, right = (arm.data.bones.get('FK_'+stem+'.'+side) for side in ('L', 'R'))
+        if left is None or right is None:
+            continue
+        normal = left.head_local - right.head_local
+        if normal.length < 1e-6:
+            continue
+        normal.normalize()
+        center = (left.head_local + right.head_local) * .5
+        reflection = Matrix.Identity(4)
+        for row in range(3):
+            for col in range(3):
+                reflection[row][col] -= 2 * normal[row] * normal[col]
+        reflection.translation = 2 * normal * normal.dot(center)
+        return reflection
+    return Matrix.Diagonal((-1.,1.,1.,1.))
+
+
 def mirror_pose(context, arm, direction='SWAP', selected=False, key=False):
-    reflection=Matrix.Diagonal((-1.,1.,1.,1.))
+    reflection=pose_mirror_reflection(arm)
     bones=[pb for pb in animator_bones(arm) if not selected or pb.select]
     targets={}
+    bases={}
     roll_values={}
     for pb in bones:
         side=pb.name[-2:]
@@ -302,12 +323,19 @@ def mirror_pose(context, arm, direction='SWAP', selected=False, key=False):
         if pb.bone.get('foundry_foot_roll')=='control':
             roll_values[name]=(pb.rotation_euler.z,{k:pb[k]*(-1 if k in {'Bank','Heel Swivel','Toe Swivel'} else 1)
                 for k in ('Bank','Heel Swivel','Toe Swivel','Toe Bend') if k in pb})
+        elif pb.name.startswith('FK_'):
+            # Mirror authored joint channels, not their solved IK/grip result.
+            # Transferring world deltas between asymmetric rest skeletons moves
+            # child joints away from their parents and stretches the skin.
+            axes = (other.bone.matrix_local.to_3x3().inverted_safe()
+                    @ reflection.to_3x3() @ pb.bone.matrix_local.to_3x3()).to_4x4()
+            bases[name] = axes @ pb.matrix_basis @ axes.inverted_safe()
         else:
             targets[name]=reflection @ (pb.matrix @ pb.bone.matrix_local.inverted_safe()) @ reflection @ other.bone.matrix_local
     settings=arm.pose.bones[settings_control_name]
     allowed=associated_settings(arm,{pb.name for pb in bones}) if selected else set(settings.keys())
     original={k:settings[k] for k in allowed if k in settings}
-    affected_sides={side_suffix(name) for name in targets}|{side_suffix(name) for name in roll_values}
+    affected_sides={side_suffix(name) for name in targets.keys()|bases.keys()|roll_values.keys()}
     for name,value in original.items():
         suffix=name[-2:]
         if suffix not in {'_l','_r'}: continue
@@ -319,14 +347,20 @@ def mirror_pose(context, arm, direction='SWAP', selected=False, key=False):
             settings[dest]=(-value if name.startswith(('Pole twist ','Spread ','Thumb opposition')) else value)
             if key: rig.keyframe_settings_prop(settings,dest,context.scene.frame_current)
     arm.update_tag(); context.view_layer.update()
+    for name, basis in bases.items():
+        arm.pose.bones[name].matrix_basis = basis
+    arm.update_tag(); context.view_layer.update()
     for name,(angle,values) in roll_values.items():
         pb=arm.pose.bones[name]; pb.rotation_euler.z=angle
         for k,v in values.items(): pb[k]=v
     arm.update_tag(); context.view_layer.update()
-    for name in sorted(targets,key=lambda n:len(arm.pose.bones[n].parent_recursive)):
+    # Follow constraints are dependencies too: hands follow the weapon, and
+    # poles can follow hands despite having no bone parent.
+    for name in sorted(targets,key=lambda n:(0 if n.startswith('CTRL_') else 1 if n.startswith('IK_') else 2,
+                                            len(arm.pose.bones[n].parent_recursive))):
         rig.set_pose_bone_visual_matrix(context,arm,arm.pose.bones[name],targets[name])
     if key:
-        for name in targets.keys()|roll_values.keys(): key_transform(arm.pose.bones[name],context.scene.frame_current)
+        for name in targets.keys()|bases.keys()|roll_values.keys(): key_transform(arm.pose.bones[name],context.scene.frame_current)
     context.view_layer.update()
 
 

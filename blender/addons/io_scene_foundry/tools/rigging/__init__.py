@@ -1040,8 +1040,7 @@ class HaloRig:
                         pole_target.head = pole_pos
                         pole_target.tail = pole_pos + (mid_fkb.y_axis.normalized() * max(mid_fkb.length * 0.35, 0.01))
 
-                        angle = calculate_pole_angle(root_fkb, fkb, pole_target.head)
-                        fk_ik_mapping[fkb_name] = ik_name, pt_name, angle
+                        fk_ik_mapping[fkb_name] = ik_name, pt_name, 0.0
                         ik_bone_names.append(ik_name)
                         ik_bone_names.append(pt_name)
 
@@ -1053,6 +1052,7 @@ class HaloRig:
                     ))
 
                 align_x_mirror_control_bone_rolls(edit_bones, (*fk_bone_names, *ik_bone_names))
+                update_ik_pole_angles(edit_bones, fk_ik_mapping)
 
                 bpy.ops.object.mode_set(mode='OBJECT', toggle=False)
                 self.rig_pose = self.rig_ob.pose
@@ -1158,6 +1158,10 @@ class HaloRig:
 
                     if next_edit_bone is None:
                         children = edit_bone.children
+                        if is_hand_ik_source_name(bone_name):
+                            # A first-person weapon can be parented to the hand.
+                            # Its origin must not determine the palm's direction.
+                            children = [child for child in children if is_finger_ik_chain_source_name(child.name)]
 
                         if children:
                             avg = Vector((0.0, 0.0, 0.0))
@@ -1165,6 +1169,8 @@ class HaloRig:
                                 avg += child.head
                             fk_bone.tail = avg / len(children)
 
+                        elif is_hand_ik_source_name(bone_name):
+                            fk_bone.tail = edit_bone.tail
                         else:
                             fk_bone.tail = predict_tail_from_previous(previous_fk_bone, edit_bone)
                             if fk_bone.length > previous_fk_bone.length:
@@ -1252,12 +1258,11 @@ class HaloRig:
                     pole_pos = calculate_lateral_pole_position(root, root_fkb, mid_fkb, fkb)
                 else:
                     pole_pos = calculate_pole_position(root_fkb, mid_fkb, fkb)
-                angle = calculate_pole_angle(root_fkb, fkb, pole_pos)
                 pole_target.head = pole_pos
                 pole_target.tail = pole_pos + (mid_fkb.y_axis.normalized() * max(mid_fkb.length * 0.35, 0.01))
                 pole_target.parent = None
                 
-                fk_ik_mapping[fkb.name] = ikb.name, pole_target.name, angle
+                fk_ik_mapping[fkb.name] = ikb.name, pole_target.name, 0.0
                 
                 ik_bone_names.append(ikb.name)
                 ik_bone_names.append(pole_target.name)
@@ -1270,6 +1275,7 @@ class HaloRig:
             ))
 
             align_x_mirror_control_bone_rolls(self.rig_data.edit_bones, (*fk_bone_names, *ik_bone_names))
+            update_ik_pole_angles(self.rig_data.edit_bones, fk_ik_mapping)
 
             bpy.ops.object.mode_set(mode='OBJECT', toggle=False)
             
@@ -1709,7 +1715,10 @@ def set_foundry_armature_constraint_targets(
         target.subtarget = subtarget
         target.weight = weight if prop_name is None or invert else 0.0
         if prop_name is not None and settings_bone is not None:
-            ensure_settings_bool_prop(settings_bone, prop_name, description)
+            # The control setup owns the property's default. Do not overwrite
+            # it when installing the driver (some follow controls default on).
+            if prop_name not in settings_bone:
+                ensure_settings_bool_prop(settings_bone, prop_name, description)
             add_settings_control_prop_driver(target, rig_ob, prop_name, multiplier=weight, invert=invert, data_path="weight")
 
 def clear_foundry_armature_constraints(
@@ -1872,7 +1881,9 @@ def control_shape_mesh_bounds(arm: bpy.types.Object, frames: dict[str, tuple[str
         bone_targets[source_name].add(name)
         if include_children:
             for child in source.children_recursive:
-                if child.use_deform:
+                if child.use_deform and (not is_hand_ik_source_name(source_name)
+                        or is_finger_ik_chain_source_name(child.name)
+                        or bone_name_matches_suffix(child.name, 'handguard')):
                     bone_targets[child.name].add(name)
 
     bone_names = {bone.name for bone in arm.data.bones if bone.use_deform} | set(bone_targets)
@@ -2148,6 +2159,18 @@ def calculate_lateral_pole_position(rig_root: bpy.types.EditBone, root_bone: bpy
     pole_dir.normalize()
     dist = max((mid_bone.head - root_bone.head).length, (end_bone.head - mid_bone.head).length) * distance_scale
     return mid_bone.head + pole_dir * dist
+
+def update_ik_pole_angles(edit_bones, fk_ik_mapping):
+    # Mirroring control rolls can rotate a limb's local axes by 180 degrees.
+    # Calibrate after that adjustment on both new builds and updates, or the
+    # right elbow/knee can flip even though the IK target has not moved.
+    for fk_name, (ik_name, pole_name, _) in fk_ik_mapping.items():
+        if pole_name is None:
+            continue
+        end = edit_bones[fk_name]
+        angle = calculate_pole_angle(end.parent.parent, end, edit_bones[pole_name].head)
+        fk_ik_mapping[fk_name] = ik_name, pole_name, angle
+
 
 def calculate_pole_angle(root_bone: bpy.types.EditBone, end_bone: bpy.types.EditBone, pole_position: Vector, use_tail=False) -> float:
     root_axis = root_bone.tail - root_bone.head
@@ -2910,6 +2933,7 @@ def ensure_look_control_props(
             settings_bone,
             head_follow_root_prop_name,
             f"Whether {head_control_name} follows the root bone",
+            default=True,
         )
     else:
         remove_settings_prop(settings_bone, head_track_prop_name)
@@ -2920,6 +2944,7 @@ def ensure_look_control_props(
             settings_bone,
             look_follow_root_prop_name,
             f"Whether {look_control_name} follows the root bone",
+            default=True,
         )
     else:
         remove_settings_prop(settings_bone, look_follow_root_prop_name)
@@ -3072,6 +3097,7 @@ def ensure_settings_bool_prop(settings_bone: bpy.types.PoseBone, prop_name: str,
 
     settings_bone.id_properties_ui(prop_name).update(
         description=description,
+        default=default,
     )
 
 def ik_control_property_name(fkb_name: str) -> str:

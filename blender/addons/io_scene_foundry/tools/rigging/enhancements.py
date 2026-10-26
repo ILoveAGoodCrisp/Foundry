@@ -12,7 +12,7 @@ from . import (
     finger_ik_hinge_limits, foundry_armature_constraint_name, ik_constraint_name,
 )
 
-RIG_VERSION = 3
+RIG_VERSION = 5
 SPACE_NAMES = ('Existing Follow', 'World', 'Body', 'Weapon', 'Object')
 SPACE_CONSTRAINT = 'Foundry Hand Space'
 SHAPE_FIELDS = ('custom_shape', 'custom_shape_scale_xyz', 'custom_shape_translation',
@@ -98,10 +98,15 @@ def configure_animator_controls(arm, inverted=False):
             bone.length = max(arm.data.edit_bones[hand].length * .1, .001)
             mechanism(bone)
     for chain in chains:
+        # Grip rotations are copied in local space. Give the helpers the hand's
+        # motion without parenting them to the fingers they drive.
+        parent = arm.data.edit_bones[chain[0]].parent
         for name in chain:
             helper = arm.data.edit_bones.get('CTRL_MCH_grip_'+name[3:]) or arm.data.edit_bones.new('CTRL_MCH_grip_'+name[3:])
             helper.matrix = arm.data.edit_bones[name].matrix.copy()
             helper.length = arm.data.edit_bones[name].length
+            helper.parent = parent
+            helper.use_connect = False
             mechanism(helper)
     bpy.ops.object.mode_set(mode='OBJECT')
     for pb in arm.pose.bones:

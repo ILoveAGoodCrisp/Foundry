@@ -202,6 +202,45 @@ def control_rig_bake_state(context, arm: bpy.types.Object):
         utils.restore_mode(original_mode)
 
 
+def control_rig_slot_users():
+    """Collect OBJECT slot bindings without Blender's global slot-user cache.
+
+    In Blender 5.2, ActionSlot.users() crashes if any armature has no pose
+    yet, including unlinked armatures left by cinematic imports. Read the
+    assignments directly and only inspect pose constraints when a pose exists.
+    """
+    users = {}
+
+    def record(owner, action, handle):
+        if action is not None and handle:
+            users.setdefault((action, handle), set()).add(owner)
+
+    def visit_strips(owner, strips):
+        for strip in strips:
+            record(owner, strip.action, strip.action_slot_handle)
+            if strip.type == 'META':
+                visit_strips(owner, strip.strips)
+
+    for ob in bpy.data.objects:
+        animation_data = ob.animation_data
+        if animation_data is not None:
+            record(ob, animation_data.action, animation_data.action_slot_handle)
+            record(ob, animation_data.action_tweak_storage, animation_data.action_slot_handle_tweak_storage)
+            for track in animation_data.nla_tracks:
+                visit_strips(ob, track.strips)
+
+        for constraint in ob.constraints:
+            if constraint.type == 'ACTION':
+                record(ob, constraint.action, constraint.action_slot_handle)
+        if ob.pose is not None:
+            for bone in ob.pose.bones:
+                for constraint in bone.constraints:
+                    if constraint.type == 'ACTION':
+                        record(ob, constraint.action, constraint.action_slot_handle)
+
+    return users
+
+
 def control_rig_action_bakes(arm: bpy.types.Object, actions):
     """Resolve armature slots and keyed ranges without assigning or editing actions.
 
@@ -210,6 +249,7 @@ def control_rig_action_bakes(arm: bpy.types.Object, actions):
     an unassigned legacy slot when its pose paths unambiguously fit this rig.
     Resolve the whole batch up front so the previous bake cannot choose a slot.
     """
+    slot_users = control_rig_slot_users()
     owners = {}
     for scene in bpy.data.scenes:
         for animation in scene.nwo.animations:
@@ -238,7 +278,7 @@ def control_rig_action_bakes(arm: bpy.types.Object, actions):
             except (ValueError, KeyError):
                 continue
 
-            users = slot.users()
+            users = slot_users.get((action, slot.handle), set())
             assigned = arm in users
             action_owners = owners.get(action, set())
             if not assigned and ((users and arm not in users) or (action_owners and arm not in action_owners)):
@@ -613,7 +653,7 @@ def correct_baked_head_look_target_actions(context, arm: bpy.types.Object, actio
                         target_position = control_target_pose_position(source_bones, axis_index, distance)
                         matrix = control_bone.bone.matrix_local.copy()
                         matrix.translation = target_position
-                        control_bone.matrix = matrix
+                        set_pose_bone_visual_matrix(context, arm, control_bone, matrix)
                         keyframe_pose_bone_transform(control_bone, frame)
 
                 for control_bone, _source_bones, _axis_index, _distance in contexts:
@@ -1621,12 +1661,9 @@ def pose_pole_position_for_ik_context(arm: bpy.types.Object | None, fkb: bpy.typ
         return fkb.head.copy()
 
     pole_position = calculate_pose_pole_position(chain[0], chain[-2], fkb, pole_target, distance_scale)
-    settings = arm.pose.bones.get(settings_control_name) if arm else None
-    twist_name = ik_blend_property_name(fkb.name).replace('IK ', 'Pole twist ', 1)
-    has_twist = settings is not None and abs(settings.get(twist_name, 0.)) > 1e-6
-    if not has_twist and not uses_reach_fp_hand_ik_fix(arm, fkb):
-        return pole_position
-
+    # Match the solver's calibrated angle in the current pose, including roll
+    # around straight rest chains. A combined FP rig may have the weapon's tag
+    # as its node-order source, so this cannot depend on an arms tag path.
     con = pose_ik_constraint(fkb)
     if con is None:
         return pole_position
