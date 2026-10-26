@@ -100,6 +100,10 @@ class NWO_GetTagsList(bpy.types.Operator):
         if not utils.require_project(self):
             return {'CANCELLED'}
         tag_path = self.tag_path or self.tag_list
+        if self.list_type == 'haloscript_object':
+            return bpy.ops.nwo.haloscript_browse_model(filepath=tag_path)
+        if self.list_type == 'haloscript_cinematic':
+            return bpy.ops.nwo.haloscript_browse_cinematic(filepath=tag_path)
         scene_nwo = get_scene_props()
         if self.list_type == 'sky_path':
             if not scene_nwo.scenario_skies:
@@ -147,6 +151,11 @@ def extensions_from_type(list_type):
     project = get_project()
     halo1 = project is not None and project.game == 'halo1'
     match list_type:
+        case 'haloscript_object':
+            from .. import reach_model
+            return tuple('.' + kind for kind in reach_model.object_types(project.game if project else None))
+        case 'haloscript_cinematic':
+            return ('.cinematic',)
         case 'sky_path':
             return ('.sky', '.scenery')
         case "marker_game_instance_tag_name":
