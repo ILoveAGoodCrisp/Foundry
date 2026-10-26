@@ -110,6 +110,16 @@ class Painter:
         return (w.region.x - region.x + w.left + x * w.scale,
                 w.region.y + w.region.height - region.y - w.top - y * w.scale)
 
+    def display_color(self, fill):
+        region = self.wizard.draw_region or self.wizard.region
+        if region.type != 'WINDOW':
+            return fill
+        # Viewport overlays are decoded from sRGB but composited with gamma 2.2.
+        # Compensate so the wizard matches the directly drawn sidebar/headers.
+        linear = (channel ** 2.2 for channel in fill[:3])
+        return tuple(12.92 * channel if channel < .0031308 else
+                     1.055 * channel ** (1 / 2.4) - .055 for channel in linear) + (fill[3],)
+
     def rectangle(self, rect, fill, radius=0):
         x, y, width, height = rect
         radius = min(radius, width / 2, height / 2)
@@ -127,7 +137,7 @@ class Painter:
         triangles = [(0, i, i + 1) for i in range(1, len(points) - 1)]
         batch = batch_for_shader(self.shader, 'TRIS', {'pos': points}, indices=triangles)
         self.shader.bind()
-        self.shader.uniform_float('color', fill)
+        self.shader.uniform_float('color', self.display_color(fill))
         gpu.state.blend_set('ALPHA')
         batch.draw(self.shader)
 
@@ -136,7 +146,7 @@ class Painter:
         blf.size(ident, size * self.wizard.scale)
         px, py = self.point(x, y + size)
         blf.position(ident, px, py, 0)
-        blf.color(ident, *fill)
+        blf.color(ident, *self.display_color(fill))
         blf.draw(ident, str(text))
 
     def icon(self, name, x, y, size):
@@ -559,7 +569,10 @@ class AssetWizard:
         if op.asset_type == 'scenario':
             y = self.field('Scenario type', 'scenario_type', y,
                            [('solo', 'Singleplayer'), ('multiplayer', 'Multiplayer'), ('main menu', 'Main Menu')])
-            self.control('scenario_auto_bsp_by_origin', 'check', (22, y, self.width - 44, 28), 'Create BSPs by origin')
+            self.control('scenario_auto_bsp_by_origin', 'check', (22, y, self.width - 44, 28),
+                         'Assign BSPs by object origin',
+                         description='On export, assigns objects that do not define BSP structure to the BSP containing their origin. '
+                                     'Objects outside all BSPs use the default BSP only when automatic structure is generated.')
             y += 40
         elif op.asset_type == 'animation':
             y = self.field('Animation graph type', 'animation_type', y,
@@ -571,13 +584,26 @@ class AssetWizard:
         y += 38
         if op.show_advanced_options:
             if op.asset_type == 'model' and op.source_mode != 'TAG':
-                self.control('generate_halo_skeleton', 'check', (22, y, self.width - 44, 28), 'Generate Halo armature')
+                self.control('generate_halo_skeleton', 'check', (22, y, self.width - 44, 28), 'Generate Halo armature',
+                             description='Creates a basic armature ready for Halo. Biped, vehicle, and giant outputs '
+                                         'also include aim deform and control bones.')
                 y += 34
-            for key, label in [('append_special_materials', 'Add special materials'), ('append_grid_materials', 'Add grid materials')]:
-                self.control(key, 'check', (22, y, self.width - 44, 28), label)
+            for key, label, description in [
+                ('append_special_materials', 'Add special materials',
+                 "Adds the special '+' materials supported by the selected game and asset type, ready to assign to geometry."),
+                ('append_grid_materials', 'Add grid materials',
+                 'Adds ready-made grid materials and their Halo shader and bitmap tags for blockouts and scale reference.'),
+            ]:
+                self.control(key, 'check', (22, y, self.width - 44, 28), label, description=description)
                 y += 34
-            y = self.field('Scene scale', 'scale', y, [('blender', 'Blender · 1 unit = 1 meter'), ('max', 'Halo · 1 unit = 0.03048 meters')])
-            y = self.field('Forward axis', 'forward_direction', y, [('x', '+X'), ('x-', '−X'), ('y', '+Y'), ('y-', '−Y')])
+            y = self.field('Scene scale', 'scale', y,
+                           [('blender', 'Blender · 1 unit = 1 meter'), ('max', 'Halo · 1 unit = 0.03048 meters')],
+                           description='Sets how scene coordinates are interpreted for export. Blender scale treats one unit as '
+                                       'one meter; Halo scale treats one unit as 0.03048 meters.')
+            y = self.field('Forward axis', 'forward_direction', y,
+                           [('x', '+X'), ('x-', '−X'), ('y', '+Y'), ('y-', '−Y')],
+                           description='Choose the Blender axis that points forward for this asset. Foundry converts it to '
+                                       "Halo's +X forward axis on export.")
             if op.asset_type == 'model':
                 self.text('Output tags', 22, y)
                 y += 25
@@ -586,7 +612,8 @@ class AssetWizard:
                 width = (self.width - 44) / columns
                 for index, (value, label) in enumerate(available):
                     self.control('output_' + value, 'check',
-                                 (22 + index % columns * width, y + index // columns * 30, width, 28), label)
+                                 (22 + index % columns * width, y + index // columns * 30, width, 28), label,
+                                 description=f'Export a .{value} tag for this model. {OBJECT_TYPE_DESCRIPTIONS[value]}.')
                 y += ((len(available) + columns - 1) // columns) * 30 + 16
         project = self.project
         if project:
@@ -662,7 +689,6 @@ class AssetWizard:
         self.dropdown_columns = 1
         self.tooltip_rect = None
         op = self.operator
-        self.rect((4, 7, self.width, self.height), color('000000', .24), 8)
         self.rect((0, 0, self.width, self.height), 'bg', 7, True)
         self.rect((1, 1, self.width - 2, 44), 'header', 6)
         self.commands.append(('icon', ('halo_asset', 18, 13, 20)))
@@ -891,9 +917,6 @@ class AssetWizard:
         if self.painter is None:
             self.painter = Painter(self)
         self.build(width, height)
-        self.commands.insert(0, ('rect', ((-self.left / self.scale, -self.top / self.scale,
-            self.region.width / self.scale, self.region.height / self.scale),
-            color('000000', .2), 0)))
         self.draw_region = region
         try:
             self.painter.draw(self.commands)

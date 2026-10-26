@@ -311,6 +311,8 @@ class NWO_OT_NewAssetLegacy(bpy.types.Operator):
         scene.render.fps = 30
         scene.render.image_settings.tiff_codec = 'LZW'
         # Set Foundry scene settings
+        from ..startup import initialize_scene_defaults
+        initialize_scene_defaults(scene)
         utils.set_scene_project(scene_nwo, project)
         scene_nwo.sidecar_path = str(sidecar_path)
         scene_nwo.asset_type = self.asset_type

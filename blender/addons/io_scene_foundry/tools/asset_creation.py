@@ -110,13 +110,13 @@ def suggested_parent(asset_type, object_type='scenery'):
             'giant': 'objects/characters', 'vehicle': 'objects/vehicles',
             'weapon': 'objects/weapons', 'equipment': 'objects/equipment',
             'crate': 'objects/crates', 'scenery': 'objects/scenery',
-            'device_machine': 'objects/levels/shared/device_machines',
-            'device_control': 'objects/levels/shared/device_controls',
-            'device_terminal': 'objects/levels/shared/device_terminals',
-            'device_dispenser': 'objects/levels/shared/device_dispensers',
+            'device_machine': 'objects/device_machines',
+            'device_control': 'objects/device_controls',
+            'device_terminal': 'objects/device_terminals',
+            'device_dispenser': 'objects/device_dispensers',
         }.get(object_type, 'objects')
     return {
-        'scenario': 'levels/custom', 'sky': 'skies', 'animation': 'objects/animations',
+        'scenario': 'levels', 'sky': 'skies', 'animation': 'objects/animations',
         'single_animation': 'objects/animations', 'decorator_set': 'objects/decorators',
         'particle_model': 'effects/particle_models', 'cinematic': 'cinematics',
         'resource': 'resources', 'prefab': 'levels/shared/prefabs',

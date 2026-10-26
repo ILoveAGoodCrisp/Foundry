@@ -28,8 +28,10 @@ _preset_items_cache = {}
 
 def default_asset_directory(operator, project):
     prefix = getattr(project, 'default_asset_folder', '')
-    key = (operator.project, operator.asset_type, operator.object_type, prefix)
-    default = asset_parent_folder(prefix, suggested_parent(operator.asset_type, operator.object_type))
+    use_type_folders = getattr(utils.get_prefs(), 'use_asset_type_folders', True)
+    key = (operator.project, operator.asset_type, operator.object_type, prefix, use_type_folders)
+    suggested = suggested_parent(operator.asset_type, operator.object_type) if use_type_folders else ''
+    default = asset_parent_folder(prefix, suggested)
     parent = _last_asset_parents.get(key, default)
     if prefix and not Path(parent).is_relative_to(Path(asset_parent_folder(prefix, ''))):
         parent = default
@@ -129,7 +131,7 @@ class NWO_OT_NewAsset(bpy.types.Operator):
         name='Scenario type', items=[('solo', 'Singleplayer', ''),
                                     ('multiplayer', 'Multiplayer', ''),
                                     ('main menu', 'Main Menu', '')])
-    scenario_auto_bsp_by_origin: bpy.props.BoolProperty(name='Create BSPs by origin')
+    scenario_auto_bsp_by_origin: bpy.props.BoolProperty(name='Assign BSPs by object origin')
 
     @classmethod
     def poll(cls, context):
@@ -505,6 +507,8 @@ class NWO_OT_NewAsset(bpy.types.Operator):
 
         scene = self.prepare_source_scene(context, asset_name)
         scene_nwo = getattr(scene, 'nwo', None) or utils.get_scene_props()
+        from ..startup import initialize_scene_defaults
+        initialize_scene_defaults(scene)
         # Export helpers locate the main scene even when another scene is active.
         for other in getattr(bpy.data, 'scenes', ()):
             other.nwo.is_main_scene = other == scene
@@ -551,7 +555,8 @@ class NWO_OT_NewAsset(bpy.types.Operator):
                           None, scene_nwo, utils.is_corinth(context), context)
         sidecar.build()
         _last_asset_parents[(self.project, self.asset_type, self.object_type,
-                            getattr(project, 'default_asset_folder', ''))] = str(
+                            getattr(project, 'default_asset_folder', ''),
+                            getattr(utils.get_prefs(), 'use_asset_type_folders', True))] = str(
             asset_directory.parent.relative_to(Path(project.data_directory).resolve()))
         suffix = ' Blend file kept in its current location without saving.' if not self.save_new_blend_file else ''
         self.report({'INFO'}, f"Created {self.asset_type.replace('_', ' ').title()} asset '{asset_name}' for {project.name}.{suffix}")
