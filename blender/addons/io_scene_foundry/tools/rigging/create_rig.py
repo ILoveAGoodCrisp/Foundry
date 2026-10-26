@@ -119,6 +119,8 @@ def remove_control_bone_collections(armature_data: bpy.types.Armature):
 
 
 def set_control_rig_inverted(context, arm: bpy.types.Object, inverted: bool):
+    from .enhancements import shape_snapshot, restore_custom_controls
+    saved = shape_snapshot(arm)
     any_pose_bones = any(b.name for b in arm.pose.bones if b.name.endswith(("_pitch", "_yaw")))
     rig = HaloRig(context, scale=scene_control_scale(), has_pose_bones=any_pose_bones)
     rig.rig_ob = arm
@@ -143,6 +145,7 @@ def set_control_rig_inverted(context, arm: bpy.types.Object, inverted: bool):
             constraints_only=True,
             reach_fp_ik_fix=armature_needs_reach_fp_ik_fix(arm),
         )
+    restore_custom_controls(arm, saved)
 
 
 @contextmanager
@@ -163,6 +166,8 @@ def control_rig_bake_state(context, arm: bpy.types.Object):
     selected_objects = list(context.selected_objects)
     selected_bones = {pb.name: pb.select for pb in arm.pose.bones}
     pose_basis = {pb.name: pb.matrix_basis.copy() for pb in arm.pose.bones}
+    pose_properties = {pb.name:{key:pb[key] for key in pb.keys() if isinstance(pb[key],(bool,int,float))}
+                       for pb in arm.pose.bones if is_control_bone_name(pb.name)}
     try:
         utils.set_object_mode(context)
         utils.deselect_all_objects()
@@ -187,6 +192,8 @@ def control_rig_bake_state(context, arm: bpy.types.Object):
             pb.select = selected_bones.get(pb.name, False)
             if pb.name in pose_basis:
                 pb.matrix_basis = pose_basis[pb.name]
+            for key,value in pose_properties.get(pb.name,{}).items():
+                if key in pb: pb[key] = value
         context.scene.frame_set(original_frame, subframe=original_subframe)
         utils.deselect_all_objects()
         for ob in selected_objects:
@@ -267,6 +274,7 @@ def assign_control_rig_bake_action(arm: bpy.types.Object, action, slot):
     """
     for pb in arm.pose.bones:
         pb.matrix_basis = Matrix.Identity(4)
+    utils.reset_control_rig_props(arm)
     arm.animation_data.action = action
     arm.animation_data.action_slot = slot
 
@@ -297,7 +305,8 @@ def bake_control_rig_actions(context, arm: bpy.types.Object, actions):
             bpy.ops.object.mode_set(mode='OBJECT', toggle=False)
 
         control_bone_names = {pb.name for pb in arm.pose.bones if is_control_bone_name(pb.name)
-                              and pb.bone.get('foundry_foot_roll') != 'mechanism'}
+                              and pb.bone.get('foundry_foot_roll') != 'mechanism'
+                              and not pb.bone.get('foundry_mechanism')}
         for pb in arm.pose.bones:
             pb.select = pb.name in control_bone_names
 
@@ -553,16 +562,10 @@ def correct_baked_ik_target_actions(context, arm: bpy.types.Object, actions):
                     for _prop_name, fkb, ikb, ptb, chain in contexts:
                         reach_fp_hand_fix = uses_reach_fp_hand_ik_fix(arm, fkb)
                         ik_matrix = ik_snap_target_matrix(fkb, ikb, remove_scale=reach_fp_hand_fix)
-                        if reach_fp_hand_fix:
-                            set_pose_bone_visual_matrix(context, arm, ikb, ik_matrix, keep_scale=False)
-                        else:
-                            ikb.matrix = ik_matrix
+                        set_pose_bone_visual_matrix(context, arm, ikb, ik_matrix, keep_scale=not reach_fp_hand_fix)
 
                         pole_position = pose_pole_position_for_ik_context(arm, fkb, ptb, chain)
-                        if reach_fp_hand_fix:
-                            set_pose_bone_visual_matrix_translation(context, arm, ptb, pole_position, keep_scale=False)
-                        else:
-                            set_pose_bone_matrix_translation(ptb, pole_position)
+                        set_pose_bone_visual_matrix_translation(context, arm, ptb, pole_position, keep_scale=not reach_fp_hand_fix)
                         keyframe_pose_bone_transform(ikb, frame)
                         keyframe_pose_bone_transform(ptb, frame)
 
@@ -675,7 +678,7 @@ def correct_baked_pole_target_actions(context, arm: bpy.types.Object, actions):
                     else:
                         matrix = ptb.bone.matrix_local.copy()
                         matrix.translation = pole_position
-                        ptb.matrix = matrix
+                        set_pose_bone_visual_matrix(context, arm, ptb, matrix)
                     keyframe_pose_bone_transform(ptb, frame)
 
             for _fkb, ptb, _chain in contexts:
@@ -748,6 +751,8 @@ class NWO_OT_BakeIKControl(bpy.types.Operator):
         default='TOGGLE',
     )
     do_bake: bpy.props.BoolProperty(name="Bake", default=False)
+    key_current: bpy.props.BoolProperty(name="Insert Keys", default=False)
+    match_only: bpy.props.BoolProperty(name="Match Only", default=False)
     frame_start: bpy.props.IntProperty(name="Start Frame")
     frame_end: bpy.props.IntProperty(name="End Frame")
     key_before_start: bpy.props.BoolProperty(
@@ -872,18 +877,31 @@ class NWO_OT_BakeIKControl(bpy.types.Operator):
             affected_bones = snap_context_affected_bones(snap_context)
             if self.do_bake:
                 frames = list(range(self.frame_start, self.frame_end + 1))
+                samples = {}
+                for frame in frames:
+                    context.scene.frame_set(frame)
+                    context.view_layer.update()
+                    samples[frame] = sample_ik_contexts(arm, settings_bone, self.prop_name, snap_context['contexts']) if snap_context['type']=='IK' else {
+                        bone.name:bone.matrix.copy() for bone in snap_context['bones']}
                 if self.key_before_start:
                     key_ik_state(context, settings_bone, self.prop_name, affected_bones, self.frame_start - 1)
                 if self.key_after_end:
                     key_ik_state(context, settings_bone, self.prop_name, affected_bones, self.frame_end + 1)
 
                 for frame in frames:
-                    snap_control_context_frame(context, snap_context, frame, keyframe=True)
+                    snap_control_context_frame(context, snap_context, frame, keyframe=True, sample=samples[frame])
 
                 set_settings_prop_key_interpolation(arm, self.prop_name, frames)
                 self.report({'INFO'}, f"Baked {'on' if direction == 'FK_TO_IK' else 'off'} for {self.prop_name}")
             else:
-                snap_control_context_frame(context, snap_context, original_frame, keyframe=False)
+                old_value = settings_bone[self.prop_name]
+                insert_keys = self.key_current or context.scene.tool_settings.use_keyframe_insert_auto
+                snap_control_context_frame(context, snap_context, original_frame, keyframe=insert_keys)
+                if self.match_only:
+                    settings_bone[self.prop_name] = old_value
+                    arm.update_tag()
+                    if insert_keys:
+                        keyframe_settings_prop(settings_bone,self.prop_name,original_frame)
                 self.report({'INFO'}, f"Snapped {self.prop_name} {'on' if direction == 'FK_TO_IK' else 'off'}")
         finally:
             if self.do_bake:
@@ -1013,7 +1031,7 @@ def key_ik_state(
     for pbone in affected_bones:
         keyframe_pose_bone_transform(pbone, frame)
 
-def snap_control_context_frame(context, snap_context, frame: int, keyframe=False):
+def snap_control_context_frame(context, snap_context, frame: int, keyframe=False, sample=None):
     if snap_context["type"] == "IK":
         snap_ik_contexts_frame(
             context,
@@ -1024,6 +1042,7 @@ def snap_control_context_frame(context, snap_context, frame: int, keyframe=False
             snap_context["contexts"],
             frame,
             keyframe,
+            sample,
         )
         return
 
@@ -1035,7 +1054,20 @@ def snap_control_context_frame(context, snap_context, frame: int, keyframe=False
         snap_context["bones"],
         frame,
         keyframe,
+        sample,
     )
+
+def sample_ik_contexts(arm, settings_bone, prop_name, contexts):
+    blend = float(settings_bone[prop_name])
+    return {
+        'blend': blend,
+        'matrices': {pb.name:pb.matrix.copy() for _fk,_ik,_pole,chain in contexts for pb in chain},
+        # Fully active IK controls already describe the displayed solution.
+        # Re-solving their pole from the limb can change a twisted solution.
+        'targets': [(ik.matrix.copy() if blend >= 1. else ik_snap_target_matrix(fk,ik,remove_scale=uses_reach_fp_hand_ik_fix(arm,fk)),
+                     (pole.matrix.translation.copy() if blend >= 1. else pose_pole_position_for_ik_context(arm,fk,pole,chain)) if pole is not None and len(chain)>1 else None,
+                     uses_reach_fp_hand_ik_fix(arm,fk)) for fk,ik,pole,chain in contexts],
+    }
 
 def snap_ik_contexts_frame(
     context: bpy.types.Context,
@@ -1046,32 +1078,33 @@ def snap_ik_contexts_frame(
     contexts: list[tuple[bpy.types.PoseBone, bpy.types.PoseBone, bpy.types.PoseBone | None, list[bpy.types.PoseBone]]],
     frame: int,
     keyframe=False,
+    sample=None,
 ):
     if not prop_name:
         return
 
     context.scene.frame_set(frame)
+    context.view_layer.update()
+    sample = sample or sample_ik_contexts(arm,settings_bone,prop_name,contexts)
     if direction == 'FK_TO_IK':
         set_settings_control_prop_value(settings_bone, prop_name, False)
         context.view_layer.update()
-        targets = []
-        for fkb, _ikb, ptb, chain in contexts:
-            reach_fp_hand_fix = uses_reach_fp_hand_ik_fix(arm, fkb)
-            ik_matrix = ik_snap_target_matrix(fkb, _ikb, remove_scale=reach_fp_hand_fix)
-            pole_position = pose_pole_position_for_ik_context(arm, fkb, ptb, chain) if ptb is not None and len(chain) > 1 else None
-            targets.append((ik_matrix, pole_position, reach_fp_hand_fix))
+        partial = 0.0 < sample['blend'] < 1.0
+        if partial:
+            for _fk,_ik,_pole,chain in contexts:
+                restore_pose_bone_matrices(context,chain,sample['matrices'])
 
-        for (_fkb, ikb, ptb, _chain), (ik_matrix, pole_position, reach_fp_hand_fix) in zip(contexts, targets):
+        for (_fkb, ikb, ptb, _chain), (ik_matrix, pole_position, reach_fp_hand_fix) in zip(contexts, sample['targets']):
             if reach_fp_hand_fix:
                 set_pose_bone_visual_matrix(context, arm, ikb, ik_matrix, keep_scale=False)
             else:
-                ikb.matrix = ik_matrix
+                set_pose_bone_visual_matrix(context,arm,ikb,ik_matrix)
 
             if ptb is not None and pole_position is not None:
                 if reach_fp_hand_fix:
                     set_pose_bone_visual_matrix_translation(context, arm, ptb, pole_position, keep_scale=False)
                 else:
-                    set_pose_bone_matrix_translation(ptb, pole_position)
+                    set_pose_bone_visual_matrix_translation(context,arm,ptb,pole_position)
         context.view_layer.update()
         set_settings_control_prop_value(settings_bone, prop_name, True)
         context.view_layer.update()
@@ -1082,24 +1115,33 @@ def snap_ik_contexts_frame(
                 if ptb is not None:
                     keyframe_pose_bone_transform(ptb, frame)
             keyframe_settings_prop(settings_bone, prop_name, frame)
+            if partial:
+                for _fk,_ik,_pole,chain in contexts:
+                    for pb in chain: keyframe_pose_bone_transform(pb,frame)
         return
 
-    set_settings_control_prop_value(settings_bone, prop_name, True)
-    context.view_layer.update()
-    visual_matrices = {}
-    for _fkb, _ikb, _ptb, chain in contexts:
-        visual_matrices.update({pbone.name: pbone.matrix.copy() for pbone in chain})
+    visual_matrices = sample['matrices']
 
     set_settings_control_prop_value(settings_bone, prop_name, False)
     context.view_layer.update()
     for _fkb, _ikb, _ptb, chain in contexts:
         restore_pose_bone_matrices(context, chain, visual_matrices)
+    partial = 0.0 < sample['blend'] < 1.0
+    if partial:
+        for (_fk,ik,pole,_chain),(matrix,position,fix) in zip(contexts,sample['targets']):
+            set_pose_bone_visual_matrix(context,arm,ik,matrix,keep_scale=not fix)
+            if pole is not None and position is not None:
+                set_pose_bone_visual_matrix_translation(context,arm,pole,position,keep_scale=not fix)
 
     if keyframe:
         for _fkb, _ikb, _ptb, chain in contexts:
             for pbone in chain:
                 keyframe_pose_bone_transform(pbone, frame)
         keyframe_settings_prop(settings_bone, prop_name, frame)
+        if partial:
+            for _fk,ik,pole,_chain in contexts:
+                keyframe_pose_bone_transform(ik,frame)
+                if pole is not None: keyframe_pose_bone_transform(pole,frame)
 
 def ik_snap_target_matrix(fkb: bpy.types.PoseBone, ikb: bpy.types.PoseBone, remove_scale=False) -> Matrix:
     roll_target = ikb.id_data.pose.bones.get(foot_roll_target_bone_name(fkb.name))
@@ -1139,98 +1181,23 @@ def snap_generic_control_frame(
     affected_bones: list[bpy.types.PoseBone],
     frame: int,
     keyframe=False,
+    sample=None,
 ):
     if not prop_name:
         return
 
     context.scene.frame_set(frame)
     context.view_layer.update()
-    visual_matrices = {pbone.name: pbone.matrix.copy() for pbone in affected_bones}
-    compensated_bone_names = set()
-    if direction == 'FK_TO_IK':
-        compensated_bone_names = compensate_armature_follow_target_matrices(
-            context,
-            settings_bone.id_data,
-            prop_name,
-            affected_bones,
-            visual_matrices,
-        )
+    visual_matrices = sample or {pbone.name: pbone.matrix.copy() for pbone in affected_bones}
     set_settings_control_prop_value(settings_bone, prop_name, direction == 'FK_TO_IK')
     context.view_layer.update()
-    restore_pose_bone_matrices(
-        context,
-        [pbone for pbone in affected_bones if pbone.name not in compensated_bone_names],
-        visual_matrices,
-    )
+    for pbone in affected_bones:
+        set_pose_bone_visual_matrix(context, settings_bone.id_data, pbone, visual_matrices[pbone.name])
 
     if keyframe:
         for pbone in affected_bones:
             keyframe_pose_bone_transform(pbone, frame)
         keyframe_settings_prop(settings_bone, prop_name, frame)
-
-def compensate_armature_follow_target_matrices(
-    context: bpy.types.Context,
-    arm: bpy.types.Object,
-    prop_name: str,
-    bones: list[bpy.types.PoseBone],
-    visual_matrices: dict[str, Matrix],
-) -> set[str]:
-    compensated_bone_names = set()
-    for pbone in bones:
-        matrix = visual_matrices.get(pbone.name)
-        if matrix is None:
-            continue
-
-        compensated = False
-        for target_bone in armature_constraint_targets_driven_by_prop(arm, pbone, prop_name):
-            deform = target_bone.matrix @ target_bone.bone.matrix_local.inverted_safe()
-            matrix = deform.inverted_safe() @ matrix
-            compensated = True
-
-        if compensated:
-            pbone.matrix = matrix
-            context.view_layer.update()
-            compensated_bone_names.add(pbone.name)
-
-    return compensated_bone_names
-
-def armature_constraint_targets_driven_by_prop(
-    arm: bpy.types.Object,
-    pbone: bpy.types.PoseBone,
-    prop_name: str,
-) -> list[bpy.types.PoseBone]:
-    animation_data = arm.animation_data
-    if animation_data is None:
-        return []
-
-    prop_path = settings_prop_data_path(prop_name)
-    driven_paths = {
-        fcurve.data_path
-        for fcurve in animation_data.drivers
-        if any(
-            target.id == arm and target.data_path == prop_path
-            for var in fcurve.driver.variables
-            for target in var.targets
-        )
-    }
-    if not driven_paths:
-        return []
-
-    targets = []
-    for con in pbone.constraints:
-        if con.type != 'ARMATURE':
-            continue
-
-        for index, target in enumerate(con.targets):
-            data_path = f'pose.bones["{pbone.name}"].constraints["{con.name}"].targets[{index}].weight'
-            if data_path not in driven_paths or target.target != arm:
-                continue
-
-            target_bone = arm.pose.bones.get(target.subtarget)
-            if target_bone is not None:
-                targets.append(target_bone)
-
-    return targets
 
 def set_settings_control_prop_value(settings_bone: bpy.types.PoseBone, prop_name: str, enabled: bool):
     if settings_prop_uses_bool(settings_bone, prop_name):
@@ -1274,12 +1241,8 @@ def snap_ik_control_frame(
         ik_matrix = ik_snap_target_matrix(fkb, ikb, remove_scale=reach_fp_hand_fix)
         pole_position = pose_pole_position_for_ik_context(arm, fkb, ptb, chain) if len(chain) > 1 else fkb.head.copy()
 
-        if reach_fp_hand_fix:
-            set_pose_bone_visual_matrix(context, arm, ikb, ik_matrix, keep_scale=False)
-            set_pose_bone_visual_matrix_translation(context, arm, ptb, pole_position, keep_scale=False)
-        else:
-            ikb.matrix = ik_matrix
-            set_pose_bone_matrix_translation(ptb, pole_position)
+        set_pose_bone_visual_matrix(context, arm, ikb, ik_matrix, keep_scale=not reach_fp_hand_fix)
+        set_pose_bone_visual_matrix_translation(context, arm, ptb, pole_position, keep_scale=not reach_fp_hand_fix)
         context.view_layer.update()
         set_settings_control_prop_value(settings_bone, prop_name, True)
         context.view_layer.update()
@@ -1626,9 +1589,14 @@ def calculate_pose_pole_position(root_bone: bpy.types.PoseBone, mid_bone: bpy.ty
     projection = a + ac_dir * ((b - a).dot(ac_dir))
     pole_dir = b - projection
 
-    if pole_dir.length < 1e-6 and pole_target is not None:
-        pole_dir = pole_target.matrix.translation - b
-        pole_dir -= ac_dir * pole_dir.dot(ac_dir)
+    # Within a nearly straight limb, retain the previous projected bend side.
+    # Reusing that direction exactly also makes repeated snaps idempotent.
+    threshold = max((b-a).length, (c-b).length) * .005
+    if pole_dir.length < threshold and pole_target is not None:
+        previous = pole_target.matrix.translation - b
+        previous -= ac_dir * previous.dot(ac_dir)
+        if previous.length > 1e-6:
+            pole_dir = previous.normalized()
 
     if pole_dir.length < 1e-6:
         pole_dir = mid_bone.matrix.to_3x3().col[0].copy()
@@ -1653,7 +1621,10 @@ def pose_pole_position_for_ik_context(arm: bpy.types.Object | None, fkb: bpy.typ
         return fkb.head.copy()
 
     pole_position = calculate_pose_pole_position(chain[0], chain[-2], fkb, pole_target, distance_scale)
-    if not uses_reach_fp_hand_ik_fix(arm, fkb):
+    settings = arm.pose.bones.get(settings_control_name) if arm else None
+    twist_name = ik_blend_property_name(fkb.name).replace('IK ', 'Pole twist ', 1)
+    has_twist = settings is not None and abs(settings.get(twist_name, 0.)) > 1e-6
+    if not has_twist and not uses_reach_fp_hand_ik_fix(arm, fkb):
         return pole_position
 
     con = pose_ik_constraint(fkb)
@@ -1682,6 +1653,22 @@ def compensate_pose_pole_position_for_ik_angle(root_bone: bpy.types.PoseBone, en
     pole_offset = pole_position - root_bone.head
     if pole_offset.length < 1e-6:
         return pole_position
+
+    # Construct the pole plane from the requested angle around the root bone.
+    # Rotating the old pole by an angle around the chain is only approximate
+    # when the upper limb and chain axes differ, and causes visible snap drift.
+    root_axis = root_bone.tail - root_bone.head
+    if root_axis.length > 1e-6 and abs(root_axis.normalized().dot(chain_axis.normalized())) > 1e-5:
+        root_axis.normalize()
+        axis = chain_axis.normalized()
+        reference = root_bone.matrix.to_3x3().col[0].normalized()
+        projected = Matrix.Rotation(-pole_angle, 3, root_axis) @ reference
+        if root_axis.dot(axis) < 0:
+            projected.negate()
+        radial = projected - axis * projected.dot(axis)
+        distance = (pole_offset - axis * pole_offset.dot(axis)).length
+        if radial.length > 1e-6 and distance > 1e-6:
+            return root_bone.head + axis * pole_offset.dot(axis) + radial.normalized() * distance
 
     current_angle = calculate_pose_pole_angle(root_bone, end_bone, pole_position)
     angle = angle_delta(current_angle, pole_angle)
@@ -1748,12 +1735,16 @@ def active_armature_constraint_follow_targets(arm: bpy.types.Object | None, pbon
     return targets
 
 def compensate_matrix_for_active_armature_follow_targets(arm: bpy.types.Object | None, pbone: bpy.types.PoseBone, matrix: Matrix) -> Matrix:
-    compensated = matrix.copy()
-    for target_bone in active_armature_constraint_follow_targets(arm, pbone):
-        deform = target_bone.matrix @ target_bone.bone.matrix_local.inverted_safe()
-        compensated = deform.inverted_safe() @ compensated
+    if not active_armature_constraint_follow_targets(arm, pbone):
+        return matrix.copy()
 
-    return compensated
+    # Armature targets are blended, not applied in sequence. Recover the
+    # evaluated follow transform so root + weapon (or root + IK) is undone once.
+    parent = pbone.parent
+    parent_matrices = dict(parent_matrix=parent.matrix, parent_matrix_local=parent.bone.matrix_local) if parent else {}
+    unconstrained = pbone.bone.convert_local_to_pose(pbone.matrix_basis, pbone.bone.matrix_local, **parent_matrices)
+    follow = pbone.matrix @ unconstrained.inverted_safe()
+    return follow.inverted_safe() @ matrix
 
 def set_pose_bone_visual_matrix(context: bpy.types.Context, arm: bpy.types.Object | None, pbone: bpy.types.PoseBone, matrix: Matrix, keep_scale=True):
     matrix = compensate_matrix_for_active_armature_follow_targets(arm, pbone, matrix)
@@ -1830,9 +1821,16 @@ class NWO_OT_BuildControlRig(bpy.types.Operator):
         description="Applies the special IK pole placement fix for Halo Reach Spartan and Elite first person arm rigs",
         default=False,
     )
+    preserve_custom_controls: bpy.props.BoolProperty(
+        name="Preserve Custom Controls", default=True,
+        description="Keep existing control shapes, colours, poses and edited rest transforms when updating",
+    )
     
     def execute(self, context):
         arm = context.object
+        from .enhancements import shape_snapshot, restore_custom_controls, RIG_VERSION
+        saved = shape_snapshot(arm) if self.preserve_custom_controls else {}
+        previous_version = int(arm.get('foundry_control_rig_version',0))
         any_pose_bones = any(b.name for b in arm.pose.bones if b.name.endswith(("_pitch", "_yaw")))
         rig = HaloRig(context, scale=scene_control_scale(), has_pose_bones=any_pose_bones)
         rig.rig_ob = arm
@@ -1865,6 +1863,9 @@ class NWO_OT_BuildControlRig(bpy.types.Operator):
             reach_fp_ik_fix=self.apply_reach_fp_ik_fix,
         )
         rig.generate_bone_collections()
+        if saved:
+            restore_custom_controls(arm,saved)
+        arm['foundry_last_rig_update'] = f"Version {previous_version} to {RIG_VERSION}; custom controls {'preserved' if saved else 'regenerated'}"
         self.report({'INFO'}, "Updated Control Rig" if update_existing_rig else "Built Control Rig")
         return {'FINISHED'}
     
@@ -1873,6 +1874,12 @@ class NWO_OT_BuildControlRig(bpy.types.Operator):
         return context.window_manager.invoke_props_dialog(self)
     
     def draw(self, context):
+        from .enhancements import RIG_VERSION
+        if armature_has_control_rig(context.object):
+            version = int(context.object.get('foundry_control_rig_version',0))
+            self.layout.label(text=f"Control rig version {version} → {RIG_VERSION}")
+            self.layout.label(text="Updates hand attachments, foot controls, grips and limb twist.")
+            self.layout.prop(self,"preserve_custom_controls")
         self.layout.prop(self, "apply_deform_bone_shape")
         self.layout.prop(self, "apply_reach_fp_ik_fix")
 
@@ -1898,6 +1905,9 @@ class NWO_OT_ClearControlRig(bpy.types.Operator):
         original_mode = context.mode
         utils.set_object_mode(context)
         utils.set_active_object(arm)
+        anchors = {con.target for pb in arm.pose.bones if pb.name.startswith('CTRL_MCH_world_')
+                   for con in pb.constraints if con.type == 'COPY_TRANSFORMS' and con.target
+                   and con.target.get('foundry_space_anchor')}
 
         try:
             clear_control_rig_constraints(arm, control_bone_names)
@@ -1926,6 +1936,12 @@ class NWO_OT_ClearControlRig(bpy.types.Operator):
             rig.rig_pose = arm.pose
             rig.generate_bone_collections()
             remove_control_bone_collections(arm.data)
+            # Remove only generated anchors no longer referenced by another rig.
+            for anchor in anchors:
+                if anchor.users == len(anchor.users_collection):
+                    bpy.data.objects.remove(anchor, do_unlink=True)
+            for name in ('foundry_control_rig_version', 'foundry_rig_report', 'foundry_last_rig_update'):
+                if name in arm: del arm[name]
 
         finally:
             utils.restore_mode(original_mode)
@@ -1948,6 +1964,8 @@ class NWO_OT_InvertControlRig(bpy.types.Operator):
     
     def execute(self, context):
         arm = context.object
+        from .enhancements import shape_snapshot, restore_custom_controls
+        saved = shape_snapshot(arm)
         any_pose_bones = any(b.name for b in arm.pose.bones if b.name.endswith(("_pitch", "_yaw")))
         rig = HaloRig(context, scale=scene_control_scale(), has_pose_bones=any_pose_bones)
         rig.rig_ob = arm
@@ -1959,6 +1977,7 @@ class NWO_OT_InvertControlRig(bpy.types.Operator):
             constraints_only=True,
             reach_fp_ik_fix=armature_needs_reach_fp_ik_fix(arm),
         )
+        restore_custom_controls(arm, saved)
         self.report({'INFO'}, f"Inverted Control Rig - {'Deform bones in control' if arm.nwo.invert_control_rig else 'Control bones in control'}")
         return {'FINISHED'}
 

@@ -1391,12 +1391,13 @@ class HaloRig:
                             f"Whether {ikb_name} follows {hand_target_name}",
                         ))
                 else:
-                    prop_name = ik_root_follow_property_name(fkb_name)
+                    prop_name = ik_root_ignore_property_name(fkb_name)
                     if root_control is not None:
                         ik_target_specs.append(armature_target_spec(
                             root_control.name,
                             prop_name,
-                            f"Whether {ikb_name} follows the root bone",
+                            "Whether the limb IK controls ignore the root bone",
+                            invert=True,
                         ))
 
                     if ptb is not None:
@@ -1409,7 +1410,8 @@ class HaloRig:
                             pole_target_specs.append(armature_target_spec(
                                 root_control.name,
                                 prop_name,
-                                f"Whether {pt_name} follows the root bone",
+                                "Whether the limb IK controls ignore the root bone",
+                                invert=True,
                             ))
 
                     if gun_control is not None and is_hand_ik_source_name(fkb_name):
@@ -1443,6 +1445,10 @@ class HaloRig:
                 con.subtarget = ik_target_name
                 con.chain_count = fk_ik_chain_count(fkb)
                 con.use_tail = is_finger_ik
+                if is_foot_roll_source_name(fkb_name):
+                    # An unreachable foot target must stop at the leg's reach,
+                    # even if an existing rig has nonzero bone IK stretch.
+                    con.use_stretch = False
 
                 if ptb is not None:
                     con.pole_target = self.rig_ob
@@ -1452,16 +1458,10 @@ class HaloRig:
                 if settings_pb is not None:
                     add_ik_control_prop_driver(con, self.rig_ob, ik_blend_property_name(fkb_name))
 
+            # Older rigs pinned the ankle to the roll target after solving IK.
+            # That detached it from the calf whenever the target was out of
+            # reach. Let the connected IK chain determine its position instead.
             clear_matching_constraints(fkb, ik_copy_location_constraint_name, 'COPY_LOCATION', self.rig_ob)
-            if not reverse_controls and foot_roll_target is not None:
-                # The leg solver has a positional tolerance. Pin the ankle to
-                # the roll result so that tolerance cannot lift/sink the sole.
-                con = fkb.constraints.new('COPY_LOCATION')
-                con.name = ik_copy_location_constraint_name
-                con.target, con.subtarget = self.rig_ob, ik_target_name
-                con.influence = 0.0
-                if settings_pb is not None:
-                    add_ik_control_prop_driver(con, self.rig_ob, ik_blend_property_name(fkb_name))
 
             clear_matching_constraints(
                 fkb,
@@ -1480,6 +1480,9 @@ class HaloRig:
                     add_ik_control_prop_driver(con, self.rig_ob, ik_blend_property_name(fkb_name))
 
         fit_control_shapes_to_mesh(self.rig_ob, deform_fk_mapping, fk_ik_mapping)
+        from .enhancements import configure_animator_controls, record_generated_rest
+        configure_animator_controls(self.rig_ob, reverse_controls)
+        record_generated_rest(self.rig_ob)
 
 def clear_ik_inversion_constraints(ikb: bpy.types.PoseBone, rig_ob: bpy.types.Object):
     clear_matching_constraints(ikb, ik_child_of_constraint_name, 'CHILD_OF', rig_ob)
@@ -2594,7 +2597,31 @@ def foot_roll_contacts(arm: bpy.types.Object):
             floor = -abs((inverses[name] @ toe.head_local).z)
             heel_y, toe_y, width = -length * .4, length * 1.35, length * .7
             profile = [(heel_y, floor), (toe_y, floor)]
-        contacts[name] = frame, heel_y, toe_y, floor, width, profile
+        # A convex hull keeps the banking support calculation small while
+        # retaining the actual contact extrema of the weighted boot geometry.
+        hull_points = coords
+        if coords:
+            import bmesh
+            mesh = bmesh.new()
+            try:
+                for co in {tuple(v) for v in coords}:
+                    mesh.verts.new(co)
+                result = bmesh.ops.convex_hull(mesh, input=list(mesh.verts), use_existing_faces=False)
+                hull_points = [v.co.copy() for v in result['geom'] if isinstance(v,bmesh.types.BMVert)] or coords
+            except (RuntimeError, ValueError):
+                hull_points = coords
+            finally:
+                mesh.free()
+        control = arm.data.bones.get(foot_roll_control_bone_name(name))
+        if control is None:
+            # Deform names use l_/r_; generated control names use .L/.R.
+            for pb in arm.pose.bones:
+                if any(c.type=='COPY_TRANSFORMS' and c.target==arm and c.subtarget==pb.name for c in arm.pose.bones[name].constraints):
+                    control = arm.data.bones.get(foot_roll_control_bone_name(pb.name))
+                    break
+        if control is not None and control.get('foundry_custom_contacts'):
+            heel_y, toe_y, floor = control['foundry_custom_contacts']
+        contacts[name] = frame, heel_y, toe_y, floor, width, profile, hull_points
     return contacts
 
 
@@ -2614,7 +2641,7 @@ def ensure_foot_roll_control_bones(edit_bones, deform_fk_mapping: dict[str, str]
         contact = (contacts or {}).get(deform_name)
         if foot_bone is None or toe_bone is None or ik_bone is None or contact is None:
             continue
-        frame, heel_y, toe_y, floor, width, profile = contact
+        frame, heel_y, toe_y, floor, width, profile, points = contact
         forward, hinge = frame.to_3x3().col[1], -frame.to_3x3().col[0]
         length = max((toe_y - heel_y) * .3, foot_bone.length * .1)
         ik_bone.parent = None
@@ -2635,6 +2662,7 @@ def ensure_foot_roll_control_bones(edit_bones, deform_fk_mapping: dict[str, str]
         heel['foundry_sole_floor'] = floor
         heel['foundry_sole_heel'] = heel_y
         heel['foundry_sole_toe'] = toe_y
+        heel['foundry_sole_points'] = [component for point in points for component in point]
         target = ensure_control_bone(edit_bones, foot_roll_target_bone_name(fk_name))
         copy_edit_bone_transform(target, ik_bone)
         target.parent = pivot_bone
@@ -2725,6 +2753,8 @@ def configure_foot_roll(arm, fk_name):
     minimum = f'min({minimum})' if len(paths) > 1 else 'v0'
     driver(heel, 'location', 0,
            f'-({minimum})-({toe_y:.9g} if roll>0 else {heel_y:.9g})*sin(roll)', paths)
+    from .enhancements import configure_foot_extras
+    configure_foot_extras(arm, fk_name)
 
 
 def find_foot_roll_toe_edit_bone(foot_bone: bpy.types.EditBone | None) -> bpy.types.EditBone | None:
@@ -2817,7 +2847,6 @@ def ensure_ik_control_props(
     remove_legacy_foot_roll_props(settings_bone)
 
     for fkb_name, (_, pt_name, _) in fk_ik_mapping.items():
-        remove_settings_prop(settings_bone, legacy_ik_root_follow_property_name(fkb_name))
         if is_finger_ik_source_name(fkb_name):
             remove_settings_prop(settings_bone, ik_control_property_name(fkb_name))
             remove_settings_prop(settings_bone, legacy_finger_ik_hand_follow_property_name(fkb_name))
@@ -2835,7 +2864,7 @@ def ensure_ik_control_props(
                 f"Whether {pt_name} follows {fkb_name.replace('FK_', 'IK_', 1)}",
             )
 
-        root_prop_name = ik_root_follow_property_name(fkb_name)
+        root_prop_name = ik_root_ignore_property_name(fkb_name)
         hand_prop_name = finger_ik_hand_follow_property_name(fkb_name)
         if is_finger_ik_source_name(fkb_name):
             ensure_settings_float_prop(
@@ -2858,7 +2887,7 @@ def ensure_ik_control_props(
             ensure_settings_bool_prop(
                 settings_bone,
                 root_prop_name,
-                f"Whether {fkb_name.replace('FK_', 'IK_', 1)} follows the root bone",
+                "Whether the limb IK controls ignore the root bone",
             )
 
 def ensure_look_control_props(
@@ -2926,8 +2955,8 @@ def ensure_gun_control_props(settings_bone: bpy.types.PoseBone):
         f"Whether hand controls ignore {gun_control_name}",
     )
 
-def ik_root_follow_property_name(fkb_name: str) -> str:
-    return f"{ik_blend_property_name(fkb_name)} follows root"
+def ik_root_ignore_property_name(fkb_name: str) -> str:
+    return f"{ik_blend_property_name(fkb_name)} ignore root"
 
 def ik_blend_property_name(fkb_name: str) -> str:
     if is_finger_ik_source_name(fkb_name):
@@ -2999,9 +3028,6 @@ def finger_ik_hand_follow_target_name(
         return None
 
     return target_name
-
-def legacy_ik_root_follow_property_name(fkb_name: str) -> str:
-    return f"{ik_blend_property_name(fkb_name)} ignore root"
 
 def pole_target_follow_ik_property_name(fkb_name: str) -> str:
     return f"{ik_blend_property_name(fkb_name)} PT follows IK"
@@ -3143,6 +3169,7 @@ def clear_matching_constraints(
         target_matches = target is None or getattr(con, "target", None) == target
         subtarget_matches = subtarget is None or getattr(con, "subtarget", None) == subtarget
         if name_matches or (con.type == constraint_type and target_matches and subtarget_matches):
+            con.driver_remove('influence')
             pbone.constraints.remove(con)
 
 def get_head_driver_bone_name(arm: bpy.types.Object, head_deform_name: str | None, deform_fk_mapping: dict[str, str]) -> str | None:
