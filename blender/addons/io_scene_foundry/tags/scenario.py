@@ -700,6 +700,49 @@ class ScenarioMetadataTag(BlenderTag, ScenarioDocument):
         field = struct.field(name)
         return field.as_block() if field is not None else None
 
+    def _copy_template_block(self, destination, source):
+        try:
+            destination.copy_from(source)
+            return
+        except ValueError as exc:
+            if 'LayoutMismatch(' not in str(exc):
+                raise
+        # Stock tags can retain older layouts (e.g. H3 palette entries with
+        # 32 bytes of padding). Keep the destination schema and copy values.
+        path = destination.path
+        destination.clear()
+        for row in source:
+            destination = self.tag.root().field_path(path).as_block()
+            index = destination.add()
+            self._copy_template_struct(destination[index], row)
+
+    def _copy_template_struct(self, destination, source):
+        path = destination.path
+        for original in source.fields():
+            if not original.clean_name:
+                continue
+            # Adding nested block entries invalidates outstanding tag handles.
+            destination = self.tag.root().descend(path)
+            field = destination.field(original.clean_name)
+            if field is None:
+                continue
+            kind = field.type_name
+            if kind == 'block':
+                self._copy_template_block(field.as_block(), original.as_block())
+            elif kind == 'struct':
+                self._copy_template_struct(field.as_struct(), original.as_struct())
+            elif kind == 'array':
+                count = min(len(field.as_array()), len(original.as_array()))
+                for index in range(count):
+                    field = self.tag.root().descend(path).field(original.clean_name)
+                    self._copy_template_struct(field.as_array()[index], original.as_array()[index])
+            elif kind in {'byte flags', 'word flags', 'long flags'}:
+                names = original.options().names
+                for name in field.options().names:
+                    field.set_flag(name, name in names and original.get_flag(name))
+            else:
+                field.set(original.value)
+
     def copy_template_data(self, template):
         root = self.tag.root()
         template_root = template.tag.root()
@@ -707,7 +750,7 @@ class ScenarioMetadataTag(BlenderTag, ScenarioDocument):
         skies = self._optional_block(root, 'skies')
         template_skies = self._optional_block(template_root, 'skies')
         if skies is not None and template_skies is not None and not len(skies) and len(template_skies):
-            skies.copy_from(template_skies)
+            self._copy_template_block(skies, template_skies)
             template_names = template.block(template_root, 'object names')
             for sky_index in range(len(template_skies)):
                 name_index = template.value(template_skies[sky_index], 'name')
@@ -716,9 +759,9 @@ class ScenarioMetadataTag(BlenderTag, ScenarioDocument):
                 if not isinstance(name_index, int) or not 0 <= name_index < len(template_names):
                     self._set_value(skies[sky_index], 'name', -1)
                     continue
-                snapshot = template_names.snapshot(name_index)
                 object_names = self.block(root, 'object names')
-                new_name_index = object_names.paste(len(object_names), snapshot)
+                new_name_index = object_names.add()
+                self._copy_template_struct(object_names[new_name_index], template_names[name_index])
                 root = self.tag.root()
                 skies = self.block(root, 'skies')
                 self._set_value(skies[sky_index], 'name', new_name_index)
@@ -730,7 +773,7 @@ class ScenarioMetadataTag(BlenderTag, ScenarioDocument):
             source = self._optional_block(template_root, name)
             if destination is None or source is None or len(destination) or not len(source):
                 continue
-            destination.copy_from(source)
+            self._copy_template_block(destination, source)
             self.tag_has_changes = True
 
         root = self.tag.root()
@@ -1500,24 +1543,7 @@ class ScenarioMetadataTag(BlenderTag, ScenarioDocument):
         self._set_point(self.required_field(cubemaps[index], 'cubemap position'), point)
         self.tag_has_changes = True
 
-        resources = self.block(root, 'scenario resources')
-        if not len(resources):
-            return True
-        split_resources = self.block(resources[0], 'new split resources')
-        if not len(split_resources):
-            return True
-        reference = self.reference(split_resources[0], 'cubemap reference resource')
-        if not self.path_exists(reference):
-            return True
-        with TagDocument(reference, tags_root=self.tags_root, game=self.game,
-                         must_exist=True) as resource:
-            resource_root = resource.tag.root()
-            resource_cubemaps = resource.block(resource_root, 'cubemaps')
-            resource_index = resource_cubemaps.add()
-            resource_cubemaps = resource.block(resource_root, 'cubemaps')
-            self._set_point(resource.required_field(
-                resource_cubemaps[resource_index], 'cubemap position'), point)
-            resource.tag_has_changes = True
+        # Existing cubemap resources are synchronized with the scenario on save.
         return True
 
     def set_cubemap_bitmap_references(self):
