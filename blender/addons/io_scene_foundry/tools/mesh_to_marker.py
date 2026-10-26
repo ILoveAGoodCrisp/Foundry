@@ -170,6 +170,9 @@ class NWO_MeshToMarker(bpy.types.Operator):
         if not marker_type_supported(self.marker_type, utils.get_game(), utils.get_scene_props().asset_type):
             self.report({'ERROR'}, 'This marker type is not supported by the selected game')
             return {'CANCELLED'}
+        # Redo restores objects before evaluating their world matrices. Refresh
+        # them before conversion captures the source and child transforms.
+        context.view_layer.update()
         self.meshes_selected = any([utils.is_mesh(ob) for ob in context.selected_objects])
         if not self.called_once and self.meshes_selected and self.marker_type == '_connected_geometry_marker_type_game_instance':
             self.maintain_mesh = True
@@ -275,8 +278,9 @@ def convert_to_marker(ob: bpy.types.Object, maintain_mesh=False) -> bpy.types.Ob
         marker.parent_type = ob.parent_type
         if marker.parent_type == "BONE":
             marker.parent_bone = ob.parent_bone
+        marker.matrix_parent_inverse = ob.matrix_parent_inverse.copy()
 
-    marker.matrix_world = ob.matrix_world
+    marker.matrix_world = ob.matrix_world.copy()
     marker.nwo.region_name = ob.nwo.region_name
     marker.nwo.permutation_name = ob.nwo.permutation_name
     marker.nwo.marker_uses_regions = ob.nwo.marker_uses_regions
@@ -292,16 +296,22 @@ def convert_to_marker(ob: bpy.types.Object, maintain_mesh=False) -> bpy.types.Ob
         ob_length_scaled = ob_length / ob.scale.z
         
     marker.empty_display_size = ob_length_scaled / 2
-    # node.matrix_local = ob.matrix_local
-    # node.matrix_parent_inverse = ob.matrix_parent_inverse
-    marker.scale = ob.scale
     if maintain_mesh:
-        ob.name += '_MARKER_SHAPE'
-        ob.matrix_world = Matrix()
-        # mesh_ob = bpy.data.objects.new(original_name + '_TEMP', ob.data)
+        # Reset a separate display object so the source and its hierarchy stay
+        # in place until conversion finishes. Only the marker supplies placement.
+        mesh_ob = ob.copy()
+        mesh_ob.name = original_name + '_MARKER_SHAPE'
+        mesh_ob.parent = None
+        mesh_ob.matrix_parent_inverse = Matrix.Identity(4)
+        mesh_ob.animation_data_clear()
+        mesh_ob.constraints.clear()
+        mesh_ob.delta_location = (0, 0, 0)
+        mesh_ob.delta_rotation_euler = (0, 0, 0)
+        mesh_ob.delta_rotation_quaternion = (1, 0, 0, 0)
+        mesh_ob.delta_scale = (1, 1, 1)
+        mesh_ob.matrix_world = Matrix.Identity(4)
         secret_coll = bpy.data.collections.new(original_name)
-        # utils.get_foundry_storage_scene().collection.children.link(secret_coll)
-        secret_coll.objects.link(ob)
+        secret_coll.objects.link(mesh_ob)
         marker.instance_type = 'COLLECTION'
         marker.instance_collection = secret_coll
         marker.nwo.marker_instance = True
