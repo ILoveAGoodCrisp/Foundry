@@ -113,6 +113,9 @@ class ObjectTag(BlenderTag, ObjectDocument):
                 continue
             for marker in matching_markers:
                 ob = bpy.data.objects.new(data.name, data)
+                if self.corinth:
+                    from ..corinth_lighting import configure_object
+                    configure_object(ob)
                 collection.objects.link(ob)
                 ob.parent = marker
                 ob.parent_type = 'OBJECT'
@@ -125,6 +128,11 @@ class ObjectTag(BlenderTag, ObjectDocument):
                     ob.matrix_basis = utils.halo_transforms_matrix(local_rotation, rotation=0)
                     ob.scale *= (1 / 0.03048) * import_transform.scale_factor()
                 attachment.objects.append(ob)
+                if self.game == 'halo2' and ob.type == 'LIGHT' and cls is LightTag:
+                    from .halo2_light import configure_object
+                    companion = configure_object(ob, collection)
+                    if companion is not None:
+                        attachment.objects.append(companion)
             attachments.append(attachment)
         if not attachments:
             bpy.data.collections.remove(collection)
