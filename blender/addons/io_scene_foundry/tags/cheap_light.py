@@ -23,6 +23,9 @@ class CheapLightTag(BlenderTag, TagDocument):
     def _to_blender(self, primary_scale, secondary_scale, attachment,
                     color_function, size_function, intensity_function):
         data = bpy.data.lights.new(self.tag_path.ShortName, type='POINT')
+        if self.corinth:
+            data.nwo.light_tag_runtime = True
+            data.nwo.light_screenspace = True
         
         data.shadow_soft_size = 0.5 * (1 / 0.03048) * import_transform.scale_factor()
         
@@ -55,6 +58,6 @@ class CheapLightTag(BlenderTag, TagDocument):
             if intensity_function.output_modifier and intensity_function.output_modifier_type.value > 0:
                 attachment.function_names.add(intensity_function.output_modifier)
 
-        utils.make_halo_light(data, primary_scale, secondary_scale, color_node, strength_node)
+        utils.make_halo_light(data, primary_scale, secondary_scale, color_node, strength_node, game=self.game, new_import=True)
         
         return data
