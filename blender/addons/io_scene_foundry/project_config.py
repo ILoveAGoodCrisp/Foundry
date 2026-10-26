@@ -197,9 +197,9 @@ def read_kit_settings(path, default_name, blender_path):
     for field in ('name', 'display_name', 'blender_path'):
         if field in values and not isinstance(values[field], str):
             raise ValueError(f'Project {field} must be text')
-    return {'version': KIT_CONFIG_VERSION, 'name': values.get('name') or default_name,
+    return {**values, 'version': KIT_CONFIG_VERSION, 'name': values.get('name') or default_name,
             'display_name': values.get('display_name') or default_name,
-            'blender_path': str(blender_path)}
+            'blender_path': values.get('blender_path') or str(blender_path)}
 
 
 def write_kit_settings(path, settings):
@@ -208,6 +208,10 @@ def write_kit_settings(path, settings):
     values.update({field: settings[field] for field in ('name', 'display_name', 'blender_path')})
     if path.exists() and json.loads(path.read_text(encoding='utf-8')) == values:
         return
+    if path.exists():
+        backup = path.with_name(path.name + '.bak')
+        if not backup.exists():
+            shutil.copy2(path, backup)
     _write_json(path, values)
 
 
@@ -215,16 +219,19 @@ def write_project_records(path, records):
     """Replace settings atomically, backing up the old format before migration."""
     path = Path(path)
     records = normalize_projects({"version": CONFIG_VERSION, "projects": records})
+    payload = {"version": CONFIG_VERSION, "projects": records}
     if path.exists():
         previous = json.loads(path.read_text(encoding="utf-8"))
         normalize_projects(previous)  # Never overwrite unreadable/future settings.
+        if isinstance(previous, dict):
+            payload = {**previous, **payload}
         if isinstance(previous, list):
             backup = path.with_name(path.name + ".legacy.bak")
             if not backup.exists():
                 shutil.copy2(path, backup)
-        if previous == {"version": CONFIG_VERSION, "projects": records}:
+        if previous == payload:
             return
-    _write_json(path, {"version": CONFIG_VERSION, "projects": records})
+    _write_json(path, payload)
 
 
 def _write_json(path, payload):

@@ -16,7 +16,7 @@ from .utils import set_scene_project, set_project_list_index, project_selection_
 from .project_config import (CUSTOM_DIRECTORY_GAMES, DEFAULT_PROJECT_IMAGE, PROJECT_FIELDS, configuration_key,
                              directory_path, new_project_record, project_image_path, project_record,
                              stored_directory, unique_project_name, default_asset_folder_name,
-                             normalize_asset_folder)
+                             normalize_asset_folder, write_kit_settings)
 FOUNDRY_GITHUB = r"https://github.com/ILoveAGoodCrisp/Foundry"
 FOUNDRY_GUIDANCE = "https://halomods.com/Tools/Foundry"
 HALO_MODS_DISCORD = "https://discord.gg/mWY6SMr5z"
@@ -147,6 +147,94 @@ class NWO_OT_ProjectImageBrowse(Operator):
         return {'FINISHED'}
 
 
+class NWO_OT_SaveProjectList(Operator):
+    bl_idname = 'nwo.save_project_list'
+    bl_label = 'Save Project List'
+    bl_description = 'Save the loaded project configurations in the current format; retain a backup of legacy settings'
+
+    def execute(self, context):
+        records = read_projects_list()
+        if records is None:
+            self.report({'ERROR'}, 'Could not read project settings; nothing was saved')
+            return {'CANCELLED'}
+        projects = {p.project_id: p for p in get_prefs().projects}
+        for record in records:
+            if record['id'] in projects:
+                record.update(project_record(projects[record['id']]))
+        try:
+            write_projects_list(records)
+        except (OSError, ValueError) as error:
+            self.report({'ERROR'}, str(error))
+            return {'CANCELLED'}
+        self.report({'INFO'}, 'Project list saved')
+        return {'FINISHED'}
+
+
+class NWO_OT_ApplyDefaultParentFolder(Operator):
+    bl_idname = 'nwo.apply_default_parent_folder'
+    bl_label = 'Apply to All Projects'
+    bl_description = 'Set and save every project\'s Default Asset Folder to the Default Parent Folder; a blank value uses data directly'
+
+    @classmethod
+    def poll(cls, context):
+        return bool(get_prefs().projects)
+
+    def execute(self, context):
+        prefs = get_prefs()
+        try:
+            folder = normalize_asset_folder(prefs.default_asset_folder)
+        except ValueError as error:
+            self.report({'WARNING'}, str(error))
+            return {'CANCELLED'}
+        records = read_projects_list()
+        if records is None:
+            self.report({'ERROR'}, 'Could not read project settings; nothing was changed')
+            return {'CANCELLED'}
+        if not records:
+            self.report({'WARNING'}, 'No saved project configurations to update')
+            return {'CANCELLED'}
+        for record in records:
+            record['default_asset_folder'] = folder
+        try:
+            write_projects_list(records)
+        except (OSError, ValueError) as error:
+            self.report({'ERROR'}, str(error))
+            return {'CANCELLED'}
+        for project in prefs.projects:
+            project.default_asset_folder = folder
+        if context.area:
+            context.area.tag_redraw()
+        self.report({'INFO'}, f'Default parent folder applied to {len(records)} project(s)')
+        return {'FINISHED'}
+
+
+class NWO_OT_SaveKitMetadata(Operator):
+    bl_idname = 'nwo.save_kit_metadata'
+    bl_label = 'Save Editing Kit Metadata'
+    bl_description = 'Save the selected kit metadata and current Blender path, preserving other fields and a backup'
+
+    @classmethod
+    def poll(cls, context):
+        prefs = get_prefs()
+        return 0 <= prefs.current_project_index < len(prefs.projects)
+
+    def execute(self, context):
+        prefs = get_prefs()
+        project = prefs.projects[prefs.current_project_index]
+        metadata = ProjectJSON()
+        if not metadata.parse(project.project_path):
+            self.report({'ERROR'}, 'Editing kit metadata could not be read; nothing was saved')
+            return {'CANCELLED'}
+        try:
+            write_kit_settings(metadata.project_json, dict(name=metadata.name,
+                display_name=metadata.display_name, blender_path=bpy.app.binary_path))
+        except (OSError, ValueError) as error:
+            self.report({'ERROR'}, str(error))
+            return {'CANCELLED'}
+        self.report({'INFO'}, 'Editing kit metadata saved')
+        return {'FINISHED'}
+
+
 class NWO_ProjectAdd(Operator):
     bl_label = "Add Project"
     bl_idname = "nwo.project_add"
@@ -163,7 +251,7 @@ class NWO_ProjectAdd(Operator):
 
     set_scene_project: BoolProperty(options={"HIDDEN"})
     display_name: StringProperty(name="Display Name")
-    default_asset_folder: StringProperty(name='Default Asset Folder', default=default_asset_folder_name(),
+    default_asset_folder: StringProperty(name='Default Asset Folder', options={'SKIP_SAVE'},
         description='Folder beneath data prepended to suggested asset locations; leave blank to use data directly')
     resume_settings: BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
     tags_directory: StringProperty(name="Tags Folder", default="tags",
@@ -195,7 +283,9 @@ class NWO_ProjectAdd(Operator):
         name = self.display_name.strip() or unique_project_name(metadata.display_name, get_prefs().projects)
         try:
             record = new_project_record(new_project_path, name, self.tags_directory, self.data_directory,
-                                        default_asset_folder=self.default_asset_folder,
+                                        default_asset_folder=(self.default_asset_folder
+                                            if self.properties.is_property_set('default_asset_folder')
+                                            else get_prefs().default_asset_folder),
                                         **{field: str(getattr(metadata, 'name' if field == 'project_name' else field, '') or '')
                                            if field != 'image_path' else DEFAULT_PROJECT_IMAGE
                                            for field in PROJECT_FIELDS if field != 'default_asset_folder'})
@@ -229,6 +319,8 @@ class NWO_ProjectAdd(Operator):
     def invoke(self, context, event):
         if not self.resume_settings:
             self.filepath = os.path.dirname(self.filepath)
+            if not self.properties.is_property_set('default_asset_folder'):
+                self.default_asset_folder = get_prefs().default_asset_folder
         context.window_manager.fileselect_add(self)
         return {"RUNNING_MODAL"}
 
@@ -606,6 +698,39 @@ class NWO_OT_InstallXRGBColorspace(Operator):
             confirm_text="Install",
         )
 
+class NWO_OT_ShowWelcome(Operator):
+    bl_idname = 'nwo.show_welcome'
+    bl_label = 'Show Welcome Screen'
+    bl_description = 'Revisit the Foundry welcome screen and setup preferences'
+
+    def execute(self, context):
+        prefs = get_prefs()
+        prefs.welcome_complete = False
+        for section in ('projects', 'interface', 'tools', 'import', 'objects', 'animation', 'advanced'):
+            setattr(prefs, f'settings_{section}_expanded', False)
+        context.preferences.is_dirty = True
+        for window in context.window_manager.windows:
+            for area in window.screen.areas:
+                area.tag_redraw()
+        return {'FINISHED'}
+
+
+class NWO_OT_CompleteWelcome(Operator):
+    bl_idname = 'nwo.complete_welcome'
+    bl_label = 'Continue to Foundry'
+    bl_description = 'Finish the welcome setup and open Foundry with your current preferences'
+
+    def execute(self, context):
+        if not startup.load_handler_complete:
+            startup.initialize_foundry(context)
+        get_prefs().welcome_complete = True
+        context.preferences.is_dirty = True
+        for window in context.window_manager.windows:
+            for area in window.screen.areas:
+                area.tag_redraw()
+        return {'FINISHED'}
+
+
 def _settings_box(layout, title: str, prefs, property_name):
     box = layout.box()
     expanded = getattr(prefs, property_name)
@@ -642,11 +767,10 @@ def _welcome_text_lines(text, width, measure):
     return lines
 
 
-def draw_first_project_setup(layout):
-    if startup.load_handler_complete:
-        return
+def draw_foundry_welcome(layout):
     import blf
     context = bpy.context
+    prefs = get_prefs()
     blf.size(0, context.preferences.ui_styles[0].widget.points)
     width = _welcome_text_width(context)
 
@@ -657,37 +781,56 @@ def draw_first_project_setup(layout):
     box = layout.box()
     box.label(text='Welcome to Foundry', icon_value=get_icon_id('foundry'))
     col = box.column(align=True)
-    text(col, 'Connect an editing kit (project) to enable exporting')
-    col.operator('wm.url_open', text='Halo Editing Kits', icon_value=get_icon_id('c20_reclaimers')).url = "https://c20.reclaimers.net/general/mod-tools/"
-    text(col, '1. Install your preferred Halo editing kit')
-    text(col, '2. Add your project folder using the "Add First Project" button')
-    text(col, '3. Use the New Asset button to get started with creating')
-    row = box.row(align=True)
-    row.operator_context = 'INVOKE_DEFAULT'
-    row.operator('nwo.project_add', text='Add First Project', icon='ADD').set_scene_project = True
-    # row.operator('wm.url_open', text='Setup Guide', icon='HELP').url = FOUNDRY_GITHUB + '#installation'
+    if prefs.projects:
+        text(col, 'Your saved projects are already listed in Foundry. Review your preferences before getting started.')
+    else:
+        text(col, 'Connect an editing kit (project) to enable exporting')
+        col.operator('wm.url_open', text='Halo Editing Kits', icon_value=get_icon_id('c20_reclaimers')).url = "https://c20.reclaimers.net/general/mod-tools/"
+        text(col, 'Install your preferred Halo editing kit, then add its project folder below.')
+    col.separator()
+    col.label(text='Default Parent Folder')
+    col.prop(prefs, 'default_asset_folder', text='')
+    text(col, 'New projects use this folder beneath data for suggested asset locations. Leave blank to use data directly.')
+    col.prop(prefs, 'use_asset_type_folders')
+    col.separator()
+    if not prefs.projects:
+        row = box.row(align=True)
+        row.operator_context = 'INVOKE_DEFAULT'
+        row.operator('nwo.project_add', text='Add First Project', icon='ADD').set_scene_project = True
     col = box.column(align=True)
+    text(col, 'Use the New Asset button to start creating assets in your selected project.')
+    col.separator()
     text(col, 'Getting started? Learn about Foundry here')
     col.operator('wm.url_open', text='Foundry Documentation', icon='HELP').url = FOUNDRY_GUIDANCE
     col.separator()
     text(col, 'Specific questions? Use the dedicated Foundry forum in the Halo Mods Discord server')
     col.separator()
     col.operator('wm.url_open', text='Join Discord', icon_value=get_icon_id('discord')).url = HALO_MODS_DISCORD
-    # row.operator('wm.url_open', text='Foundry Forum', icon='HELP').url = FOUNDRY_DISCORD_FORUM
-    col = box.column(align=True)
-    text(col, 'Add a project or load the Foundry panel to begin')
     col = layout.column(align=True)
     text(col, 'Adjust settings now or revisit them later in Foundry Preferences.')
-    draw_foundry_preferences(layout, get_prefs(), context, show_setup=False, show_projects=False)
+    draw_foundry_preferences(layout, prefs, context, show_setup=False, show_projects=False)
+    row = layout.row()
+    row.scale_y = 1.5
+    row.operator('nwo.complete_welcome', icon='CHECKMARK')
 
 
 def draw_foundry_preferences(layout, prefs, context=None, show_save_button=False, show_setup=True, show_projects=True):
-    if show_setup and not prefs.projects and not startup.load_handler_complete:
-        draw_first_project_setup(layout)
+    if show_setup and not prefs.welcome_complete:
+        draw_foundry_welcome(layout)
         return
+
+    if prefs.welcome_complete:
+        layout.operator('nwo.show_welcome', icon='INFO')
+        layout.separator()
 
     box = _settings_box(layout, "Projects", prefs, 'settings_projects_expanded') if show_projects else None
     if box is not None:
+        row = box.row(align=True)
+        row.prop(prefs, 'default_asset_folder')
+        row.operator('nwo.apply_default_parent_folder')
+        box.label(text='Default for newly added projects')
+        box.prop(prefs, 'use_asset_type_folders')
+        box.separator()
         row = box.row()
         rows = 5
         row.template_list(
@@ -708,9 +851,11 @@ def draw_foundry_preferences(layout, prefs, context=None, show_save_button=False
         col.separator()
         col.operator("nwo.project_move", text="", icon="TRIA_UP").direction = 'up'
         col.operator("nwo.project_move", icon="TRIA_DOWN", text="").direction = 'down'
+        box.operator('nwo.save_project_list', icon='FILE_TICK')
         if prefs.projects and 0 <= prefs.current_project_index < len(prefs.projects):
             project = prefs.projects[prefs.current_project_index]
             box.label(text=f'Editing Kit: {project.project_path}')
+            box.operator('nwo.save_kit_metadata', icon='FILE_TICK')
             if project.game in CUSTOM_DIRECTORY_GAMES:
                 box.label(text=f'Tags: {project.tags_directory}')
                 box.label(text=f'Data: {project.data_directory}')
@@ -818,6 +963,8 @@ def draw_foundry_preferences(layout, prefs, context=None, show_save_button=False
 class FoundryPreferences(AddonPreferences):
     bl_idname = __package__
 
+    welcome_complete: BoolProperty(default=False, options={'HIDDEN'})
+
     update_legacy_init_on_launch: BoolProperty(
         name="Update H1/H2/H3/ODST init.txt on Launch",
         description="Update init.txt in the root editing kit folder when launching Halo 1, Halo 2, Halo 3, or ODST Sapien or Tag Test. Disable to preserve the existing file; Foundry's launch settings and custom init commands will not be written",
@@ -858,6 +1005,18 @@ class FoundryPreferences(AddonPreferences):
 
     projects : CollectionProperty(type=NWO_Project_ListItems)
 
+    default_asset_folder: StringProperty(
+        name='Default Parent Folder', default=default_asset_folder_name(),
+        description='Default folder beneath data for suggested asset locations in newly added projects. '
+                    'Leave blank to use data directly; use Apply to All Projects to update existing projects',
+    )
+
+    use_asset_type_folders: BoolProperty(
+        name='Use Asset Type Folders', default=True,
+        description='Append folders such as objects/scenery or levels to suggested locations in the New Asset wizard. '
+                    'Disable to start in the project\'s Default Asset Folder, or directly in data when it is blank',
+    )
+
     toolbar_icons_only : BoolProperty(name="Toolbar Icons Only", description="Toggle whether the Foundry Toolbar should only show icons")
     use_new_asset_editor_wizard: BoolProperty(
         name='Use New Asset Editor Wizard', default=True,
@@ -874,7 +1033,7 @@ class FoundryPreferences(AddonPreferences):
     settings_import_expanded: BoolProperty(default=False)
     settings_objects_expanded: BoolProperty(default=False)
     settings_animation_expanded: BoolProperty(default=False)
-    settings_interface_expanded: BoolProperty(default=True)
+    settings_interface_expanded: BoolProperty(default=False)
     settings_advanced_expanded: BoolProperty(default=False)
 
     apply_materials : BoolProperty(
@@ -1076,9 +1235,11 @@ class FoundryPreferences(AddonPreferences):
     def draw(self, context):
         prefs = self
         layout = self.layout
+        if not prefs.welcome_complete:
+            draw_foundry_welcome(layout)
+            return
         if not startup.load_handler_complete:
-            if not prefs.projects:
-                draw_first_project_setup(layout)
+            layout.operator('nwo.show_welcome', icon='INFO')
             return layout.operator("nwo.launch_foundry")
         draw_foundry_preferences(layout, prefs)
         
@@ -1088,10 +1249,15 @@ classes = [
     NWO_OT_ProjectDirectoryBrowse,
     NWO_OT_ProjectImageBrowse,
     NWO_ProjectAdd,
+    NWO_OT_SaveProjectList,
+    NWO_OT_ApplyDefaultParentFolder,
+    NWO_OT_SaveKitMetadata,
     NWO_ProjectRemove,
     NWO_ProjectMove,
     NWO_OT_ProjectEdit,
     NWO_OT_InstallXRGBColorspace,
+    NWO_OT_ShowWelcome,
+    NWO_OT_CompleteWelcome,
     FoundryPreferences,
 ]
 
