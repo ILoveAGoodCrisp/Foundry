@@ -58,6 +58,7 @@ from ..tags.render_model import RenderModelMetadataTag
 from ..tags.model_blender import ModelTag
 from .import_sidecar import SidecarImport
 from .build_sidecar import Sidecar, get_cinematic_scenes
+from .skeleton_validation import ReusedSkeletonChecker
 from .export_info import AdditionalCompression, BoundarySurfaceType, ExportInfo, FaceDrawDistance, FaceMode, FaceSides, FaceType, LightmapType, MeshObbVolumeType, PoopCollisionType, PoopInstanceImposterPolicy, PoopLighting, PoopInstancePathfindingPolicy, MeshTessellationDensity, MeshType, ObjectType
 from ..props.mesh import NWO_MeshPropertiesGroup
 from ..props.object import NWO_ObjectPropertiesGroup
@@ -2720,6 +2721,7 @@ class ExportScene:
     def _export_models(self):
         if not self.model_groups or (self.asset_type == AssetType.CINEMATIC and self.export_settings.cinematic_scope == 'CAMERA'): return
         exported_something = False
+        reused_skeleton_checker = None
         print("\n\nExporting Geometry")
         print("-----------------------------------------------------------------------\n")
         if self.asset_type == AssetType.CINEMATIC:
@@ -2752,6 +2754,17 @@ class ExportScene:
                     self._export_granny_file(granny_path, nodes_dict)
                     utils.update_job(job, 1)
                     exported_something = True
+                elif (self.asset_type in {AssetType.MODEL, AssetType.SKY, AssetType.ANIMATION}
+                      and self.virtual_scene.skeleton_model):
+                    if reused_skeleton_checker is None:
+                        bones = [dict(name=bone.name, parent=bone.parent_index, props=bone.props)
+                                 for bone in self.virtual_scene.skeleton_model.skeleton.bones]
+                        reused_skeleton_checker = ReusedSkeletonChecker(
+                            bones, self.project_root / 'granny2_x64.dll')
+                    warning = reused_skeleton_checker.check(granny_path, tag_type, perm)
+                    if warning:
+                        self.warnings.append(warning)
+                        utils.print_warning(warning)
         
         if not exported_something:
             print("--- No geometry to export")
