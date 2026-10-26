@@ -5,7 +5,7 @@ import struct
 import time
 
 from .reach_remote_command import (RemoteCommandConnection, REACH_PROTOCOL,
-                                  ScriptResult, ProtocolError, encode_expression)
+                                  ScriptResult, ProtocolError, encode_expression, CAMERA_POLL_INTERVAL)
 
 _DIGITS = 'ABCDEFGHIJKLMNOP'
 PREFIX_SIZE = 21
@@ -52,6 +52,7 @@ class MemoryReplyConnection(RemoteCommandConnection):
                 self.socket.settimeout(timeout)
                 self.socket.sendall(frame)
                 while True:
+                    self.poll_camera(deadline)
                     if self.socket.fileno() < 0:
                         raise ConnectionError('HaloScript connection was interrupted')
                     if self.process.poll() is not None:
@@ -73,7 +74,8 @@ class MemoryReplyConnection(RemoteCommandConnection):
                             raise ScriptExecutionError('HaloScript execution failed or was aborted; check the tool console')
                         if status != 1:
                             raise ProtocolError('Invalid HaloScript completion state')
-                    readable, _, _ = select.select([self.socket], [], [], min(remaining, 0.02))
+                    readable, _, _ = select.select([self.socket], [], [],
+                        min(remaining, CAMERA_POLL_INTERVAL if self.on_poll is not None else 0.02))
                     if readable:
                         chunk = self.socket.recv(8192)
                         if not chunk:

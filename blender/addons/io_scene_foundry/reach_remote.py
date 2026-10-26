@@ -16,7 +16,8 @@ import socket
 import threading
 import time
 
-from .reach_remote_command import RemoteCommandConnection, ProtocolError, encode_expression, PROTOCOLS, REACH_PROTOCOL
+from .reach_remote_command import (RemoteCommandConnection, ProtocolError, encode_expression,
+                                   PROTOCOLS, REACH_PROTOCOL, CAMERA_POLL_INTERVAL)
 from .halo3_remote_command import MemoryReplyConnection, ScriptExecutionError
 
 
@@ -59,6 +60,7 @@ class RemoteSession:
         self._listener = listener
         self._lock = threading.RLock()
         self._pending = deque()
+        self._camera_pending = None  # Latest unsent pose, outside the script queue.
         self._stop = threading.Event()
         self._change = threading.Event()
         self._enabled = True
@@ -112,6 +114,44 @@ class RemoteSession:
     def execute(self, expression, timeout=5.0):
         return self.submit(expression, timeout).result()
 
+    def _submit_camera(self, frame, timeout):
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError('Camera timeout must be finite and positive')
+        future = Future()
+        with self._lock:
+            if (self._stop.is_set() or self._change.is_set() or not self._enabled
+                    or self._state != 'connected'):
+                raise ConnectionError('Camera sync requires a connected tool')
+            previous = self._camera_pending
+            # This is the desired camera state, not a queued script command.
+            # It stays current until replaced/cancelled, even if a compound
+            # operation temporarily keeps the worker away from its polling loop.
+            self._camera_pending = (future, frame, timeout)
+        if previous is not None:
+            previous[0].cancel()
+        return future
+
+    def _send_camera(self, timeout=0.1):
+        """Run only on the socket worker, including while awaiting script replies."""
+        with self._lock:
+            item, self._camera_pending = self._camera_pending, None
+            ready = self._enabled and not self._change.is_set() and not self._stop.is_set()
+        if item is None:
+            return
+        future, frame, send_timeout = item
+        if not future.set_running_or_notify_cancel():
+            return
+        if not ready:
+            future.set_exception(ConnectionError('Camera sync stopped; camera was not sent'))
+            return
+        try:
+            self._client.send_camera(frame, min(timeout, send_timeout))
+        except (OSError, ValueError) as exc:
+            future.set_exception(exc)
+            raise
+        else:
+            future.set_result(None)
+
     def _interrupt_connection(self):
         with self._lock:
             if self._client:
@@ -140,16 +180,23 @@ class RemoteSession:
 
     def _drop(self, detail):
         with self._lock:
+            # Camera poses belong to this connection and must never be replayed.
+            if self._camera_pending is not None:
+                self._camera_pending[0].cancel()
+                self._camera_pending = None
             self.model_target = None
             if self._client:
                 _close_socket(self._client.socket)
                 self._client = None
-        self._status('reconnecting', detail)
+            self._status('reconnecting', detail)
 
     def _expire(self, *, all_requests=False):
         expired = []
         now = time.monotonic()
         with self._lock:
+            if self._camera_pending is not None and all_requests:
+                expired.append(self._camera_pending[0])
+                self._camera_pending = None
             keep = deque()
             for item in self._pending:
                 if all_requests or item[2] <= now:
@@ -215,7 +262,14 @@ class RemoteSession:
                     else:
                         with self._lock:
                             self._connections += 1
+                        self._client.on_poll = self._send_camera
                         self._status('connected', 'Ready for HaloScript commands')
+                    continue
+                try:
+                    self._send_camera()
+                except (OSError, ValueError) as exc:
+                    self._drop(str(exc))
+                    next_retry = time.monotonic() + self.RETRY_INTERVAL
                     continue
                 with self._lock:
                     item = self._pending.popleft() if self._pending else None
@@ -243,7 +297,7 @@ class RemoteSession:
                         future.set_result(result)
                     continue
                 try:
-                    readable, _, _ = select.select([self._client.socket], [], [], 0.05)
+                    readable, _, _ = select.select([self._client.socket], [], [], CAMERA_POLL_INTERVAL)
                     if readable:
                         data = self._client.socket.recv(8192)
                         if not data:

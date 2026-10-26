@@ -47,7 +47,7 @@ def profile_for(image, kind):
 
 
 def source_files(directory, kind):
-    suffixes = {'.oss'} if kind == 'imposter' else {'.tif', '.tiff', '.tga'}
+    suffixes = {'.oss'} if kind == 'imposter' else {'.dds', '.tif', '.tiff', '.tga'}
     return {p: (p.stat().st_size, p.stat().st_mtime_ns)
             for p in Path(directory).rglob('*') if p.is_file() and p.suffix.lower() in suffixes}
 

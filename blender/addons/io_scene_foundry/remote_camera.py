@@ -5,6 +5,7 @@ Never reuse the legacy debug-menu file or accept another request's output.
 """
 import math
 from pathlib import Path
+import struct
 import time
 import uuid
 
@@ -12,6 +13,15 @@ from .reach_remote_command import PROTOCOLS, encode_expression
 
 NAMED_GAMES = frozenset({'halo2', 'halo3', 'halo3odst'})
 SIMPLE_GAMES = frozenset({'reach', 'halo4', 'halo2a'})
+
+# Native command 2 serializes an observer result, omitting its padding bytes.
+# (encoded data size, encoded forward-vector offset). The receiver uses only
+# position, forward, up and FOV; all other observer fields are zero. H2 has a
+# smaller observer, H3 includes its short/byte fields, and ODST+ omit padding.
+_CAMERA_LAYOUTS = {
+    'halo2': (84, 32), 'halo3': (112, 40), 'halo3odst': (110, 38),
+    'reach': (111, 38), 'halo4': (123, 38), 'halo2a': (123, 38),
+}
 
 
 class CameraTransferError(RuntimeError):
@@ -53,6 +63,25 @@ def write(session, text, timeout=5.0):
     command = '(debug_camera_load_text "' + ' '.join(f'{v:.9g}' for v in values) + '")'
     encode_expression(command, PROTOCOLS[game])
     return session.submit(command, timeout=timeout)
+
+
+def encode_camera(text, game):
+    """Encode native camera command 2, which produces no HaloScript reply."""
+    values = camera_values(text)
+    size, forward_offset = _CAMERA_LAYOUTS[game]
+    data = bytearray(size)
+    try:
+        struct.pack_into('>3f', data, 0, *values[:3])
+        struct.pack_into('>7f', data, forward_offset, *values[3:])
+    except (OverflowError, struct.error) as exc:
+        raise CameraTransferError('The camera values exceed the game float range') from exc
+    packet = b'\x01' + data + b'\x02'
+    return f'>RCN{len(packet)}:0/'.encode('ascii') + packet
+
+
+def write_continuous(session, text, timeout=0.1):
+    """Replace the unsent pose; timeout bounds sending, not game execution."""
+    return session._submit_camera(encode_camera(text, _game(session)), timeout)
 
 
 def read(session, timeout=5.0):

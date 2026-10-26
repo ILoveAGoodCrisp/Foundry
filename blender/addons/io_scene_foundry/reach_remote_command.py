@@ -7,6 +7,7 @@ REACH_RUNTIME_PATCHES.md. This module does not launch, hook or patch processes.
 from dataclasses import dataclass
 import math
 import re
+import select
 import socket
 import struct
 import threading
@@ -15,6 +16,7 @@ import time
 MAX_EXPRESSION_BYTES = 1020  # Native encoder needs version, NUL and packet ID.
 MAX_PACKET_BYTES = 1024
 MAX_PAYLOAD_BYTES = 8 * 1024 * 1024
+CAMERA_POLL_INTERVAL = 1 / 120
 _HEADER = re.compile(rb'>RCN([0-9]+):([0-9]+)/')
 
 
@@ -141,9 +143,35 @@ class RemoteCommandConnection:
         self.protocol = protocol
         self.decoder = FrameDecoder()
         self.lock = threading.Lock()
+        self.on_poll = None  # Session worker may send a pending native camera packet.
+        self._camera_no_delay = False
 
     def close(self):
         self.socket.close()
+
+    def send_camera(self, frame, timeout):
+        """Worker-only send of a native camera packet; there is no result to read.
+
+        Called between requests or by their polling loop, never concurrently
+        with another socket writer. Keep backpressure bounded as well.
+        """
+        try:
+            if not self._camera_no_delay:
+                # A stream of small packets with no application replies must
+                # not wait for Nagle/delayed-ACK batching between camera poses.
+                self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                self._camera_no_delay = True
+            self.socket.settimeout(min(timeout, 0.1))
+            self.socket.sendall(frame)
+        except OSError:
+            self.close()
+            raise
+
+    def poll_camera(self, deadline):
+        if self.on_poll is not None:
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                self.on_poll(remaining)
 
     def request(self, expression: str, timeout: float = 5.0) -> ScriptResult:
         frame = encode_expression(expression, self.protocol)
@@ -155,10 +183,15 @@ class RemoteCommandConnection:
                 self.socket.settimeout(timeout)
                 self.socket.sendall(frame)
                 while True:
+                    self.poll_camera(deadline)
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise TimeoutError('HaloScript reply timed out; the command may have executed')
                     self.socket.settimeout(remaining)
+                    if self.on_poll is not None:
+                        readable, _, _ = select.select([self.socket], [], [], min(remaining, CAMERA_POLL_INTERVAL))
+                        if not readable:
+                            continue
                     chunk = self.socket.recv(8192)
                     if not chunk:
                         raise ConnectionError('The tool closed the remote-command connection')

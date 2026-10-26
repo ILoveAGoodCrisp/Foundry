@@ -390,10 +390,12 @@ class ReachProcess:
 
     def install(self, port):
         p, base = self.image.profile, self.base
+        from . import mantini_native
+        movement_callback = mantini_native.supported(self.image)
         start = (base + self.image.size + 0xffff) & ~0xffff
         memory = None
         for address in range(start, start + 0x4000000, 0x10000):
-            memory = self.k.VirtualAllocEx(self.h, address, 0x2000, 0x3000, 4)
+            memory = self.k.VirtualAllocEx(self.h, address, 0x4000 if movement_callback else 0x2000, 0x3000, 4)
             if memory:
                 break
         if not memory:
@@ -414,11 +416,12 @@ class ReachProcess:
             return
         from . import object_imposter_native
         snapshot_callback = object_imposter_native.supported(self.image)
-        code = bootstrap(p, base, memory, rtl, unwind_count=4 if snapshot_callback else 2)
+        extra_callbacks = snapshot_callback or movement_callback
+        code = bootstrap(p, base, memory, rtl, unwind_count=4 if extra_callbacks else 2)
         self.write(memory, code)
         rel = memory - base
-        bootstrap_unwind = 0x1160 if snapshot_callback else 0x1120
-        reply_unwind = 0x1170 if snapshot_callback else 0x1140
+        bootstrap_unwind = 0x1160 if extra_callbacks else 0x1120
+        reply_unwind = 0x1170 if extra_callbacks else 0x1140
         self.write(memory + 0x1100, struct.pack('<III', rel, rel + len(code), rel + bootstrap_unwind))
         self.write(memory + bootstrap_unwind, bytes.fromhex('01 04 01 00 04 42 00 00'))
         self.write(self.state, struct.pack('<I', 0x80000001))
@@ -455,6 +458,8 @@ class ReachProcess:
                 self.patch(base + self.image.rva(offset), original, replacement)
         if snapshot_callback:
             object_imposter_native.install(self, memory)
+        if movement_callback:
+            mantini_native.install(self, memory)
         self.protect(memory, 0x1000, 0x20)
         self.check(self.k.FlushInstructionCache(self.h, memory, 0x1000))
         self.patch(base + p.update_call, b'\xe8' + struct.pack('<i', p.update - p.update_call - 5),
