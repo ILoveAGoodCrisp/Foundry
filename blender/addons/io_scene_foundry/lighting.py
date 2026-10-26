@@ -28,6 +28,22 @@ def h3_baked_intensity(energy, kind, scene_units_per_wu):
     return energy / h3_baked_energy(1, kind, scene_units_per_wu)
 
 
+def corinth_light_energy(intensity, kind, scene_scale, physically_correct=False):
+    """H4/H2AMP authoring-power conversion, independent of the falloff window.
+
+    Keep the established Blender-scale calibration (physical=1, artistic=10).
+    Scene scale is scene units per metre, so point/spot power scales as area.
+    This is a reversible authoring convention, not an absolute photometric claim.
+    """
+    if kind == 'SUN':
+        return intensity
+    return intensity * scene_scale ** 2 * (1 if physically_correct else 10)
+
+
+def corinth_light_intensity(energy, kind, scene_scale, physically_correct=False):
+    return energy / corinth_light_energy(1, kind, scene_scale, physically_correct)
+
+
 def h3_dynamic_attenuation(distance, maximum_distance, diffusion):
     radius = maximum_distance if maximum_distance > 0 else 5.0
     return max(0.0, 1 - distance ** 2 / radius ** 2) / (distance ** 2 + max(diffusion, 1e-6))
