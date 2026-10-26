@@ -39,7 +39,7 @@ from ..tools.asset_types import AssetType
 
 from .cinematic import Actor, Frame, cinematic_extra_camera_tracks
 
-from ..constants import IDENTITY_MATRIX, IK_INFLUENCE_ROUNDING_TOLERANCE, VALID_MESHES, WU_SCALAR, face_prop_game_supported
+from ..constants import IDENTITY_MATRIX, IK_INFLUENCE_ROUNDING_TOLERANCE, VALID_MESHES, WATER_SURFACE_FACE_PROPS, WU_SCALAR, face_prop_game_supported
 NORMAL_FIX_MATRIX = Matrix(((1, 0, 0), (0, -1, 0), (0, 0, -1)))
 logging.basicConfig(level=logging.DEBUG)
 
@@ -1625,6 +1625,7 @@ class VirtualMesh:
             vgroup_bone_names = {vg.name: idx for idx, vg in enumerate(ob.vertex_groups)}
 
             legacy_weights = scene.game in {'halo1', 'halo2', 'halo3', 'halo3odst'}
+            max_influences = 1 if is_collision else 2 if scene.game == 'halo1' else 4
             bone_weights = np.zeros((num_vertices, 4), dtype=np.single if legacy_weights else np.uint8)
             bone_indices = np.zeros((num_vertices, 4), dtype=np.int32)
             vgroup_remap = {}
@@ -1682,12 +1683,9 @@ class VirtualMesh:
                         bone_ids = bone_ids[order]
                         weights = weights[order]
 
-                        if is_collision:
-                            bone_ids = bone_ids[:1]
-                            weights = weights[:1]
-                        else:
-                            bone_ids = bone_ids[:4]
-                            weights = weights[:4]
+                        # Limit before normalization so retained influences sum to one.
+                        bone_ids = bone_ids[:max_influences]
+                        weights = weights[:max_influences]
 
                         total = weights.sum()
                         if total > 0:
@@ -1731,7 +1729,8 @@ class VirtualMesh:
                 else:
                     most_used_bone = default_bone_index
 
-                bone_weights[:, :] = 255
+                bone_weights[:, :] = 0
+                bone_weights[:, 0] = 1.0 if legacy_weights else 255
                 bone_indices[:, :] = most_used_bone
                 unique_bone_indices = {most_used_bone}
 
@@ -1739,14 +1738,16 @@ class VirtualMesh:
 
             if not used_bones:
                 used_bones = [default_bone_index]
-                bone_weights[:, :] = 255
+                bone_weights[:, :] = 0
+                bone_weights[:, 0] = 1.0 if legacy_weights else 255
                 bone_indices[:, :] = default_bone_index
 
             max_bone_index = len(bones) - 1
             used_bones = [i for i in used_bones if 0 <= i <= max_bone_index]
             if not used_bones:
                 used_bones = [default_bone_index]
-                bone_weights[:, :] = 255
+                bone_weights[:, :] = 0
+                bone_weights[:, 0] = 1.0 if legacy_weights else 255
                 bone_indices[:, :] = default_bone_index
 
             bone_index_remap = {orig_idx: new_idx for new_idx, orig_idx in enumerate(used_bones)}
@@ -3508,6 +3509,7 @@ def update_legacy_emissive_faces(face_properties, mesh, num_faces, prop, scene, 
 
 def gather_face_props(mesh_props: NWO_MeshPropertiesGroup, mesh: bpy.types.Mesh, num_faces: int, scene: VirtualScene, sorted_order, special_mats_dict: dict, prop_mats_dict: dict, props: dict, force_render_only: bool, bungie_attributes: list[bpy.types.Attribute]) -> dict:
     is_structure = props.get("bungie_mesh_type") == MeshType.default.value
+    water_surface = props.get("bungie_mesh_type") == MeshType.water_surface.value
     scenario_collision = (scene.asset_type == AssetType.SCENARIO
                           and mesh_props.mesh_type == '_connected_geometry_mesh_type_collision')
     face_properties = {}
@@ -3551,6 +3553,8 @@ def gather_face_props(mesh_props: NWO_MeshPropertiesGroup, mesh: bpy.types.Mesh,
     
     for material, material_indices in prop_mats_dict.items():
         for prop in material.nwo.material_props:
+            if water_surface and prop.type not in WATER_SURFACE_FACE_PROPS:
+                continue
             if not face_prop_game_supported(prop.type, scene.game, prop.face_mode if prop.type == 'face_mode' else None):
                 continue
             if scenario_collision and prop.type == 'face_mode':
@@ -3698,6 +3702,8 @@ def gather_face_props(mesh_props: NWO_MeshPropertiesGroup, mesh: bpy.types.Mesh,
         
     
     for prop in mesh_props.face_props:
+        if water_surface and prop.type not in WATER_SURFACE_FACE_PROPS:
+            continue
         if not face_prop_game_supported(prop.type, scene.game, prop.face_mode if prop.type == 'face_mode' else None):
             continue
         if scenario_collision and prop.type == 'face_mode':
