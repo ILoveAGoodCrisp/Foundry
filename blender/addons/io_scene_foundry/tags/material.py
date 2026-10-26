@@ -627,7 +627,7 @@ class MaterialTag(ShaderTag):
                     link_change_color(tree, input, "Secondary Color")
                 case 'Tertiary Change Color':
                     link_change_color(tree, input, "Tertiary Color")
-                case 'Quaternary Color':
+                case 'Quaternary Change Color' | 'Quaternary Color':
                     link_change_color(tree, input, "Quaternary Color")
                 case _:
                     parameter_name_ui = input.name.lower() if "." not in input.name else input.name.partition(".")[0].lower()

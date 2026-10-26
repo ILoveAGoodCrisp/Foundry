@@ -3357,6 +3357,12 @@ class ShaderTag(BlenderTag, TagDocument):
             func.from_element(element, self.animated_function)
             return func
 
+        # Integer and boolean overrides are stored directly, including zero.
+        # A local entry must win over the reference even without a function.
+        # Reals retain their separate legacy-field/function inheritance rules.
+        if value_type == AnimatedParameterType.VALUE and parameter.type in {3, 4}:
+            return default_value
+
         if not self.corinth and self.reference.Path:
             with ShaderTag(path=self.reference.Path) as shader:
                 return shader._value_from_parameter(parameter, value_type)
@@ -3941,6 +3947,8 @@ class ShaderTag(BlenderTag, TagDocument):
             elif data.color_type == FunctionEditorColorGraphType.Scalar and end_input.type in {'VALUE', 'INT', 'BOOLEAN', 'ROTATION'}:
                 if end_input.type == 'INT':
                     end_input.default_value = int(data.clamp_min)
+                elif end_input.type == 'BOOLEAN':
+                    end_input.default_value = bool(data.clamp_min)
                 else:
                     end_input.default_value = data.clamp_min
             return
