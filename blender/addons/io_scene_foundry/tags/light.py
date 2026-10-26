@@ -90,101 +90,8 @@ class LightTag(BlenderTag, TagDocument):
         return data
 
     def _to_blender_halo2(self, primary_scale, secondary_scale, attachment):
-        """Convert H2's bounds and legacy animation blocks, not Reach mappings."""
-        from .connected_material import Function
-
-        root = self.tag.root()
-        kind = enum_index(self.value(root, 'type'), ('sphere', 'orthogonal', 'projective'))
-        brightness = self.value(root, 'brightness bounds')
-        lower = self.value(root, 'diffuse lower bound')
-        upper = self.value(root, 'diffuse upper bound')
-        rgb = lambda color: tuple(utils.srgb_to_linear(c) for c in (color.red, color.green, color.blue))
-        flags = self.required_field(root, 'flags')
-        size = self.value(root, 'size modifer')
-        size_bounds = tuple(v if v else 1.0 for v in (size.lower, size.upper))
-        maximum_size = max(0.0, *size_bounds)
-        radius = max(0.0, self.value(root, 'radius'))
-        start = max(0.0, self.value(root, 'falloff distance'))
-        end = max(start, self.value(root, 'cutoff distance'))
-        # Sphere lights use radius instead of the projection's cutoff distance.
-        if kind == 0:
-            end = radius
-            start = min(start, end)
-        animations = {}
-        for name in ('brightness animation', 'color animation'):
-            block = self.block(root, name)
-            if not len(block):
-                continue
-            function = Function()
-            try:
-                function._read_native_mapping(self, block[0], 'function')
-            except ValueError as exc:
-                utils.print_warning(f'{self.tag_path.ShortName}: cannot preview {name}: {exc}; using upper bounds')
-                continue
-            # H2 light animation functions run over time, with no named input.
-            function.input = 'one'
-            animations[name] = function
-
-        gobo_path = self.reference(root, 'gel map')
-        gobo_image = bitmap_to_image(gobo_path.Filename).image if self.path_exists(gobo_path) else None
-        data = bpy.data.lights.new(self.tag_path.ShortName, type=('POINT', 'AREA', 'SPOT')[kind])
-        data.color = rgb(upper)
-        data.nwo.light_intensity = max(0.0, brightness.lower, brightness.upper)
-        data.nwo.light_preview_model = 'LEGACY'
-        data.nwo.light_emitter_radius = radius * maximum_size
-        data.nwo.light_source_type = ('POINT', 'POINT', 'SPOT')[kind]
-        half_life = root.field('lightmap half-life') or root.field('lightmap half life')
-        lightmap_scale = root.field('lightmap light scale')
-        data.nwo.light_half_life = import_transform.distance(float(half_life.value)) if half_life is not None else 0.0
-        data.nwo.light_lightmap_scale = (float(lightmap_scale.value) or 1.0) if lightmap_scale is not None else 1.0
-        data.nwo.light_far_attenuation_start = import_transform.distance(start * maximum_size)
-        data.nwo.light_far_attenuation_end = import_transform.distance(end * maximum_size)
-        data.nwo.light_shadows = not flags.get_flag('no shadow')
-        data.use_shadow = data.nwo.light_shadows
-        data.nwo.light_specular_contribution = not flags.get_flag('no specular')
-        data.specular_factor = float(data.nwo.light_specular_contribution)
-        data.shadow_soft_size = 0.0
-        if kind == 2:
-            # H2 stores the full projection FOV in degrees.
-            data.spot_size = radians(self.value(root, 'field of view'))
-            data.spot_blend = 0.0
-        elif kind == 1:
-            # Blender cannot reproduce a finite orthogonal light volume;
-            # approximate its rectangular emitter and preserve the source size.
-            data.shape = 'RECTANGLE'
-            data.size = import_transform.distance(max(0.0, self.value(root, 'near width')) * maximum_size)
-            data.size_y = data.size * max(0.0, self.value(root, 'height stretch'))
-        light_node = utils.make_halo_light(data, primary_scale, secondary_scale, gobo_image=gobo_image, game=self.game)
-        tree = data.node_tree
-        light_node.inputs[0].default_value = (1.0, 1.0, 1.0, 1.0)
-        light_node.inputs[1].default_value = 1.0
-        color_function = animations.get('color animation')
-        if color_function is not None:
-            data.color = (1.0, 1.0, 1.0)
-            output = color_function.to_blend_nodes(tree=tree, force_time_period=True)
-            if not color_function.is_color:
-                ramp = tree.nodes.new('ShaderNodeValToRGB')
-                ramp.color_ramp.color_mode = 'HSV' if self.required_field(root, 'interpolation flags').get_flag('blend in hsv') else 'RGB'
-                ramp.color_ramp.elements[0].color = (*rgb(lower), 1.0)
-                ramp.color_ramp.elements[1].color = (*rgb(upper), 1.0)
-                tree.links.new(output, ramp.inputs[0])
-                output = ramp.outputs['Color']
-            tree.links.new(output, light_node.inputs[0])
-        intensity_function = animations.get('brightness animation')
-        if intensity_function is not None and not intensity_function.is_color:
-            output = intensity_function.to_blend_nodes(tree=tree, force_time_period=True)
-            mapping = tree.nodes.new('ShaderNodeMapRange')
-            peak = data.nwo.light_intensity
-            mapping.inputs['To Min'].default_value = brightness.lower / peak if peak else 0.0
-            mapping.inputs['To Max'].default_value = brightness.upper / peak if peak else 0.0
-            tree.links.new(output, mapping.inputs['Value'])
-            tree.links.new(mapping.outputs[0], light_node.inputs[1])
-        if len(self.block(root, 'gel animation')):
-            utils.print_warning(f'{self.tag_path.ShortName}: animated H2 gels are not previewed; using the static gel')
-        if attachment is not None:
-            attachment.function_names.update(name for name in (primary_scale, secondary_scale) if name)
-        utils.arrange(tree)
-        return data
+        from .halo2_light import to_blender
+        return to_blender(self, primary_scale, secondary_scale, attachment)
 
     def _convert(self, primary_scale, secondary_scale, attachment, color_function, intensity_function):
         root = self.tag.root()
@@ -319,8 +226,6 @@ class LightTag(BlenderTag, TagDocument):
         shadow_near, shadow_far, shadow_bias = (value(name) if parameters.field(name) is not None else None for name in (
             'Shadow Near Clip Plane', 'Shadow Far Clip Plane', 'Shadow Bias Offset'))
         gobo_path = self.reference(parameters, 'Gobo Tag Path')
-        if (physically_correct or light_type in {2, 4}) and (primary_scale or secondary_scale or self.path_exists(gobo_path)):
-            raise NotImplementedError('Linked or projected physical/directional H4/H2AMP lights are not implemented')
         gobo_image = None
         if self.path_exists(gobo_path):
             gobo_image = bitmap_to_image(gobo_path.Filename).image
@@ -329,10 +234,12 @@ class LightTag(BlenderTag, TagDocument):
         data = bpy.data.lights.new(self.tag_path.ShortName, type=kind)
         data.color = [utils.srgb_to_linear(c) for c in rgb]
         nwo = data.nwo
+        nwo.light_tag_runtime = True
         nwo.light_intensity = max(intensity.clamp_min, intensity.clamp_max) if animated_intensity else static_values['Intensity']
         nwo.light_physically_correct = physically_correct
         nwo.light_far_attenuation_start = attenuation_start
         nwo.light_far_attenuation_end = attenuation_end
+        nwo.light_use_authored_attenuation = True
         if kind == 'SPOT':
             outer_cone = static_values['Outer Cone End']
             data.spot_size = radians(outer_cone)
@@ -359,13 +266,8 @@ class LightTag(BlenderTag, TagDocument):
             nwo.light_cinema = '_connected_geometry_lighting_cinema_only'
         if booleans['Cinema Exclude']:
             nwo.light_cinema = '_connected_geometry_lighting_cinema_exclude'
-        if kind == 'SUN':
-            data.energy = nwo.light_intensity
-        elif physically_correct:
-            data.energy = nwo.light_intensity * utils.get_import_scale(bpy.context) ** 2
-        else:
-            strength = intensity.to_blend_nodes(name=f'{self.tag_path.ShortName}_strength', normalize=True) if animated_intensity else None
-            utils.make_halo_light(data, primary_scale, secondary_scale, strength_node_tree=strength, gobo_image=gobo_image, game=self.game)
+        strength = intensity.to_blend_nodes(name=f'{self.tag_path.ShortName}_strength', normalize=True) if animated_intensity else None
+        utils.make_halo_light(data, primary_scale, secondary_scale, strength_node_tree=strength, gobo_image=gobo_image, game=self.game, new_import=True)
         if attachment is not None and animated_intensity:
             if intensity.uses_input:
                 attachment.function_names.add(intensity.input)

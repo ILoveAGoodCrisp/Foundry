@@ -2,7 +2,7 @@
 from pathlib import Path
 import json,math,struct
 import bpy
-from blam_tags import RealRgbColor
+from blam_tags import RealRgbColor, TagFile
 
 SCHEMA=Path(__file__).parent/'definitions/halo2_mcc/shader.json'
 ANIMATIONS=json.loads(SCHEMA.read_text())['enums_flags']['type_enum_2']['options']
@@ -145,8 +145,15 @@ def write_basic_shader(shader):
         else:
             bitmap('self_illum_map', mapping.get('self_illum'))
         color = (1., 1., 1.) if mapping.get('self_illum') is not None else emission_color
-        constant('self_illum_color', 'color', [channel * strength for channel in color[:3]])
-        constant('emissive_color', 'color', color)
+        radiance = [max(0., channel * strength) for channel in color[:3]]
+        if any(channel > 1. for channel in radiance):
+            from .. import utils
+            utils.print_warning('H2 basic shader export: this template clamps visible self illumination '
+                                'to 1; emission above 1 cannot be represented by its color tint')
+        # H2 template colors are gamma-2.2 encoded. The source shader decodes
+        # after multiplying its encoded texture and tint, unlike Blender.
+        constant('self_illum_color', 'color', [c ** (1 / 2.2) for c in radiance])
+        constant('emissive_color', 'color', [max(0., c) ** (1 / 2.2) for c in color[:3]])
         # Emission strength is a density; H2 integrates 24 * power * area.
         # Do not divide by patch area a second time.
         constant('emissive_power', 'value', strength / 24)
