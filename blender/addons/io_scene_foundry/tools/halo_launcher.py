@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import bpy
 from .. import utils
+from ..reach_remote_patch import resolve_tool as get_reach_exe
 import xml.etree.ElementTree as ET
 from .halo1_guerilla import prepare_guerilla_config
 from ..ui.bar import draw_game_launcher_pruning, draw_game_launcher_settings, game_launcher_has_pruning
@@ -575,6 +576,7 @@ def launch_game(is_sapien, settings, filepath, scene_nwo, ignore_play=False, rep
     legacy_game = bool(project and project.game in LEGACY_SAPIEN_GAMES)
     legacy_sapien = is_sapien and legacy_game
     use_play = settings.use_play and (not legacy_game or "use_play" in LEGACY_SETTINGS[game])
+    enable_haloscript = bool(project and project.game in {'halo2', 'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'} and settings.enable_haloscript)
     
     prefs = get_prefs()
     
@@ -609,21 +611,19 @@ def launch_game(is_sapien, settings, filepath, scene_nwo, ignore_play=False, rep
 
             filepath = str(last_scenario_fp)
     
-    if is_sapien:
-        if not ignore_play and use_play:
-            args = [get_exe("sapien_play")]
-        else:
-            args = [get_exe("sapien")]
-        # Reach and later Sapien builds accept a scenario path on launch;
-        # legacy Sapien must be launched without one.
-        if not legacy_sapien:
-            args.append(filepath)
-        
-    else:
-        if not ignore_play and use_play:
-            args = [get_exe("tag_play")]
-        else:
-            args = [get_exe("tag_test")]
+    play = not ignore_play and use_play
+    tool_name = ('sapien_play' if play else 'sapien') if is_sapien else ('tag_play' if play else 'tag_test')
+    try:
+        executable = get_reach_exe(get_project_path(), tool_name, project.game) if enable_haloscript else get_exe(tool_name)
+    except (OSError, ValueError) as error:
+        if report:
+            report({'ERROR'}, f'{error}. Disable HaloScript Connection to use the normal launcher')
+            return False
+        raise
+    args = [executable]
+    # Reach and later Sapien builds accept a scenario path on launch.
+    if is_sapien and not legacy_sapien:
+        args.append(filepath)
 
     os.chdir(get_project_path())
     # Write the init file
@@ -864,7 +864,37 @@ def launch_game(is_sapien, settings, filepath, scene_nwo, ignore_play=False, rep
             if report:
                 report({'WARNING'}, f'Could not save last scenario: {error}')
 
-    run_ek_cmd(args, True)
+    try:
+        launch_options = {'background_tool': tool_name} if settings.run_in_background else {}
+        launch_options['version_tool'] = tool_name
+        if project.game in {'reach', 'halo4'} and tool_name in {'tag_test', 'sapien'}:
+            launch_options['snapshot_tool'] = tool_name
+        if not is_sapien:
+            launch_options.update(mouse_tool=tool_name,
+                                  start_mouse_unlocked=settings.start_mouse_unlocked)
+        if enable_haloscript:
+            session = run_ek_cmd(args, True, reach_remote=True, **launch_options)
+            bpy.context.window_manager.nwo_haloscript.session = str(session.pid)
+            if report:
+                source = Path(session.executable)
+                if source.parent == Path(get_project_path()).resolve():
+                    source = source.name
+                report({'INFO'}, f'Launched {source}; HaloScript will connect when loading finishes')
+        else:
+            run_ek_cmd(args, True, **launch_options)
+    except (OSError, ValueError, RuntimeError) as error:
+        if report:
+            options = []
+            if enable_haloscript:
+                options.append('HaloScript Connection')
+            if settings.run_in_background:
+                options.append('Run in Background')
+            if not is_sapien and settings.start_mouse_unlocked:
+                options.append('Start with Mouse Unlocked')
+            hint = f". Try turning off {' and '.join(options)} for an unsupported tool build" if options else ''
+            report({'ERROR'}, f'Could not launch tool: {error}{hint}')
+            return False
+        raise
     if legacy_sapien and prefs.copy_scenario_path_on_sapien_launch and filepath:
         scenario_path = Path(filepath)
         if scenario_path.is_file() and scenario_path.suffix.lower() == ".scenario":
@@ -872,6 +902,7 @@ def launch_game(is_sapien, settings, filepath, scene_nwo, ignore_play=False, rep
             bpy.context.window_manager.clipboard = full_path
             if report:
                 report({'INFO'}, f"Copied scenario tag path to clipboard: {full_path}")
+    return True
 
 def open_file_explorer_default(is_tags, tags_dir, data_dir):
     if is_tags:
@@ -1063,8 +1094,8 @@ class NWO_HaloLauncher_Sapien(bpy.types.Operator):
 
     def execute(self, context):
         scene_nwo_halo_launcher = get_launcher_props()
-        launch_game(True, scene_nwo_halo_launcher, self.filepath.lower(), get_scene_props(), self.ignore_play, self.report)
-        return {'FINISHED'}
+        launched = launch_game(True, scene_nwo_halo_launcher, self.filepath.lower(), get_scene_props(), self.ignore_play, self.report)
+        return {'FINISHED'} if launched else {'CANCELLED'}
 
     def invoke(self, context, event):
         scene_nwo_halo_launcher = get_launcher_props()
@@ -1121,8 +1152,8 @@ class NWO_HaloLauncher_TagTest(bpy.types.Operator):
     def execute(self, context):
         scene_nwo = get_scene_props()
         scene_nwo_halo_launcher = get_launcher_props()
-        launch_game(False, scene_nwo_halo_launcher, self.filepath.lower(), scene_nwo, self.ignore_play, self.report)
-        return {'FINISHED'}
+        launched = launch_game(False, scene_nwo_halo_launcher, self.filepath.lower(), scene_nwo, self.ignore_play, self.report)
+        return {'FINISHED'} if launched else {'CANCELLED'}
 
     def invoke(self, context, event):
         scene_nwo = get_scene_props()
@@ -1281,6 +1312,24 @@ class NWO_HaloLauncherPropertiesGroup(bpy.types.PropertyGroup):
     )
 
     ##### game launch #####
+
+    start_mouse_unlocked: bpy.props.BoolProperty(
+        name="Start with Mouse Unlocked",
+        description="Launch TagTest without capturing the mouse. Click inside its game window or press Ctrl+M to capture it; Ctrl+M releases it again. Applies to TagTest and Tag Play",
+        default=True,
+    )
+
+    run_in_background: bpy.props.BoolProperty(
+        name="Run in Background",
+        description="Keep Sapien and tag test running when unfocused using a memory patch at launch. No HaloScript command is executed. Uncheck to keep the tool's normal behaviour",
+        default=True,
+    )
+
+    enable_haloscript: bpy.props.BoolProperty(
+        name="HaloScript Connection",
+        description="Connect Blender to a verified Halo 2, Halo 3, ODST, Reach, Halo 4 or 2AMP tool using memory patches at launch. Reach also receives its loop_it fix",
+        default=True,
+    )
 
     use_play : bpy.props.BoolProperty(
         name="Use Play Variant",
