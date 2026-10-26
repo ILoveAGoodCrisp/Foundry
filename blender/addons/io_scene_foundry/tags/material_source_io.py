@@ -31,6 +31,7 @@ def make_instance(tree, node):
 
 
 def populate(reader, surface, parameters):
+    from ..tools.texture_source import set_source
     tree=surface.node_tree
     by_name={parameter_key(p.name):p for p in parameters.values()}
     images={};alpha_images={}
@@ -40,10 +41,13 @@ def populate(reader, surface, parameters):
         if not name:continue
         parameter=by_name.get(parameter_key(name))
         if parameter is None:continue
+        if node.type in {'TEX_IMAGE', 'TEX_ENVIRONMENT'}:
+            set_source(node, name in getattr(reader, '_camera_import_parameters', ()))
         if name not in images:
             result=reader._image_from_parameter(parameter)
             if result and result[0] is not None:
                 image,wrap,sequence=result
+                source_color_space=image.colorspace_settings.name
                 # Source sample2D/sample2DGamma explicitly controls gamma; never
                 # change the image used by another material or sampling branch.
                 if image.colorspace_settings.name!='Non-Color':
@@ -53,11 +57,12 @@ def populate(reader, surface, parameters):
                         pixels=np.empty(len(image.pixels),dtype=np.float32);image.pixels.foreach_get(pixels)
                     image=image.copy();image.colorspace_settings.name='Non-Color'
                     if pixels is not None:image.pixels.foreach_set(pixels)
-                images[name]=(image,wrap,sequence)
+                images[name]=(image,wrap,sequence,source_color_space)
             else:images[name]=None
         result=images[name]
         if result is None:continue
-        image,wrap,sequence=result
+        image,wrap,sequence,source_color_space=result
+        node['foundry_source_color_space']=source_color_space
         if node.get('foundry_source_alpha'):
             if name not in alpha_images:
                 import numpy as np
@@ -105,11 +110,12 @@ def populate(reader, surface, parameters):
 
 def textures(surface):
     """One authored bitmap per parameter, regardless of shader sample count."""
+    from ..tools.texture_source import is_camera
     found={}
     for node in surface.node_tree.nodes:
         if node.get('foundry_preview_only'):continue
         name=node.get('foundry_material_parameter')
-        if name and not node.get('foundry_source_alpha') and name not in found and node.image is not None and not node.image.get('foundry_source_placeholder'):
+        if name and not node.get('foundry_source_alpha') and name not in found and (is_camera(node) or (node.image is not None and not node.image.get('foundry_source_placeholder'))):
             found[name]=node
     return found
 
