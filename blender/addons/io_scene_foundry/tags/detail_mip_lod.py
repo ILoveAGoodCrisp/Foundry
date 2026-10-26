@@ -37,9 +37,14 @@ def pixel_dimensions(tree):
 
 
 def _set_view_size(scene, size):
+    changed = False
     for key, value in zip((VIEW_WIDTH, VIEW_HEIGHT), size):
         if scene.get(key, 0) != value:
             scene[key] = value
+            changed = True
+    if changed:
+        scene.update_tag()
+    return changed
 
 
 def _set_projection(scene, matrix):
@@ -48,13 +53,18 @@ def _set_projection(scene, matrix):
     value = (abs(matrix[0][0])*.5, abs(matrix[1][1])*.5, float(abs(matrix[3][3]) < .5))
     if tuple(scene.get(PROJECTION, ())) != value:
         scene[PROJECTION] = value
+        # ID properties do not invalidate the evaluated scene automatically.
+        # Material preview reads these uniforms from that evaluated copy.
+        scene.update_tag()
+        return True
+    return False
 
 
 def _render_projection(scene):
     if scene.camera:
         depsgraph = bpy.context.evaluated_depsgraph_get()
         camera = scene.camera.evaluated_get(depsgraph)
-        _set_projection(scene, camera.calc_matrix_camera(depsgraph,
+        return _set_projection(scene, camera.calc_matrix_camera(depsgraph,
             x=scene.render.resolution_x, y=scene.render.resolution_y,
             scale_x=scene.render.pixel_aspect_x, scale_y=scene.render.pixel_aspect_y))
 
@@ -65,6 +75,7 @@ def update_viewports():
     if _rendering or bpy.app.is_job_running('RENDER'):
         return .5
     sizes = {}
+    views = []
     if not bpy.app.background:
         for window in bpy.context.window_manager.windows:
             for area in window.screen.areas:
@@ -74,20 +85,27 @@ def update_viewports():
                 region = next((r for r in area.regions if r.type == 'WINDOW'), None)
                 if region is None or space.region_3d is None:
                     continue
+                views.append((window.scene, area))
                 size = max(1, region.width), max(1, region.height)
                 previous = sizes.get(window.scene, ((0,0), None))[0]
                 if size[0]*size[1] > previous[0]*previous[1]:
                     # Window matrix already includes viewport camera zoom;
                     # its coordinate domain is the entire region, not the frame.
                     sizes[window.scene] = (size, space.region_3d.window_matrix.copy())
+    changed_scenes = set()
     for scene in bpy.data.scenes:
         if scene in sizes:
             size, matrix = sizes[scene]
-            _set_view_size(scene, size)
-            _set_projection(scene, matrix)
+            changed = _set_view_size(scene, size)
+            changed = _set_projection(scene, matrix) or changed
         else:
-            _set_view_size(scene, (0,0))
-            _render_projection(scene)
+            changed = _set_view_size(scene, (0,0))
+            changed = _render_projection(scene) or changed
+        if changed:
+            changed_scenes.add(scene)
+    for scene, area in views:
+        if scene in changed_scenes:
+            area.tag_redraw()
     return .5
 
 
@@ -110,14 +128,14 @@ def render_end(scene, *args):
 def reset_viewports(*args):
     global _rendering
     _rendering = False
-    for scene in bpy.data.scenes:
-        _set_view_size(scene, (0,0))
-        _render_projection(scene)
+    # The persistent timer reads the new viewport after Blender has laid it out.
 
 
 def register():
-    # Update only for an explicit render. Loads and idle timers preserve saved data.
-    for handlers, fn in ((bpy.app.handlers.render_init, render_begin),
+    if not bpy.app.background and not bpy.app.timers.is_registered(update_viewports):
+        bpy.app.timers.register(update_viewports, first_interval=.1, persistent=True)
+    for handlers, fn in ((bpy.app.handlers.load_post, reset_viewports),
+                         (bpy.app.handlers.render_init, render_begin),
                          (bpy.app.handlers.render_pre, render_begin),
                          (bpy.app.handlers.render_complete, render_end),
                          (bpy.app.handlers.render_cancel, render_end)):
@@ -128,7 +146,8 @@ def register():
 def unregister():
     if bpy.app.timers.is_registered(update_viewports):
         bpy.app.timers.unregister(update_viewports)
-    for handlers, fn in ((bpy.app.handlers.render_init, render_begin),
+    for handlers, fn in ((bpy.app.handlers.load_post, reset_viewports),
+                         (bpy.app.handlers.render_init, render_begin),
                          (bpy.app.handlers.render_pre, render_begin),
                          (bpy.app.handlers.render_complete, render_end),
                          (bpy.app.handlers.render_cancel, render_end)):
