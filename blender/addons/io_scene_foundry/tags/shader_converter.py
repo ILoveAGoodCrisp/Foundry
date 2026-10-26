@@ -463,6 +463,10 @@ class ShaderTag(BlenderTag, TagDocument):
     def write_tag(self, blender_material, linked_to_blender, material_shader=''):
         self.blender_material = blender_material
         self.material_shader = material_shader
+        self._camera_node_parameters = set()
+        if linked_to_blender and self.game not in {'halo1', 'halo2'}:
+            from ..tools.texture_source import migrate_material
+            migrate_material(blender_material)
         self.group_node = self._find_group_node(blender_material)
         if self.corinth:
             self.custom = self._group_node_is_export_candidate(self.group_node)
@@ -487,8 +491,12 @@ class ShaderTag(BlenderTag, TagDocument):
             self._native_root.SelectField("Reference:material shader").Path = self._TagPath_from_string(self.material_shader)
         if self.game not in {'halo1', 'halo2'}:
             from .texture_camera import write_texture_camera_source
-            write_texture_camera_source(self, blender_material.nwo.texture_camera_parameter,
-                                        blender_material.nwo.use_texture_camera)
+            nwo = blender_material.nwo
+            names = self._camera_node_parameters
+            if nwo.use_texture_camera:
+                names.update(name.strip() for name in nwo.texture_camera_parameter.split(',') if name.strip())
+            if linked_to_blender or nwo.use_texture_camera:
+                write_texture_camera_source(self, ', '.join(sorted(names)), bool(names))
             
         return self.tag_path.RelativePathWithExtension
         
@@ -1378,6 +1386,14 @@ class ShaderTag(BlenderTag, TagDocument):
         element.SelectField('parameter type').SetValue(parameter_type)
         match parameter_type:
             case 'bitmap':
+                from ..tools.texture_source import is_camera
+                if self.game not in {'halo1', 'halo2'} and is_camera(source):
+                    # A runtime feed needs no source bitmap. Keep any existing
+                    # bitmap reference as a fallback without exporting previews.
+                    if not hasattr(self, '_camera_node_parameters'):
+                        self._camera_node_parameters = set()
+                    self._camera_node_parameters.add(parameter_name)
+                    return element
                 if isinstance(source, bpy.types.Node) and source.get('h3_transform_only') and source.image is None:
                     # ODST window_room uses this bitmap parameter's transform,
                     # even when its bitmap reference is intentionally empty.
@@ -1617,12 +1633,16 @@ class ShaderTag(BlenderTag, TagDocument):
         if self.game == 'halo2':
             self._to_nodes_halo2(blender_material)
             self._import_classic_emission(blender_material)
-            utils.update_foundry_material(blender_material, self.game, arrange_nodes=False)
+            from ..halo2_preview import finish_material_import, import_resource
+            utils.update_foundry_material(blender_material, self.game, arrange_nodes=False,
+                                          group_override=import_resource('shared_nodes', 'Foundry Node'))
+            finish_material_import(blender_material)
             if layout:
                 layout_nodes(blender_material.node_tree)
             return
         from .texture_camera import texture_camera_parameters
         feed_parameters = texture_camera_parameters(self)
+        self._camera_import_parameters = set(feed_parameters)
         blender_material.nwo.use_texture_camera = bool(feed_parameters)
         if feed_parameters:
             blender_material.nwo.texture_camera_parameter = ', '.join(feed_parameters)
@@ -1644,6 +1664,9 @@ class ShaderTag(BlenderTag, TagDocument):
                 self._to_nodes_group(blender_material)
         else:
             self._to_nodes_bsdf(blender_material)
+
+        from ..tools.texture_source import migrate_material
+        migrate_material(blender_material)
         
         if self.corinth:
             from ..tools.wrinkle_tension import setup_material_users
@@ -2905,7 +2928,8 @@ class ShaderTag(BlenderTag, TagDocument):
                          if template_reference is not None else '')
         # As with H4, prefer the named template resource. Keep the basic shader
         # available as the established fallback for templates not reviewed yet.
-        group_tree = (utils.add_node_from_resources('h2_nodes', template_name)
+        from ..halo2_preview import import_resource
+        group_tree = (import_resource('h2_nodes', template_name)
                       if template_name else None)
         if group_tree is None and template_name == 'illum_detail':
             from .halo2_illumination import illum_detail_group
@@ -2913,7 +2937,7 @@ class ShaderTag(BlenderTag, TagDocument):
         if group_tree is None:
             if 'change_color' in template_name:
                 utils.print_warning(f'Halo 2 template {template_name} has no reviewed node group; using Basic H2 shader')
-            group_tree = utils.add_node_from_resources('h2_nodes', 'Basic H2 shader')
+            group_tree = import_resource('h2_nodes', 'Basic H2 shader')
         if group_tree is None:
             utils.print_warning('Missing Basic H2 shader node group in h2_nodes.blend')
             return
@@ -3511,16 +3535,20 @@ class ShaderTag(BlenderTag, TagDocument):
                         animated_parameters[value_type] = func
                     
     def group_set_image(self, tree: bpy.types.NodeTree, node: bpy.types.Node, parameter: OptionParameter, channel_type=ChannelType.DEFAULT, specified_input=None):
+        from ..tools.texture_source import set_source
+        camera = parameter.name in getattr(self, '_camera_import_parameters', ())
         result = self._image_from_parameter(parameter)
         if result is None:
-            return
+            if not camera:
+                return
+            result = (None, 'REPEAT', 1)
         
         data, wrap_mode, sequence_length = result
         
-        if data is None:
+        if data is None and not camera:
             return
         
-        is_equirectangular = "equirectangular" in data.name
+        is_equirectangular = data is not None and "equirectangular" in data.name
         
         if is_equirectangular:
             data_node = tree.nodes.new('ShaderNodeTexEnvironment')
@@ -3532,6 +3560,10 @@ class ShaderTag(BlenderTag, TagDocument):
                 data_node['foundry_address_modes'] = list(wrap_mode)
             
         data_node.image = data
+        set_source(data_node, camera)
+        data_node['foundry_shader_parameter'] = parameter.name
+        if camera:
+            data_node.label = parameter.ui_name or parameter.name
         
         if sequence_length > 1:
             value = self._value_from_parameter(parameter, AnimatedParameterType.FRAME_INDEX)
@@ -3564,6 +3596,8 @@ class ShaderTag(BlenderTag, TagDocument):
                         if is_equirectangular:
                             data_node = tree.nodes.new('ShaderNodeTexImage')
                             data_node.image = data
+                            set_source(data_node, camera)
+                            data_node['foundry_shader_parameter'] = parameter.name
                             
                         tree.links.new(input=alpha_input, output=data_node.outputs[1])
                             
