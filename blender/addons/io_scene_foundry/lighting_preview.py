@@ -3,6 +3,29 @@ from math import pi
 import numpy as np
 
 
+def light_attribute(tree, path):
+    """Read a light/object RNA property without an animation dependency.
+
+    Object attributes also fall back to the light datablock. Reuse a reader
+    when several inputs need the same property.
+    """
+    node = next((node for node in tree.nodes if node.type == 'ATTRIBUTE'
+                 and node.attribute_type == 'OBJECT' and node.attribute_name == path), None)
+    if node is None:
+        node = tree.nodes.new('ShaderNodeAttribute')
+        node.attribute_type = 'OBJECT'
+        node.attribute_name = path
+        node.label = path
+    return node.outputs['Fac']
+
+
+def bind_light_input(data, node, name, path):
+    socket = node.inputs[name]
+    # Replace the binding when explicitly configuring an older preview too.
+    socket.driver_remove('default_value')
+    data.node_tree.links.new(light_attribute(data.node_tree, path), socket)
+
+
 def configure_light(data, node, game, model=None):
     from . import utils
     if node.inputs.get('Engine') is None:
@@ -34,16 +57,7 @@ def configure_light(data, node, game, model=None):
     for name, prop in paths.items():
         socket = node.inputs[name]
         socket.default_value = float(getattr(nwo, prop))
-        driver = socket.driver_add('default_value').driver
-        driver.type = 'AVERAGE'
-        for variable in tuple(driver.variables):
-            driver.variables.remove(variable)
-        variable = driver.variables.new()
-        variable.name = 'setting'
-        variable.type = 'SINGLE_PROP'
-        variable.targets[0].id_type = 'LIGHT'
-        variable.targets[0].id = data
-        variable.targets[0].data_path = 'nwo.' + prop
+        bind_light_input(data, node, name, 'nwo.' + prop)
     # A point carrier permits the H3 cone's spherical floor and exact angular
     # ramp; a Blender spot would clip that floor and apply a second smoothstep.
     if h3 and kind == 'SPOT':

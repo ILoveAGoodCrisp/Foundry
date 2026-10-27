@@ -12,6 +12,7 @@ from math import pi, radians
 import bpy
 
 from .lighting import corinth_light_energy, corinth_light_intensity
+from .lighting_preview import bind_light_input
 
 
 GROUP_NAME = 'Foundry H4 H2AMP Light v1'
@@ -180,20 +181,6 @@ def node_group(game=None):
     return group
 
 
-def _driver(socket, data, path, expression='setting'):
-    driver = socket.driver_add('default_value').driver
-    driver.type = 'SCRIPTED'
-    for variable in tuple(driver.variables):
-        driver.variables.remove(variable)
-    variable = driver.variables.new()
-    variable.name = 'setting'
-    variable.type = 'SINGLE_PROP'
-    variable.targets[0].id_type = 'LIGHT'
-    variable.targets[0].id = data
-    variable.targets[0].data_path = path
-    driver.expression = expression
-
-
 def sync_controls(data):
     node = preview_node(data)
     h4 = node is not None and node.node_tree.name == H4_GROUP_NAME
@@ -233,12 +220,11 @@ def update_instance(ob):
 
 
 def _configure_h4_cone(data, node):
-    spot_enum = data.bl_rna.properties['type'].enum_items['SPOT'].value
     node.inputs['Spot'].default_value = float(data.type == 'SPOT')
-    _driver(node.inputs['Spot'], data, 'type', f'setting == {spot_enum}')
+    bind_light_input(data, node, 'Spot', 'nwo.h4_preview_is_spot')
     for name, path in (('Cone Angle', 'h4_preview_cone_angle'), ('Cone Blend', 'h4_preview_cone_blend')):
         node.inputs[name].default_value = getattr(data.nwo, path)
-        _driver(node.inputs[name], data, 'nwo.' + path)
+        bind_light_input(data, node, name, 'nwo.' + path)
 
 
 def configure(data, node):
@@ -262,14 +248,13 @@ def configure(data, node):
         ('Indirect Only', 'light_indirect_only'), ('Indirect Amplification', 'light_amplification_factor'),
     ):
         node.inputs[name].default_value = float(getattr(nwo, path))
-        _driver(node.inputs[name], data, 'nwo.' + path)
-    sun_enum = data.bl_rna.properties['type'].enum_items['SUN'].value
+        bind_light_input(data, node, name, 'nwo.' + path)
     node.inputs['Directional'].default_value = float(directional)
-    _driver(node.inputs['Directional'], data, 'type', f'setting == {sun_enum}')
+    bind_light_input(data, node, 'Directional', 'nwo.h4_preview_is_sun')
     if node.node_tree.name == H4_GROUP_NAME:
         _configure_h4_cone(data, node)
     node.inputs['Power'].default_value = data.energy
-    _driver(node.inputs['Power'], data, 'energy')
+    bind_light_input(data, node, 'Power', 'energy')
     node['physical'] = physical
     sync_controls(data)
 
