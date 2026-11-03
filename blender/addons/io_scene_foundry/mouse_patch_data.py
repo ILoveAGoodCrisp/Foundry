@@ -141,8 +141,9 @@ PROFILES = {
         sites=(
             ('initialize', 0x4902E, 'e80d010000'),
             ('toggle', 0x1E25D0, '558bece828'),
-            ('window', 0x89FB, 'ff151063ba00'),
-            ('window_2', 0x8AA1, 'ff151063ba00'),
+            # Mouse buttons are consumed before DefWindowProc. Intercept the
+            # WndProc entry, replaying its complete, position-independent prologue.
+            ('window_entry', 0x89A5, '558bec83ec20'),
         ),
     ),
     # H2EKHalo/halo2_tag_test.exe
@@ -153,8 +154,7 @@ PROFILES = {
         sites=(
             ('initialize', 0x57DFE, 'e80d010000'),
             ('toggle', 0x23EC10, '558bece878'),
-            ('window', 0xD0CF, 'ff156033c100'),
-            ('window_2', 0xD28B, 'ff156033c100'),
+            ('window_entry', 0xD050, '558bec83ec20'),
         ),
     ),
     # HCEEK/halo_tag_test.exe

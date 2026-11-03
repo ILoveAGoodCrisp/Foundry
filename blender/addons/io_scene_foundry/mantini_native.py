@@ -82,8 +82,10 @@ def handler_code(base, memory):
     c.emit(bytes.fromhex('b0 01 48 83 c4 48 c3'))
     c.label('ordinary')
     c.emit(bytes.fromhex('48 83 c4 48'))
-    # _Code labels are local; emit the tail jump to the original handler.
-    c.emit(b'\xe9' + struct.pack('<i', base + 0x14009b0 - (c.address + len(c.data) + 5)))
+    # Spatial requests share this engine-thread entry; ordinary HaloScript is
+    # forwarded to the original handler by the spatial dispatcher.
+    from .mantini_spatial_native import CODE
+    c.emit(b'\xe9' + struct.pack('<i', memory + CODE - (c.address + len(c.data) + 5)))
     return c.finish()
 
 

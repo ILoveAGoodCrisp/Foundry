@@ -1,7 +1,7 @@
 """Mantini task data, project presets and a polled, cancellable Reach runner.
 
-No raw script from a preset is executed. Each task is a typed operation, and
-waits use game ticks so pause and game speed behave like the original Mantini.
+Typed tasks and explicit custom scripts share cancellable owned command threads.
+Waits use game ticks so pause and game speed behave like the original Mantini.
 """
 from dataclasses import asdict, dataclass, replace
 import json
@@ -29,6 +29,7 @@ TASK_LABELS = {
     'SPAWN_SQUAD': 'Spawn / Respawn Squad', 'ENTER_VEHICLE': 'Enter Vehicle',
     'ENTER_IMMEDIATE': 'Enter Vehicle Immediately', 'LOAD_VEHICLE': 'Load Vehicle',
     'ENTER_UNIT': 'Enter Boarding Seat', 'BOARD_VEHICLE': 'Board Vehicle Seat',
+    'GO_TO_VEHICLE': 'Go To Vehicle (Command Script)',
     'UNLOAD_VEHICLE': 'Unload Vehicle', 'RESERVE_VEHICLE': 'Reserve Vehicle',
     'RESERVE_SEAT': 'Reserve Vehicle Seat', 'VEHICLE_HOVER': 'Vehicle Hover',
     'VEHICLE_OPEN': 'Open Vehicle', 'VEHICLE_CLOSE': 'Close Vehicle', 'VEHICLE_BOOST': 'Vehicle Boost',
@@ -36,18 +37,41 @@ TASK_LABELS = {
     'SET_OBJECTIVE': 'Set Scenario Objective', 'SET_TASK': 'Set Scenario Task',
     'GO_TO': 'Move to Point', 'GO_BY': 'Drive By', 'MOVE_DIRECTION': 'Move in Direction',
     'FLY_TO': 'Fly to Point', 'GO_TO_POSTURE': 'Move to Posture',
+    'CHASE': 'Chase Point', 'FLY_CHASE': 'Fly After Point', 'STOP_CHASE': 'Stop Chasing',
+    'GO_TO_FACE': 'Move to Point and Face', 'FLY_BY': 'Fly By', 'FLY_TO_FACE': 'Fly to Point and Face',
+    'GRENADE': 'Throw Grenade', 'ACTION_POINT': 'Action at Point', 'ACTION_SQUAD': 'Action at Actor',
+    'ACTION_PLAYER': 'Action at Player', 'MELEE': 'Melee Direction', 'PLAYER_MELEE': 'Player Melee',
+    'SMASH': 'Smash Direction', 'PAUSE_ACTOR': 'Pause Actor', 'USE_EQUIPMENT': 'Use Equipment',
+    'JUMP': 'Jump', 'JUMP_VELOCITY': 'Jump with Velocity', 'ANIMATION_LOOP': 'Loop Animation',
+    'STANCE': 'Set Stance', 'SHOOT': 'Shoot On / Off', 'PLAYFIGHT': 'Playfight',
+    'DEBUG_NAMES': 'Show Object Names',
+    'MOVEMENT_MODE': 'Legacy Movement Mode (Reach)', 'BERSERK': 'Berserk',
+    'EQUIPMENT_POINT': 'Use Equipment Facing Point', 'EQUIPMENT_PROFILE': 'Apply Starting Profile',
+    'SCRIPT': 'Custom HaloScript', 'CLEANUP_EXTRAS': 'Remove Extra Squads and Vehicles',
     'UNSUPPORTED': 'Unsupported Legacy Task',
+    'EQUIPMENT_TARGET': 'Deploy Equipment at Point (Reach)',
 }
 KINDS, LABELS = tuple(TASK_LABELS), tuple(TASK_LABELS.values())
-MOVEMENT_TASKS = frozenset({'GO_TO', 'GO_BY', 'MOVE_DIRECTION', 'FLY_TO', 'GO_TO_POSTURE'})
-POINT_TASKS = frozenset({'TELEPORT', 'AIM', 'FACE', 'LOOK', 'SHOOT_POINT', 'TELEPORT_VEHICLE', 'GO_TO', 'GO_BY', 'FLY_TO', 'GO_TO_POSTURE'})
-VEHICLE_ACTOR_TASKS = frozenset({'ENTER_VEHICLE', 'ENTER_IMMEDIATE', 'LOAD_VEHICLE', 'ENTER_UNIT', 'BOARD_VEHICLE'})
+CHASE_TASKS = frozenset({'CHASE', 'FLY_CHASE'})
+MOVEMENT_TASKS = frozenset({'GO_TO', 'GO_BY', 'MOVE_DIRECTION', 'FLY_TO', 'GO_TO_POSTURE', 'GO_TO_FACE', 'FLY_BY', 'FLY_TO_FACE'}) | CHASE_TASKS
+ACTION_TASKS = frozenset({'GRENADE', 'ACTION_POINT', 'ACTION_SQUAD', 'ACTION_PLAYER', 'MELEE', 'PLAYER_MELEE',
+                         'SMASH', 'PAUSE_ACTOR', 'USE_EQUIPMENT', 'EQUIPMENT_POINT', 'EQUIPMENT_TARGET', 'JUMP', 'JUMP_VELOCITY', 'SCRIPT'})
+THREADED_TASKS = MOVEMENT_TASKS | ACTION_TASKS | {'GO_TO_VEHICLE', 'BOARD_VEHICLE'}
+ANIMATION_TASKS = frozenset({'ANIMATION', 'ANIMATION_LOOP'})
+AI_ACTIONS = tuple('ai_action_' + name for name in ('berserk', 'surprise_front', 'surprise_back', 'evade_left', 'evade_right',
+    'dive_forward', 'dive_back', 'dive_left', 'dive_right', 'advance', 'cheer', 'fallback', 'hold', 'point', 'posing',
+    'shakefist', 'signal_attack', 'signal_move', 'taunt', 'warn', 'wave'))
+POINT_TASKS = frozenset({'TELEPORT', 'AIM', 'FACE', 'LOOK', 'SHOOT_POINT', 'TELEPORT_VEHICLE', 'GO_TO', 'GO_BY',
+                       'FLY_TO', 'GO_TO_POSTURE', 'GO_TO_FACE', 'FLY_BY', 'FLY_TO_FACE', 'GRENADE', 'ACTION_POINT', 'EQUIPMENT_POINT', 'EQUIPMENT_TARGET'}) | CHASE_TASKS
+VEHICLE_ACTOR_TASKS = frozenset({'ENTER_VEHICLE', 'ENTER_IMMEDIATE', 'LOAD_VEHICLE', 'ENTER_UNIT', 'BOARD_VEHICLE', 'GO_TO_VEHICLE'})
 VEHICLE_TARGET_TASKS = frozenset({'UNLOAD_VEHICLE', 'RESERVE_VEHICLE', 'RESERVE_SEAT', 'VEHICLE_HOVER',
                                    'VEHICLE_OPEN', 'VEHICLE_CLOSE', 'TELEPORT_VEHICLE'})
 SEAT_TASKS = VEHICLE_ACTOR_TASKS | {'UNLOAD_VEHICLE', 'RESERVE_SEAT', 'EXIT_VEHICLE'}
 BOOL_TASKS = frozenset({'WEAPON_UP', 'CROUCH', 'WALK', 'STOW', 'LOWER_WEAPON', 'VEHICLE_BOOST',
-                        'AIM_STILL', 'INVULNERABLE', 'BRAINDEAD', 'RESERVE_VEHICLE', 'RESERVE_SEAT', 'VEHICLE_HOVER'})
-TEXT_TASKS = frozenset({'ACTIVITY', 'POSTURE', 'TEAM', 'PRINT'})
+                        'AIM_STILL', 'INVULNERABLE', 'BRAINDEAD', 'RESERVE_VEHICLE', 'RESERVE_SEAT', 'VEHICLE_HOVER',
+                        'SHOOT', 'PLAYFIGHT', 'DEBUG_NAMES', 'BERSERK'})
+TEXT_TASKS = frozenset({'ACTIVITY', 'POSTURE', 'TEAM', 'PRINT', 'STANCE'})
+MOVEMENT_MODES = ('default', 'patrol', 'combat', 'berserk')
 
 
 @dataclass(frozen=True)
@@ -75,6 +99,10 @@ class Task:
     direction: float = 0.0
     distance: float = 1.0
     facing_angle: float = 0.0
+    script: str = ''
+    start_script: str = ''
+    end_script: str = ''
+    script_each: bool = False
 
     def validate(self):
         if self.kind not in KINDS:
@@ -117,24 +145,62 @@ class Task:
             raise ValueError('Drive By needs two different points to define its crossing plane')
         if self.kind == 'GO_TO_POSTURE' and not self.value:
             raise ValueError('Choose a posture')
+        if self.kind in {'GO_TO_FACE', 'FLY_TO_FACE'} and not self.facing:
+            raise ValueError('Choose a facing point')
+        if self.kind in {'ACTION_POINT', 'ACTION_SQUAD', 'ACTION_PLAYER'} and self.value not in AI_ACTIONS:
+            raise ValueError('Choose a supported AI action')
+        if self.kind in {'GRENADE', 'MELEE', 'PLAYER_MELEE', 'SMASH'} and self.number != int(self.number):
+            raise ValueError('Action mode must be an integer')
+        if self.kind == 'GRENADE' and self.number not in (0, 1, 2):
+            raise ValueError('Grenade mode must be 0 (toss), 1 (lob) or 2 (bounce)')
+        if self.kind == 'MELEE' and self.number not in (0, 1, 2, 3):
+            raise ValueError('Melee direction must be 0 (front), 1 (back), 2 (offhand) or 3 (tackle)')
+        if self.kind in {'PLAYER_MELEE', 'SMASH'} and abs(self.number) > 32767:
+            raise ValueError('Action value is outside the supported range')
+        if self.kind in {'PAUSE_ACTOR', 'USE_EQUIPMENT'} and not 0 <= self.number <= 600:
+            raise ValueError('Duration must be between 0 and 600 seconds')
+        if self.kind in {'JUMP', 'JUMP_VELOCITY'} and abs(self.number) > 100000:
+            raise ValueError('Jump velocity must be within 100000')
+        if self.kind == 'STANCE' and not self.value:
+            raise ValueError('Enter a stance supported by the unit')
+        if self.kind == 'MOVEMENT_MODE' and self.value not in MOVEMENT_MODES:
+            raise ValueError('Reach compatibility supports default, patrol, combat and berserk; other legacy movement modes have no equivalent')
+        if self.kind == 'EQUIPMENT_POINT' and not 0 < self.number <= 600:
+            raise ValueError('Equipment duration must be greater than 0 and at most 600 seconds')
+        if self.kind == 'EQUIPMENT_TARGET' and not 0 <= self.number <= 600:
+            raise ValueError('Equipment activation must be 0 (five seconds) to 600 seconds')
+        if self.kind == 'EQUIPMENT_PROFILE' and not self.value:
+            raise ValueError('Enter a starting profile from the loaded scenario')
+        if self.kind in {'GO_TO', 'GO_BY'} and self.value:
+            try: throttle = float(self.value)
+            except ValueError: raise ValueError('Near-goal throttle must be a number or empty') from None
+            if not math.isfinite(throttle) or not 0 <= throttle <= 100000:
+                raise ValueError('Near-goal throttle must be finite and non-negative')
+        if type(self.script_each) is not bool: raise ValueError('Invalid script actor scope')
+        from . import mantini_scripts
+        for source in (self.script, self.start_script, self.end_script):
+            mantini_scripts.references(source)
+        if self.kind == 'SCRIPT' and not mantini_scripts.parse(self.script): raise ValueError('Enter a custom script')
 
     @property
     def label(self):
-        if self.kind == 'ANIMATION':
-            return 'Play ' + (self.animation or '(choose animation)')
+        if self.kind in ANIMATION_TASKS:
+            return ('Loop ' if self.kind == 'ANIMATION_LOOP' else 'Play ') + (self.animation or '(choose animation)')
         if self.kind == 'WAIT':
             return f'Sleep {self.ticks} ticks'
         if self.kind == 'WEAPON_UP':
             return 'Weapon Up' if self.enabled else 'Weapon Down'
         if self.kind == 'UNSUPPORTED':
             return self.note or 'Unsupported legacy task'
+        if self.kind == 'SCRIPT': return self.note or 'Custom HaloScript'
+        if self.kind == 'MOVEMENT_MODE': return f'Legacy movement: {self.value} (Reach compatibility)'
         label = TASK_LABELS[self.kind]
         if self.kind in VEHICLE_ACTOR_TASKS:
             return f'{label}: {self.target} → {self.vehicle}/{self.seat or "any seat"}'
         if self.kind == 'SPAWN_SQUAD': return f'{label}: {self.target}'
         if self.kind in {'SET_OBJECTIVE', 'SET_TASK'}:
             return f'{self.target}: {label} {self.objective}' + (f'/{self.scenario_task}' if self.kind == 'SET_TASK' else '')
-        if self.kind in {'SEE_SQUAD', 'SHOOT_SQUAD'}: return f'{self.target}: {label} {self.other}'
+        if self.kind in {'SEE_SQUAD', 'SHOOT_SQUAD', 'ACTION_SQUAD'}: return f'{self.target}: {label} {self.other}'
         if self.target != 'User Squad': label = self.target + ': ' + label
         if self.kind in POINT_TASKS:
             return f'{label}: {self.point or "(choose point)"}'
@@ -160,12 +226,23 @@ class NamedPoint:
     roll: float = 0
     ready: bool = True
     use_scenario: bool = False
+    from_camera: bool = False
+    use_xyz: bool = False
+    space: str = 'WORLD'
+    object_name: str = ''
+    marker: str = ''
+    actor_index: int = 1
+    follow: bool = False
 
     def validate(self):
+        from .mantini_pose import validate
+        validate(self.space, self.object_name, self.from_camera, self.use_scenario, marker=self.marker, actor_index=self.actor_index, follow=self.follow)
         if not isinstance(self.name, str) or not self.name or len(self.name) > 512:
             raise ValueError('Point needs a name of 1 to 512 characters')
-        if type(self.ready) is not bool or type(self.use_scenario) is not bool:
+        if any(type(value) is not bool for value in (self.ready, self.use_scenario, self.from_camera, self.use_xyz)):
             raise ValueError('Invalid point readiness')
+        if self.use_scenario and self.from_camera:
+            raise ValueError('Choose either a map point or a camera capture')
         if self.use_scenario:
             runtime.quote(self.name)
             if '/' not in self.name:
@@ -174,6 +251,9 @@ class NamedPoint:
             value = getattr(self, key)
             if type(value) not in (int, float) or not math.isfinite(value) or abs(value) > 100000:
                 raise ValueError(f'Invalid point {key}: {self.name}')
+
+
+USER_SQUAD_COPIES = frozenset(f'User Squad {i}' for i in range(2, 8))
 
 
 @dataclass(frozen=True)
@@ -196,31 +276,103 @@ class Squad:
     from_camera: bool = False
     auto_spawn: bool = True
     ready: bool = True
+    use_xyz: bool = False
+    space: str = 'WORLD'
+    object_name: str = ''
+    marker: str = ''
+    actor_index: int = 1
+    follow: bool = False
+    inherit_user: bool = False
 
     def validate(self):
+        from .mantini_pose import validate
+        validate(self.space, self.object_name, self.from_camera, marker=self.marker, actor_index=self.actor_index, follow=self.follow)
         NamedPoint(self.name, self.x, self.y, self.z, self.yaw, self.pitch, self.roll, self.ready).validate()
         if self.name == 'User Squad': raise ValueError('User Squad is reserved for the main preview')
         if type(self.count) is not int or not 1 <= self.count <= 8:
             raise ValueError('Squad count must be between 1 and 8')
         if self.vehicle and self.count != 1: raise ValueError('Use one vehicle per named squad')
         if self.team not in runtime.TEAMS: raise ValueError('Unknown squad team')
-        if type(self.from_camera) is not bool or type(self.auto_spawn) is not bool:
+        if any(type(v) is not bool for v in (self.from_camera, self.auto_spawn, self.use_xyz, self.inherit_user)):
             raise ValueError('Invalid squad spawn options')
+        if self.inherit_user and self.name not in USER_SQUAD_COPIES:
+            raise ValueError('Only User Squad 2 through User Squad 7 can inherit the User Squad setup')
         for value in (self.character, self.weapon, self.secondary_weapon, self.variant, self.vehicle, self.vehicle_variant):
             if not isinstance(value, str) or len(value) > 512: raise ValueError('Invalid squad tag or variant')
 
+    def bind(self, preview):
+        """Bonobo's numbered user squads copy the current main setup at run time."""
+        if not self.inherit_user: return self
+        point = preview.origin
+        return replace(self, inherit_user=False,
+            **{key: getattr(preview, key) for key in ('character', 'weapon', 'secondary_weapon',
+                'variant', 'team', 'vehicle', 'vehicle_variant', 'count')},
+            **{key: getattr(point, key) for key in ('x', 'y', 'z', 'yaw', 'pitch', 'roll',
+                'from_camera', 'use_xyz', 'space', 'object_name', 'marker', 'actor_index', 'follow')})
+
     def spec(self):
+        if self.inherit_user: raise ValueError('Bind inherited squads to User Squad before spawning')
         return runtime.SquadSpec(self.name, self.character, self.weapon, self.secondary_weapon, self.variant,
-            self.team, self.vehicle, self.vehicle_variant, runtime.Point(self.x, self.y, self.yaw, self.pitch, self.from_camera),
+            self.team, self.vehicle, self.vehicle_variant, runtime.Point(self.x, self.y, self.yaw, self.pitch, self.from_camera, z=self.z, use_xyz=self.use_xyz, roll=self.roll, space=self.space, object_name=self.object_name, marker=self.marker, actor_index=self.actor_index, follow=self.follow),
             self.count, self.auto_spawn)
 
 
 def squad_references(task):
-    if task.kind in {'WAIT', 'PRINT', 'UNSUPPORTED'}: return ()
-    names = [task.target]
+    from .mantini_scripts import references
+    names = [] if task.kind in {'WAIT', 'PRINT', 'UNSUPPORTED', 'CLEANUP_EXTRAS'} else [task.target]
+    for source in (task.script if task.kind == 'SCRIPT' else '', task.start_script, task.end_script):
+        refs = references(source)
+        names.extend(sorted(refs['squads'] | refs['vehicles']))
     if task.kind in VEHICLE_ACTOR_TASKS: names.append(task.vehicle)
-    if task.kind in {'SEE_SQUAD', 'SHOOT_SQUAD'}: names.append(task.other)
+    if task.kind in {'SEE_SQUAD', 'SHOOT_SQUAD', 'ACTION_SQUAD'}: names.append(task.other)
     return tuple(names)
+
+
+def point_references(task):
+    from .mantini_scripts import references
+    names = {name for name in (task.point, task.facing) if name} if task.kind in POINT_TASKS else set()
+    for source in (task.script if task.kind == 'SCRIPT' else '', task.start_script, task.end_script):
+        names.update(references(source)['points'])
+    return tuple(sorted(names))
+
+
+def referenced_squads(item, extra_points=()):
+    from .mantini_pose import preview_reference
+    names = {name for t in item.tasks for name in squad_references(t) if name and name != 'User Squad'}
+    used = {name for t in item.tasks for name in point_references(t)}
+    names.update(preview_reference(p) for p in (*extra_points, *(p for p in item.points if p.name in used)))
+    names.difference_update(('', 'User Squad'))
+    definitions = {s.name:s for s in item.squads}
+    while True:
+        parents = {preview_reference(definitions[n]) for n in names if n in definitions} - {'', 'User Squad'}
+        if parents <= names: return names
+        names.update(parents)
+
+
+def execution_plan(item, *, repeating=False):
+    """Mantini2 runs all start hooks, then tasks, then all end hooks per pass."""
+    from . import mantini_scripts as scripts
+    starts, body, ends = [], [], []
+    def append_script(destination, source, task, label):
+        for node in scripts.statements(source):
+            text = scripts.serialize(node)
+            converted = scripts.typed(node, task.target)
+            if converted is not None: converted = replace(converted, timeout_ticks=task.timeout_ticks)
+            each = task.script_each or scripts.per_actor(text)
+            if converted is not None and converted.kind == 'PRINT':
+                converted = replace(converted, target=task.target if each else 'User Squad', script_each=each)
+            destination.append(converted if converted is not None else Task('SCRIPT', script=text,
+                target=task.target if each else 'User Squad', script_each=each, wait=True,
+                timeout_ticks=task.timeout_ticks, note=label))
+    for index, task in enumerate(item.tasks):
+        append_script(starts, task.start_script, task, f'Start script · Task {index + 1}')
+        append_script(ends, task.end_script, task, f'End script · Task {index + 1}')
+        if repeating and index < item.loop_start: continue
+        if task.kind == 'SCRIPT': append_script(body, task.script, task, task.note or f'Custom script · Task {index + 1}')
+        else: body.append(replace(task, start_script='', end_script=''))
+    if len(starts) + len(body) + len(ends) > MAX_TASKS:
+        raise ValueError(f'Expanded tasks and script expressions exceed {MAX_TASKS}')
+    return replace(item, tasks=tuple(starts + body + ends), loop_start=0)
 
 
 @dataclass(frozen=True)
@@ -241,14 +393,24 @@ class TaskSet:
     legacy_squads: tuple[str, ...] = ()
     squads: tuple[Squad, ...] = ()
     objective_scenario: str = ''
+    repeat_count: int = 0
+    respawn_each_pass: bool = False
+    restart_on_death: bool = False
+    main_count: int = 1
 
     def validate(self):
+        if type(self.main_count) is not int or not 1 <= self.main_count <= 8:
+            raise ValueError('User Squad needs between 1 and 8 actors')
         if not isinstance(self.name, str) or not self.name.strip() or len(self.name) > 100:
             raise ValueError('Task set needs a name of 1 to 100 characters')
         if not isinstance(self.category, str) or len(self.category) > 100:
             raise ValueError('Category is too long')
         if type(self.loop) is not bool or type(self.reset_position) is not bool:
             raise ValueError('Invalid playback options')
+        if type(self.repeat_count) is not int or not 0 <= self.repeat_count <= 100000:
+            raise ValueError('Pass count must be 0 (unlimited) to 100000')
+        if type(self.respawn_each_pass) is not bool or type(self.restart_on_death) is not bool:
+            raise ValueError('Invalid respawn options')
         if not 1 <= len(self.tasks) <= MAX_TASKS:
             raise ValueError(f'Task sets need between 1 and {MAX_TASKS} tasks')
         for task in self.tasks:
@@ -277,10 +439,12 @@ def preset_directory(project):
 
 
 def catalog(project):
+    from .mantini_exchange import catalog as xml_catalog
     base = Path(project).resolve() / 'user/all/mantini'
     paths = list((base / 'foundry').glob('*.json'))
     paths += list((base / 'sets').glob('*.xml'))
-    paths += list((base / 'task_sets').glob('*.xml'))
+    entries, _ = xml_catalog(project, 'TASKS')
+    paths += [entry.path for entry in entries]
     return sorted((p for p in paths if p.is_file() and not p.is_symlink()), key=lambda p: (p.stem.casefold(), str(p)))
 
 
@@ -296,7 +460,7 @@ def read(path):
     else:
         doc = json.loads(data)
         if (not isinstance(doc, dict) or doc.get('format') != 'foundry-mantini'
-                or type(doc.get('version')) is not int or doc.get('version') not in (1, 2, 3, 4, 5)):
+                or type(doc.get('version')) is not int or doc.get('version') not in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)):
             raise ValueError('Unsupported Mantini preset format')
         rows = doc.get('tasks')
         if not isinstance(rows, list) or len(rows) > MAX_TASKS:
@@ -309,7 +473,9 @@ def read(path):
                              doc.get('scenario', ''), doc.get('description', ''),
                              tuple(doc.get('character_filter', [])), tuple(doc.get('import_notes', [])),
                              doc.get('legacy_map_xml', ''), tuple(doc.get('legacy_squads', [])),
-                             tuple(Squad(**s) for s in doc.get('squads', [])), doc.get('objective_scenario', ''))
+                             tuple(Squad(**s) for s in doc.get('squads', [])), doc.get('objective_scenario', ''),
+                             doc.get('repeat_count', 0), doc.get('respawn_each_pass', False), doc.get('restart_on_death', False),
+                             doc.get('main_count', 1))
         except (TypeError, KeyError) as exc:
             raise ValueError('Invalid Mantini preset fields') from exc
     result.validate()
@@ -333,14 +499,16 @@ def save(project, task_set, *, overwrite=None):
         target = root / (slug + '_' + uuid.uuid4().hex[:8] + '.json')
         if target.exists():
             raise ValueError('Preset filename already exists; use Save As again')
-    payload = dict(format='foundry-mantini', version=5, name=task_set.name,
+    payload = dict(format='foundry-mantini', version=12, name=task_set.name,
                    category=task_set.category, loop=task_set.loop, reset_position=task_set.reset_position,
                    tasks=[asdict(task) for task in task_set.tasks], loop_start=task_set.loop_start,
                    points=[asdict(point) for point in task_set.points], scenario=task_set.scenario,
                    description=task_set.description, character_filter=task_set.character_filter,
                    import_notes=task_set.import_notes, legacy_map_xml=task_set.legacy_map_xml,
                    legacy_squads=task_set.legacy_squads, squads=[asdict(s) for s in task_set.squads],
-                   objective_scenario=task_set.objective_scenario)
+                   objective_scenario=task_set.objective_scenario, repeat_count=task_set.repeat_count,
+                   respawn_each_pass=task_set.respawn_each_pass, restart_on_death=task_set.restart_on_death,
+                   main_count=task_set.main_count)
     text = json.dumps(payload, ensure_ascii=False, indent=2) + '\n'
     if len(text.encode('utf-8')) > MAX_FILE_BYTES:
         raise ValueError('Task set is larger than 1 MiB')
@@ -357,19 +525,31 @@ def save(project, task_set, *, overwrite=None):
 def task_issues(task_set, character_info=None, protocol=None, *, main_vehicle='', character_infos=None, objectives=None):
     """Explain all missing dependencies before any engine allocation."""
     from .mantini_commands import commands
+    try:
+        repeated = execution_plan(task_set, repeating=True)
+        task_set = execution_plan(task_set)
+    except (ValueError, KeyError) as exc: return (str(exc),)
     points = {p.name: p for p in task_set.points}
     issues = []
     used = set()
     squads = {s.name: s for s in task_set.squads}
-    needed_squads = set()
+    needed_squads = referenced_squads(task_set)
+    for name in sorted(needed_squads):
+        if name not in squads or not squads[name].ready or not (squads[name].character or squads[name].inherit_user):
+            issues.append(f'Configure referenced squad: {name}')
     spawned = {'User Squad'} | {s.name for s in task_set.squads if s.auto_spawn}
     character_infos = dict(character_infos or {})
     if character_info: character_infos['User Squad'] = character_info
+    def uses_main(name):
+        return name == 'User Squad' or name in squads and squads[name].inherit_user
     def vehicle_for(name):
-        return main_vehicle if name == 'User Squad' else squads[name].vehicle if name in squads else ''
+        return main_vehicle if uses_main(name) else squads[name].vehicle if name in squads else ''
     def resolve(name):
-        count = squads[name].count if name in squads else 1
+        count = task_set.main_count if uses_main(name) else squads[name].count if name in squads else 1
         return tuple(f'fm_000000000000_s{i:02}' for i in range(count))
+    def resolve_vehicle(name):
+        if not vehicle_for(name): raise ValueError(f'Choose a vehicle tag for {name}')
+        return '(ai_vehicle_get_from_spawn_point "fm_000000000000_s00/origin")'
     for index, task in enumerate(task_set.tasks):
         errors = []
         try:
@@ -394,48 +574,64 @@ def task_issues(task_set, character_info=None, protocol=None, *, main_vehicle=''
             if squad is None:
                 errors.append(f'Missing squad setup: {name or "(choose squad)"}')
                 continue
-            if not squad.ready or not squad.character:
+            if not squad.ready or not (squad.character or squad.inherit_user):
                 errors.append(f'Configure squad and enable Use This Setup: {name}')
-            if not squad.from_camera and (abs(squad.z) > .001 or abs(squad.roll) > .001):
-                errors.append(f'{name} spawn uses Z/roll; Reach runtime spawns support XY, yaw and pitch only')
             if task.kind != 'SPAWN_SQUAD' and name not in spawned:
                 errors.append(f'Spawn {name} before using it, or enable Spawn at Start')
         if task.kind == 'SPAWN_SQUAD': spawned.add(task.target)
+        if task.kind == 'CLEANUP_EXTRAS': spawned = {'User Squad'}
+        if task.kind == 'SCRIPT':
+            from .mantini_scripts import references
+            refs = references(task.script)
+            for name in refs['squads']:
+                if len(resolve(name)) != 1: errors.append(f'Script binding needs one actor: {name}')
+            for name in refs['vehicles']:
+                if not vehicle_for(name): errors.append(f'Choose a vehicle tag for {name}')
         if task.kind in VEHICLE_ACTOR_TASKS | VEHICLE_TARGET_TASKS:
             name = task.vehicle if task.kind in VEHICLE_ACTOR_TASKS else task.target
             if not vehicle_for(name): errors.append(f'Choose a vehicle tag for {name or "(choose squad)"}')
-        if task.kind == 'SHOOT_SQUAD' and task.other in squads and squads[task.other].count != 1:
-            errors.append('Shoot Squad needs one target actor')
-        info = character_infos.get(task.target)
-        if task.kind == 'ANIMATION' and info:
+        if task.kind in {'SHOOT_SQUAD', 'ACTION_SQUAD'} and len(resolve(task.other)) != 1:
+            errors.append('Choose a squad with one actor as the target')
+        info = character_infos.get('User Squad' if uses_main(task.target) else task.target)
+        if task.kind in ANIMATION_TASKS and info:
             if task.animation not in info.animations:
                 errors.append(f'Animation is not in this character graph: {task.animation}')
             def graph_key(value):
                 return value.replace('\\', '/').removesuffix('.model_animation_graph').casefold()
             if task.graph and graph_key(task.graph) != graph_key(info.graph):
                 errors.append(f'Needs animation graph {task.graph}; choose its character or clear the graph override')
-        if task.kind in POINT_TASKS:
-            for name in ([task.point] + ([task.facing] if task.facing else [])):
+        if task.kind in POINT_TASKS or task.kind == 'SCRIPT':
+            for name in point_references(task) or ('',):
+                if task.kind == 'SCRIPT' and not name: continue
                 used.add(name)
                 point = points.get(name)
                 if point is None:
                     errors.append(f'Missing point: {name or "(choose point)"}')
-                elif point.use_scenario:
+                elif point.use_scenario or point.from_camera:
                     pass  # Keep the loaded map's authored height, facing and pathfinding data.
                 elif not point.ready:
                     errors.append(f'Set coordinates and enable Use These Coordinates for {name}')
-                elif abs(point.z) > .001 or abs(point.roll) > .001:
-                    errors.append(f'{name} uses Z/roll; Reach runtime points support XY, yaw and pitch only')
+                if point is not None and point.space in {'ACTOR','VEHICLE'}:
+                    if point.object_name not in spawned: errors.append(f'Spawn the reference squad before using {name}: {point.object_name}')
+                    count = len(resolve(point.object_name)) if point.object_name == 'User Squad' or point.object_name in squads else 0
+                    if point.space == 'ACTOR' and point.actor_index > count: errors.append(f'Reference actor {point.actor_index} is absent: {point.object_name}')
+                    if point.space == 'VEHICLE' and not vehicle_for(point.object_name): errors.append(f'Reference squad has no vehicle: {point.object_name}')
+                if point is not None and point.follow and task.kind == 'TELEPORT' and task.facing:
+                    errors.append('Continuous following uses the point orientation; clear Facing Point')
+                if point is not None and task.kind in CHASE_TASKS:
+                    if point.space == 'WORLD': errors.append('Chasing needs an object-relative point')
+                    if point.space in {'ACTOR', 'VEHICLE'} and point.object_name == task.target:
+                        errors.append('Choose a different squad as the chase reference')
             if task.kind == 'GO_BY' and task.point in points and task.facing in points:
                 a, b = points[task.point], points[task.facing]
-                if not a.use_scenario and not b.use_scenario and math.hypot(a.x-b.x, a.y-b.y) < .001:
+                if (a.space, a.object_name, a.actor_index, a.marker) == (b.space, b.object_name, b.actor_index, b.marker) and not any((a.use_scenario, b.use_scenario, a.from_camera, b.from_camera)) and math.dist((a.x,a.y,a.z), (b.x,b.y,b.z)) < .001:
                     errors.append('Drive By points must have different coordinates')
-        if task.kind not in {'UNSUPPORTED', 'ANIMATION', 'WAIT', 'TELEPORT_START', 'TELEPORT_DESTINATION'}:
+        if task.kind not in {'UNSUPPORTED', 'ANIMATION', 'ANIMATION_LOOP', 'WAIT', 'TELEPORT_START', 'TELEPORT_DESTINATION', 'CLEANUP_EXTRAS'}:
             try:
-                expressions = commands(task, 'fm_000000000000_s15', lambda _: 'fm_000000000000_p/p63', resolve)
+                expressions = commands(task, 'fm_000000000000_s15', lambda _: 'fm_000000000000_p/p63', resolve, resolve_vehicle)
                 if protocol:
                     for expression in expressions: runtime.encode_expression(expression, protocol)
-                    if task.kind in MOVEMENT_TASKS:
+                    if task.kind in THREADED_TASKS:
                         from .mantini_native import encode_start
                         runtime.encode_expression(encode_start(15, 0x7ffffffe, ' '.join(expressions)), protocol)
             except (ValueError, UnicodeError) as exc:
@@ -443,19 +639,29 @@ def task_issues(task_set, character_info=None, protocol=None, *, main_vehicle=''
         issues.extend(f'Task {index + 1}: {error}' for error in errors)
     if len(used) > 64:
         issues.append('A preview supports at most 64 referenced task points')
-    if len(needed_squads) > 8 or sum(squads[n].count for n in needed_squads if n in squads) > 15:
-        issues.append('Use at most 8 extra squads and 16 actors including the preview')
-    if task_set.loop and not any(t.kind == 'ANIMATION' or t.kind == 'WAIT' and t.ticks > 0 or t.kind in MOVEMENT_TASKS and t.wait
-                                 for t in task_set.tasks[task_set.loop_start:]):
+    if len(needed_squads) > 15 or task_set.main_count + sum(len(resolve(n)) for n in needed_squads if n in squads) > 16:
+        issues.append('Use at most 16 actors across User Squad and the extra squads')
+    if task_set.loop and not any(t.kind == 'ANIMATION' or t.kind == 'WAIT' and t.ticks > 0 or t.kind in THREADED_TASKS and t.wait
+                                 for t in repeated.tasks):
         issues.append('Add Sleep (> 0), Play Animation or a movement wait inside the loop')
     return tuple(issues)
 
 
 class Job:
     """Advance from a Blender timer. A pump never waits for network I/O."""
-    def __init__(self, session, spec, character_info, task_set, *, weapon_up=True):
+    def __init__(self, session, spec, character_info, task_set, *, weapon_up=True, start=True):
         task_set.validate()
-        if any(t.kind in MOVEMENT_TASKS for t in task_set.tasks):
+        spec = replace(spec, count=task_set.main_count)
+        task_set = replace(task_set, squads=tuple(s.bind(spec) for s in task_set.squads))
+        full_plan = execution_plan(task_set)
+        repeat_plan = execution_plan(task_set, repeating=True)
+        full_plan.validate()
+        repeat_plan.validate()
+        if task_set.loop and not any(t.kind == 'ANIMATION' or t.kind == 'WAIT' and t.ticks > 0 or t.kind in THREADED_TASKS and t.wait for t in repeat_plan.tasks):
+            raise ValueError('Add Sleep (> 0), Play Animation or a movement/script wait inside the repeated part of the set')
+        task_set = full_plan
+        spec = replace(spec, count=task_set.main_count)
+        if any(t.kind in THREADED_TASKS for t in task_set.tasks):
             runtime.require_movement(session)
         bindings = tuple((t.objective, t.scenario_task if t.kind == 'SET_TASK' else '')
                          for t in task_set.tasks if t.kind in {'SET_OBJECTIVE', 'SET_TASK'})
@@ -463,12 +669,15 @@ class Job:
         issues = task_issues(task_set, character_info, session.protocol, main_vehicle=spec.vehicle, objectives=objectives)
         if issues:
             raise ValueError('\n'.join(issues[:6]) + (f'\n… and {len(issues) - 6} more' if len(issues) > 6 else ''))
-        needed = {name for t in task_set.tasks for name in squad_references(t) if name != 'User Squad'}
+        needed = referenced_squads(task_set, (spec.origin, spec.destination))
         squads = {s.name: s for s in task_set.squads if s.name in needed}
+        for name in needed:
+            if name not in squads or not squads[name].ready or not squads[name].character:
+                raise ValueError(f'Configure referenced squad: {name}')
         infos = {'User Squad': character_info}
         seat_cache = {}
         for task in task_set.tasks:
-            if task.kind == 'ANIMATION':
+            if task.kind in ANIMATION_TASKS:
                 if task.target not in infos:
                     infos[task.target] = runtime.read_character(Path(session.project_path) / 'tags', squads[task.target].character)
                 graph = runtime.tag_path(Path(session.project_path) / 'tags', infos[task.target].graph, 'model_animation_graph')
@@ -482,15 +691,17 @@ class Job:
                            else any(task.seat in seat for seat in seat_cache[vehicle]))
                 if not matches:
                     raise ValueError(f'Vehicle {name} has no seat matching {task.seat}')
+                if task.kind == 'BOARD_VEHICLE' and task.value and task.value not in seat_cache[vehicle]:
+                    raise ValueError(f'Vehicle {name} has no boarding seat {task.value}')
         issues = task_issues(task_set, protocol=session.protocol, main_vehicle=spec.vehicle, character_infos=infos)
         if issues: raise ValueError('\n'.join(issues[:6]))
         if spec.character.casefold() != character_info.character.casefold():
             raise ValueError('Character options do not match the preview setup')
-        used = {name for task in task_set.tasks if task.kind in POINT_TASKS
-                for name in (task.point, task.facing) if name}
-        spec = replace(spec, extra_points=tuple((p.name, runtime.Point(p.x, p.y, p.yaw, p.pitch, scenario_reference=p.name if p.use_scenario else ''))
+        used = {name for task in task_set.tasks for name in point_references(task)}
+        spec = replace(spec, extra_points=tuple((p.name, runtime.Point(p.x, p.y, p.yaw, p.pitch, p.from_camera, scenario_reference=p.name if p.use_scenario else '', z=p.z, use_xyz=p.use_xyz, roll=p.roll, space=p.space, object_name=p.object_name, marker=p.marker, actor_index=p.actor_index, follow=p.follow))
                                                 for p in task_set.points if p.name in used), squads=tuple(s.spec() for s in squads.values()))
         self.session, self.spec, self.info, self.task_set = session, spec, character_info, task_set
+        self.full_plan, self.repeat_plan = full_plan, repeat_plan
         self.infos = infos
         self.owner = uuid.uuid4().hex
         self.connections = getattr(session.info(), 'connections', 0)
@@ -502,49 +713,69 @@ class Job:
         self.done = False
         self.status = 'Checking scenario objectives…' if bindings else 'Creating preview…'
         self.phase = 'OBJECTIVES' if bindings else 'CREATE'
-        self.future = (runtime.check_objectives(session, bindings) if bindings
-                       else runtime.start(session, 'CREATE', spec=spec, owner=self.owner))
+        self.bindings = bindings
+        self.future = None
+        if start:
+            self.start()
+
+    def start(self):
+        """Start a fully validated job once; deferred construction allocates nothing."""
+        if self.future is not None or self.done:
+            raise ValueError('This job has already started or stopped')
+        self.future = (runtime.check_objectives(self.session, self.bindings) if self.bindings
+                       else runtime.start(self.session, 'CREATE', spec=self.spec, owner=self.owner))
 
     def _submit(self, action, phase, **kwargs):
+        self.pending_action = action, phase, kwargs
         self.future = runtime.start(self.session, action, owner=self.owner, timeout=5, **kwargs)
         self.phase = phase
 
-    def stop(self):
+    def stop(self, *, remove=True):
         self.done = True
         self.future.cancel()
         self.status = 'Stopping…'
         # Queued behind an in-flight CREATE: its ownership token is checked on
         # the worker, so stopping cannot erase a replacement preview.
-        return runtime.start(self.session, 'STOP', owner=self.owner, timeout=5)
+        return runtime.start(self.session, 'STOP' if remove else 'CANCEL_MOVEMENT', owner=self.owner, timeout=5)
 
-    def _next(self, tick):
+    def _next(self, tick, *, script_ready=False):
         if self.index >= len(self.task_set.tasks):
-            if not self.task_set.loop:
-                if any(t.kind in MOVEMENT_TASKS for t in self.task_set.tasks):
+            if not self.task_set.loop or self.task_set.repeat_count and self.cycle >= self.task_set.repeat_count:
+                if any(t.kind in THREADED_TASKS for t in self.task_set.tasks):
                     self.status = 'Finishing movement…'
                     self._submit('MOVEMENTS', 'FINISH_MOVEMENTS')
                 else:
                     self.done = True
                     self.status = 'Task set finished'
                 return
-            self.index = self.task_set.loop_start
+            self.task_set = self.repeat_plan
+            self.index = 0
             self.cycle += 1
+            if self.task_set.respawn_each_pass:
+                self.task_set = self.full_plan
+                self.index = 0  # Reapply setup and explicit spawn tasks for the new actors.
+                self._submit('CREATE', 'CREATE', spec=self.spec)
+                return
             if self.task_set.reset_position:
                 self._submit('RESTART', 'RESET')
                 return
         task = self.task_set.tasks[self.index]
+        if task.kind == 'SCRIPT' and not script_ready:
+            self.status = 'Waiting for pending movement before custom script…'
+            self._submit('MOVEMENTS', 'SCRIPT_DRAIN')
+            return
         self.status = f'{self.index + 1}/{len(self.task_set.tasks)} · {task.label} · Pass {self.cycle}'
         self.started_tick = tick
-        if task.kind == 'ANIMATION':
+        if task.kind in ANIMATION_TASKS:
             info = self.infos[task.target]
-            self._submit('PLAY', 'ANIMATION_SENT', graph=info.graph, character=info.character,
+            self._submit('PLAY_LOOP' if task.kind == 'ANIMATION_LOOP' else 'PLAY', 'INSTANT' if task.kind == 'ANIMATION_LOOP' else 'ANIMATION_SENT', graph=info.graph, character=info.character,
                          animation=task.animation, reset_position=False, target=task.target)
         elif task.kind == 'WAIT':
             self._submit('SAMPLE', 'WAIT')
         elif task.kind in {'TELEPORT_START', 'TELEPORT_DESTINATION'}:
             self._submit(task.kind, 'INSTANT')
         else:
-            phase = 'MOVEMENT_SENT' if task.kind in MOVEMENT_TASKS and task.wait else 'VEHICLE_SENT' if task.wait and task.kind in VEHICLE_ACTOR_TASKS else 'INSTANT'
+            phase = 'MOVEMENT_SENT' if task.kind in THREADED_TASKS and task.wait else 'VEHICLE_SENT' if task.wait and task.kind in VEHICLE_ACTOR_TASKS else 'INSTANT'
             self._submit('TASK', phase, task=task)
 
     def pump(self):
@@ -555,14 +786,23 @@ class Job:
             self.future.cancel()
             self.done = True
             self.status = ('Connection changed; playlist stopped without replay. Reconnect and use Stop to cancel movement'
-                           if any(t.kind in MOVEMENT_TASKS for t in self.task_set.tasks)
+                           if any(t.kind in THREADED_TASKS for t in self.task_set.tasks)
                            else 'Connection changed; task set stopped without replay')
             return
         if not self.future.done():
             return
         try:
             value = self.future.result()
-            if self.phase == 'FAILED_CLEANUP':
+            if self.phase == 'RECOVER_CHECK':
+                if value:
+                    self._failed(self.failure_status)
+                else:
+                    self.task_set = self.full_plan
+                    self.index = 0
+                    self.last_tick = self.started_tick = None
+                    self.status = 'Actor died; respawning and restarting tasks…'
+                    self._submit('CREATE', 'CREATE', spec=self.spec)
+            elif self.phase == 'FAILED_CLEANUP':
                 self.done = True
                 self.status = self.failure_status
             elif self.phase == 'OBJECTIVES':
@@ -588,6 +828,9 @@ class Job:
                 self.last_tick = tick
                 if self.phase == 'NEXT':
                     self._next(tick)
+                elif self.phase == 'SCRIPT_DRAIN':
+                    if remaining: self._next(tick, script_ready=True)
+                    else: self._submit('MOVEMENTS', 'SCRIPT_DRAIN')
                 elif self.phase == 'FINISH_MOVEMENTS':
                     if remaining:
                         self.done = True
@@ -600,6 +843,10 @@ class Job:
                         self.index += 1
                         self._next(tick)
                     elif tick - self.started_tick >= task.timeout_ticks:
+                        if task.kind in {'GO_TO_VEHICLE', 'BOARD_VEHICLE'}:
+                            raise runtime.MantiniError(f'Timed out entering {task.vehicle}/{task.seat}; check occupants, seat restrictions, boarding animations and pathfinding')
+                        if task.kind in {'USE_EQUIPMENT', 'EQUIPMENT_POINT', 'EQUIPMENT_TARGET'}:
+                            raise runtime.MantiniError(f'Equipment timed out for {task.target}; check recharge, charges and activation animations, or increase Timeout')
                         raise runtime.MantiniError(f'Movement timed out: {task.label}; check points, pathfinding and the selected actor or vehicle')
                     else:
                         self._submit('ARRIVAL', 'MOVEMENT_WAIT', task=task)
@@ -619,15 +866,25 @@ class Job:
                 else:
                     self._submit('SAMPLE', self.phase, target=self.task_set.tasks[self.index].target if self.phase == 'ANIMATION' else 'User Squad')
         except Exception as exc:
-            if self.phase == 'FAILED_CLEANUP':
+            if isinstance(exc, runtime.FollowerRecoveryPending) and hasattr(self, 'pending_action'):
+                self.status = str(exc)
+                action, phase, kwargs = self.pending_action
+                self._submit(action, phase, **kwargs)
+            elif self.phase == 'FAILED_CLEANUP':
                 self.done = True
                 self.status = self.failure_status + f'; movement cleanup: {exc}'
-            elif any(t.kind in MOVEMENT_TASKS for t in self.task_set.tasks) and self.phase not in {'OBJECTIVES', 'CREATE'}:
+            elif self.task_set.restart_on_death and self.phase not in {'CREATE', 'OBJECTIVES', 'RECOVER_CHECK'}:
                 self.failure_status = f'Stopped: {exc}'
-                try: self._submit('CANCEL_MOVEMENT', 'FAILED_CLEANUP')
-                except Exception:
-                    self.done = True
-                    self.status = self.failure_status
+                try: self._submit('LIVING', 'RECOVER_CHECK')
+                except Exception: self._failed(self.failure_status)
             else:
-                self.done = True
-                self.status = f'Stopped: {exc}'
+                self._failed(f'Stopped: {exc}')
+
+    def _failed(self, status):
+        self.failure_status = status
+        if any(t.kind in THREADED_TASKS for t in self.task_set.tasks) and self.phase not in {'OBJECTIVES', 'CREATE'}:
+            try:
+                self._submit('CANCEL_MOVEMENT', 'FAILED_CLEANUP')
+                return
+            except Exception: pass
+        self.done, self.status = True, status

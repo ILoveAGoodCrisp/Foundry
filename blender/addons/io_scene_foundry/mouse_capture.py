@@ -213,16 +213,35 @@ def code32(plan, base, memory):
         branch(c, b'\xe8', memory + 0x400)
         c.emit(bytes.fromhex('83 c4 04 31 c0 c2 10 00'))
     c.label('forward')
-    c.emit(b'\xff\x25' + word(base + p['defwindow']))
+    entry = next(((rva, original) for name, rva, original in p.get('sites', ())
+                  if name == 'window_entry'), None)
+    if entry:
+        # H2 consumes WM_LBUTTONDOWN itself, without reaching DefWindowProc.
+        # Forward all other messages (including clicks while already captured)
+        # through the original WndProc, with its arguments and stack untouched.
+        rva, original = entry
+        prologue = bytes.fromhex(original)
+        c.emit(prologue)
+        branch(c, b'\xe9', base + rva + len(prologue))
+    else:
+        c.emit(b'\xff\x25' + word(base + p['defwindow']))
     chunks[0x500] = c.finish()
     return chunks
 
 
 def original_memory_bytes(profile, name, original, base):
-    if profile['bits'] == 32 and name.startswith('window'):
+    if profile['bits'] == 32 and name in {'window', 'window_2'}:
         # PE relocations adjust x86's absolute import operand before entry.
         return b'\xff\x15' + struct.pack('<I', base + profile['defwindow'])
     return bytes.fromhex(original)
+
+
+def site_patch(name, address, memory, original):
+    targets = {'initialize': 0, 'toggle': 0x400, 'window': 0x500, 'window_2': 0x500,
+               'window_entry': 0x500}
+    opcode = b'\xe9' if name in {'toggle', 'window_entry'} else b'\xe8'
+    data = opcode + struct.pack('<i', memory + targets[name] - address - 5)
+    return data + b'\x90' * (len(bytes.fromhex(original)) - len(data))
 
 
 def install(handle, base, plan):
@@ -274,12 +293,9 @@ def install(handle, base, plan):
     for offset, data in chunks.items():
         write(memory + offset, data)
     protect(memory, 0x1000, 0x20)
-    targets = {'initialize': 0, 'toggle': 0x400, 'window': 0x500, 'window_2': 0x500}
     for name, rva, original in plan.profile['sites']:
         address = base + rva
-        opcode = b'\xe9' if name == 'toggle' else b'\xe8'
-        data = opcode + struct.pack('<i', memory + targets[name] - address - 5)
-        data += b'\x90' * (len(bytes.fromhex(original)) - len(data))
+        data = site_patch(name, address, memory, original)
         old = protect(address, len(data), 0x40)
         try:
             write(address, data)
