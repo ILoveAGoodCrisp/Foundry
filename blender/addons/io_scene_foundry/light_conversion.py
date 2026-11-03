@@ -263,7 +263,8 @@ def switch_lights(objects, halo):
     """Cache both complete datablocks on objects so switching also survives save."""
     from . import utils
     objects = list(objects)
-    primary = [ob for ob in objects if ob.type == 'LIGHT' and not ob.get('foundry_h2_preview_companion')]
+    primary = [ob for ob in objects if ob.type == 'LIGHT' and not ob.get('foundry_h2_preview_companion')
+               and not ob.get('foundry_area_light_source_object')]
     primary_set, helpers = set(primary), []
     target_key, source_key = (HALO_DATA, BLENDER_DATA) if halo else (BLENDER_DATA, HALO_DATA)
     targets = {}
