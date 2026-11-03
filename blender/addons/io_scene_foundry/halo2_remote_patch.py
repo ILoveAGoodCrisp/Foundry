@@ -45,7 +45,7 @@ def _complete(c, box):
     _version(c, box)
 
 
-def bootstrap(p, runtime, base, memory):
+def bootstrap(p, runtime, base, memory, model_update=0):
     """cdecl update wrapper; all network functions here are also cdecl."""
     state, owned = memory + 0x1000, memory + OWNED_ENDPOINT_OFFSET
     c = _X86(memory)
@@ -106,6 +106,8 @@ def bootstrap(p, runtime, base, memory):
     c.label('clear')
     c.integer(state + 16, 0)
     c.label('update')
+    if model_update:
+        c.call(model_update)
     c.rip(b'\xe9', base + p.update)
     return c.finish()
 
@@ -161,7 +163,7 @@ def _node(c):
     c.jump(b'\x0f\x85', 'bad_type')
 
 
-def evaluate_code(p, base, memory):
+def evaluate_code(p, base, memory, binding_callback=0):
     box = memory + MAILBOX_OFFSET
     c = _X86(memory + 0x800)
     c.emit(b'\x55\x8b\xec\x83\xec\x04\x53\x56\x57')
@@ -199,6 +201,11 @@ def evaluate_code(p, base, memory):
     c.label('bad_type')
     c.integer(box + 8, 4)
     c.label('typed')
+    if binding_callback:
+        c.push(box)
+        c.emit(b'\xff\x75\x0c')
+        c.call(binding_callback)
+        c.emit(b'\x83\xc4\x08')
     _version(c, box)
     c.emit(b'\xff\x75\x10\xff\x75\x0c\xff\x75\x08')
     c.call(base + p['evaluate'])  # void cdecl(thread datum, syntax datum, destination*)
@@ -262,9 +269,9 @@ def send_guard_code(p, endpoint, base, memory):
 def install(process, port, memory):
     profile, base = process.image.profile, process.base
     p = RUNTIME[process.image.build.sha256]
-    functions = ((0, 0x400, bootstrap(profile, p, base, memory)),
+    functions = ((0, 0x400, bootstrap(profile, p, base, memory, getattr(process, '_object_update_callback', 0))),
                  (0x400, 0x400, handler_code(p, base, memory)),
-                 (0x800, 0x400, evaluate_code(p, base, memory)),
+                 (0x800, 0x400, evaluate_code(p, base, memory, getattr(process, '_object_binding_callback', 0))),
                  (0xc00, 0x200, completion_code(p, base, memory)),
                  (0xe00, 0x200, send_guard_code(p, profile.endpoint, base, memory)))
     for offset, limit, body in functions:

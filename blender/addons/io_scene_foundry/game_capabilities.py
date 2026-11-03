@@ -17,6 +17,7 @@ FEATURE_GAMES = {
     'airprobes': LIGHTING_GAMES,
     'lighting_info': LIGHTING_GAMES,
     'lightmap_region': LIGHTING_GAMES,
+    'lightmap_tag_regions': frozenset({'halo3', 'halo3odst', 'reach'}),
     'external_gr2': GAMES - LEGACY_GAMES,
     'composite_animation': CORINTH_GAMES,
 }

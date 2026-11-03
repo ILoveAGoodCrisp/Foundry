@@ -97,7 +97,7 @@ def handler_code(p, base, memory):
     return c.finish(), 0x28
 
 
-def evaluate_code(p, base, memory):
+def evaluate_code(p, base, memory, binding_callback=0):
     box = memory + MAILBOX_OFFSET
     c = _Code(memory + 0x800)
     c.emit(b'\x48\x83\xec\x48')
@@ -146,6 +146,10 @@ def evaluate_code(p, base, memory):
     c.label('bad_type')
     _integer(c, box + 8, EXECUTION_ERROR)
     c.label('typed')
+    if binding_callback:
+        c.emit(b'\x8b\x4c\x24\x24')
+        c.rip(b'\x48\x8d\x15', box)
+        c.call(binding_callback)
     _version(c, box)
     c.emit(b'\x8b\x4c\x24\x20\x8b\x54\x24\x24'
            b'\x44\x8b\x44\x24\x28\x4c\x8b\x4c\x24\x30')
@@ -222,10 +226,14 @@ def send_guard_code(p, endpoint, base, memory):
 def install(process, port, memory, register_unwind):
     profile, base = process.image.profile, process.base
     p = {'halo3': RUNTIME, 'halo3odst': ODST_RUNTIME}[profile.game][profile.tool]
-    code = bootstrap(profile, base, memory, register_unwind, unwind_table=0x1600, unwind_count=4,
-                     owned_endpoint=memory + OWNED_ENDPOINT_OFFSET)
+    extra_records = getattr(process, '_object_unwind_records', ())
+    code = bootstrap(profile, base, memory, register_unwind, unwind_table=0x1600, unwind_count=4 + len(extra_records),
+                     owned_endpoint=memory + OWNED_ENDPOINT_OFFSET,
+                     model_update=getattr(process, '_object_update_callback', 0))
     functions = [(0, code, 0x28), (0x400, *handler_code(p, base, memory)),
-                 (0x800, *evaluate_code(p, base, memory)), (0xc00, *completion_code(p, base, memory))]
+                 (0x800, *evaluate_code(p, base, memory, getattr(process, '_object_binding_callback', 0))),
+                 (0xc00, *completion_code(p, base, memory))]
+    records = list(extra_records)
     for index, (offset, body, stack) in enumerate(functions):
         limit = SEND_GUARD_OFFSET - offset if offset == 0xc00 else 0x400
         if len(body) >= limit:
@@ -235,8 +243,9 @@ def install(process, port, memory, register_unwind):
         # All wrappers have a single four-byte SUB RSP prologue and preserve
         # nonvolatile registers by leaving them untouched.
         process.write(unwind, bytes([1, 4, 1, 0, 4, ((stack // 8 - 1) << 4) | 2, 0, 0]))
-        process.write(memory + 0x1600 + index * 12,
-                      struct.pack('<III', memory + offset - base, memory + offset + len(body) - base, unwind - base))
+        records.append((memory + offset - base, memory + offset + len(body) - base, unwind - base))
+    for index, record in enumerate(sorted(records)):
+        process.write(memory + 0x1600 + index * 12, struct.pack('<III', *record))
     guard = send_guard_code(p, profile.endpoint, base, memory)
     if len(guard) >= 0x1000 - SEND_GUARD_OFFSET:
         raise ValueError('H3/ODST HaloScript send guard exceeds its code region')

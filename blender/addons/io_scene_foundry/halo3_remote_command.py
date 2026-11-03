@@ -38,7 +38,7 @@ class MemoryReplyConnection(RemoteCommandConnection):
         super().__init__(connection, protocol)
         self.process = process
 
-    def request(self, expression, timeout=5.0):
+    def request(self, expression, timeout=5.0, *, object_datum=None, object_epoch=None):
         encode_expression(expression, self.protocol)
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError('Timeout must be finite and positive')
@@ -49,6 +49,8 @@ class MemoryReplyConnection(RemoteCommandConnection):
             frame = encode_expression(request_prefix(request_id) + expression, REACH_PROTOCOL)
             deadline = time.monotonic() + timeout
             try:
+                if object_datum is not None:
+                    self.process.bind_script_object(request_id, object_datum, object_epoch)
                 self.socket.settimeout(timeout)
                 self.socket.sendall(frame)
                 while True:
@@ -64,7 +66,9 @@ class MemoryReplyConnection(RemoteCommandConnection):
                     if reply is not None and reply[0] == request_id:
                         _, status, type_id, value = reply
                         if status == 2:
-                            if not 4 <= type_id <= 8:
+                            # Object results are salted 32-bit datums, not pointers.
+                            object_types = range(65, 72) if self.protocol.game == 'halo3' else range(67, 74) if self.protocol.game == 'halo3odst' else ()
+                            if not 4 <= type_id <= 8 and type_id not in object_types:
                                 raise ScriptExecutionError(
                                     f'Command completed, but HaloScript return type {type_id} is not supported yet')
                             return ScriptResult(type_id, value)
@@ -87,6 +91,9 @@ class MemoryReplyConnection(RemoteCommandConnection):
             except (OSError, ValueError):
                 self.close()
                 raise
+            finally:
+                if object_datum is not None:
+                    self.process.clear_script_object()
 
 
 # Retain the existing Python API while sharing the mailbox client with H2.
