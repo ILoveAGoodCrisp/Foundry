@@ -26,6 +26,15 @@ def _warn_once(message):
 
 def _theme_icons_dir():
     try:
+        addon = bpy.context.preferences.addons.get(__package__.rpartition('.')[0])
+        theme = getattr(addon.preferences, 'icon_theme', 'AUTO') if addon else 'AUTO'
+        if theme == 'DARK':
+            return icons_dir
+        if theme == 'LIGHT':
+            return icons_light_dir if icons_light_dir.is_dir() else icons_dir
+    except AttributeError:
+        pass
+    try:
         color = bpy.context.preferences.themes[0].user_interface.wcol_regular.inner
         brightness = 0.2126 * color[0] + 0.7152 * color[1] + 0.0722 * color[2]
         if brightness >= 0.5 and icons_light_dir.is_dir():
