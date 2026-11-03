@@ -9,6 +9,7 @@ from . import export
 from . import keymap
 from . import icons
 from . import preferences
+from . import preference_store
 
 modules = [
     preferences,
@@ -27,11 +28,19 @@ def register():
     bpy.app.handlers.save_post.append(startup.save_object_positions_to_tags)
     for module in modules:
         module.register()
+    addon = bpy.context.preferences.addons.get(__package__)
+    if addon is not None:
+        preference_store.restore(addon.preferences)
     startup.load_projects()
     from .tags import detail_mip_lod
     detail_mip_lod.register()
 
 def unregister():
+    from . import h1_tag_reload
+    h1_tag_reload.stop_all()
+    addon = bpy.context.preferences.addons.get(__package__)
+    if addon is not None:
+        preference_store.save(addon.preferences)
     from .tags import detail_mip_lod
     detail_mip_lod.unregister()
     bpy.app.handlers.save_post.remove(startup.save_object_positions_to_tags)
