@@ -366,7 +366,6 @@ class RenderModelMetadataTag(BlenderTag, TagDocument):
 
     def sky_data(self) -> RenderModelSkyData:
         root = self.tag.root()
-        flags = self.required_field(root, 'flags')
         light_field = root.field('sky lights')
         lights = []
         if light_field is not None:
@@ -393,15 +392,13 @@ class RenderModelMetadataTag(BlenderTag, TagDocument):
             field = root.field(name)
             return default if field is None else float(field.value)
 
-        def optional_flag(name: str) -> bool:
-            try:
-                return bool(flags.get_flag(name))
-            except KeyError:
-                return False
-
         return RenderModelSkyData(
-            is_sky=optional_flag('this is supposed to be a sky'),
-            sun_as_vmf_light=optional_flag('sun as vmf light'),
+            # H3/ODST identify skies by their light block and store every
+            # light there; the sky flags and separate sun array are Reach-only.
+            is_sky=(bool(lights) if self.game in {'halo3', 'halo3odst'} else
+                    self.optional_flag(root, 'flags', 'this is supposed to be a sky')),
+            sun_as_vmf_light=(self.game in {'halo3', 'halo3odst'} or
+                              self.optional_flag(root, 'flags', 'sun as vmf light')),
             lights=tuple(lights),
             sun=sun,
             sun_bounce_scale=optional_real('sun 1st bounce scaler', 1.0),

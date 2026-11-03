@@ -145,17 +145,20 @@ class ScenarioDocument(TagDocument):
         self.tag_has_changes = True
 
     def camera_points(self) -> list[ScenarioCameraPoint]:
-        fields = block_fields(self.game, 'cutscene camera points')
         points = []
         for row in self.block(self.tag.root(), 'cutscene camera points'):
             orientation = self.value(row, 'orientation')
             flags = row.field('flags')
+            # Existing tags retain their own layout, not the current kit schema.
+            fov = row.field('field of view')
+            camera_type = row.field('type')
+            zone = row.field('zone set')
             points.append(ScenarioCameraPoint(str(self.value(row, 'name')),
                 tuple(self.value(row, 'position').to_array()),
                 (orientation.yaw, orientation.pitch, orientation.roll),
-                float(self.value(row, 'field of view')) if 'field of view' in fields else 0.,
-                camera_type=self.required_field(row, 'type').options().current if 'type' in fields else 0,
-                zone_set_index=int(self.value(row, 'zone set')) if 'zone set' in fields else -1,
+                float(fov.value) if fov is not None else 0.,
+                camera_type=camera_type.options().current if camera_type is not None else 0,
+                zone_set_index=int(zone.value) if zone is not None else -1,
                 edit_as_relative=any(name == 'edit as relative' and enabled for _, name, enabled in flags.options().flags) if flags is not None else False))
         return points
 
@@ -680,15 +683,16 @@ class ScenarioMetadataTag(BlenderTag, ScenarioDocument):
                 return bsps[index]
 
     def _sky_name(self, element):
-        if self.game not in {'halo1', 'halo2'}:
+        name_field = element.field('name')
+        if self.game not in {'halo1', 'halo2'} and name_field is not None:
             root = self.tag.root()
             object_names = self.block(root, 'object names')
-            index = self.value(element, 'name')
+            index = name_field.value
             if isinstance(index, int) and 0 <= index < len(object_names):
                 name = self.value(object_names[index], 'name')
                 if name:
                     return name
-        reference = self.reference(element, 'sky')
+        reference = self.reference(element, 'sky', skip_unsupported=True)
         return reference.ShortName if reference is not None else None
 
     @staticmethod
@@ -831,7 +835,7 @@ class ScenarioMetadataTag(BlenderTag, ScenarioDocument):
     def survival_mode(self):
         if self.game in {'halo1', 'halo2', 'halo3', 'halo3odst'}:
             return False
-        return self.scenario_type() == 0 and self.required_field(self.tag.root(), 'flags').get_flag('survival')
+        return self.scenario_type() == 0 and self.optional_flag(self.tag.root(), 'flags', 'survival')
 
     def get_bsp_names(self):
         _, bsps, _ = self._blocks()
@@ -861,7 +865,10 @@ class ScenarioMetadataTag(BlenderTag, ScenarioDocument):
             return None
         for element in zone_sets:
             if self.value(element, 'name') == zone_set:
-                return int(self.value(element, name))
+                # Older layouts may not store this selection mask. In that
+                # case, leave the corresponding geometry unfiltered.
+                field = element.field(name)
+                return int(field.value) if field is not None else None
         return None
 
     def get_bsp_paths(self, zone_set='', *, bsp_mask=None):
@@ -892,6 +899,10 @@ class ScenarioMetadataTag(BlenderTag, ScenarioDocument):
         assignments = []
         for index, element in enumerate(designs):
             if active is not None and index not in active:
+                continue
+            # Stock tags can retain a BSP layout from before structure designs
+            # were supported, even within the same game.
+            if element.field('structure design') is None:
                 continue
             reference = self.reference(element, 'structure design')
             if self.path_exists(reference):
@@ -1042,14 +1053,14 @@ class ScenarioMetadataTag(BlenderTag, ScenarioDocument):
     def get_sky_paths(self):
         root = self.tag.root()
         return [reference.RelativePathWithExtension for element in self.block(root, 'skies')
-                if (reference := self.reference(element, 'sky')) is not None
+                if (reference := self.reference(element, 'sky', skip_unsupported=True)) is not None
                 and self.path_exists(reference)]
 
     def get_sky_references(self):
         """Return every sky slot in tag order, including unresolved references."""
         return [reference.RelativePathWithExtension if reference is not None else ""
                 for element in self.block(self.tag.root(), 'skies')
-                for reference in (self.reference(element, 'sky'),)]
+                for reference in (self.reference(element, 'sky', skip_unsupported=True),)]
 
     def child_scenario_paths(self):
         root = self.tag.root()

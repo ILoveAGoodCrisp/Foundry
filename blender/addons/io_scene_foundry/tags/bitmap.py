@@ -1,6 +1,7 @@
 """Blender-facing bitmap extraction backed by blam-tags."""
 
 from math import sqrt
+from functools import cached_property
 import os
 import struct
 from pathlib import Path
@@ -10,6 +11,7 @@ from ..constants import NormalType
 from ..bitmap_usage import CLASSIC_GAMES, bitmap_usage_names, infer_bitmap_usage, resolve_bitmap_usage
 from .backend import TagDocument
 from .blender import BlenderTag
+from .bitmap_source import decode_color_plate, color_plate_frames, tiff_has_source_pixels, SOURCE_DESCRIPTION
 from .. import utils
 import bpy
 
@@ -128,6 +130,7 @@ def apply_bitmap_info_color_space(image: bpy.types.Image, info: BitmapInfo):
 def bitmap_to_image(path: str | Path, always_extract_bitmaps=False, *, frame_index=None) -> BitmapInfo:
     
     image = None
+    extracted = False
     
     data_dir = utils.get_data_path()
     tags_dir = utils.get_tags_path()
@@ -148,7 +151,7 @@ def bitmap_to_image(path: str | Path, always_extract_bitmaps=False, *, frame_ind
     
     with BitmapTag(path=rel_path) as bitmap:
         if not bitmap.has_bitmap_data(): return info
-        bitmap_frame_count = len(bitmap.block_bitmaps)
+        bitmap_frame_count = max(1, len(bitmap.block_bitmaps))
         if frame_index is not None and not 0 <= frame_index < bitmap_frame_count:
             raise BitmapExtractionError(f'Bitmap frame {frame_index} is unavailable for {rel_path}')
         if bitmap.is_cubemap:
@@ -164,9 +167,12 @@ def bitmap_to_image(path: str | Path, always_extract_bitmaps=False, *, frame_ind
         info.curve = bitmap.curve_index()
         info.for_normal = bitmap.used_as_normal_map()
         info.shader_type = bitmap.get_shader_type()
-        first_bitmap = bitmap.block_bitmaps[frame_index or 0]
-        array_shape = tuple(int(bitmap.required_field(first_bitmap, key).value)
-                            for key in ('width', 'height', 'depth'))
+        if len(bitmap.block_bitmaps):
+            first_bitmap = bitmap.block_bitmaps[frame_index or 0]
+            array_shape = tuple(int(bitmap.required_field(first_bitmap, key).value)
+                                for key in ('width', 'height', 'depth'))
+        else:
+            array_shape = (*bitmap.source_color_plate[:2], 1)
         incomplete_cubemap_sequence = False
         if info.cubemap and len(bitmap.block_bitmaps) > 1:
             # Prefer the numbered sequence over a stale single-image preview.
@@ -186,6 +192,7 @@ def bitmap_to_image(path: str | Path, always_extract_bitmaps=False, *, frame_ind
         if (always_extract_bitmaps or incomplete_cubemap_sequence
                 or (frame_index is not None and len(bitmap.block_bitmaps) > 1)):
             info.image_path = bitmap.save_to_tiff(info.for_normal)
+            extracted = True
         elif system_tiff_path.exists():
             info.image_path = str(system_tiff_path)
         elif alt_system_tiff_path.exists():
@@ -196,6 +203,7 @@ def bitmap_to_image(path: str | Path, always_extract_bitmaps=False, *, frame_ind
             info.image_path = str(alt_sequence_tiff_path)
         else:
             info.image_path = bitmap.save_to_tiff(info.for_normal)
+            extracted = True
 
         if info.cubemap:
             source_frame = frame_index if frame_index is not None else 0
@@ -203,7 +211,7 @@ def bitmap_to_image(path: str | Path, always_extract_bitmaps=False, *, frame_ind
             cube_source = Path(bitmap._raw_tiff_save_path(suffix))
             if not cube_source.exists():
                 # A cached preview alone is not sufficient for shader export.
-                bitmap._save_single_raw_tiff(source_frame, suffix, not info.for_normal)
+                bitmap._save_single(info.for_normal, 'tiff', source_frame, suffix)
             
     if not info.image_path:
         return info
@@ -232,6 +240,8 @@ def bitmap_to_image(path: str | Path, always_extract_bitmaps=False, *, frame_ind
         info.image_path = str(sequence_paths[0])
             
     image = bpy.data.images.load(filepath=info.image_path, check_existing=True)
+    if extracted:
+        image.reload()
     if (frame_index is not None or bitmap_frame_count == 1) and image.source == 'SEQUENCE':
         # A previous import may have misclassified this cached image. Keep
         # existing sequence users intact while loading the requested still.
@@ -240,6 +250,7 @@ def bitmap_to_image(path: str | Path, always_extract_bitmaps=False, *, frame_ind
     image.nwo.filepath = utils.relative_path(info.image_path)
     image['foundry_source_bitmap_path'] = utils.relative_path(path)
     image['foundry_bitmap_shape'] = array_shape
+    image['foundry_bitmap_source_pixels'] = tiff_has_source_pixels(info.image_path)
     image.nwo.shader_type = info.shader_type
     if info.cubemap:
         image['foundry_cubemap_source'] = str(cube_source)
@@ -404,21 +415,24 @@ class BitmapTag(BlenderTag, TagDocument):
         bitmap_type = self._select_int(bitmap, 'type')
         if bitmap_type != 0 or width <= 0 or height <= 0:
             return None
-        try:
-            decoded_width, decoded_height, rgba = self._uncompressed_rgba_tiff(
-                self.tag.bitmap_tiff(0))
-        except (IndexError, ValueError) as exc:
-            raise BitmapExtractionError(
-                f'Native bitmap extraction failed for Granny data in {self.path}: {exc}') from exc
-        if (decoded_width, decoded_height) != (width, height):
-            raise BitmapExtractionError(
-                f'Native bitmap dimensions changed in {self.path}: '
-                f'{decoded_width}x{decoded_height}, expected {width}x{height}')
+        source_frames = self.source_bitmap_frames
+        if source_frames:
+            width, height, rgba = source_frames[0]
+        else:
+            try:
+                decoded_width, decoded_height, rgba = self._uncompressed_rgba_tiff(
+                    self.tag.bitmap_tiff(0))
+            except (IndexError, ValueError) as exc:
+                raise BitmapExtractionError(
+                    f'Native bitmap extraction failed for Granny data in {self.path}: {exc}') from exc
+            if (decoded_width, decoded_height) != (width, height):
+                raise BitmapExtractionError(
+                    f'Native bitmap dimensions changed in {self.path}: '
+                    f'{decoded_width}x{decoded_height}, expected {width}x{height}')
         pixels = np.frombuffer(rgba, dtype=np.uint8).copy().reshape(-1, 4)
-        if calc_blue_channel:
+        if calc_blue_channel and not source_frames:
             red = NORMAL_DEBUG_GAMMA_LOOKUP_NP[pixels[:, 0]] / 255.0
-            green_source = 255 - pixels[:, 1] if self.normal_type() == NormalType.OPENGL else pixels[:, 1]
-            green = NORMAL_DEBUG_GAMMA_LOOKUP_NP[green_source] / 255.0
+            green = NORMAL_DEBUG_GAMMA_LOOKUP_NP[pixels[:, 1]] / 255.0
             pixels[:, 0] = np.clip(red * 255 + 0.5, 0, 255).astype(np.uint8)
             pixels[:, 1] = np.clip(green * 255 + 0.5, 0, 255).astype(np.uint8)
             pixels[:, 2] = np.clip(
@@ -663,15 +677,17 @@ class BitmapTag(BlenderTag, TagDocument):
         return struct.pack("<HHI", tag, field_type, count) + value_data
 
     @classmethod
-    def _write_rgba_tiff(cls, path: str, width: int, height: int, rgba: bytes):
-        entries = 11
+    def _write_rgba_tiff(cls, path: str, width: int, height: int, rgba: bytes, *, source=False):
+        entries = 12 if source else 11
         ifd_offset = 8
         ifd_size = 2 + entries * 12 + 4
         bits_per_sample = struct.pack("<HHHH", 8, 8, 8, 8)
         extra_samples = struct.pack("<H", 2)
         bits_offset = ifd_offset + ifd_size
         extra_offset = bits_offset + len(bits_per_sample)
-        pixel_offset = extra_offset + len(extra_samples)
+        description = SOURCE_DESCRIPTION if source else b''
+        description_offset = extra_offset + len(extra_samples)
+        pixel_offset = description_offset + len(description)
 
         ifd = bytearray()
         ifd += struct.pack("<H", entries)
@@ -680,6 +696,8 @@ class BitmapTag(BlenderTag, TagDocument):
         ifd += cls._tiff_entry(258, 3, 4, bits_offset)        # BitsPerSample
         ifd += cls._tiff_entry(259, 3, 1, 1)                  # Compression: none
         ifd += cls._tiff_entry(262, 3, 1, 2)                  # PhotometricInterpretation: RGB
+        if source:
+            ifd += cls._tiff_entry(270, 2, len(description), description_offset)
         ifd += cls._tiff_entry(273, 4, 1, pixel_offset)       # StripOffsets
         ifd += cls._tiff_entry(277, 3, 1, 4)                  # SamplesPerPixel
         ifd += cls._tiff_entry(278, 4, 1, height)             # RowsPerStrip
@@ -695,12 +713,69 @@ class BitmapTag(BlenderTag, TagDocument):
             handle.write(ifd)
             handle.write(bits_per_sample)
             handle.write(extra_samples)
+            handle.write(description)
             handle.write(rgba)
 
     def _raw_tiff_save_path(self, suffix: str):
         if suffix:
             return str(Path(self.data_dir, self.tag_path.RelativePath, f"{self.tag_path.ShortName}{suffix}").with_suffix('.tiff'))
         return str(Path(self.data_dir, self.tag_path.RelativePath).with_suffix('.tiff'))
+
+    @cached_property
+    def source_color_plate(self):
+        if self.game not in {'halo1', 'halo2'}:
+            return None
+        root = self.tag.root()
+        plate = self.required_field(root, 'color plate').as_struct() if self.game == 'halo1' else root
+        data = self.required_field(plate, 'compressed color plate data').value
+        if not data:
+            return None
+        width = int(self.required_field(plate, 'color plate width').value)
+        height = int(self.required_field(plate, 'color plate height').value)
+        try:
+            return decode_color_plate(width, height, data)
+        except ValueError as exc:
+            utils.print_warning(f'{self.path}: cannot recover source color plate ({exc}); using compiled pixels')
+            return None
+
+    @cached_property
+    def source_bitmap_frames(self):
+        plate = self.source_color_plate
+        if plate is None:
+            return None
+        if not len(self.block_bitmaps):
+            return [plate]
+        # Height/EMBM sources are not tangent normals. Preserve the original
+        # separately and use Tool's generated normal pixels for the material.
+        usage = self.get_shader_type().casefold()
+        if 'height' in usage or 'embm' in usage:
+            return None
+        bitmap_type = self._enum_index(self.tag.root(), 'type')
+        if bitmap_type in {0, 4}:
+            return color_plate_frames(plate, len(self.block_bitmaps))
+        if bitmap_type == 2 and len(self.block_bitmaps) == 1:
+            width, height, _ = plate
+            if width % 4 == 0 and height % 3 == 0 and width // 4 == height // 3:
+                return [plate]
+        # Packed sprites, volumes and other cube layouts are not equivalent to
+        # their source plate. Keep that plate without substituting it for an atlas.
+        return None
+
+    def _save_source_color_plate(self):
+        plate = self.source_color_plate
+        if plate is None:
+            return
+        frames = self.source_bitmap_frames
+        # Multi-frame sources retain their full plate beside the frame folder.
+        # Derived previews must never overwrite a height map or sprite source.
+        path = Path(self._raw_tiff_save_path(''))
+        if not frames or (len(frames) == 1 and frames[0] != plate):
+            path = path.with_name(path.stem + '_source.tiff')
+        if path not in path_cache or not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self._write_rgba_tiff(str(path), *plate, source=True)
+            path_cache.add(path)
+        return str(path)
 
     def _raw_cubemap_equirectangular_save_path(self, suffix: str):
         return str(Path(
@@ -842,10 +917,25 @@ class BitmapTag(BlenderTag, TagDocument):
                 f"path={self.tag_path.RelativePath}, requested format={format}"
             )
 
+        frames = self.source_bitmap_frames
+        if frames:
+            save_path = self._raw_tiff_save_path(suffix)
+            Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+            # Source RGB and alpha are already complete. In particular, do not
+            # apply compiled-normal blue reconstruction or gamma conversions.
+            self._write_rgba_tiff(save_path, *frames[frame_index], source=True)
+            if self.is_cubemap:
+                return self._save_cubemap_equirectangular(Path(save_path).read_bytes(), suffix)
+            return save_path
         return self._save_single_raw_tiff(frame_index, suffix, not blue_channel_fix)
         
     def save_to_tiff(self, blue_channel_fix=False, format='tiff') -> str | None:
         global path_cache
+        if format != 'tiff':
+            raise BitmapExtractionError(f'Bitmap extraction only supports TIFF output: {format}')
+        source_path = self._save_source_color_plate()
+        if not len(self.block_bitmaps):
+            return source_path
         first_suffix = "_00001" if len(self.block_bitmaps) > 1 else ""
         expected_tiff_path = (Path(self._raw_cubemap_equirectangular_save_path(first_suffix))
                               if self.is_cubemap else
@@ -857,8 +947,6 @@ class BitmapTag(BlenderTag, TagDocument):
             return str(expected_tif_path)
         
         
-        if not len(self.block_bitmaps):
-            return
         bitmap_elements = self.block_bitmaps
         if len(bitmap_elements) > 1:
             for index in range(len(bitmap_elements)):
@@ -881,12 +969,13 @@ class BitmapTag(BlenderTag, TagDocument):
         return tiff_path
     
     def normal_type(self):
-        if self.game in {'halo1', 'halo2'}:
+        # Standard-orientation normal usages were introduced in Halo 4.
+        if self.game not in {'halo4', 'halo2a'}:
             return NormalType.DIRECTX
-        return NormalType.OPENGL if self._enum_index(self.tag.root(), 'Usage') == 36 else NormalType.DIRECTX
+        return NormalType.OPENGL if self._enum_index(self.tag.root(), 'Usage') in {36, 38} else NormalType.DIRECTX
     
     def has_bitmap_data(self):
-        return len(self.block_bitmaps)
+        return len(self.block_bitmaps) or self.source_color_plate is not None
     
     def is_linear(self):
         return self.curve_index() == 3

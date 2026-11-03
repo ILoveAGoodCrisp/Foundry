@@ -39,7 +39,7 @@ class PhysicsDocument(TagDocument):
             result.append(PhysicsMaterial(
                 name=str(self.value(element, 'name')),
                 global_material=str(self.value(element, 'global material name')),
-                phantom=phantom is not None and int(phantom.value) > -1,
+                phantom=phantom is not None and phantom.value is not None and int(phantom.value) > -1,
             ))
         return result
 
@@ -332,6 +332,11 @@ class PhysicsDocument(TagDocument):
         nodes = [self.value(e, 'name') for e in self.block(self.tag.root(), 'nodes')]
         result = []
         for kind, fields in CONSTRAINT_FIELDS.items():
+            field = self.tag.root().field(kind)
+            # Some classic tags declare optional constraint blocks without a
+            # stored block value. They contain no constraints to import.
+            if field is None or field.type_name == 'block' and field.as_block() is None:
+                continue
             for index, element in enumerate(self.block(self.tag.root(), kind)):
                 body = self.required_field(element, 'constraint bodies').as_struct()
                 a, b = self.value(body, 'node a'), self.value(body, 'node b')

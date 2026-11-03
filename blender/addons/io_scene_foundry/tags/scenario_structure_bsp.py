@@ -412,6 +412,10 @@ class ScenarioStructureBspTag(ScenarioStructureBspMetadataTag):
             prepare_portal_import, dissolve_portal_seams, rectangularize_portal,
             stabilize_portal_tessellation, structure_aligned_portal_indices, snap_portal_vertices,
             recover_solid_portal_outline, restore_halo1_portal_junctions,
+            recover_halo1_portal_collar,
+            unstable_portal_outline,
+            parallel_portal_recovery_indices,
+            conform_halo1_portal_boundaries,
         )
         if collision_tree is None:
             collision_tree = self.portal_collision_tree()
@@ -442,6 +446,24 @@ class ScenarioStructureBspTag(ScenarioStructureBspMetadataTag):
             except (ValueError, TypeError, RecursionError) as error:
                 utils.print_warning(f'Could not certify portal wall volumes: {error}')
                 is_solid = None
+        shared_boundaries = set()
+        shallow_boundaries = set()
+        if self.game == 'halo1' and collision_tree:
+            from .portal_boundaries import (
+                shallow_portal_network, enclosed_portal_network, repair_shared_portal_boundaries,
+            )
+            from .portal_reconstruction import simplify_portals
+            shallow_boundaries = shallow_portal_network(records, collision_tree['planes'])
+            shared_boundaries = shallow_boundaries | enclosed_portal_network(
+                records, collision_tree['planes'], is_solid, excluded=shallow_boundaries)
+            records = repair_shared_portal_boundaries(
+                records, collision_tree['planes'], shared_boundaries,
+                structure_vertices=collision_tree.get('vertices', ()), is_solid=is_solid)
+            cleaned = {r.index: r for r in simplify_portals(records)}
+            records = [cleaned[r.index] if r.index in shared_boundaries else r for r in records]
+            preserved.update(shared_boundaries)
+        parallel_recovery = (parallel_portal_recovery_indices(records, collision_tree['planes'])
+                             if self.game == 'halo1' and collision_tree else set())
         groups, source_records = prepare_portal_import(
             records, self.game, is_solid, preserve_indices=preserved)
         utils.print_step('Imported portals')
@@ -454,31 +476,71 @@ class ScenarioStructureBspTag(ScenarioStructureBspMetadataTag):
         portals_collection.nwo.permutation = layer
         collection.children.link(portals_collection)
         objects = []
+        contact_portals = []
+        preserved_portals = []
+        network_portals = []
         recovered_outline_count = 0
         for group in groups:
             record = group[0]
             ob = Portal(record, group[1:], preserve_coordinates=record.index in preserved).create()
+            if record.index in preserved and record.index not in shared_boundaries:
+                preserved_portals.append((ob, group))
             scale = 100 * import_transform.scale_factor()
             if record.index not in preserved:
                 dissolve_portal_seams(ob.data, group, source_records, is_solid, scale)
-                if (rectangularize_portal(ob.data, group, source_records, is_solid, scale)
-                        or recover_solid_portal_outline(ob.data, group, source_records, is_solid, scale)):
+                # Normally retain H1's clipped perimeter. When both ordinary
+                # triangulations have unstable float32 planes, allow a simpler
+                # outline only through the existing solid/junction proofs.
+                if self.game == 'halo1':
+                    plane_indices = {r.plane_index for r in group}
+                    planes = collision_tree.get('planes', ()) if collision_tree else ()
+                    plane_index = next(iter(plane_indices))
+                    source_plane = (planes[plane_index] if len(plane_indices) == 1
+                                    and 0 <= plane_index < len(planes) else None)
+                    recovered = (source_plane is not None
+                        and all(r.index in parallel_recovery for r in group)
+                        and unstable_portal_outline(ob.data, scale)
+                        and rectangularize_portal(ob.data, group, source_records, is_solid, scale,
+                                                  require_solid_border=True, source_plane=source_plane))
+                else:
+                    recovered = (rectangularize_portal(ob.data, group, source_records, is_solid, scale)
+                        or recover_solid_portal_outline(ob.data, group, source_records, is_solid, scale))
+                if recovered:
                     recovered_outline_count += 1
                 stabilize_portal_tessellation(ob, scale)
             # The compiled tag does not retain the authored exact flag.
             # Import ordinary portals rather than inventing that setting.
             portals_collection.objects.link(ob)
             objects.append(ob)
+            if record.index in shallow_boundaries:
+                network_portals.append(ob)
+            if record.index not in shared_boundaries:
+                contact_portals.append(ob)
         # if recovered_outline_count:
         #     utils.print_step(f'Recovered {recovered_outline_count} portal outlines through solid structure')
         # Align to the actual shared authoring mesh after all portal expansion
         # and reconstruction. A tag-space native contact can differ from the
         # recovered renderer; the finished mesh is what ordinary export uses.
-        snapped = snap_portal_vertices(objects, structure_objects, 0.01 * 100 * import_transform.scale_factor())
+        contact_guard = dict(is_solid=is_solid, scale=100 * import_transform.scale_factor(),
+                             rotation=import_transform.rotation_matrix()) if self.game == 'halo1' else {}
+        snapped = snap_portal_vertices(contact_portals, structure_objects,
+                                      0.01 * 100 * import_transform.scale_factor(), **contact_guard)
         if self.game == 'halo1':
             restore_halo1_portal_junctions(
-                objects, source_records, 100 * import_transform.scale_factor(),
-                import_transform.rotation_matrix())
+                contact_portals, source_records, 100 * import_transform.scale_factor(),
+                import_transform.rotation_matrix(), is_solid=is_solid)
+            for ob, group in preserved_portals:
+                recover_halo1_portal_collar(
+                    ob.data, group, source_records, is_solid,
+                    100 * import_transform.scale_factor())
+            # Preserved wall/junction coordinates can still produce tiny
+            # corner triangles. Change only evaluated triangulation after
+            # contact recovery; keep their editable perimeters intact.
+            for ob in objects:
+                stabilize_portal_tessellation(
+                    ob, 100 * import_transform.scale_factor(), sliver_only=True)
+            conform_halo1_portal_boundaries(
+                objects, network_portals, 100 * import_transform.scale_factor())
         # if snapped:
         #     utils.print_step(f'Aligned {snapped} portal vertices to structure')
         return objects

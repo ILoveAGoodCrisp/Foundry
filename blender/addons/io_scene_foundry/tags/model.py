@@ -38,6 +38,18 @@ class ModelDocument(TagDocument):
             return []
         return [cast(str, self.value(e, 'name')) for e in self.variants()]
 
+    def get_damage_sections(self) -> tuple[str, ...]:
+        """Damage-section names, independent of render-model regions."""
+        if self.game == 'halo1':
+            return ()
+        names = []
+        for damage_info in self.block(self.tag.root(), 'new damage info'):
+            for section in self.block(damage_info, 'damage sections'):
+                name = self.value(section, 'name')
+                if name and name not in names:
+                    names.append(name)
+        return tuple(names)
+
     def get_model_permutations(self) -> list[str]:
         """Return the render permutation names exposed directly by an H1 model."""
         if self.game != 'halo1':
@@ -108,14 +120,17 @@ class ModelDocument(TagDocument):
                   (self.reference_collision_model, self.reference_animation, self.reference_physics_model)))
 
     def get_lighting_info(self):
-        return self.reference(self.tag.root(), 'Lighting Info') if self.game in {'halo4', 'halo2a'} else None
+        root = self.tag.root()
+        if self.game not in {'halo4', 'halo2a'} or root.field('Lighting Info') is None:
+            return None
+        return self.reference(root, 'Lighting Info')
 
     def assign_lighting_info_tag(self, path):
         if self.game in {'halo4', 'halo2a'}:
             self.set_reference(self.tag.root(), 'Lighting Info', path)
 
     def model_materials(self):
-        name = 'materials' if self.game in {'halo3', 'halo3odst'} else 'model materials'
+        name = 'materials' if self.game in {'halo2', 'halo3', 'halo3odst'} else 'model materials'
         return {self.value(e, 'material name'): self.value(e, 'global material name') or self.value(e, 'material name')
                 for e in self.block(self.tag.root(), name) if self.value(e, 'material name')}
 
@@ -162,12 +177,15 @@ class ModelDocument(TagDocument):
                     for region in render.block(render.tag.root(), 'regions')}
 
     def is_sky(self):
-        # This render-model flag was introduced in Reach; H3/ODST do not define it.
-        if self.game != 'reach' or not self.path_exists(self.reference_render_model.Path):
+        if (self.game not in {'halo3', 'halo3odst', 'reach'}
+                or not self.path_exists(self.reference_render_model.Path)):
             return False
         with TagDocument(self.reference_render_model.Path, tags_root=self.tags_root, game=self.game,
                          must_exist=True, definitions=self.definitions) as render:
-            return render.required_field(render.tag.root(), 'flags').get_flag('this is supposed to be a sky')
+            if self.game in {'halo3', 'halo3odst'}:
+                lights = render.tag.root().field('sky lights')
+                return lights is not None and bool(lights.as_block())
+            return render.optional_flag(render.tag.root(), 'flags', 'this is supposed to be a sky')
 
     def variant_region_options(self, variant, state=-1, render_regions=None):
         return {region: list(dict.fromkeys(name for name, _ in choices if name))

@@ -11,6 +11,7 @@ import bpy
 
 from .. import import_transform, utils
 from ..halo2_preview import import_resource
+from ..lighting_preview import light_attribute
 from .bitmap import bitmap_to_image
 from .connected_material import Function
 from .metadata import enum_index
@@ -58,18 +59,8 @@ class Graph:
         node.attribute_name = name
         return node.outputs['Fac']
 
-    def setting(self, data, path, value):
-        node = self.tree.nodes.new('ShaderNodeValue')
-        node.label = path.removeprefix('nwo.').replace('_', ' ')
-        node.outputs[0].default_value = value
-        driver = node.outputs[0].driver_add('default_value').driver
-        driver.type = 'AVERAGE'
-        variable = driver.variables.new()
-        variable.name = 'setting'
-        variable.targets[0].id_type = 'LIGHT'
-        variable.targets[0].id = data
-        variable.targets[0].data_path = path
-        return node.outputs[0]
+    def setting(self, path):
+        return light_attribute(self.tree, path)
 
     def linear_color(self, encoded):
         encoded = self.vector('MAXIMUM', encoded, (0, 0, 0))
@@ -106,6 +97,7 @@ def _runtime_branch(light_node, kind, gel, specular_mask):
     tree.name = 'Halo Light [H2 import v2]'
     tree['foundry_h2_source_group'] = 'Halo Light'
     tree['foundry_h2_import_revision'] = 1
+    tree['foundry_h2_projection_type'] = kind
     light_node.node_tree = tree
     ports = (
         ('H2 Diffuse', 'NodeSocketColor', (1, 1, 1, 1)),
@@ -215,6 +207,9 @@ def sync_specular(data):
     specular = data.get('foundry_h2_specular_light')
     if specular is None:
         return
+    specular.energy = data.energy
+    specular.use_shadow = data.use_shadow
+    specular.specular_factor = float(data.nwo.light_specular_contribution)
     runtime = data.nwo.light_preview_model in {'AUTO', 'LEGACY'}
     data.specular_factor = 0. if runtime else float(data.nwo.light_specular_contribution)
     node, companion_node = preview_node(data), preview_node(specular)
@@ -239,13 +234,9 @@ def configure_object(ob, collection):
     companion.nwo.export_this = False
     companion['foundry_h2_animation_phase'] = phase
     companion['foundry_h2_preview_companion'] = True
+    # Native visibility is an import-time snapshot, without per-frame drivers.
     for prop in ('hide_render', 'hide_viewport'):
-        driver = companion.driver_add(prop).driver
-        driver.type = 'AVERAGE'
-        variable = driver.variables.new()
-        variable.name = 'hidden'
-        variable.targets[0].id = ob
-        variable.targets[0].data_path = prop
+        setattr(companion, prop, getattr(ob, prop))
     return companion
 
 
@@ -271,22 +262,19 @@ def _make_specular(data):
     specular.volume_factor = 0.
     specular.transmission_factor = 0.
     preview_node(specular).inputs['H2 Specular Contribution'].default_value = 1.
-    # Copies may remap self-referencing drivers. Both contributions must follow
-    # the primary light's controls, not drift apart when the user edits them.
-    for curve in specular.node_tree.animation_data.drivers:
-        for variable in curve.driver.variables:
-            for target in variable.targets:
-                if target.id == specular:
-                    target.id = data
-    for setting, source in (('energy', 'energy'), ('use_shadow', 'use_shadow'),
-                            ('specular_factor', 'nwo.light_specular_contribution')):
-        driver = specular.driver_add(setting).driver
-        driver.type = 'AVERAGE'
-        variable = driver.variables.new()
-        variable.name = 'setting'
-        variable.targets[0].id_type = 'LIGHT'
-        variable.targets[0].id = data
-        variable.targets[0].data_path = source
+    # Each companion is parented to its primary light. Standalone uses of the
+    # copied datablock still fall back to their own controls.
+    graph = Graph(specular.node_tree)
+    for node in tuple(specular.node_tree.nodes):
+        if (node.type == 'ATTRIBUTE' and node.attribute_type == 'OBJECT'
+                and node.attribute_name.startswith('nwo.')):
+            destinations = [link.to_socket for link in node.outputs['Fac'].links]
+            parent = light_attribute(specular.node_tree, 'parent.data.' + node.attribute_name).node
+            output = graph.mix(parent.outputs['Alpha'], node.outputs['Fac'], parent.outputs['Fac'],
+                               label='Primary light setting, or local fallback')
+            for socket in destinations:
+                graph.connect(output, socket)
+    utils.arrange(specular.node_tree)
     data['foundry_h2_specular_light'] = specular
     sync_specular(data)
 
@@ -345,8 +333,8 @@ def to_blender(shader, primary_scale='', secondary_scale='', attachment=None):
     graph = Graph(data.node_tree)
     # Keep Foundry's existing authoring controls live. Radius edits scale both
     # sphere contributions proportionally, as runtime placement overrides do.
-    far = graph.setting(data, 'nwo.light_far_attenuation_end', data.nwo.light_far_attenuation_end)
-    near = graph.setting(data, 'nwo.light_far_attenuation_start', data.nwo.light_far_attenuation_start)
+    far = graph.setting('nwo.light_far_attenuation_end')
+    near = graph.setting('nwo.light_far_attenuation_start')
     unscale = 1 / max_size if max_size > 0 else 1.
     graph.connect(graph.math('MULTIPLY', near, unscale), light.inputs['H2 Falloff'])
     graph.connect(graph.math('MULTIPLY', far, unscale), light.inputs['H2 Cutoff'])
@@ -354,7 +342,7 @@ def to_blender(shader, primary_scale='', secondary_scale='', attachment=None):
         graph.connect(graph.math('MULTIPLY', far, radius / end * unscale), light.inputs['H2 Diffuse Radius'])
         graph.connect(graph.math('MULTIPLY', far, specular_radius / end * unscale), light.inputs['H2 Specular Radius'])
     fraction = graph.attribute(primary_scale) if primary_scale else 1.
-    upper = (graph.setting(data, 'nwo.light_intensity', brightness.upper)
+    upper = (graph.setting('nwo.light_intensity')
              if brightness.upper >= 0 else brightness.upper)
     base = graph.mix(fraction, brightness.lower, upper, label='H2 brightness bounds') if primary_scale else upper
     extent = graph.mix(fraction, size.lower, size.upper, label='H2 size bounds')

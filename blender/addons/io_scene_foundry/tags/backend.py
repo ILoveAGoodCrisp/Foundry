@@ -13,6 +13,7 @@ from functools import lru_cache
 from types import TracebackType
 from typing import TYPE_CHECKING, Protocol, Self, cast, runtime_checkable
 import zlib
+import warnings
 
 if TYPE_CHECKING:
     import blam_tags
@@ -229,13 +230,27 @@ class TagDocument:
     def value(self, struct: blam_tags.TagStruct, name: str) -> object:
         return self.required_field(struct, name).value
 
+    def optional_flag(self, struct: blam_tags.TagStruct, name: str, flag: str) -> bool:
+        """Treat feature flags absent from an older stored layout as disabled."""
+        field = struct.field(name)
+        if field is None:
+            return False
+        options = field.options()
+        if options is None or not options.is_flags:
+            raise TypeError(f'{self.path}: {name!r} is not flags')
+        try:
+            return bool(field.get_flag(flag))
+        except KeyError:
+            return False
+
     def block(self, struct: blam_tags.TagStruct, name: str) -> blam_tags.TagBlock:
         block = self.required_field(struct, name).as_block()
         if block is None:
             raise TypeError(f'{self.path}: {name!r} is not a block')
         return block
 
-    def reference(self, struct: blam_tags.TagStruct, name: str) -> TagReference | None:
+    def reference(self, struct: blam_tags.TagStruct, name: str, *,
+                  skip_unsupported: bool = False) -> TagReference | None:
         value = self.value(struct, name)
         if value is None:
             return None
@@ -245,6 +260,10 @@ class TagDocument:
         group = self.api.format_group_tag(group)
         extension = group_names(str(self.definitions / PROFILES[self.game] / '_meta.json')).get(group)
         if extension is None:
+            if skip_unsupported:
+                warnings.warn(f'{self.path}: skipping unsupported {name!r} reference '
+                              f'{path!r} (tag group {group!r})', stacklevel=2)
+                return None
             raise ValueError(f'{self.path}: unknown tag group {group!r}')
         return TagReference(self.tags_root, path.replace('/', '\\'), extension)
 

@@ -399,8 +399,15 @@ class ScenarioStructureLightingInfoTag(BlenderTag, TagDocument):
             if light.lens_flare:
                 self.set_reference(element, 'lens flare reference', light.lens_flare)
 
+    def lightmap_region_names(self):
+        regions = self.tag.root().field('regions')
+        if regions is None:
+            return []
+        return list(dict.fromkeys(name for region in regions.as_block()
+                                  if (name := self.value(region, 'name'))))
+
     def lightmap_regions_to_blender(self, parent_collection=None):
-        if self.corinth:
+        if self.corinth or self.tag.root().field('regions') is None:
             return []
         records = []
         for region in self.block(self.tag.root(), 'regions'):

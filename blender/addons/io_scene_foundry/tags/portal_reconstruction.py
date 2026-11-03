@@ -15,8 +15,46 @@ import numpy as np
 from mathutils import Vector, kdtree
 
 
+def _loses_solid_portal_contact(mesh, before, after, is_solid):
+    """Reject moving a wall-enclosed edge back into an opening.
+
+    Coordinates are in tag units. A complete thin ribbon, including both
+    sides of the cutting plane, is certified against the native collision BSP;
+    point samples alone can miss a narrow opening along a long edge.
+    """
+    if not hasattr(is_solid, 'contains_prism'):
+        return False
+    clearance = .0001
+    for face in mesh.polygons:
+        indices = list(face.vertices)
+        normals = []
+        for points in (before[indices], after[indices]):
+            local = points-points.mean(axis=0)
+            normal = np.cross(local, np.roll(local, -1, axis=0)).sum(axis=0)
+            length = np.linalg.norm(normal)
+            if length <= 1e-16:
+                return True
+            normals.append(normal/length)
+        for a, b in zip(indices, indices[1:]+indices[:1]):
+            if np.array_equal(before[[a, b]], after[[a, b]]):
+                continue
+            enclosed = []
+            for points, normal in zip((before, after), normals):
+                p, q = points[a], points[b]
+                inward = np.cross(normal, q-p)
+                length = np.linalg.norm(inward)
+                if length <= 1e-16:
+                    return True
+                inward *= clearance/length
+                ribbon = np.asarray((p-inward, q-inward, q+inward, p+inward))
+                enclosed.append(is_solid.contains_prism(ribbon, normal, clearance))
+            if enclosed[0] and not enclosed[1]:
+                return True
+    return False
+
+
 def restore_halo1_portal_junctions(portals, source_records, scale, rotation,
-                                  tolerance=.00025, maximum_motion=.03):
+                                  tolerance=.00025, maximum_motion=.03, *, is_solid=None):
     """Reconnect original crossings after independent portal wall recovery.
 
     Recovered outlines may each move a shared corner into the surrounding wall,
@@ -26,6 +64,8 @@ def restore_halo1_portal_junctions(portals, source_records, scale, rotation,
     on multiple imported objects, within the existing .03 tag-unit recovery
     bound. Coplanar fragment contacts keep their certified wall overlap. No
     source metadata survives import and no mesh topology or flags are changed.
+    With a native solid query, reject a whole junction if reconnecting any
+    incident portal would remove an enclosed wall edge.
     """
     if (not np.isfinite(scale) or scale <= 0 or not np.isfinite(tolerance)
             or tolerance <= 0 or not np.isfinite(maximum_motion) or maximum_motion <= 0):
@@ -102,6 +142,11 @@ def restore_halo1_portal_junctions(portals, source_records, scale, rotation,
             after = before.copy()
             for vertex, index in vertices.items():
                 after[vertex] = targets[index]
+            if _loses_solid_portal_contact(ob.data, before, after, is_solid):
+                # Reject every incident junction together, so another portal
+                # cannot retain only its half of a rejected reconnection.
+                rejected.update(vertices.values())
+                continue
             for face in ob.data.polygons:
                 touched = set(face.vertices) & vertices.keys()
                 if not touched:
@@ -134,7 +179,7 @@ def restore_halo1_portal_junctions(portals, source_records, scale, rotation,
     return changed
 
 
-def snap_portal_vertices(portals, structures, tolerance):
+def snap_portal_vertices(portals, structures, tolerance, *, is_solid=None, scale=1., rotation=None):
     """Align nearby portal corners to the finished physical structure mesh.
 
     Call after portal outline recovery, using objects from the same BSP. Keep
@@ -144,6 +189,8 @@ def snap_portal_vertices(portals, structures, tolerance):
     is eligible: compiled fragment boundaries are collision cuts, not source
     portal corners, and moving them independently can open a new leak. Interior
     triangulation vertices stay untouched. No reconstruction data survives import.
+    The optional solid query uses tag coordinates: scale and rotation describe
+    the tag-to-scene conversion, independent of each object's local transform.
     """
     if not np.isfinite(tolerance) or tolerance <= 0:
         return 0
@@ -220,12 +267,23 @@ def snap_portal_vertices(portals, structures, tolerance):
                                            else inverse @ Vector(points[index]))
         if not proposals:
             continue
+        check_wall_contact = hasattr(is_solid, 'contains_prism')
+        if check_wall_contact:
+            tag_transform = rotation.inverted_safe() @ ob.matrix_world if rotation is not None else ob.matrix_world
+            tag_matrix = np.asarray(tag_transform.to_3x3(), dtype=np.float64)
+            tag_offset = np.asarray(tag_transform.translation, dtype=np.float64)
+            old_tag = (np.asarray([v.co[:] for v in mesh.vertices]) @ tag_matrix.T + tag_offset) / scale
         magnitude = np.max(np.abs(old))
         epsilon = max(float(np.spacing(np.float32(magnitude))) * 4, 1e-10)
         while proposals:
             new = old.copy()
             for index, local in proposals.items():
                 new[index] = ob.matrix_world @ local
+            if check_wall_contact:
+                local_after = np.asarray([proposals.get(v.index, v.co)[:] for v in mesh.vertices])
+                new_tag = (local_after @ tag_matrix.T + tag_offset) / scale
+                if _loses_solid_portal_contact(mesh, old_tag, new_tag, is_solid):
+                    break
             invalid = set()
             for face in mesh.polygons:
                 indices = list(face.vertices)
@@ -275,6 +333,69 @@ def _triangle_plane_error(points, triangles):
     normals /= lengths[:, None]
     distances = np.einsum('ij,ij->i', corners[:, 0], normals)
     return float(np.max(np.abs(points @ normals.T - distances)))
+
+
+def parallel_portal_recovery_indices(records, planes):
+    """Select distinct parallel cuts bounding a shared native cluster.
+
+    Isolated or oblique cuts retain their established clipped outlines. Do
+    not apply enclosing-outline recovery to coincident fragments or thin
+    partitions within the two-sided .001-unit volume proof.
+    """
+    by_cluster = defaultdict(list)
+    eligible = set()
+    for record in records:
+        if (record.front_cluster < 0 or record.back_cluster < 0
+                or record.front_cluster == record.back_cluster
+                or not 0 <= record.plane_index < len(planes)):
+            continue
+        plane = np.asarray(planes[record.plane_index], dtype=np.float64)
+        if plane.shape != (4,) or not np.all(np.isfinite(plane)):
+            continue
+        length = np.linalg.norm(plane[:3])
+        if length <= 1e-10:
+            continue
+        normal, distance = plane[:3]/length, plane[3]/length
+        for cluster in (record.front_cluster, record.back_cluster):
+            for other, direction, offset in by_cluster[cluster]:
+                dot = float(normal @ direction)
+                if (record.plane_index != other.plane_index and abs(dot) >= 1-1e-7
+                        and abs(distance-(offset if dot >= 0 else -offset)) > .002):
+                    eligible.update((record.index, other.index))
+            by_cluster[cluster].append((record, normal, distance))
+    return eligible
+
+
+def unstable_portal_outline(mesh, scale):
+    """Identify clipped outlines that need a certified simpler cutting face.
+
+    Float32 triangle planes can disagree appreciably even on an almost planar
+    ngon, especially far from the origin. H1 Tool can then fail its portal
+    plane lookup. This is only an eligibility check: replacing an outline
+    still requires the solid-volume and portal-junction recovery proofs.
+    """
+    if (not np.isfinite(scale) or scale <= 0 or len(mesh.polygons) != 1
+            or len(mesh.polygons[0].vertices) <= 4):
+        return False
+    points = np.asarray([v.co[:] for v in mesh.vertices], dtype=np.float64)/scale
+    if not np.all(np.isfinite(points)):
+        return False
+    local = points-points.mean(axis=0)
+    _, singular, axes = np.linalg.svd(local, full_matrices=False)
+    if singular[1] <= 1e-10 or np.abs(local @ axes[-1]).max() > .0005:
+        return False
+    errors = []
+    for method in ('EAR_CLIP', 'BEAUTY'):
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(mesh)
+            bm.verts.index_update()
+            bmesh.ops.triangulate(bm, faces=list(bm.faces), quad_method='FIXED', ngon_method=method)
+            triangles = [tuple(v.index for v in face.verts) for face in bm.faces]
+            errors.append(_triangle_plane_error(points, triangles))
+        finally:
+            bm.free()
+    return min(errors) > .002
 
 
 def stabilize_halo1_portal(record, tolerance=0.0005):
@@ -428,7 +549,7 @@ def portal_outline(record):
     return record
 
 
-def stabilize_halo1_portal_tessellation(ob, scale):
+def stabilize_halo1_portal_tessellation(ob, scale, *, sliver_only=False, boundary_only=False):
     """Keep an editable ngon while evaluating a stable fan for fragile planes.
 
     Beauty and ear clipping can amplify float32 roundoff in shallow boundary
@@ -436,6 +557,13 @@ def stabilize_halo1_portal_tessellation(ob, scale):
     triangulations drift and a fan substantially reduces the worst plane error.
     Preserve every perimeter point, winding and material; exclude real warps,
     small triangles and faces whose centre is outside their visibility kernel.
+
+    With sliver_only, repair tiny corner triangles on an already planar face
+    instead. Both ordinary triangulations must contain tiny triangles and the
+    fan must improve their minimum area while retaining every boundary point.
+    This mode is safe to consider after contact recovery on preserved outlines.
+    boundary_only retains explicit edge subdivisions on an axis-aligned cut;
+    the fan must still have a valid kernel and well-conditioned triangles.
     """
     mesh = ob.data
     if (len(mesh.polygons) != 1 or len(mesh.polygons[0].vertices) <= 4
@@ -446,6 +574,8 @@ def stabilize_halo1_portal_tessellation(ob, scale):
         return False
     points = np.asarray([mesh.vertices[i].co for i in order], dtype=np.float64)/scale
     if not np.all(np.isfinite(points)):
+        return False
+    if boundary_only and np.min(np.ptp(points, axis=0)) > 1e-8:
         return False
     center = points.mean(axis=0)
     _, singular, axes = np.linalg.svd(points-center, full_matrices=False)
@@ -463,10 +593,12 @@ def stabilize_halo1_portal_tessellation(ob, scale):
     fan_points = np.vstack((points, center))
     corners = fan_points[np.asarray(fan)]
     edges = np.roll(corners, -1, axis=1)-corners
-    heights = np.linalg.norm(np.cross(edges[:, 0], edges[:, 1]), axis=1)/np.linalg.norm(edges, axis=2).max(axis=1)
-    if heights.min() <= .005:
+    fan_areas = np.linalg.norm(np.cross(edges[:, 0], edges[:, 1]), axis=1)
+    heights = fan_areas/np.linalg.norm(edges, axis=2).max(axis=1)
+    if heights.min() <= (.0005 if sliver_only or boundary_only else .005):
         return False
     errors = []
+    minimum_areas = []
     lookup = {index: i for i, index in enumerate(order)}
     for method in ('EAR_CLIP', 'BEAUTY'):
         bm = bmesh.new()
@@ -476,6 +608,10 @@ def stabilize_halo1_portal_tessellation(ob, scale):
             bmesh.ops.triangulate(bm, faces=list(bm.faces), quad_method='FIXED', ngon_method=method)
             triangles = [tuple(lookup[v.index] for v in face.verts) for face in bm.faces]
             errors.append(_triangle_plane_error(points, triangles))
+            if sliver_only:
+                corners = points[np.asarray(triangles)]
+                minimum_areas.append(float(np.linalg.norm(np.cross(
+                    corners[:, 1]-corners[:, 0], corners[:, 2]-corners[:, 0]), axis=1).min()))
         finally:
             bm.free()
     after = _triangle_plane_error(fan_points, fan)
@@ -483,7 +619,20 @@ def stabilize_halo1_portal_tessellation(ob, scale):
     # triangulation. Require appreciable instability in the worst case and
     # improvement over it; a tiny change in the best case does not predict
     # Tool's clipping, which also rounds the exported coordinates.
-    if (min(errors) <= .0001 or max(errors) <= .001
+    if boundary_only:
+        if (after > .00001 or fan_areas.min() <= .0005
+                or np.abs((points-center) @ axes[-1]).max() > .000005):
+            return False
+    elif sliver_only:
+        # These are twice the triangle areas in tag units. Small boundary
+        # edges are retained; spreading them across an interior fan avoids
+        # tiny ears which H1 Tool can reject during portal clipping. Do not
+        # relax the plane-stability mode's existing height/error thresholds.
+        if (not 0 < max(minimum_areas) < .00005 or after > .00001
+                or np.abs((points-center) @ axes[-1]).max() > .000005
+                or fan_areas.min() <= max(.0005, 10*max(minimum_areas))):
+            return False
+    elif (min(errors) <= .0001 or max(errors) <= .001
             or after > min(.0005, max(errors)*.2)):
         return False
 
@@ -549,6 +698,70 @@ def stabilize_halo1_portal_tessellation(ob, scale):
         else:
             modifier[material_socket.identifier] = face_material
     return True
+
+
+def conform_halo1_portal_boundaries(portals, preserved, scale):
+    """Give preserved axis-aligned cuts matching subdivisions at T-junctions.
+
+    Source portal faces can describe the same straight boundary with different
+    vertex counts. Keep every existing point and insert only existing portal
+    vertices lying on that edge; do not weld nearby cuts or expand an outline.
+    The shallow-plane network has already bypassed independent wall recovery.
+    Ordinary recovered portals and non-axis-aligned cuts retain their geometry.
+    All objects here share the scenario import's rotation and local scale.
+    """
+    if not portals or not preserved or not np.isfinite(scale) or scale <= 0:
+        return 0
+    coordinates = np.asarray([v.co[:] for ob in portals for v in ob.data.vertices], dtype=np.float64)
+    if not len(coordinates) or not np.all(np.isfinite(coordinates)):
+        return 0
+    coordinates = np.unique(coordinates, axis=0)
+    points = coordinates/scale
+    changed = 0
+    for ob in preserved:
+        mesh = ob.data
+        vertices = [tuple(v.co) for v in mesh.vertices]
+        if not vertices or np.min(np.ptp(np.asarray(vertices), axis=0)) > 1e-8:
+            continue
+        lookup = {point: i for i, point in enumerate(vertices)}
+        faces = []
+        inserted = 0
+        for face in mesh.polygons:
+            order = list(face.vertices)
+            boundary = []
+            for a, b in zip(order, order[1:]+order[:1]):
+                boundary.append(a)
+                start, end = np.asarray(vertices[a])/scale, np.asarray(vertices[b])/scale
+                edge = end-start
+                length = np.linalg.norm(edge)
+                if length <= 1e-8:
+                    continue
+                fractions = (points-start) @ edge/(length*length)
+                distances = np.linalg.norm(points-(start+fractions[:, None]*edge), axis=1)
+                indices = np.flatnonzero((fractions > 1e-6/length)
+                    & (fractions < 1-1e-6/length) & (distances < 1e-7))
+                indices = indices[np.argsort(fractions[indices])]
+                if len(indices) > 1 and np.min(np.diff(fractions[indices]))*length <= 1e-6:
+                    continue  # Do not turn distinct thin cuts into a new sliver.
+                for index in indices:
+                    point = tuple(coordinates[index])
+                    if point not in lookup:
+                        lookup[point] = len(vertices)
+                        vertices.append(point)
+                    boundary.append(lookup[point])
+                    inserted += 1
+            faces.append(boundary)
+        if not inserted:
+            continue
+        materials = [face.material_index for face in mesh.polygons]
+        mesh.clear_geometry()
+        mesh.from_pydata(vertices, [], faces)
+        mesh.update()
+        for face, material in zip(mesh.polygons, materials):
+            face.material_index = material
+        stabilize_halo1_portal_tessellation(ob, scale, boundary_only=True)
+        changed += inserted
+    return changed
 
 
 def group_halo1_portals(records, source_records, tolerance=0.00025):
@@ -826,7 +1039,11 @@ def _simplify_outline(vertices, protected, tolerance):
             # is not collinear, but retaining it produces degenerate triangles
             # in Tool. Allow its removal only beside a much longer edge, and
             # still bound the displacement of every source point below.
-            tiny_bevel = (min(incoming_squared, outgoing_squared) <= (4*tolerance)**2
+            # A near-collinear clipping edge can be just over .001 tag units
+            # long, yet form a triangle Tool collapses after float32 rounding.
+            # The edge length only selects candidates: every removed point
+            # must still lie within the original tolerance of the new span.
+            tiny_bevel = (min(incoming_squared, outgoing_squared) <= (8*tolerance)**2
                           and max(incoming_squared, outgoing_squared) > (100*tolerance)**2)
             if not tiny_bevel and (dot <= 0 or dot*dot < lengths * (1 - 1e-4)):
                 continue  # Preserve real corners and edges which double back.
@@ -1006,7 +1223,8 @@ def _portal_extension_intersects(part, other, tolerance=.00025):
     return (high-low)*length > tolerance
 
 
-def rectangularize_halo1_portal(mesh, group, source_records, is_solid, scale, *, _plane_motion=0.):
+def rectangularize_halo1_portal(mesh, group, source_records, is_solid, scale, *, _plane_motion=0.,
+                               require_solid_border=False, source_plane=None):
     """Recover a compact, nearly rectangular face inside proven solid.
 
     The tag lost the authored outline and exact-portal flag. An enclosing
@@ -1033,7 +1251,9 @@ def rectangularize_halo1_portal(mesh, group, source_records, is_solid, scale, *,
             if (not dissolve_halo1_portal_seams(working, group, source_records, is_solid, scale,
                                                _wall_recovery=recovery)
                     or not rectangularize_halo1_portal(working, group, source_records, is_solid, scale,
-                                                       _plane_motion=recovery['motion'])):
+                                                       _plane_motion=recovery['motion'],
+                                                       require_solid_border=require_solid_border,
+                                                       source_plane=source_plane)):
                 return False
             bm = bmesh.new()
             try:
@@ -1056,6 +1276,19 @@ def rectangularize_halo1_portal(mesh, group, source_records, is_solid, scale, *,
     if singular[1] < 1e-8 or np.abs((points-origin) @ axes[-1]).max() > .0005:
         return False
     normal = axes[-1]
+    if source_plane is not None:
+        native = np.asarray(source_plane, dtype=np.float64)
+        if native.shape != (4,) or not np.all(np.isfinite(native)):
+            return False
+        length = np.linalg.norm(native[:3])
+        if length <= 1e-10:
+            return False
+        normal, distance = native[:3]/length, native[3]/length
+        motion = float(np.abs(points @ normal-distance).max())
+        if motion > .0005:
+            return False
+        origin -= normal*(origin @ normal-distance)
+        _plane_motion = max(_plane_motion, motion)
     winding = np.cross(points-origin, np.roll(points, -1, axis=0)-origin).sum(axis=0)
     if normal @ winding < 0:
         normal = -normal
@@ -1081,6 +1314,9 @@ def rectangularize_halo1_portal(mesh, group, source_records, is_solid, scale, *,
                 and sum(np.linalg.norm(source_points-p, axis=1).min() <= .00025 for p in other_points) >= 2):
             return False
     base_u = axes[0]
+    if source_plane is not None:
+        base_u = base_u-normal*(base_u @ normal)
+        base_u /= np.linalg.norm(base_u)
     base_v = np.cross(normal, base_u)
     projected = (points-origin) @ np.asarray((base_u, base_v)).T
     hull = _hull([tuple(p) for p in projected])
@@ -1230,6 +1466,34 @@ def rectangularize_halo1_portal(mesh, group, source_records, is_solid, scale, *,
         if any(_portal_extension_intersects(part, other)
                for part in crossing_world for other in others):
             continue
+        if require_solid_border:
+            # A mathematically enclosing rectangle can still touch the wall
+            # too closely to survive H1's coordinate rounding. Certify a thin
+            # ribbon around every new edge after Blender's float32 storage.
+            rounded = (world*scale).astype(np.float32).astype(np.float64)/scale
+            # Fitting and storing the new face can move its plane slightly,
+            # even without a joined-plane recovery. Certify the whole cut's
+            # neighborhood, not just the added area outside the old outline.
+            clusters = {r.front_cluster for r in group} | {r.back_cluster for r in group}
+            if (len(clusters) != 2 or min(clusters) < 0
+                    or not getattr(is_solid, 'leaf_clusters', ())
+                    or not is_solid.contains_prism(rounded, normal, .001, allowed_clusters=clusters)):
+                continue
+            clearance = .0001
+            enclosed = True
+            for a, b in zip(rounded, np.roll(rounded, -1, axis=0)):
+                inward = np.cross(normal, b-a)
+                length = np.linalg.norm(inward)
+                if length <= 1e-16:
+                    enclosed = False
+                    break
+                inward *= clearance/length
+                ribbon = np.asarray((a-inward, b-inward, b+inward, a+inward))
+                if not is_solid.contains_prism(ribbon, normal, clearance):
+                    enclosed = False
+                    break
+            if not enclosed:
+                continue
         # Four vertices are already as simple as a rectangle. Avoid replacing
         # a source quad unless its enclosing rectangle actually changes it.
         if len(order) == 4 and area <= source_area*(1+1e-5):
@@ -1415,6 +1679,267 @@ def structure_aligned_portal_indices(records, vertices):
     structure = {tuple(point) for point in vertices}
     return {record.index for record in records
             if any(tuple(point) in structure for point in record.vertices)}
+
+
+def recover_halo1_portal_collar(mesh, group, source_records, is_solid, scale):
+    """Recover recessed collars and small gaps after doorway contact alignment."""
+    if _recover_halo1_portal_collar(mesh, group, source_records, is_solid, scale):
+        return True
+    # Simple wall quads do not need the precision repair. Clipped, bevelled
+    # outlines can leave a gap after scene-scale rounding even at the wall lip.
+    # Keep the original recessed-door repair first, and use the same complete
+    # volume/junction checks for this much smaller correction.
+    if (not np.isfinite(scale) or scale <= 0 or len(mesh.polygons) != 1
+            or len(mesh.polygons[0].vertices) <= 4):
+        return False
+    outline = [tuple(value/scale for value in mesh.vertices[i].co)
+               for i in mesh.polygons[0].vertices]
+    if not np.all(np.isfinite(outline)):
+        return False
+    if len(_simplify_outline(outline, set(), .00025)) <= 4:
+        return False
+    if len(group) != 1:
+        return False
+    source = next((r for r in source_records if r.index == group[0].index), None)
+    if source is None or len(source.vertices) != len(outline):
+        return False
+    original = np.asarray(source.vertices, dtype=np.float64)
+    if not np.all(np.isfinite(original)):
+        return False
+    # Only repair a contact that authoring-mesh alignment actually changed.
+    # Ordinary float32 conversion noise and very small contact adjustments
+    # are not evidence of a broken collar. Use an absolute floor as well as
+    # ULPs, since coordinates close to zero otherwise over-trigger this path.
+    rounding = np.maximum(
+        np.abs(np.spacing(original.astype(np.float32))).astype(np.float64)*8, .00002)
+    adjustment = np.abs(np.asarray(outline)-original)
+    if not np.any(adjustment > rounding) or adjustment.max() > .0001:
+        # Larger shape adjustments need more than a precision-sized repair.
+        return False
+    # The native cut must itself need a small plane offset. Ordinary through-
+    # wall contacts can become marginal after scaling, but expanding them can
+    # change Tool's nearby collision partitions without fixing a broken lip.
+    # Use native float32 tag coordinates for this gate, independent of scene
+    # scale. The final repair may need only overlap if rounding has already
+    # placed the Blender cut on the enclosed side of that same lip.
+    import bpy
+    probe = mesh.copy()
+    try:
+        probe.clear_geometry()
+        probe.from_pydata(source.vertices, [], [tuple(range(len(source.vertices)))])
+        probe.update()
+        if not _recover_halo1_portal_collar(
+                probe, group, source_records, is_solid, 1.,
+                clearance=.000001, plane_clearance=.000005,
+                maximum_motion=.005, minimum_depth=1e-10,
+                maximum_plane_motion=.000005, preserve_subdivisions=True):
+            return False
+    finally:
+        bpy.data.meshes.remove(probe)
+    return _recover_halo1_portal_collar(
+        mesh, group, source_records, is_solid, scale,
+        clearance=.000001, plane_clearance=.000005,
+        maximum_motion=.005, minimum_depth=0., maximum_plane_motion=.000005,
+        preserve_subdivisions=True)
+
+
+def _recover_halo1_portal_collar(mesh, group, source_records, is_solid, scale, *,
+                                clearance=.0001, plane_clearance=.0005,
+                                maximum_motion=.03, minimum_depth=.005,
+                                maximum_plane_motion=None, preserve_subdivisions=False):
+    """Recover a closed cut just inside a recessed doorway's wall collar.
+
+    Compiled portals can end on the outer lip of a bevel: their corners match
+    structure, but the perimeter is not enclosed by solid on both sides. H1
+    can fail to close those cuts after recompiling the reconstructed shell.
+    Find a nearby parallel collision plane and prove an enclosing wall ribbon
+    there, plus the entire swept cut's membership in the original cluster pair.
+    Portal junctions and unknown volumes stay intact. The default depth guard
+    also leaves ordinary wall contacts intact; the caller separately opts into
+    precision recovery after a significant authoring-mesh contact adjustment.
+    This runs after snapping, so it cannot snap the recovered cut back to the
+    lip. The result is ordinary editable geometry, independent of export.
+    """
+    tolerance = .00025
+    if maximum_plane_motion is None:
+        maximum_plane_motion = maximum_motion
+    if (not hasattr(is_solid, 'contains_prism') or not getattr(is_solid, 'leaf_clusters', ())
+            or not np.isfinite(scale) or scale <= 0 or len(mesh.polygons) != 1):
+        return False
+    clusters = {r.front_cluster for r in group} | {r.back_cluster for r in group}
+    if len(clusters) != 2 or min(clusters) < 0:
+        return False
+    if len(_portal_junctions(group, source_records, tolerance)):
+        return False
+    points = np.asarray([mesh.vertices[i].co[:] for i in mesh.polygons[0].vertices],
+                        dtype=np.float64) / scale
+    if len(points) < 3 or not np.all(np.isfinite(points)):
+        return False
+    origin = points.mean(axis=0)
+    _, singular, axes = np.linalg.svd(points-origin, full_matrices=False)
+    if singular[1] <= 1e-8 or np.abs((points-origin) @ axes[-1]).max() > tolerance:
+        return False
+    normal, u = axes[-1], axes[0]
+    if (maximum_plane_motion < maximum_motion
+            and np.abs((points-origin) @ normal).max() > maximum_plane_motion*2):
+        return False
+    winding = np.cross(points-origin, np.roll(points, -1, axis=0)-origin).sum(axis=0)
+    if normal @ winding < 0:
+        normal = -normal
+    v = np.cross(normal, u)
+    projected = (points-origin) @ np.asarray((u, v)).T
+    hull = _hull(list(map(tuple, projected)))
+    area = _area(hull)
+    if area <= 1e-8 or abs(area-_area(list(map(tuple, projected)))) > max(area*1e-5, tolerance**2):
+        return False  # Do not fill genuine concavities or holes.
+    hull = np.asarray(hull)
+    edges = np.roll(hull, -1, axis=0)-hull
+    normals = np.column_stack((edges[:, 1], -edges[:, 0])) / np.linalg.norm(edges, axis=1)[:, None]
+    owners = {r.index for r in group}
+    others = [np.asarray(r.vertices, dtype=np.float64) for r in source_records if r.index not in owners]
+    if any(len(other) < 3 or not np.all(np.isfinite(other)) for other in others):
+        return False
+
+    # Probe both sides of nearby native planes, rather than guessing a frame
+    # depth from a particular level. Test near-contact candidates first: the
+    # default repair leaves cuts enclosed within .005 units in place.
+    planes = np.asarray(is_solid.planes, dtype=np.float64)
+    if planes.ndim != 2 or planes.shape[1] != 4 or not len(planes):
+        return False
+    parallel = planes[:, :3] @ normal
+    offsets = {0., -plane_clearance, plane_clearance}
+    for plane, dot in zip(planes, parallel):
+        if not np.all(np.isfinite(plane)) or abs(dot) < .99999:
+            continue
+        distance = (plane[3]-plane[:3] @ origin) / dot
+        for offset in (distance-plane_clearance, distance+plane_clearance):
+            if abs(offset) <= maximum_plane_motion:
+                offsets.add(float(offset))
+    offsets = sorted(offsets, key=lambda distance: (abs(distance), distance))
+    for distance in offsets:
+        for margin in (.001, .0025, .005):
+            low, high = hull.min(axis=0)-margin*4, hull.max(axis=0)+margin*4
+            outline = [(low[0], low[1]), (high[0], low[1]),
+                       (high[0], high[1]), (low[0], high[1])]
+            for n, a in zip(normals, hull):
+                outline = _clip_2d(outline, n, n @ a+margin)
+            if len(outline) < 3:
+                continue
+            outline = np.asarray(outline)
+            world = origin+normal*distance+outline[:, :1]*u+outline[:, 1:]*v
+            # Certify the stored float32 mesh, including scene-scale rounding.
+            world = (world*scale).astype(np.float32).astype(np.float64)/scale
+            if (maximum_plane_motion < maximum_motion
+                    and np.abs((world-origin) @ normal).max() > maximum_plane_motion*2):
+                continue
+            # Native clipping leaves nearly straight subdivisions which can
+            # tessellate into tiny redundant portal cuts. Simplify before the
+            # volume checks so every resulting edge is still fully certified.
+            world = np.asarray(_simplify_outline(list(map(tuple, world)), set(), tolerance))
+            if preserve_subdivisions:
+                # A precision correction must not choose a new triangulation
+                # by dropping the source's straight-edge subdivisions. Carry
+                # those points onto the recovered boundary before certifying it.
+                retained = set(_simplify_outline(list(map(tuple, points)), set(), tolerance))
+                splits = defaultdict(list)
+                for point in points:
+                    if tuple(point) in retained:
+                        continue
+                    candidates = []
+                    for index, (a, b) in enumerate(zip(world, np.roll(world, -1, axis=0))):
+                        edge = b-a
+                        length_squared = edge @ edge
+                        if length_squared <= 1e-16:
+                            continue
+                        fraction = float((point-a) @ edge/length_squared)
+                        if not 1e-6 < fraction < 1-1e-6:
+                            continue
+                        projected = a+fraction*edge
+                        candidates.append((float(np.linalg.norm(point-projected)), index, fraction, projected))
+                    if candidates:
+                        distance_to_edge, index, fraction, projected = min(candidates, key=lambda item: item[0])
+                        # Tool welds short edges before constructing portals.
+                        # Do not put a clipped subdivision back onto a corner
+                        # or an already retained split where that weld would
+                        # collapse one of the exported triangles.
+                        existing = [p for entries in splits.values() for _, p in entries]
+                        if (distance_to_edge <= maximum_motion
+                                and np.linalg.norm(world-projected, axis=1).min() > .005
+                                and all(np.linalg.norm(p-projected) > .005 for p in existing)):
+                            splits[index].append((fraction, projected))
+                expanded = []
+                for index, point in enumerate(world):
+                    expanded.append(point)
+                    expanded.extend(p for _, p in sorted(splits[index], key=lambda item: item[0]))
+                world = (np.asarray(expanded)*scale).astype(np.float32).astype(np.float64)/scale
+                world = np.asarray([p for i, p in enumerate(world)
+                                    if np.linalg.norm(p-world[i-1]) > tolerance])
+                if len(world) < 3:
+                    continue
+            if (maximum_plane_motion < maximum_motion
+                    and np.abs((world-origin) @ normal).max() > maximum_plane_motion*2):
+                continue
+            if max(np.linalg.norm(points-p, axis=1).min() for p in world) > maximum_motion:
+                continue
+            pairs = list(zip(world, np.roll(world, -1, axis=0)))
+            if any(not is_solid(a+(b-a)*fraction+normal*depth)
+                   for a, b in pairs for fraction in (0, .1, .5, .9)
+                   for depth in (-clearance, clearance)):
+                continue  # Cheap rejection; samples never authorize a repair.
+            if not is_solid.contains_prism(world, normal, abs(distance)+plane_clearance,
+                                           allowed_clusters=clusters):
+                continue
+            # Conservatively reject any other portal touching the swept box,
+            # including small cuts wholly inside it and parallel cuts we might
+            # otherwise move past. Shared corners were rejected above as well.
+            swept = np.vstack((world, world-normal*distance))
+            low3, high3 = swept.min(axis=0)-tolerance, swept.max(axis=0)+tolerance
+            if any(np.all(other.max(axis=0) >= low3) and np.all(other.min(axis=0) <= high3)
+                   for other in others):
+                continue
+            certified = True
+            for a, b in pairs:
+                inward = np.cross(normal, b-a)
+                inward *= clearance / np.linalg.norm(inward)
+                ribbon = np.asarray((a-inward, b-inward, b+inward, a+inward))
+                if not is_solid.contains_prism(ribbon, normal, clearance):
+                    certified = False
+                    break
+            if not certified:
+                continue
+            if minimum_depth and abs(distance) <= minimum_depth:
+                return False  # Keep ordinary wall contacts exactly as imported.
+            faces = [tuple(range(len(world)))]
+            unstable_ears = False
+            if preserve_subdivisions:
+                probe = bmesh.new()
+                try:
+                    vertices = [probe.verts.new(p*scale) for p in world]
+                    probe.faces.new(vertices)
+                    probe.verts.index_update()
+                    bmesh.ops.triangulate(probe, faces=list(probe.faces), quad_method='BEAUTY', ngon_method='BEAUTY')
+                    tool_points = ((world*100).astype(np.float32)/np.float32(100)).astype(np.float64)
+                    corners = tool_points[np.asarray([tuple(v.index for v in face.verts) for face in probe.faces])]
+                    edges = np.roll(corners, -1, axis=1)-corners
+                    altitude = (np.linalg.norm(np.cross(edges[:, 0], edges[:, 1]), axis=1)
+                                / np.linalg.norm(edges, axis=2).max(axis=1))
+                    unstable_ears = not np.all(np.isfinite(altitude)) or bool(np.any(altitude <= .0001))
+                finally:
+                    probe.free()
+            if unstable_ears:
+                # Do not invent a different triangulation to force a tiny
+                # repair through. Tool's clipping can change nearby collision
+                # partitions even when an interior fan is volume-certified.
+                # Nor enlarge an already enclosed cut just to stabilize it.
+                return False
+            material_index = mesh.polygons[0].material_index
+            mesh.clear_geometry()
+            mesh.from_pydata(world*scale, [], faces)
+            for face in mesh.polygons:
+                face.material_index = material_index
+            mesh.update()
+            return True
+    return False
 
 
 def reconstruct_portals(records, tolerance=0.00025, margin=0.01, is_solid=None, *, preserve_indices=()):

@@ -1711,6 +1711,10 @@ class ShaderTag(BlenderTag, TagDocument):
         from .function_driver import set_scalar_driver_expression
         if sequence_length <= 1 or image_node.image is None or image_node.image.source != 'SEQUENCE':
             return
+        # Eevee versions with a per-image GPU cache cannot display independent
+        # ImageUser frames from the same image (e.g. ammo ones and tens).
+        if image_node.image.users > 1:
+            image_node.image = image_node.image.copy()
         user = image_node.image_user
         user.frame_duration = sequence_length
         user.frame_start = 1
@@ -2742,6 +2746,7 @@ class ShaderTag(BlenderTag, TagDocument):
         if bump is not None:
             bump.location = (-520, -180)
             normal = nodes.new(type='ShaderNodeNormalMap')
+            normal.convention = 'DIRECTX'
             normal.location = (-180, -180)
             tree.links.new(bump.outputs['Color'], normal.inputs['Color'])
             tree.links.new(normal.outputs['Normal'], bsdf.inputs['Normal'])
@@ -3129,6 +3134,9 @@ class ShaderTag(BlenderTag, TagDocument):
             finish_import(self, blender_material, group)
         setup_detail_fade(self, tree, group)
 
+        from .bitmap_source_normals import preserve_source_normal_channels
+        preserve_source_normal_channels(tree)
+
     def _setup_h2_cubemap_reflector(self, tree, group):
         cubemaps = [node for node in tree.nodes if node.type == 'TEX_ENVIRONMENT']
         if not cubemaps:
@@ -3309,7 +3317,7 @@ class ShaderTag(BlenderTag, TagDocument):
     
     def _normal_type_from_parameter_name(self, name):
         if not self.corinth:
-            return NormalType.DIRECTX # Reach normals are always directx
+            return NormalType.DIRECTX # Halo CE through Reach use DirectX normals
         if type(name) == str:
             element = self._Element_from_field_value(self.block_parameters, 'parameter name', name)
         else:
@@ -4087,30 +4095,11 @@ class BSDFParameter:
             normal_map_node = self.tree.nodes.new('ShaderNodeNormalMap')
             normal_map_node.location = vector
             self.tree.links.new(input=self.input, output=normal_map_node.outputs[0])
-            if self.normal_type == NormalType.OPENGL:
-                data_node.location.x = normal_map_node.location.x - 300
-                data_node.location.y = normal_map_node.location.y
-                self.tree.links.new(input=normal_map_node.inputs[1], output=data_node.outputs[0])
-            else:
-                combine_rgb = self.tree.nodes.new('ShaderNodeCombineColor')
-                combine_rgb.location.x = normal_map_node.location.x - 200
-                combine_rgb.location.y = normal_map_node.location.y
-                self.tree.links.new(input=normal_map_node.inputs[1], output=combine_rgb.outputs[0])
-                invert_color = self.tree.nodes.new('ShaderNodeInvert')
-                invert_color.location.x = combine_rgb.location.x - 200
-                invert_color.location.y = combine_rgb.location.y + 80
-                self.tree.links.new(input=combine_rgb.inputs[1], output=invert_color.outputs[0])
-                separate_rgb = self.tree.nodes.new('ShaderNodeSeparateColor')
-                separate_rgb.location.x = invert_color.location.x - 200
-                separate_rgb.location.y = combine_rgb.location.y
-                self.tree.links.new(input=combine_rgb.inputs[0], output=separate_rgb.outputs[0])
-                self.tree.links.new(input=invert_color.inputs[1], output=separate_rgb.outputs[1])
-                self.tree.links.new(input=combine_rgb.inputs[2], output=separate_rgb.outputs[2])
-                
-                self.tree.links.new(input=separate_rgb.inputs[0], output=data_node.outputs[0])
-                data_node.location.x = separate_rgb.location.x - 300
-                data_node.location.y = separate_rgb.location.y
-                
+            normal_map_node.convention = self.normal_type.name
+            data_node.location.x = normal_map_node.location.x - 300
+            data_node.location.y = normal_map_node.location.y
+            self.tree.links.new(input=normal_map_node.inputs['Color'], output=data_node.outputs[0])
+
         elif self.link_node_type == 'ShaderNodeTexImage':
             self.tree.links.new(input=self.input, output=data_node.outputs[output_index])
             if self.diffspec:

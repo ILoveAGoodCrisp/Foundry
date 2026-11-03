@@ -505,6 +505,7 @@ class RenderModelTag(RenderModelMetadataTag):
             
             data.energy = power
             data.color = color
+            data.angle = 2 * math.acos(max(-1, min(1, 1 - power / (2 * math.pi))))
             
             collection.objects.link(ob)
             objects.append(ob)

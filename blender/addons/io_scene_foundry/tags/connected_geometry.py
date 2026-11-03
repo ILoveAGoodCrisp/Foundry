@@ -2697,12 +2697,14 @@ class Material:
         result = cls.__new__(cls)
         result.for_bsp = for_bsp
         result.index = record.index
-        result.name = record.render_method.ShortName
+        result.name = (record.render_method.ShortName if record.render_method is not None
+                       else f'missing_shader_{record.index}')
         permutation = getattr(record, 'shader_permutation', None)
         if permutation:
             result.name += f' permutation {permutation}'
         result.new = not bool(bpy.data.materials.get(result.name, 0))
-        result.shader_path = record.render_method.RelativePathWithExtension
+        result.shader_path = (record.render_method.RelativePathWithExtension
+                              if record.render_method is not None else '')
         result.emissive_index = record.emissive_index
         result.lm_res = int(record.lightmap_resolution)
         result.lm_transparency = record.additive_transparency

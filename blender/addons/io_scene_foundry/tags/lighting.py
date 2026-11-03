@@ -15,10 +15,15 @@ class CinematicDynamicLight:
     direction: float
     front_back: float
     distance: float
+    source_index: int = 0
 
 
 class CinematicLightingDocument(TagDocument):
     tag_ext = 'new_cinematic_lighting'
+
+    def lighting_source(self):
+        from .cinematic_lighting_source import CinematicLightingSource, snapshot
+        return CinematicLightingSource(self.game, self.path, snapshot(self.tag.root()))
 
     def seed_from_template(self, template):
         """Initialize a missing lighting tag and local light copies, never overwrite edits."""
@@ -65,14 +70,14 @@ class CinematicLightingDocument(TagDocument):
         if self.game in {'halo4', 'halo2a'}:
             return []
         result = []
-        for element in self.block(self.tag.root(), 'dynamic lights'):
+        for source_index, element in enumerate(self.block(self.tag.root(), 'dynamic lights')):
             reference = self.reference(element, 'light')
             if not self.path_exists(reference):
                 continue
             flags = self.required_field(element, 'Flags')
             result.append(CinematicDynamicLight(reference, flags.get_flag('follow object'),
                           flags.get_flag('position at marker'), self.value(element, 'Direction'),
-                          self.value(element, 'Front-Back'), self.value(element, 'Distance')))
+                          self.value(element, 'Front-Back'), self.value(element, 'Distance'), source_index))
         return result
 
 

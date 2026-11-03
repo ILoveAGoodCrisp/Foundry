@@ -179,7 +179,7 @@ class MaterialTag(ShaderTag):
                 sample = sample.inputs[0].links[0].from_node
             original = sample.inputs.get(sample.get('foundry_material_texture_input', ''))
             if original is not None:
-                return super()._source_from_input_and_parameter_type(original, parameter_type, sample)
+                return self._source_from_input_and_parameter_type(original, parameter_type, sample)
         return super()._source_from_input_and_parameter_type(input, parameter_type, source_node)
 
     def _function_parameters_from_node(self, source, parameter_type):
@@ -484,6 +484,8 @@ class MaterialTag(ShaderTag):
             from .material_source_io import make_instance, populate
             make_instance(tree, group_node)
             populate(self, group_node, material_parameters_true)
+            from .material_normals import setup_material_normals
+            setup_material_normals(self, tree, group_node, material_parameters_true)
             from .material_detail_mips import setup_material_detail_fade
             setup_material_detail_fade(self, tree, group_node, material_parameters_true)
             output = nodes.new('ShaderNodeOutputMaterial')
@@ -573,6 +575,14 @@ class MaterialTag(ShaderTag):
         setup_material_vectors(self, tree, group_node, material_parameters, material_parameters_true)
         from .material_detail_mips import setup_material_detail_fade
         setup_material_detail_fade(self, tree, group_node, material_parameters_true)
+
+        # Includes auxiliary reflection/UV groups; do this after vector and mip
+        # setup, which need direct access to the original texture samplers.
+        from .material_normals import parameter_conventions, setup_material_normals
+        conventions = parameter_conventions(self, material_parameters_true)
+        for surface in list(tree.nodes):
+            if surface.type == 'GROUP' and surface.node_tree:
+                setup_material_normals(self, tree, surface, material_parameters_true, conventions)
 
         # Make the Output
         node_output = nodes.new(type='ShaderNodeOutputMaterial')

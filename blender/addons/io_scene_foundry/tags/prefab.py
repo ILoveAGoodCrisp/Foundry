@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from math import isfinite
 from pathlib import Path
+import warnings
 from types import SimpleNamespace as Record
 from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
 
@@ -71,7 +72,7 @@ class StructureBspEmissive:
 @dataclass(frozen=True)
 class StructureBspRenderMaterial:
     index: int
-    render_method: TagReference
+    render_method: TagReference | None
     emissive_index: int
     lightmap_resolution: float
     additive_transparency: int
@@ -390,7 +391,7 @@ class ScenarioStructureBspMetadataTag(BlenderTag, TagDocument):
         field.set(type(field.value)(*(float(value) for value in values)))
 
     def prefabs(self) -> list[StructureBspPrefab]:
-        if not self.corinth:
+        if not self.corinth or self.tag.root().field('external references') is None:
             return []
         records = []
         for element in self.block(self.tag.root(), 'external references'):
@@ -413,22 +414,28 @@ class ScenarioStructureBspMetadataTag(BlenderTag, TagDocument):
         records = []
         for index, element in enumerate(self.block(self.tag.root(), 'collision materials')):
             override = element.field('override material name')
-            flags = element.field('flags')
+            reference = None
+            # Early H3 tags kept separate old/new shader references.
+            for name in ('render method', 'new shader', 'old shader'):
+                if element.field(name) is not None:
+                    reference = self.reference(element, name)
+                    if reference is not None:
+                        break
             records.append(StructureBspCollisionMaterial(
                 index=index,
-                render_method=self.reference(element, 'render method'),
+                render_method=reference,
                 override_material_name='' if override is None else str(override.value),
-                is_seam=False if flags is None else flags.get_flag('is seam'),
+                is_seam=self.optional_flag(element, 'flags', 'is seam'),
             ))
         return records
 
     def structure_lighting_info(self):
-        if not self.corinth:
+        if not self.corinth or self.tag.root().field('structure lighting_info') is None:
             return None
         return self.reference(self.tag.root(), 'structure lighting_info')
 
     def structure_meta_data(self):
-        if not self.corinth:
+        if not self.corinth or self.tag.root().field('structure meta data') is None:
             return None
         return self.reference(self.tag.root(), 'structure meta data')
 
@@ -446,19 +453,18 @@ class ScenarioStructureBspMetadataTag(BlenderTag, TagDocument):
         return records
 
     def emissive_materials(self) -> list[StructureBspEmissive]:
-        if not self.corinth:
+        if not self.corinth or self.tag.root().field('emissive materials') is None:
             return []
         records = []
         for element in self.block(self.tag.root(), 'emissive materials'):
-            flags = self.required_field(element, 'flags')
             color = self.value(element, 'emissive color')
             records.append(StructureBspEmissive(
                 power=float(self.value(element, 'emissive power')),
                 color=(float(color.red), float(color.green), float(color.blue)),
                 quality=float(self.value(element, 'emissive quality')),
                 focus=float(self.value(element, 'emissive focus')),
-                power_per_unit_area=flags.get_flag('power per unit area'),
-                use_shader_gel=flags.get_flag('use shader gel'),
+                power_per_unit_area=self.optional_flag(element, 'flags', 'power per unit area'),
+                use_shader_gel=self.optional_flag(element, 'flags', 'use shader gel'),
                 attenuation_falloff=float(self.value(element, 'attenuation falloff')),
                 attenuation_cutoff=float(self.value(element, 'attenuation cutoff')),
                 bounce_ratio=float(self.value(element, 'bounce ratio')),
@@ -470,7 +476,9 @@ class ScenarioStructureBspMetadataTag(BlenderTag, TagDocument):
         for index, element in enumerate(self.block(self.tag.root(), 'materials')):
             render_method = self.reference(element, 'render method')
             if render_method is None:
-                raise ValueError(f'{self.path}: material {index} has no render method')
+                # Keep the slot so subsequent face material indices stay valid.
+                warnings.warn(f'{self.path}: material {index} has no render method; '
+                              'using a placeholder material', stacklevel=2)
 
             resolution = LIGHTMAP_RESOLUTION_SCALE
             additive = LIGHTMAP_ADDITIVE_TRANSPARENCY_COLOR
@@ -506,20 +514,20 @@ class ScenarioStructureBspMetadataTag(BlenderTag, TagDocument):
                 normal_field = element.field('lightmap normal light absorb')
                 if normal_field is not None:
                     normal = float(normal_field.value)
-                flags = self.required_field(element, 'lightmap flags')
-                both_sides = flags.get_flag('lighting from both sides')
-                transparency_override = flags.get_flag('transparency override')
-                ignore_default = flags.get_flag('ignore default resolution scale')
+                both_sides = self.optional_flag(element, 'lightmap flags', 'lighting from both sides')
+                transparency_override = self.optional_flag(element, 'lightmap flags', 'transparency override')
+                ignore_default = self.optional_flag(element, 'lightmap flags', 'ignore default resolution scale')
                 # Older Reach material records
                 # predate the chart-group field. Keep the default for that layout.
                 chart_field = element.field('lightmap chart group index')
                 if chart_field is not None:
                     chart_group = int(chart_field.value)
 
+            imported_material = element.field('imported material index')
             records.append(StructureBspRenderMaterial(
                 index=index,
                 render_method=render_method,
-                emissive_index=int(self.value(element, 'imported material index')),
+                emissive_index=int(imported_material.value) if imported_material is not None else -1,
                 lightmap_resolution=resolution,
                 additive_transparency=additive,
                 translucency_tint=translucency,
@@ -536,22 +544,23 @@ class ScenarioStructureBspMetadataTag(BlenderTag, TagDocument):
     def portals(self) -> list[StructureBspPortal]:
         records = []
         for index, element in enumerate(self.block(self.tag.root(), 'cluster portals')):
-            flags = self.required_field(element, 'flags')
+            def flag(name):
+                return self.optional_flag(element, 'flags', name)
+
             if self.game == 'halo1':
                 one_way = no_way = blocks_sounds = is_door = False
-                ai_deafening = flags.get_flag("ai cant hear through this shit")
+                ai_deafening = flag("ai cant hear through this shit")
             else:
-                one_way = (flags.get_flag('one-way')
-                           or flags.get_flag('one-way-reversed'))
-                no_way = flags.get_flag('no-way')
-                ai_deafening = flags.get_flag("ai can't hear through this shit")
-                blocks_sounds = flags.get_flag('no one can hear through this')
-                is_door = flags.get_flag('door')
+                one_way = flag('one-way') or flag('one-way-reversed')
+                no_way = flag('no-way')
+                ai_deafening = flag("ai can't hear through this shit")
+                blocks_sounds = flag('no one can hear through this')
+                is_door = flag('door')
             vertices = tuple(
                 tuple(self.value(vertex, 'point').to_array())
                 for vertex in self.block(element, 'vertices')
             )
-            if self.game != 'halo1' and flags.get_flag('one-way-reversed'):
+            if self.game != 'halo1' and flag('one-way-reversed'):
                 vertices = tuple(reversed(vertices))
             records.append(StructureBspPortal(
                 index=index,
@@ -591,11 +600,12 @@ class ScenarioStructureBspMetadataTag(BlenderTag, TagDocument):
             definition = (palette[palette_index]
                           if 0 <= palette_index < len(palette) else None)
             variant = element.field('variant name')
+            scale = element.field('scale')
             records.append(StructureBspEnvironmentObject(
                 name=str(self.value(element, 'name')),
                 rotation=tuple(self.value(element, 'rotation').to_array()),
                 translation=tuple(self.value(element, 'translation').to_array()),
-                scale=float(self.value(element, 'scale')),
+                scale=float(scale.value) if scale is not None else 1.0,
                 definition=definition,
                 variant='' if variant is None else str(variant.value),
             ))
@@ -868,7 +878,13 @@ class ScenarioStructureBspMetadataTag(BlenderTag, TagDocument):
             value_field = element.field(name)
             if value_field is None:
                 return default
-            return enum_index(value_field.value, options)
+            value = value_field.value
+            # These older names describe policies that still have equivalents.
+            if name == 'lightmapping policy' and value == 'per-pixel':
+                return 0
+            if name == 'imposter policy' and value == 'never' and self.corinth:
+                value = 'none'
+            return enum_index(value, options)
 
         lightmapping_options = (
             ('per-pixel seperate', 'per-vertex', 'single-probe', 'per-pixel shared')
@@ -884,7 +900,6 @@ class ScenarioStructureBspMetadataTag(BlenderTag, TagDocument):
         )
         records = []
         for index, element in enumerate(block):
-            flags = self.required_field(element, 'flags')
             vectors = {
                 name: tuple(cast('blam_tags.RealVector3d', self.value(element, name)).to_array())
                 for name in ('forward', 'left', 'up')
@@ -896,10 +911,10 @@ class ScenarioStructureBspMetadataTag(BlenderTag, TagDocument):
                 definition_index=int(self.value(element, 'instance definition')),
                 scale=float(self.value(element, 'scale')),
                 position=tuple(position.to_array()),
-                not_in_lightprobes=flags.get_flag('not in lightprobes'),
-                render_only=flags.get_flag('render only'),
-                not_block_aoe=flags.get_flag('does not block aoe damage'),
-                decal=('decal spacing' in flags.options().names and flags.get_flag('decal spacing')),
+                not_in_lightprobes=self.optional_flag(element, 'flags', 'not in lightprobes'),
+                render_only=self.optional_flag(element, 'flags', 'render only'),
+                not_block_aoe=self.optional_flag(element, 'flags', 'does not block aoe damage'),
+                decal=self.optional_flag(element, 'flags', 'decal spacing'),
                 imposter_transition=float(optional_value(
                     element, 'imposter transition complete distance', 0.0)),
                 pathfinding=optional_enum(
@@ -912,14 +927,14 @@ class ScenarioStructureBspMetadataTag(BlenderTag, TagDocument):
                     element, 'lightmap resolution scale', 1.0)),
                 name=str(optional_value(element, 'name', f'instance_{index}')),
                 remove_from_shadow=(self.corinth and
-                                    flags.get_flag('remove from shadow geometry')),
-                cinema_type=(1 if self.corinth and flags.get_flag('cinema only')
-                             else 2 if self.corinth and flags.get_flag('exclude from cinema')
+                                    self.optional_flag(element, 'flags', 'remove from shadow geometry')),
+                cinema_type=(1 if self.corinth and self.optional_flag(element, 'flags', 'cinema only')
+                             else 2 if self.corinth and self.optional_flag(element, 'flags', 'exclude from cinema')
                              else 0),
                 imposter_brightness=float(optional_value(
                     element, 'imposter brightness', 0.0)),
                 disallow_lighting_samples=(self.corinth and
-                                           flags.get_flag('disallow object lighting samples')),
+                                           self.optional_flag(element, 'flags', 'disallow object lighting samples')),
                 streaming=optional_enum(
                     element, 'streaming priority', ('default', 'higher', 'highest'), 0),
                 world_bound_sphere_radius=float(optional_value(

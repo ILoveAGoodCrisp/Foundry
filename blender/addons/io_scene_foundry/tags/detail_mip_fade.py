@@ -4,6 +4,8 @@ Automatic LOD measures mapped UV density against the current projection.
 A positive Mip 1 Distance overrides it with the legacy distance rule. The
 original image and mapping stay upstream of the helper for shader export.
 """
+from contextlib import contextmanager
+from contextvars import ContextVar
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -18,6 +20,19 @@ from .halo3_odst_io import _remember
 from .halo3_shader_io import render_method_family
 
 REVISION = 5
+_use_mips = ContextVar('foundry_use_mips', default=True)
+
+
+@contextmanager
+def import_mips(enabled):
+    """Scope authored MIP previews to this import, including nested tag reads."""
+    token = _use_mips.set(enabled)
+    try:
+        yield
+    finally:
+        _use_mips.reset(token)
+
+
 CLASSIC_GAMES = frozenset({'halo1', 'halo2'})
 GAMES = CLASSIC_GAMES | {'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'}
 
@@ -446,6 +461,8 @@ def setup_detail_samples(shader, tree, root, samples, *, raw=False):
     Source-compiled material shaders decode gamma downstream of their samples;
     raw mip values must pass through that same logic, exactly once.
     """
+    if not _use_mips.get():
+        return
     for texture, parameter in samples:
         if any(link.to_node.type == 'GROUP' and link.to_node.node_tree
                and link.to_node.node_tree.get('foundry_detail_mip_fade')
