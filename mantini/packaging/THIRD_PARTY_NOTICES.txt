@@ -1,0 +1,15 @@
+Mantini / Foundry source is distributed under GNU GPL version 3.
+See LICENSE.txt. Source: https://github.com/ILoveAGoodCrisp/Foundry
+
+This portable folder includes Python, Qt for Python (PySide6 / Shiboken6),
+Qt libraries, blam-tags, and PyInstaller's bootloader. Their license and
+copyright notices are retained in _internal and the bundled distribution
+metadata. Qt is loaded dynamically; keep the _internal directory with the exe.
+
+Python: https://www.python.org/ (PSF license)
+Qt for Python / Qt: https://www.qt.io/ (LGPL/GPL and third-party notices)
+PyInstaller: https://pyinstaller.org/ (GPL with bootloader exception)
+blam-tags: local Foundry wheel, version 0.1.11; see bundled distribution metadata.
+
+This build includes no proprietary Mantini2/Bonobo source or game assets.
+Legacy presets and tags are read from the editing kit selected by the user.

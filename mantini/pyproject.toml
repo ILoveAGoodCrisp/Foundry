@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "foundry-mantini"
+version = "0.10.0"
+description = "Standalone Mantini animation and task-set editor for Halo editing kits"
+requires-python = ">=3.13,<3.14"
+dependencies = ["PySide6-Essentials==6.12.0"]
+
+[project.optional-dependencies]
+build = ["PyInstaller==6.22.3", "pyinstaller-hooks-contrib==2026.9"]
+
+[project.gui-scripts]
+mantini = "mantini_app.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+foundry_runtime = ["tags/definitions/**/*.json"]

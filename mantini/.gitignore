@@ -1,0 +1,8 @@
+.venv/
+.tmp/
+build/
+dist/
+output/
+__pycache__/
+*.egg-info/
+src/foundry_runtime/tags/definitions/
