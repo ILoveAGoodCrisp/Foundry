@@ -14,7 +14,8 @@ from .exceptions import ExportCancelled
 SHADER_PROMPT = re.compile(rb"choose\s+a\s+type\s+for\s+the\s+shader\s+['\"]([^'\"\r\n]+)['\"]", re.I)
 TOOL_PERCENT_PROGRESS = re.compile(
     rb"^\s*(?!(?:###|-ERROR-|-FATAL-|WARNING\b|WARN\b|ERROR\b|FATAL\b|CRITICAL\b|MESSAGE\b))"
-    rb".+?\.{2,}\s*\d+(?:\.\d+)?%\s*[-|/\\]?\s*$", re.I)
+    rb".+?\.{2,}\s*\d+(?:\.\d+)?%\s*[-|/\\]?\s*"
+    rb"(?:\(fixed\s+\d+\s+leaves\)\s*)?$", re.I)
 TOOL_ROUTINE_PROGRESS = re.compile(
     rb"^\s*(?:section\s+#\d+:\s*)?"
     rb"(?:building|assigning|processing|sorting|pre-sorting|remapping|cleaning|"
@@ -30,6 +31,9 @@ TOOL_DIAGNOSTIC_TEXT = re.compile(
     rb"exception|invalid|missing|unable|cannot|can't|couldn't|corrupt(?:ed)?|"
     rb"degenerate|not found)\b", re.I)
 TOOL_ANSI_ESCAPE = re.compile(rb"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
+TOOL_FATAL_OUTPUT = re.compile(
+    rb"^[ \t]*(?:EXCEPTION(?:[ \t]+halt\b|_[A-Z_]+\b|[ \t]+\(that's all I know!\))|"
+    rb"###[ \t]*ASSERTION[ \t]+FAILED\b|FATAL[ \t]+ERROR!)[^\r\n]*", re.I | re.M)
 
 
 class ToolOutputNormalizer:
@@ -105,9 +109,17 @@ def shader_prompt_error(output):
             "Check its shader path and exported material name.")
 
 
+def tool_fatal_error(output):
+    """Classic Tool can print a fatal assertion but still exit with code zero."""
+    match = TOOL_FATAL_OUTPUT.search(ToolOutputNormalizer.visible_text(output))
+    if match:
+        return ExportCancelled(
+            f"Tool reported a fatal error: {match[0].decode(errors='replace').strip()}")
+
+
 def check_tool_process(launch, command, cwd, stdout=None, stderr=None,
                        tool_patches=None, stdin=None):
-    """Forward both streams while aborting on Tool's shader creation menu."""
+    """Forward both streams and reject shader menus and fatal Tool output."""
     process = launch(command, cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                      tool_patches=tool_patches, stdin=stdin)
     return monitor_tool_process(process, command, stdout, stderr)
@@ -133,6 +145,7 @@ def monitor_tool_process(process, command, stdout=None, stderr=None):
     sinks = (stdout, stdout if stderr == subprocess.STDOUT else stderr)
     normalizers = [ToolOutputNormalizer(), ToolOutputNormalizer()]
     pending = [b'', b'']
+    fatal_error = None
 
     def write(source, data):
         sink = sinks[source]
@@ -149,6 +162,7 @@ def monitor_tool_process(process, command, stdout=None, stderr=None):
         sink.flush()
 
     def forward(source, data):
+        nonlocal fatal_error
         # A progress update on the other pipe must not replace a diagnostic
         # that has only partially arrived. Forward complete records together.
         pending[source] += data
@@ -156,6 +170,8 @@ def monitor_tool_process(process, command, stdout=None, stderr=None):
         pending[source] = records.pop()
         for record in records:
             write(source, record)
+            if fatal_error is None:
+                fatal_error = tool_fatal_error(record)
 
     try:
         while len(closed) < 2:
@@ -171,6 +187,8 @@ def monitor_tool_process(process, command, stdout=None, stderr=None):
                 forward(source, normalizers[source].finish())
                 raise error
         returncode = process.wait()
+        if fatal_error is not None:
+            raise fatal_error
         if returncode:
             raise subprocess.CalledProcessError(returncode, command)
         return 0

@@ -13,6 +13,7 @@ from .. import utils
 from ..runtime_state import scene_boolean
 from ..coordinate_system import CoordinateSystem, FORWARD_ITEMS
 from .. import game_capabilities as capabilities
+from .render_culling import NWO_RenderCullingSettings
 
 def _animation_type_items(self, context):
     return capabilities.animation_type_items(utils.get_game(use_external=False))
@@ -2555,6 +2556,17 @@ class NWO_CinematicScene(PropertyGroup):
     )
 
 class NWO_ScenePropertiesGroup(PropertyGroup):
+    render_culling_expanded: bpy.props.BoolProperty(name='Render Culling', default=False, options=set())
+    render_culling: bpy.props.PointerProperty(type=NWO_RenderCullingSettings)
+    preview_keep_simple_emission: bpy.props.BoolProperty(
+        name='Keep Simple Emission', default=True, options=set(),
+        description='Keep existing two-node emission materials while applying the simple BSDF preview')
+    preview_material_colors: bpy.props.BoolProperty(
+        name='Use Material Colours', default=False, options=set(),
+        description='Use approximate constant material colours and roughness/metallic values; otherwise use shared grey materials')
+    preview_terrain_blending: bpy.props.BoolProperty(
+        name='Keep Terrain Blending', default=True, options=set(),
+        description='Keep terrain base textures, UV mapping and blend maps; omit extra Halo shading')
     workflow_checks_expanded: bpy.props.BoolProperty(name="Asset Check", default=False)
     workflow_export_scope_expanded: bpy.props.BoolProperty(name="Export Scope", default=False)
     workflow_export_result_expanded: bpy.props.BoolProperty(name="Last Export", default=False)
@@ -3500,6 +3512,7 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
     render_model_expanded: bpy.props.BoolProperty(default=False, options=set())
     collision_model_expanded: bpy.props.BoolProperty(default=False, options=set())
     animation_graph_expanded: bpy.props.BoolProperty(default=False, options=set())
+    animation_graph_settings_expanded: bpy.props.BoolProperty(default=False, options=set())
     physics_model_expanded: bpy.props.BoolProperty(default=False, options=set())
     crate_expanded: bpy.props.BoolProperty(default=False, options=set())
     scenery_expanded: bpy.props.BoolProperty(default=False, options=set())
@@ -3799,7 +3812,7 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
     # RIG PROPS
     main_armature: bpy.props.PointerProperty(
         name="Main Armature",
-        description="",
+        description="Armature that provides the skeleton exported with this asset. If unset, the first armature found is used, with priority given to the selected armature. If there are no armatures, all objects are exported and a skeleton is generated at export",
         type=bpy.types.Object,
         poll=poll_armature,
         options=set(),
@@ -4105,19 +4118,44 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
     )
     
     # Animation command stuff
+
+    def get_animation_cmd_object_type(self):
+        # Halo 1 retains the offline copy tool and has no tracked live drops.
+        return self.get("animation_cmd_object_type", 0 if utils.get_game() == 'halo1' else 3)
+
+    def set_animation_cmd_object_type(self, value):
+        self["animation_cmd_object_type"] = value
     
     animation_cmd_object_type: bpy.props.EnumProperty(
         name="Object Type",
         options=set(),
         items=[
-            ('player', "Player", ""),
-            ('unit', "Unit", ""),
-            ('scenery', "Scenery", ""),
-        ]
+            ('last_dropped', "Last Dropped Object", "Use the last object dropped from the HaloScript panel in the selected tool (Reach)", 3),
+            ('player', "Player", "Animate the first player", 0),
+            ('unit', "Unit", "Animate a unit using an object expression", 1),
+            ('scenery', "Scenery", "Animate scenery or a device using an object expression", 2),
+        ],
+        default='last_dropped',
+        get=get_animation_cmd_object_type,
+        set=set_animation_cmd_object_type,
     )
     
     animation_cmd_loop: bpy.props.BoolProperty(
         name="Loop Animation",
+        options=set(),
+    )
+
+    animation_cmd_interpolate: bpy.props.BoolProperty(
+        name="Interpolate",
+        description="Blend smoothly from the unit's current pose into the custom animation",
+        default=False,
+        options=set(),
+    )
+
+    animation_cmd_speed: bpy.props.FloatProperty(
+        name="Speed Scale",
+        description="Custom animation playback multiplier: 1 is normal speed, 0 pauses. Applied by Play Animation or Apply Speed",
+        default=1.0, min=0.0, soft_max=4.0, precision=3,
         options=set(),
     )
     
@@ -4126,7 +4164,7 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
     
     animation_cmd_path: bpy.props.StringProperty(
         name="Animation Graph Path",
-        description="Path to the animation graph to get animations from. If left empty, defaults to the expected animation graph from this asset",
+        description="Animation graph for playback and name search. Leave blank to use the last dropped object's model graph when targeting Last Dropped Object, or this asset's graph for other targets",
         update=animation_cmd_path_clean_tag_path,
         options=set(),
     )
@@ -4161,7 +4199,7 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
         options={'HIDDEN'},
     )
     sky_gen_lit_objects_by_sky: bpy.props.BoolProperty(default=False, options={'HIDDEN'})
-    sky_gen_generate_light_count: bpy.props.IntProperty(default=32, min=1, max=1024, options={'HIDDEN'})
+    sky_gen_generate_light_count: bpy.props.IntProperty(default=99, min=0, max=1024, options={'HIDDEN'})
     sky_gen_lattitude_slices: bpy.props.IntProperty(default=24, min=2, max=256, options={'HIDDEN'})
     sky_gen_longitude_slices: bpy.props.IntProperty(default=48, min=2, max=512, options={'HIDDEN'})
     sky_gen_horizontal_fov: bpy.props.FloatProperty(default=360.0, min=1.0, max=360.0, options={'HIDDEN'})

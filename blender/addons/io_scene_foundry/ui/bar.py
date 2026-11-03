@@ -226,8 +226,12 @@ def draw_game_launcher_settings(scene_nwo_halo_launcher, col):
     game = utils.project_game_for_mcc(bpy.context)
     col.prop(scene_nwo_halo_launcher, 'run_in_background')
     col.prop(scene_nwo_halo_launcher, 'start_mouse_unlocked')
+    if game == 'HaloReach':
+        col.prop(scene_nwo_halo_launcher, 'reach_font_scale')
     if game in LEGACY_SETTINGS:
         # Use the selected project, rather than the Reach/H4 engine split.
+        if game == 'Halo1':
+            col.prop(scene_nwo_halo_launcher, 'h1_tag_reload')
         if game in {'Halo2', 'Halo3', 'Halo3ODST'}:
             col.prop(scene_nwo_halo_launcher, 'enable_haloscript')
         for prop in ("use_play", "insertion_point_index", "initial_zone_set",
@@ -539,6 +543,8 @@ class NWO_HaloExportSettings(bpy.types.Panel):
             col.prop(scene_nwo_export, "event_level", text="")
         if asset_type == 'camera_track_set':
             return
+        draw_halo1_model_type(col, scene_nwo, scene_nwo_export,
+                             project.game if project else None)
         if utils.uses_legacy_export(scene_nwo.scene_project) and not halo1:
             col.prop(scene_nwo_export, "legacy_generate_checksum")
             if not scene_nwo_export.legacy_generate_checksum:
@@ -561,25 +567,40 @@ class NWO_HaloExportSettings(bpy.types.Panel):
             col.prop(scene_nwo_export, "lightmap_structure", text=lighting_name)
             if scene_nwo_export.lightmap_structure and scenario_lightmap:
                 if asset_type == "scenario":
-                    if halo1:
-                        draw_halo1_lightmap_settings(col, scene_nwo_export)
-                    elif h4:
-                        col.prop(scene_nwo_export, "lightmap_quality_h4")
-                    else:
-                        col.prop(scene_nwo_export, "lightmap_quality")
-                    if utils.supports_game_feature('lightmap_region') and (not h4 or scene_nwo_export.lightmap_quality_h4 in {'__custom__', '__asset__'}):
-                        col.prop(scene_nwo_export, "lightmap_region")
-                    col.prop(scene_nwo_export, "lightmap_all_bsps")
-                    if not scene_nwo_export.lightmap_all_bsps:
-                        col.prop(scene_nwo_export, "lightmap_specific_bsp")
-                    if not h4 and not halo1:
-                        col.prop(scene_nwo_export, "lightmap_threads")
+                    draw_lightmap_settings(col, scene_nwo_export)
+
+
+def draw_halo1_model_type(layout, scene, export, game):
+    if (game == 'halo1' and utils.get_prefs().halo1_use_invader
+            and scene.asset_type in {'model', 'sky', 'multi_model', 'animation', 'single_animation'}):
+        layout.prop(export, 'halo1_model_type', expand=True)
 
 
 def draw_halo1_lightmap_settings(layout, export):
     layout.prop(export, "lightmap_quality_h1")
     layout.prop(export, "lightmap_stop_threshold_h1")
     layout.prop(export, "lightmap_noassert_h1")
+
+
+def draw_lightmap_settings(layout, settings, *, bsp_settings=None, region_settings=None):
+    game = utils.get_game(use_external=False)
+    corinth = utils.is_corinth()
+    if game == 'halo1':
+        draw_halo1_lightmap_settings(layout, settings)
+    else:
+        layout.prop(settings, "lightmap_quality_h4" if corinth else "lightmap_quality")
+    if region_settings is not None:
+        if utils.supports_game_feature('lightmap_tag_regions'):
+            layout.prop(region_settings, "lightmap_region")
+    elif utils.supports_game_feature('lightmap_region') and (
+            not corinth or settings.lightmap_quality_h4 in {'__custom__', '__asset__'}):
+        layout.prop(settings, "lightmap_region")
+    bsp_settings = settings if bsp_settings is None else bsp_settings
+    layout.prop(bsp_settings, "lightmap_all_bsps")
+    if not bsp_settings.lightmap_all_bsps:
+        layout.prop(bsp_settings, "lightmap_specific_bsp")
+    if not corinth and game != 'halo1':
+        layout.prop(settings, "lightmap_threads")
 
 
 class NWO_HaloExportSettingsScope(bpy.types.Panel):
@@ -999,6 +1020,16 @@ class NWO_HaloExportPropertiesGroup(bpy.types.PropertyGroup):
         name="Fix Phantom BSP",
         description="Enable H1 MCC Tool's phantom BSP collision fix during scenario compilation. May increase collision data size",
         default=False, options=set(),
+    )
+
+    halo1_model_type: bpy.props.EnumProperty(
+        name="Model Tag Type",
+        description="Model tag format created by Invader for Halo 1",
+        items=[
+            ('gbxmodel', 'gbxmodel', 'Create a gbxmodel tag'),
+            ('model', 'model', 'Create a model tag'),
+        ],
+        default='gbxmodel', options=set(),
     )
 
     legacy_maya_order: bpy.props.BoolProperty(

@@ -6,13 +6,13 @@ from ...icons import get_icon_id
 
 from ... import constants
 from ... import utils
+from ... import sidebar
 from ... import game_capabilities as capabilities
 from ... import startup
-from ..bar import draw_halo1_lightmap_settings
+from ..bar import draw_lightmap_settings
 from .. import workflow
 from .animation import animation_track_warning
 import bpy
-import blf
 
 from ...props.object import IgnoreReason
 from ...tools.object_visibility import visibility_items
@@ -396,20 +396,7 @@ def _cinematic_event_script_target_tag_path(event):
     return ""
 
 def _sidebar_name_split_factor(context):
-    scale = context.preferences.system.ui_scale or 1.0
-    blf.size(0, context.preferences.ui_styles[0].widget.points * scale)
-    labels = (bpy.app.translations.pgettext_iface(name) for name in workflow.PANEL_NAMES.values())
-    # Include the icon, button padding and the rail's box padding.
-    rail_width = max(blf.dimensions(0, name)[0] for name in labels) + 48 * scale
-    region = context.region
-    if region is None:
-        view_width = 360
-    else:
-        view_width = abs(region.view2d.region_to_view(region.width, 0)[0] - region.view2d.region_to_view(0, 0)[0])
-    # The sidebar's category tabs and panel margins are outside this layout.
-    margin = 60 if getattr(context.preferences.system, 'show_panel_tabs_compact', False) else 52
-    panel_width = max(view_width - margin * scale, 1.0)
-    return min(0.9, rail_width / panel_width)
+    return sidebar.name_split_factor(context, workflow.PANEL_NAMES.values())
 
 
 class NWO_FoundryPanelProps(bpy.types.Panel):
@@ -614,21 +601,21 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
             self.draw_single_animation_nodes(nwo, box)
         else:
             if nwo.asset_type == 'model':
-                self.draw_expandable_box(self.box.box(), nwo, 'output_tags')
-                self.draw_expandable_box(self.box.box(), nwo, 'model')
-                # self.draw_expandable_box(self.box.box(), nwo, 'model_overrides')
                 self.draw_rig_ui(self.context, nwo)
+                self.draw_expandable_box(self.box.box(), nwo, 'output_tags')
+                self.draw_expandable_box(self.box.box(), nwo, 'model', 'Model Tags')
                 
             elif nwo.asset_type == 'sky' and project and project.game not in {'halo1', 'halo2'}:
                 box = self.box.box()
                 col = box.column()
                 col.use_property_split = True
-                col.prop(nwo, "sun_size")
-                col.prop(nwo, "sun_as_vmf_light")
-                col.separator()
-                col.prop(nwo, "sun_bounce_scale")
-                col.prop(nwo, "skylight_bounce_scale")
-                col.separator()
+                if project.game == 'reach':
+                    col.prop(nwo, "sun_size")
+                    col.prop(nwo, "sun_as_vmf_light")
+                    col.separator()
+                    col.prop(nwo, "sun_bounce_scale")
+                    col.prop(nwo, "skylight_bounce_scale")
+                    col.separator()
                 col.operator("nwo.sky_generate", icon='LIGHT_SUN')
                 
             if self.h4 and nwo.asset_type in ('model', 'sky'):
@@ -1100,20 +1087,7 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         box_lightmapping = box.box()
         box_lightmapping.label(text="Lightmapping")
         if self.asset_type == "scenario":
-            halo1 = game == 'halo1'
-            if halo1:
-                draw_halo1_lightmap_settings(box_lightmapping, scene_nwo_export)
-            elif self.h4:
-                box_lightmapping.prop(scene_nwo_export, "lightmap_quality_h4")
-            else:
-                box_lightmapping.prop(scene_nwo_export, "lightmap_quality")
-            if capabilities.supports(game, 'lightmap_region') and (not self.h4 or scene_nwo_export.lightmap_quality_h4 in {'__custom__', '__asset__'}):
-                box_lightmapping.prop(scene_nwo_export, "lightmap_region")
-            if not scene_nwo_export.lightmap_all_bsps:
-                box_lightmapping.prop(scene_nwo_export, "lightmap_specific_bsp")
-            box_lightmapping.prop(scene_nwo_export, "lightmap_all_bsps")
-            if not self.h4 and not halo1:
-                box_lightmapping.prop(scene_nwo_export, "lightmap_threads")
+            draw_lightmap_settings(box_lightmapping, scene_nwo_export)
                     
         box_lightmapping.operator('nwo.lightmap', text=lighting_name, icon='LIGHT_SUN')
     
@@ -1183,7 +1157,6 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         if nwo.asset_type == "model":
             project = utils.get_project(nwo.scene_project)
             game = utils.get_game(nwo.scene_project, use_external=False)
-            col.label(text="Output Tags")
             row = col.grid_flow(
                 row_major=True,
                 columns=0,
@@ -1283,40 +1256,38 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
             
             col.separator()
             if game != 'halo1' and nwo.output_crate:
-                self.draw_expandable_box(col.box(), nwo, 'crate')
+                self.draw_crate(col, nwo)
             if nwo.output_scenery:
-                self.draw_expandable_box(col.box(), nwo, 'scenery')
+                self.draw_scenery(col, nwo)
             if game not in {'halo1', 'halo2'} and nwo.output_effect_scenery:
-                self.draw_expandable_box(col.box(), nwo, 'effect_scenery')
+                self.draw_effect_scenery(col, nwo)
             if nwo.output_device_control:
-                self.draw_expandable_box(col.box(), nwo, 'device_control')
+                self.draw_device_control(col, nwo)
             if nwo.output_device_machine:
-                self.draw_expandable_box(col.box(), nwo, 'device_machine')
+                self.draw_device_machine(col, nwo)
             if game not in {'halo1', 'halo2'} and nwo.output_device_terminal:
-                self.draw_expandable_box(col.box(), nwo, 'device_terminal')
+                self.draw_device_terminal(col, nwo)
             if utils.is_corinth(self.context) and nwo.output_device_dispenser:
-                self.draw_expandable_box(col.box(), nwo, 'device_dispenser')
+                self.draw_device_dispenser(col, nwo)
             if nwo.output_biped:
-                self.draw_expandable_box(col.box(), nwo, 'biped')
+                self.draw_biped(col, nwo)
             if nwo.output_creature:
-                self.draw_expandable_box(col.box(), nwo, 'creature')
+                self.draw_creature(col, nwo)
             if game not in {'halo1', 'halo2'} and nwo.output_giant:
-                self.draw_expandable_box(col.box(), nwo, 'giant')
+                self.draw_giant(col, nwo)
             if nwo.output_vehicle:
-                self.draw_expandable_box(col.box(), nwo, 'vehicle')
+                self.draw_vehicle(col, nwo)
             if nwo.output_weapon:
-                self.draw_expandable_box(col.box(), nwo, 'weapon')
+                self.draw_weapon(col, nwo)
             if nwo.output_equipment:
-                self.draw_expandable_box(col.box(), nwo, 'equipment')
+                self.draw_equipment(col, nwo)
         
     def draw_output_tag(self, box: bpy.types.UILayout, nwo, tag_type: str):
         template_name = f"template_{tag_type}"
-        draw_tag_path(box, nwo, template_name)
+        draw_tag_path(box, nwo, template_name, text=tag_type.replace('_', ' ').title(),
+                      asset_tag_path=utils.get_asset_tag(tag_type))
         if utils.valid_nwo_asset(self.context) and getattr(nwo, template_name):
             box.operator('nwo.load_template', icon='DUPLICATE').tag_type = tag_type
-        tag_path = utils.get_asset_tag(tag_type)
-        if tag_path:
-            box.operator('nwo.open_foundation_tag', icon_value=utils.get_tag_editor_icon_id(), text=f"Open {tag_type.capitalize()} Tag").tag_path = tag_path
         
     def draw_crate(self, box: bpy.types.UILayout, nwo):
         self.draw_output_tag(box, nwo,'crate')
@@ -1365,40 +1336,35 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         project = utils.get_project()
         halo1 = project is not None and project.game == 'halo1'
         if not halo1:
-            draw_tag_path(box, nwo, "template_model")
+            draw_tag_path(box, nwo, "template_model", text="Model", asset_tag_path=utils.get_asset_tag(".model"))
             if utils.valid_nwo_asset(self.context) and getattr(nwo, 'template_model'):
                 box.operator('nwo.load_template', icon='DUPLICATE').tag_type = 'model'
-            tag_path = utils.get_asset_tag(".model")
-            if tag_path:
-                row = box.row(align=True)
-                row.operator('nwo.open_foundation_tag', icon_value=utils.get_tag_editor_icon_id(), text="Open Model Tag").tag_path = tag_path
-        self.draw_expandable_box(box.box(), nwo, 'render_model', 'Model' if halo1 else '')
-        self.draw_expandable_box(box.box(), nwo, 'collision_model')
-        self.draw_expandable_box(box.box(), nwo, 'animation_graph')
-        self.draw_expandable_box(box.box(), nwo, 'physics_model', 'Physics' if halo1 else '')
+        self.draw_render_model(box, nwo)
+        self.draw_collision_model(box, nwo)
+        self.draw_animation_graph(box, nwo, compact=True)
+        self.draw_physics_model(box, nwo)
     
     def draw_render_model(self, box: bpy.types.UILayout, nwo):
         col = box.column()
         project = utils.get_project()
         halo1 = project is not None and project.game == 'halo1'
-        draw_tag_path(col, nwo, "template_render_model", text="Model Template" if halo1 else None)
-        tag_path = utils.get_asset_render_model()
-        if tag_path:
-            col.separator()
-            text = "Open Model Tag" if halo1 else "Open Render Model Tag"
-            col.operator('nwo.open_foundation_tag', icon_value=utils.get_tag_editor_icon_id(), text=text).tag_path = tag_path
+        draw_tag_path(col, nwo, "template_render_model", text="Model" if halo1 else "Render",
+                      asset_tag_path=utils.get_asset_render_model())
     
     def draw_collision_model(self, box: bpy.types.UILayout, nwo):
         col = box.column()
-        draw_tag_path(col, nwo, "template_collision_model")
-        tag_path = utils.get_asset_collision_model()
-        if tag_path:
-            col.separator()
-            col.operator('nwo.open_foundation_tag', icon_value=utils.get_tag_editor_icon_id(), text="Open Collision Model Tag").tag_path = tag_path
+        draw_tag_path(col, nwo, "template_collision_model", text="Collision", asset_tag_path=utils.get_asset_collision_model())
     
-    def draw_animation_graph(self, box: bpy.types.UILayout, nwo):
+    def draw_animation_graph(self, box: bpy.types.UILayout, nwo, compact=False):
         col = box.column()
-        draw_tag_path(col, nwo, "template_model_animation_graph")
+        draw_tag_path(col, nwo, "template_model_animation_graph", text="Animation", asset_tag_path=utils.get_asset_animation_graph())
+        if not compact:
+            self.draw_animation_graph_settings(col, nwo)
+            if nwo.main_armature:
+                self.draw_expandable_box(col.box(), nwo, 'animation_copies')
+
+    def draw_animation_graph_settings(self, box: bpy.types.UILayout, nwo):
+        col = box.column()
         col.separator()
         if utils.get_game() != 'halo1':
             draw_tag_path(col, nwo, "parent_animation_graph", set_row_split=True)
@@ -1420,6 +1386,10 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         row.use_property_split = True
         row.prop(nwo, "frame_events_from_blender")
         project = utils.get_project(nwo.scene_project)
+        if project and project.game not in {'halo1', 'halo2', 'halo3', 'halo3odst'}:
+            frame_events_tag_path = utils.get_asset_tag(".frame_event_list")
+            if frame_events_tag_path:
+                row.operator('nwo.open_foundation_tag', icon_value=utils.get_tag_editor_icon_id(), text="").tag_path = frame_events_tag_path
         if project and project.game in {'halo1', 'halo2', 'halo3', 'halo3odst'}:
             row = col.row()
             row.use_property_split = True
@@ -1431,26 +1401,13 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
             overlay.prop(nwo, "overlay_group_profile")
             overlay.prop(nwo, "overlay_group_overrides")
             overlay.operator('nwo.preview_overlay_groups', icon='VIEWZOOM')
-        tag_path = utils.get_asset_animation_graph()
-        if tag_path:
-            col.operator('nwo.open_foundation_tag', icon_value=utils.get_tag_editor_icon_id(), text="Open Animation Graph Tag").tag_path = tag_path
-        project = utils.get_project(nwo.scene_project)
-        if project and project.game not in {'halo1', 'halo2', 'halo3', 'halo3odst'}:
-            frame_events_tag_path = utils.get_asset_tag(".frame_event_list")
-            if frame_events_tag_path:
-                col.operator('nwo.open_foundation_tag', icon_value=utils.get_tag_editor_icon_id(), text="Open Frame Events List Tag").tag_path = frame_events_tag_path
-        self.draw_expandable_box(box.box(), nwo, 'animation_copies')
         # if self.h4:
         #     self.draw_expandable_box(box.box(), nwo, 'animation_composites')
 
     
     def draw_physics_model(self, box: bpy.types.UILayout, nwo):
         col = box.column()
-        draw_tag_path(col, nwo, "template_physics_model")
-        tag_path = utils.get_asset_physics_model()
-        if tag_path:
-            col.separator()
-            col.operator('nwo.open_foundation_tag', icon_value=utils.get_tag_editor_icon_id(), text="Open Physics Model Tag").tag_path = tag_path
+        draw_tag_path(col, nwo, "template_physics_model", text="Physics", asset_tag_path=utils.get_asset_physics_model())
     
     # def draw_model_overrides(self, box: bpy.types.UILayout, nwo):
     #     asset_dir, asset_name = utils.get_asset_info()
@@ -1488,7 +1445,7 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
     def draw_model_rig(self, box: bpy.types.UILayout, nwo):
         col = box.column()
         col.use_property_split = True
-        col.prop(nwo, 'main_armature', icon='OUTLINER_OB_ARMATURE')
+        col.prop(nwo, 'main_armature', text="Armature", icon='OUTLINER_OB_ARMATURE')
         # if not nwo.main_armature: return
         # col.separator()
         # arm_count = utils.get_arm_count(self.context)
@@ -1528,7 +1485,7 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         box.use_property_split = True
         col = box.column()
         if not nwo.main_armature:
-            return col.label(text="Set Main Armature to use")
+            return col.label(text="Select a skeleton armature to use")
         col.prop_search(nwo, "node_usage_pedestal", nwo.main_armature.data, "bones")
         col.prop_search(nwo, "node_usage_pose_blend_pitch", nwo.main_armature.data, "bones")
         col.prop_search(nwo, "node_usage_pose_blend_yaw", nwo.main_armature.data, "bones")
@@ -1890,8 +1847,13 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                     col.prop(leaf, f"blend_axis_{idx}", text=f"{function} value")
     
     def draw_rig_ui(self, context, nwo):
+        if not any(ob.type == 'ARMATURE' for ob in context.scene.objects):
+            return
         box = self.box.box()
-        if self.draw_expandable_box(box, nwo, 'model_rig'):
+        if self.draw_expandable_box(box, nwo, 'model_rig', 'Model Skeleton'):
+            if nwo.asset_type == 'model' and nwo.main_armature:
+                self.draw_expandable_box(box.box(), nwo, 'animation_graph_settings', 'Animation Graph Settings')
+                self.draw_expandable_box(box.box(), nwo, 'animation_copies')
             project = utils.get_project(nwo.scene_project)
             if project and project.game in {'halo1', 'halo2', 'halo3', 'halo3odst'}:
                 self.draw_expandable_box(box.box(), nwo, 'blend_screens')
@@ -2669,10 +2631,8 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
 
         if is_light:
             is_sun = data.type == 'SUN'
-            halo_light = data.use_custom_distance and (not is_sun or utils.get_game() in {'halo3', 'halo3odst'})
-            if self.h4:
-                from ...corinth_lighting import preview_node
-                halo_light = halo_light or preview_node(data) is not None
+            from ...light_conversion import halo_node
+            halo_light = halo_node(data) is not None
             row.prop(data, "type", expand=True)
             col = box.column()
             col.use_property_split = True
@@ -2681,7 +2641,7 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
             nwo = data.nwo
             ob_nwo = ob.nwo
 
-            if not is_sun:
+            if not ob.get('foundry_h2_preview_companion'):
                 if halo_light:
                     col.operator("nwo.halo_light_toggle", text="Convert to Blender Light", icon='OUTLINER_OB_LIGHT').toggle_on = False
                 else:
@@ -3964,13 +3924,11 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                 if has_valid_path:
                     shader_path = mat.nwo.shader_path
                     full_path = Path(utils.get_tags_path(), shader_path)
-                    if full_path.exists():
-                        col = box.box()
-                        col.label(text='Blender Preview')
-                        col.operator('nwo.shader_to_nodes', text='Build Preview from Tag', icon='NODE_MATERIAL').mat_name = mat.name
                     col = box.box()
-                    col.label(text=f'Game {tag_type} Tag')
-                    col.operator("nwo.shader_duplicate", icon='DUPLICATE')
+                    row = col.row(align=True)
+                    if full_path.exists():
+                        row.operator('nwo.shader_to_nodes', text='Build Preview from Tag', icon='NODE_MATERIAL').mat_name = mat.name
+                    row.operator("nwo.shader_duplicate", icon='DUPLICATE')
                     col.prop(nwo, "uses_blender_nodes", text="Write Tag from Blender Nodes", icon='NODETREE')
                     if nwo.uses_blender_nodes:
                         col.operator("nwo.build_shader_single", text=f"Write Nodes to {tag_type} Tag", icon_value=get_icon_id("material_exporter")).linked_to_blender = True
@@ -4766,17 +4724,32 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         
     def draw_tools(self):
         nwo = self.scene_nwo
-        workflow.draw_asset_checks(self.box, self.context)
-        shader_type = "Material" if self.h4 else "Shader"
         self.draw_expandable_box(self.box.box(), nwo, "asset_shaders", "Materials")
-        self.draw_expandable_box(self.box.box(), nwo, "animation_tools")
+        self.draw_expandable_box(self.box.box(), nwo, "light_tools", "Lighting")
+        if utils.get_game() == 'halo1':
+            self.draw_expandable_box(self.box.box(), nwo, "animation_tools")
         self.draw_expandable_box(self.box.box(), nwo, "scenario_tools", "Level Tools")
         self.draw_expandable_box(self.box.box(), nwo, "cache_tools", "Game and Cache Tools")
-            
+
+    def draw_light_tools(self, box, nwo):
+        box.operator_context = 'INVOKE_DEFAULT'
+        row = box.row(align=True)
+        op = row.operator('nwo.halo_light_toggle', text='All to Halo Lights', icon_value=get_icon_id('light_cone'))
+        op.toggle_on, op.scope = True, 'SCENE'
+        op = row.operator('nwo.halo_light_toggle', text='All to Blender Lights', icon='OUTLINER_OB_LIGHT')
+        op.toggle_on, op.scope = False, 'SCENE'
+        row = box.row(align=True)
+        row.operator('nwo.emissive_preview_toggle', text='Halo Emissives', icon='MATERIAL').halo = True
+        row.operator('nwo.emissive_preview_toggle', text='Simple Emission', icon='LIGHT').halo = False
+        row = box.row(align=True)
+        row.operator('nwo.emissive_area_lights', text='Emission to Area Lights', icon='LIGHT_AREA')
+        row.operator('nwo.emissive_area_lights', text='Restore Surface Emission', icon='LOOP_BACK').restore = True
+
     def draw_scenario_tools(self, box, nwo):
         row = box.row()
         col = row.column()
         col.operator('nwo.auto_seam', text='Auto-Seam', icon_value=get_icon_id('seam'))
+        col.operator('nwo.lightmap_scenario', text='Lightmapper', icon='LIGHT_SUN')
         if utils.supports_game_feature('cubemap_farm'):
             col.operator('nwo.cubemap', text='Cubemap Farm', icon_value=get_icon_id("cubemap"))
         if utils.supports_game_feature('imposter_farm'):
@@ -4794,6 +4767,7 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         if utils.supports_game_feature('megalo'):
             col.operator("nwo.build_megalo_variants", text="Build Megalo Variants", icon='FILE_SCRIPT')
         col.operator("nwo.launch_mcc", icon_value=get_icon_id("tag_test"))
+        col.operator("nwo.launch_mantini", icon='ARMATURE_DATA')
         if bpy.ops.nwo.open_mod_folder.poll():
             col.operator("nwo.open_mod_folder", icon='FILE_FOLDER')
         
@@ -4848,26 +4822,8 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         self.draw_expandable_box(box.box(), nwo, "game_animation_copy_settings")
         
     def draw_game_animation_copy_settings(self, box, nwo):
-        row = box.row()
-        col = row.column()
-        col.use_property_split = True
-        col.prop(nwo, "animation_cmd_object_type")
-        if nwo.animation_cmd_object_type != "player":
-            col.prop(nwo, "animation_cmd_expression")
-        if utils.get_game() != 'halo1':
-            col.prop(nwo, "animation_cmd_loop")
-        
-        draw_tag_path(col, nwo, "animation_cmd_path", set_row_split=True)
-        if nwo.animation_cmd_path.strip() and Path(utils.get_tags_path(), utils.relative_path(nwo.animation_cmd_path)).exists():
-            row.operator("nwo.open_foundation_tag", text="", icon_value=utils.get_tag_editor_icon_id()).tag_path = nwo.animation_cmd_path
-            row = col.row(align=True)
-            row.use_property_split = True
-            row.prop(nwo, "animation_cmd_name")
-            row.operator("nwo.animation_name_search", text="", icon="VIEWZOOM")
-        else:
-            col.prop(nwo, "animation_cmd_name")
-        
-        col.operator("nwo.play_game_animation", icon='COPYDOWN')
+        from ...tools.animation.play_game_animation import draw_animation_copy_settings
+        draw_animation_copy_settings(box, self.context)
 
     def draw_asset_shaders(self, box, nwo):
         h4 = self.h4
@@ -5386,9 +5342,10 @@ def blend_axis_name(name):
             
     return blend_axis_name, blend_axis_function
 
-def draw_tag_path(ui, prop_group, prop_name, override_name=None, set_row_split=False, text=None):
+def draw_tag_path(ui, prop_group, prop_name, override_name=None, set_row_split=False, text=None, asset_tag_path=None):
     
-    row = ui.row(align=True)
+    tag_row = ui.row(align=True)
+    row = tag_row.row(align=True) if asset_tag_path else tag_row
     
     if set_row_split:
         row.use_property_split = True
@@ -5408,6 +5365,8 @@ def draw_tag_path(ui, prop_group, prop_name, override_name=None, set_row_split=F
     row.operator("nwo.tag_explore", text="", icon="FILE_FOLDER").prop = prop_name
     if attr.strip() and not row.alert:
         row.operator("nwo.open_foundation_tag", text="", icon_value=utils.get_tag_editor_icon_id()).tag_path = attr
+    if asset_tag_path:
+        tag_row.operator("nwo.open_foundation_tag", text="", icon_value=utils.get_tag_editor_icon_id()).tag_path = asset_tag_path
 
 def prop_path_should_alert(value, data=False):
     if value.strip():

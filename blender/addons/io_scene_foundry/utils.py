@@ -43,6 +43,7 @@ from .project_config import (
 )
 from . import foundry_output, marker_axis, face_attributes
 from .coordinate_system import CoordinateSystem, axis_rotation, geometry_matrix, rotation_between
+from .exceptions import ExportCancelled
 from .tool_process import check_tool_process, shader_prompt_error, MonitoredToolProcess, ToolOutputNormalizer
 from .tools.node_layout import layout_nodes as arrange
 from .constants import OBJECT_TAG_EXTS, VALID_MESHES, VALID_OBJECTS, WU_SCALAR
@@ -549,6 +550,36 @@ def set_tool_event_level(event_level):
     except:
         print("Unable to replace bonobo_init.txt to set event level. It is currently read only")
 
+def run_invader_model(asset_path, event_level=None, *, model_type='gbxmodel'):
+    """Compile an H1 asset folder without Tool flags or patches."""
+    if model_type not in {'model', 'gbxmodel'}:
+        raise ValueError(f'Unsupported Halo 1 model tag type: {model_type}')
+    project = get_project()
+    if project is None or not getattr(project, 'available', True):
+        raise ValueError('Select an available Foundry project before running Invader')
+    executable = Path(project.project_path, 'invader-model.exe')
+    if not executable.is_file():
+        raise ExportCancelled(
+            f'Invader model compiler not found: {executable}. '
+            'Place invader-model.exe in the project root or disable '
+            'Use Invader for Halo 1 Models in Foundry Preferences')
+    # Like Tool, Invader takes the asset folder, not the output tag filename.
+    command = [str(executable), '-d', str(project.data_directory),
+               '-t', str(project.tags_directory), '-T', model_type, str(asset_path)]
+    log_warnings = event_level == 'LOG'
+    tmp_log = Path(tempfile.gettempdir(), 'halo_errors.txt') if log_warnings else None
+    try:
+        return _run_prepared_tool(
+            command, project.project_path, foundry_output.child_stream(),
+            'invader-model', 'model', in_background=False, null_output=False,
+            log_file=None, tool_patches=None, input_data=None,
+            log_warnings=log_warnings, tmp_log=tmp_log)
+    except subprocess.CalledProcessError as error:
+        raise ExportCancelled(
+            f'Invader model compilation failed (exit code {error.returncode}). '
+            'Review the compiler output above for details') from error
+
+
 def run_tool(tool_args: list, in_background=False, null_output=False, event_level=None, force_tool=False, log_file=None, force_tool_fast=False, tool_patches=None, input_data=None, console_output=False):
     """Runs Tool using the specified function and arguments. Do not include 'tool' in the args passed"""
     return prepare_tool(
@@ -857,7 +888,7 @@ def _popen_tool(command, cwd, stdout=None, stderr=None, tool_patches=None, stdin
     return process
 
 
-def _create_patched_tool_process(command, cwd, stdout, stderr, tool_patches, stdin=None, *, register_tool=True, mouse_plan=None, version_plan=None):
+def _create_patched_tool_process(command, cwd, stdout, stderr, tool_patches, stdin=None, *, register_tool=True, mouse_plan=None, version_plan=None, sapien_plan=None, h1_reload_plan=None):
     kernel32, _ntdll = _windows_patch_api()
     startup = _STARTUPINFO()
     startup.cb = ctypes.sizeof(startup)
@@ -867,6 +898,7 @@ def _create_patched_tool_process(command, cwd, stdout, stderr, tool_patches, std
     handles_to_close = []
     files_to_close = []
     inherit_handles = False
+    h1_reload_session = None
 
     try:
         if stdin is not None or stdout is not None or stderr is not None:
@@ -921,9 +953,19 @@ def _create_patched_tool_process(command, cwd, stdout, stderr, tool_patches, std
         if version_plan is not None:
             from .build_version import install
             install(process_info.hProcess, _get_remote_image_base(process_info.hProcess), version_plan)
+        if sapien_plan is not None:
+            from .sapien_launch import install
+            install(process_info.hProcess, _get_remote_image_base(process_info.hProcess), sapien_plan)
+        if h1_reload_plan is not None:
+            from .h1_tag_reload import install
+            h1_reload_session = install(process_info.hProcess, _get_remote_image_base(process_info.hProcess), h1_reload_plan)
         if kernel32.ResumeThread(process_info.hThread) == 0xFFFFFFFF:
             raise ctypes.WinError(ctypes.get_last_error())
+        if h1_reload_session is not None:
+            h1_reload_session.start()
     except Exception as e:
+        if h1_reload_session is not None:
+            h1_reload_session.stop()
         kernel32.TerminateProcess(process_info.hProcess, 1)
         kernel32.CloseHandle(process_info.hThread)
         kernel32.CloseHandle(process_info.hProcess)
@@ -1486,7 +1528,8 @@ def set_project_in_registry(project=None):
         pass
 
 def run_ek_cmd(args: list, in_background=False, *, reach_remote=False, background_tool=None,
-               mouse_tool=None, start_mouse_unlocked=True, version_tool=None, snapshot_tool=None):
+               mouse_tool=None, start_mouse_unlocked=True, version_tool=None, snapshot_tool=None,
+               sapien_plan=None, h1_tag_reload=False, reach_font_scale=1.0):
     """Executes a cmd line argument at the root editing kit directory"""
     project = get_project()
     if project is None or not getattr(project, 'available', True):
@@ -1497,9 +1540,24 @@ def run_ek_cmd(args: list, in_background=False, *, reach_remote=False, backgroun
     if not executable.is_absolute():
         executable = Path(project.project_path) / executable
     command = [str(executable), *content_directory_args(project, executable), *[str(arg) for arg in args[1:]]]
+    if sapien_plan is not None and not in_background:
+        raise ValueError('Scenario selection requires an asynchronous Sapien launch')
     runtime_patches = []
+    if project.game == 'reach' and mouse_tool in {'tag_test', 'tag_play'} and reach_font_scale != 1.0:
+        if not in_background:
+            raise ValueError('Debug font scaling requires an asynchronous TagTest launch')
+        from .reach_font import patch_records
+        runtime_patches.extend(patch_records(executable, project.game, mouse_tool, reach_font_scale))
     mouse_plan = None
     version_plan = None
+    h1_reload_plan = None
+    if h1_tag_reload and project.game == 'halo1' and executable.stem.casefold() == 'sapien':
+        if not in_background:
+            raise ValueError('H1 tag reload requires an asynchronous Sapien launch')
+        from .h1_tag_reload import prepare
+        h1_reload_plan = prepare(executable, project.game, 'sapien', project.tags_directory)
+        if h1_reload_plan is None:
+            print_warning('No verified H1 tag reload patch for this Sapien build; using its native behaviour')
     if version_tool is not None:
         if not in_background:
             raise ValueError('Build labels require an asynchronous editor/game launch')
@@ -1530,6 +1588,8 @@ def run_ek_cmd(args: list, in_background=False, *, reach_remote=False, backgroun
         runtime_options = {'mouse_plan': mouse_plan} if mouse_plan is not None else {}
         if version_plan is not None:
             runtime_options['version_plan'] = version_plan
+        if sapien_plan is not None:
+            runtime_options['sapien_plan'] = sapien_plan
         return remote.launch(command, project.project_path, memory_patches=runtime_patches, game=project.game, **runtime_options)
     # Keep editor/game/watcher output out of Foundry's console. Tool retains
     # its output even when launched through this general editing-kit helper.
@@ -1537,12 +1597,16 @@ def run_ek_cmd(args: list, in_background=False, *, reach_remote=False, backgroun
                      if executable.stem.casefold() in {"tool", "tool_fast"}
                      else subprocess.DEVNULL)
     creationflags = _CREATE_NO_WINDOW if os.name == "nt" and output_stream is not None else 0
-    if runtime_patches or mouse_plan is not None or version_plan is not None:
+    if runtime_patches or mouse_plan is not None or version_plan is not None or sapien_plan is not None or h1_reload_plan is not None:
         # Editors are independent of import cancellation and must survive the
         # import-console job being stopped, just like ordinary editor launches.
         runtime_options = {'mouse_plan': mouse_plan} if mouse_plan is not None else {}
         if version_plan is not None:
             runtime_options['version_plan'] = version_plan
+        if sapien_plan is not None:
+            runtime_options['sapien_plan'] = sapien_plan
+        if h1_reload_plan is not None:
+            runtime_options['h1_reload_plan'] = h1_reload_plan
         return _create_patched_tool_process(
             command, project.project_path, output_stream, output_stream,
             runtime_patches, register_tool=False, **runtime_options)
@@ -1760,6 +1824,12 @@ def export_objects_mesh_only():
             export_obs.append(ob)
 
     return export_obs
+
+
+def skylight_sort_key(ob):
+    """Sort numbered sky samples numerically so the final sun stays last."""
+    return tuple(int(part) if part.isdigit() else part
+                 for part in re.split(r'(\d+)', ob.name.casefold()))
 
 
 def sort_alphanum(var_list):
@@ -6347,7 +6417,8 @@ def material_add_visibility(material, *, arrange_nodes=True):
     if output is None:
         output = outputs[0] if outputs else tree.nodes.new('ShaderNodeOutputMaterial')
     node = next((n for n in tree.nodes if n.type == 'GROUP' and n.node_tree
-                 and n.node_tree.name in group_names), None)
+                 and (n.node_tree.name in group_names
+                      or n.node_tree.get('foundry_simple_emission_source_name') in group_names)), None)
     if node is None:
         group = add_node_from_resources('shared_nodes', group_names[0])
         if group is None and len(group_names) > 1:
@@ -6382,6 +6453,15 @@ def material_add_visibility(material, *, arrange_nodes=True):
 
 def update_foundry_material(material, game=None, *, arrange_nodes=True, group_override=None):
     """Insert the shared Foundry Node and reset all material overrides."""
+    if material.get('foundry_area_light_source_material'):
+        # Refreshing this preview would restore surface illumination alongside
+        # its generated lights. Restore surface emission before rebuilding.
+        return next((node for node in material.node_tree.nodes if node.type in {'GROUP', 'EMISSION'}), None)
+    if material.get('foundry_simple_emission_material'):
+        # This preview deliberately contains only Emission -> Output.
+        return next((node for node in material.node_tree.nodes if node.type == 'EMISSION'), None)
+    if material.get('foundry_simple_bsdf_material'):
+        return next((node for node in material.node_tree.nodes if node.type == 'BSDF_PRINCIPLED'), None)
     if (getattr(material.nwo, 'SpecialMaterial', False)
             or getattr(material.nwo, 'ConventionMaterial', False)):
         return material_add_visibility(material, arrange_nodes=arrange_nodes)
@@ -6413,6 +6493,7 @@ def update_foundry_material(material, game=None, *, arrange_nodes=True, group_ov
         output = outputs[0] if outputs else tree.nodes.new('ShaderNodeOutputMaterial')
     node = next((n for n in tree.nodes if n.type == 'GROUP' and n.node_tree
                  and (n.node_tree.name == 'Foundry Node'
+                      or n.node_tree.get('foundry_simple_emission_source_name') == 'Foundry Node'
                       or n.node_tree.get('foundry_h2_source_group') == 'Foundry Node')), None)
     if node is None:
         group = group_override or add_node_from_resources('shared_nodes', 'Foundry Node')
@@ -6974,41 +7055,12 @@ def hide_from_rays(ob: bpy.types.Object):
 def make_halo_emissive(data: bpy.types.Mesh, primary_scale="", secondary_scale="", color_node_tree=None, strength_node_tree=None, gobo_image=None, intensity_from_power=False):
     pass
 
-def make_blender_light(data: bpy.types.Light):
+def make_blender_light(data: bpy.types.Light, *, ob=None):
+    from .light_conversion import configure_blender_light
+    configure_blender_light(data, ob)
     if data.get('foundry_h2_specular_light') is not None:
         from .tags.halo2_light import remove_specular
         remove_specular(data)
-    if is_corinth():
-        from .corinth_lighting import preview_node
-        if preview_node(data) is not None and (data.nwo.light_physically_correct or data.type == 'SUN'):
-            data.nwo.light_intensity = calc_light_intensity(data, get_import_scale(bpy.context))
-    if data.type == 'SUN':
-        return
-
-    data.use_custom_distance = False
-    if get_game() in {'halo3', 'halo3odst'}:
-        kind = data.nwo.light_source_type
-        if kind == 'SPOT':
-            data.type = 'SPOT'
-            data.spot_size = data.nwo.light_cone_angle
-            data.spot_blend = max(0.0, min(1.0, 1 - data.nwo.light_hotspot_angle / max(data.spot_size, 1e-8)))
-        if data.nwo.light_preview_model == 'H3_DYNAMIC':
-            units = 3.048 * get_import_scale(bpy.context)
-            data.energy = data.nwo.light_intensity * 4 * math.pi * units ** 2
-        else:
-            data.energy = calc_light_energy(data, data.nwo.light_intensity, get_import_scale(bpy.context))
-    else:
-        data.energy = calc_light_energy(data, data.nwo.light_intensity, get_import_scale(bpy.context))
-    tree = data.node_tree
-    tree.nodes.clear()
-    
-    emission = tree.nodes.new('ShaderNodeEmission')
-    output = tree.nodes.new('ShaderNodeOutputLight')
-    
-    emission.location = (0, 0)
-    output.location = (200, 0)
-
-    tree.links.new(emission.outputs[0], output.inputs[0])
     
     
 def make_halo_light(data: bpy.types.Light, primary_scale="", secondary_scale="", color_node_tree=None, strength_node_tree=None, gobo_image=None, intensity_from_power=False, *, game=None, model=None, group_override=None, new_import=False) -> bpy.types.Node:
@@ -7018,16 +7070,31 @@ def make_halo_light(data: bpy.types.Light, primary_scale="", secondary_scale="",
     game = game or get_game()
     h3 = game in {'halo3', 'halo3odst'}
     corinth = game in {'halo4', 'halo2a'}
-    if data.type == 'SUN' and not (h3 or corinth):
-        return
+    legacy_sun = data.type == 'SUN' and not (h3 or corinth)
     
     # data.use_nodes = True
     data.use_custom_distance = True
     tree = data.node_tree
-    tree.nodes.clear()
+    # A normal Blender emission can feed the Halo color/strength unchanged.
+    # Keep its upstream animation and textures when converting explicitly.
+    original_inputs = None
+    if intensity_from_power:
+        from .light_conversion import socket_value
+        output = next((n for n in tree.nodes if n.type == 'OUTPUT_LIGHT' and n.is_active_output), None)
+        emission = output.inputs[0].links[0].from_node if output and output.inputs[0].is_linked else None
+        if emission is not None and emission.type == 'EMISSION':
+            original_inputs = {name: socket_value(emission.inputs[name]) for name in ('Color', 'Strength')}
+            for old in tuple(tree.nodes):
+                if old.type == 'OUTPUT_LIGHT' or old == emission:
+                    tree.nodes.remove(old)
+    if original_inputs is None:
+        tree.nodes.clear()
     light_node = tree.nodes.new('ShaderNodeGroup')
     if group_override is not None:
         light_node.node_tree = group_override
+    elif legacy_sun:
+        from .light_conversion import directional_group
+        light_node.node_tree = directional_group()
     elif corinth:
         from .corinth_lighting import node_group
         # The new H4 model is only selected when an importer creates a light.
@@ -7039,6 +7106,10 @@ def make_halo_light(data: bpy.types.Light, primary_scale="", secondary_scale="",
     output_node = tree.nodes.new('ShaderNodeOutputLight')
     
     tree.links.new(input=output_node.inputs[0], output=light_node.outputs[0])
+    if original_inputs is not None:
+        from .light_conversion import connect
+        for name, value in original_inputs.items():
+            connect(tree, value, light_node.inputs[name])
     
     if color_node_tree is not None:
         color_node = tree.nodes.new('ShaderNodeGroup')
@@ -7072,11 +7143,21 @@ def make_halo_light(data: bpy.types.Light, primary_scale="", secondary_scale="",
     scale = get_import_scale(bpy.context)
     
     if intensity_from_power:
-        data.nwo.light_intensity = calc_light_intensity(data, scale)
+        if h3 and data.nwo.light_preview_model == 'H3_DYNAMIC':
+            data.nwo.light_intensity = data.energy / (1 if data.type == 'SUN' else 4 * math.pi * (3.048 * scale) ** 2)
+        else:
+            data.nwo.light_intensity = calc_light_intensity(data, scale)
+
+    if legacy_sun:
+        data.energy = 1
+        data.use_custom_distance = False
+        arrange(tree)
+        return light_node
 
     if corinth:
         from .corinth_lighting import configure
         configure(data, light_node)
+        arrange(tree)
         return light_node
     
     # data.energy = 10 * (scale ** 2)
@@ -7090,6 +7171,7 @@ def make_halo_light(data: bpy.types.Light, primary_scale="", secondary_scale="",
 
     from .lighting_preview import configure_light
     configure_light(data, light_node, game, model)
+    arrange(tree)
 
     return light_node
     

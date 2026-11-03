@@ -141,13 +141,6 @@ def draw_export_controls(layout, nwo, settings, context=None, *, show_scope=True
         layout.prop(nwo, 'workflow_export_scope_expanded', text='Export Scope',
                     icon='TRIA_DOWN' if nwo.workflow_export_scope_expanded else 'TRIA_RIGHT', emboss=False)
         draw_export_scope_details(layout, nwo, settings, context)
-    if nwo.workflow_export_result:
-        layout.prop(nwo, 'workflow_export_result_expanded', text='Last Export: ' + nwo.workflow_export_result.replace('_', ' ').title(),
-                    icon='TRIA_DOWN' if nwo.workflow_export_result_expanded else 'TRIA_RIGHT', emboss=False)
-        if nwo.workflow_export_result_expanded:
-            draw_text(layout, f'{nwo.workflow_export_time} · {nwo.workflow_export_seconds:.1f}s', context)
-            draw_text(layout, nwo.workflow_export_message, context)
-            layout.operator('nwo.workflow_copy_diagnostics', text='Copy Export Details', icon='COPYDOWN')
 
 
 def _fingerprint(context):

@@ -1,6 +1,6 @@
 import bpy
 from . import bar, node_editor, outliner, viewport, panel, timeline, properties, shader_socket_visibility, workflow, window
-from .panel import animation, asset, help, material, object, scene, sets, setting, tools, cinematic, light
+from .panel import animation, asset, help, material, object, scene, sets, setting, tools, cinematic, light, render_culling
 from ..tools.animation import animation_name
 
 _TOOLBAR_WATCHDOG_INTERVAL = 5.0
@@ -88,6 +88,10 @@ def _stop_foundry_toolbar_watchdog():
     _remove_foundry_toolbar()
 
 classes = [
+    render_culling.NWO_OT_RenderCullingAnalyse,
+    render_culling.NWO_OT_RenderCullingApply,
+    render_culling.NWO_OT_RenderCullingRestore,
+    render_culling.NWO_OT_RenderCullingCollection,
     window.NWO_OT_OpenFoundryWindow,
     bar.NWO_MT_ProjectChooserMenuDisallowNew,
     bar.NWO_MT_ProjectChooserMenu,
@@ -209,6 +213,9 @@ classes = [
     asset.NWO_UL_CinematicScenes,
     asset.NWO_OT_SetMainScene,
     material.NWO_OT_RebuildFoundryMeshPreviews,
+    material.NWO_OT_MaterialPreviewToggle,
+    material.NWO_OT_EmissivePreviewToggle,
+    material.NWO_OT_EmissiveAreaLights,
     material.NWO_OT_UpdateHaloMaterialEmissive,
     material.NWO_OT_MaterialOpenTag,
     material.NWO_OpenImageEditor,
@@ -236,6 +243,8 @@ classes = [
     object.NWO_OT_FaceAttributeMove,
     object.NWO_OT_FacePropCopyToSelected,
     object.NWO_OT_FacePropsCopyToSelected,
+    object.NWO_OT_FacePropsClear,
+    object.NWO_OT_FacePropsClearSelected,
     object.NWO_OT_UpdateFoundryNode,
     object.NWO_MT_FacePropOperatorsMenu,
     # object.NWO_OT_FaceAttributeAddFaceMode,

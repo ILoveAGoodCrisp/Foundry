@@ -147,6 +147,51 @@ class NWO_OT_ProjectImageBrowse(Operator):
         return {'FINISHED'}
 
 
+class NWO_OT_ResetFoundryPreferences(Operator):
+    bl_idname = 'nwo.reset_foundry_preferences'
+    bl_label = 'Reset to Default Settings'
+    bl_description = 'Restore Foundry preferences to their defaults, optionally clearing saved project configurations'
+
+    clear_projects: BoolProperty(
+        name='Clear Projects List',
+        description='Remove all saved Foundry project configurations; editing kit files are kept',
+        default=False,
+    )
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self, width=400)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.label(text='Reset all Foundry settings to their defaults?')
+        layout.prop(self, 'clear_projects')
+        if self.clear_projects:
+            layout.label(text='Project configurations will be removed.', icon='ERROR')
+            layout.label(text='Editing kit files will be kept.')
+
+    def execute(self, context):
+        from . import preference_store
+        prefs = get_prefs()
+        if self.clear_projects:
+            try:
+                write_projects_list([])
+            except (OSError, ValueError) as error:
+                self.report({'ERROR'}, f'Could not clear projects: {error}')
+                return {'CANCELLED'}
+            prefs.projects.clear()
+            prefs.current_project = ''
+            set_project_list_index(prefs, -1)
+        saved = preference_store.reset(prefs)
+        update_sidebar_icons_only(prefs, context)
+        if context.area:
+            context.area.tag_redraw()
+        if not saved:
+            self.report({'WARNING'}, 'Settings reset, but the preferences backup could not be saved')
+        else:
+            self.report({'INFO'}, 'Foundry settings reset to defaults')
+        return {'FINISHED'}
+
+
 class NWO_OT_SaveProjectList(Operator):
     bl_idname = 'nwo.save_project_list'
     bl_label = 'Save Project List'
@@ -862,6 +907,7 @@ def draw_foundry_preferences(layout, prefs, context=None, show_save_button=False
 
     box = _settings_box(layout, "Interface", prefs, 'settings_interface_expanded')
     if box is not None:
+        box.prop(prefs, "icon_theme")
         row = box.row(align=True)
         row.prop(prefs, "toolbar_icons_only", text="Toolbar Icons Only")
         row = box.row(align=True)
@@ -878,8 +924,12 @@ def draw_foundry_preferences(layout, prefs, context=None, show_save_button=False
             row.prop(prefs, "baboon_path")
         row = box.row(align=True, heading="Tool Version")
         row.prop(prefs, "tool_type", expand=True)
+        box.prop(prefs, "halo1_use_invader")
         row = box.row(align=True)
         row.prop(prefs, "granny_viewer_path")
+        row = box.row(align=True)
+        row.prop(prefs, "mantini_path")
+        row.operator("nwo.launch_mantini", text="", icon='PLAY')
         row = box.row(align=True)
         row.prop(prefs, "copy_scenario_path_on_sapien_launch")
         row = box.row(align=True)
@@ -905,6 +955,9 @@ def draw_foundry_preferences(layout, prefs, context=None, show_save_button=False
     if box is not None:
         row = box.row(align=True, heading="Default Object Prefixes")
         row.prop(prefs, "apply_prefix", expand=True)
+        row = box.row(align=True)
+        row.enabled = prefs.apply_prefix == 'none'
+        row.prop(prefs, "strip_object_prefixes_on_import")
         row = box.row(align=True)
         row.prop(prefs, "apply_materials", text="Update Materials on Object Type Change")
         row = box.row(align=True)
@@ -949,6 +1002,10 @@ def draw_foundry_preferences(layout, prefs, context=None, show_save_button=False
         row = box.row(align=True)
         row.prop(prefs, "debug_menu_on_launch")
 
+    row = layout.row()
+    row.operator_context = 'INVOKE_DEFAULT'
+    row.operator('nwo.reset_foundry_preferences', icon='LOOP_BACK')
+
     if not show_save_button or context is None:
         return
 
@@ -972,8 +1029,8 @@ class FoundryPreferences(AddonPreferences):
     )
 
     copy_scenario_path_on_sapien_launch: BoolProperty(
-        name="Copy Scenario Path on Sapien Launch",
-        description="Copy the full scenario tag path to the clipboard when launching Halo 1, Halo 2, Halo 3, or ODST Sapien with an asset scenario",
+        name="Copy Scenario Path When Sapien Needs Browsing",
+        description="Copy the selected scenario path when Halo 1, Halo 2, Halo 3, or ODST Sapien cannot open it automatically and falls back to its file browser",
         default=True,
     )
 
@@ -993,11 +1050,25 @@ class FoundryPreferences(AddonPreferences):
         subtype='FILE_PATH',
     )
 
+    mantini_path: StringProperty(
+        name="Mantini Path",
+        description="Path to standalone Mantini.exe. Leave blank to use this checkout's mantini/dist/Mantini build. Keep the executable beside its _internal folder",
+        subtype='FILE_PATH',
+    )
+
     tool_type: EnumProperty(
         name="Tool Type",
         description="Specify whether the add on should use Tool or Tool Fast",
         default="tool_fast",
         items=[("tool_fast", "Tool Fast", ""), ("tool", "Tool", "")],
+    )
+
+    halo1_use_invader: BoolProperty(
+        name="Use Invader for Halo 1 Models",
+        description="Compile Halo 1 models using invader-model.exe in the project root. "
+                    "Choose model or gbxmodel in the export settings. "
+                    "All other tag compilation continues to use Tool",
+        default=False,
     )
 
     current_project : StringProperty()
@@ -1018,13 +1089,23 @@ class FoundryPreferences(AddonPreferences):
     )
 
     toolbar_icons_only : BoolProperty(name="Toolbar Icons Only", description="Toggle whether the Foundry Toolbar should only show icons")
+    icon_theme: EnumProperty(
+        name="Icon Theme",
+        description="Choose the Foundry icons to match a light or dark Blender theme",
+        items=[
+            ('AUTO', 'Auto', 'Automatically match the Blender theme'),
+            ('LIGHT', 'Light', 'Use icons for a light Blender theme'),
+            ('DARK', 'Dark', 'Use icons for a dark Blender theme'),
+        ],
+        default='AUTO',
+    )
     use_new_asset_editor_wizard: BoolProperty(
         name='Use New Asset Editor Wizard', default=True,
         description='Open the New Asset editor wizard in the viewport; disable to use the original file browser operator',
     )
     sidebar_icons_only: BoolProperty(
         name="Sidebar Icons Only",
-        description="Show only icons in the Foundry sidebar; disable to show panel names beside them",
+        description="Show only icons in the Foundry, HaloScript and Mantini sidebars; disable to show panel names beside them",
         default=False,
         update=update_sidebar_icons_only,
     )
@@ -1059,6 +1140,12 @@ class FoundryPreferences(AddonPreferences):
         ]
     )
     
+    strip_object_prefixes_on_import: BoolProperty(
+        name="Strip Object Prefixes on Import",
+        description="Remove recognized object type prefixes when importing into Blender with Object Prefixes set to None. Object settings and bone names are preserved",
+        default=True,
+    )
+
     update_materials_on_shader_path: BoolProperty(
         name="Update Blender Materials from Shader Path",
         description="Enable to automatically generate new Material Nodes whenever a valid Material Shader Path is set",
@@ -1250,6 +1337,7 @@ classes = [
     NWO_OT_ProjectImageBrowse,
     NWO_ProjectAdd,
     NWO_OT_SaveProjectList,
+    NWO_OT_ResetFoundryPreferences,
     NWO_OT_ApplyDefaultParentFolder,
     NWO_OT_SaveKitMetadata,
     NWO_ProjectRemove,

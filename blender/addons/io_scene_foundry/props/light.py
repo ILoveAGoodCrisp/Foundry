@@ -8,8 +8,14 @@ class NWO_LightPropertiesGroup(bpy.types.PropertyGroup):
     light_tag_runtime: bpy.props.BoolProperty(default=False, options={'HIDDEN'},
         description="Imported standalone light uses the dynamic preview unless its instance overrides the mode")
 
-    # Valid driver paths even while a user changes a point/sun into a spot.
+    # Numeric attribute paths also work while a user changes the light type.
     # Getters do not create or migrate saved properties.
+    def get_h4_preview_is_spot(self):
+        return self.id_data.type == 'SPOT'
+
+    def get_h4_preview_is_sun(self):
+        return self.id_data.type == 'SUN'
+
     def get_h4_preview_cone_angle(self):
         return getattr(self.id_data, 'spot_size', 0.0)
 
@@ -18,11 +24,16 @@ class NWO_LightPropertiesGroup(bpy.types.PropertyGroup):
 
     h4_preview_cone_angle: bpy.props.FloatProperty(get=get_h4_preview_cone_angle, options={'HIDDEN'})
     h4_preview_cone_blend: bpy.props.FloatProperty(get=get_h4_preview_cone_blend, options={'HIDDEN'})
+    h4_preview_is_spot: bpy.props.BoolProperty(get=get_h4_preview_is_spot, options={'HIDDEN'})
+    h4_preview_is_sun: bpy.props.BoolProperty(get=get_h4_preview_is_sun, options={'HIDDEN'})
 
     def update_corinth_controls(self, context):
         if utils.is_corinth():
             from ..corinth_lighting import sync_controls
             sync_controls(self.id_data)
+        elif self.id_data.get('foundry_h2_specular_light') is not None:
+            from ..tags.halo2_light import sync_specular
+            sync_specular(self.id_data)
 
     def update_corinth_mode(self, context):
         if utils.is_corinth():

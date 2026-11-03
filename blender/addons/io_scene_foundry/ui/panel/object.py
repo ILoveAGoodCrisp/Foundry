@@ -795,13 +795,67 @@ class NWO_MT_FacePropOperatorsMenu(bpy.types.Menu):
     
     @classmethod
     def poll(self, context):
-        return context.object and context.object.type in VALID_MESHES and context.object.data.nwo.face_props and context.mode != 'EDIT_MESH'
+        return context.object and context.object.type in VALID_MESHES and context.mode != 'EDIT_MESH'
 
     def draw(self, context):
         layout = self.layout
         layout.operator("nwo.face_prop_copy_to_selected", icon='COPYDOWN')
         layout.operator("nwo.face_props_copy_to_selected", icon='COPYDOWN')
+        layout.separator()
+        layout.operator("nwo.face_props_clear", icon='TRASH')
+        layout.operator("nwo.face_props_clear_selected", icon='TRASH')
+        layout.separator()
         layout.operator("nwo.update_foundry_node", icon='MATERIAL')
+
+
+def clear_face_props(mesh):
+    if isinstance(mesh, bpy.types.Mesh):
+        for index in reversed(range(len(mesh.nwo.face_props))):
+            face_attributes.delete(mesh, index)
+    else:
+        mesh.nwo.face_props.clear()
+    mesh.nwo.face_props_active_index = 0
+
+
+class NWO_OT_FacePropsClear(bpy.types.Operator):
+    bl_idname = "nwo.face_props_clear"
+    bl_label = "Clear All Face Properties"
+    bl_description = "Clear all face properties from the active object's mesh"
+    bl_options = {'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return (context.object and context.object.type in VALID_MESHES
+                and context.object.data.nwo.face_props and context.mode == 'OBJECT')
+
+    def execute(self, context):
+        clear_face_props(context.object.data)
+        if context.area:
+            context.area.tag_redraw()
+        return {'FINISHED'}
+
+
+class NWO_OT_FacePropsClearSelected(bpy.types.Operator):
+    bl_idname = "nwo.face_props_clear_selected"
+    bl_label = "Clear All Face Properties from Selected"
+    bl_description = "Clear all face properties from all selected objects, including the active object"
+    bl_options = {'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'OBJECT' and any(
+            ob.type in VALID_MESHES and ob.data.nwo.face_props
+            for ob in context.selected_objects)
+
+    def execute(self, context):
+        meshes = {ob.data for ob in context.selected_objects
+                  if ob.type in VALID_MESHES and ob.data.nwo.face_props}
+        for mesh in meshes:
+            clear_face_props(mesh)
+        if context.area:
+            context.area.tag_redraw()
+        self.report({'INFO'}, f"Cleared all face properties from {len(meshes)} meshes")
+        return {'FINISHED'}
         
 class NWO_OT_FacePropCopyToSelected(bpy.types.Operator):
     bl_idname = "nwo.face_prop_copy_to_selected"

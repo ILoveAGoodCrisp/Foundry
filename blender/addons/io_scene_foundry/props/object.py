@@ -143,6 +143,11 @@ class NWO_CinematicLightingTemplate(bpy.types.PropertyGroup):
     lighting: bpy.props.StringProperty(name="Lighting Template", update=clean_lighting_path)
     marker: bpy.props.StringProperty(name="Marker")
     persist: bpy.props.BoolProperty(name="Persist Across Shots")
+    source_data: bpy.props.StringProperty(
+        name="Original Cinematic Lighting", options={'HIDDEN'},
+        description="Versioned source lighting parameters retained for future export",
+    )
+    preview_rig: bpy.props.PointerProperty(name="Lighting Preview Rig", type=bpy.types.Object)
     
 cin_shot_options = [
     ('DEFAULT', "Default", "Enables this setting for the current shot only"),
@@ -1009,10 +1014,24 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
     ]
     poop_lighting_legacy_items = [*poop_lighting_items,
         ('automatic', 'Automatic', 'Let Tool select the lighting policy for this instance')]
+    poop_lighting_auto_items = [*poop_lighting_items,
+        ('automatic', 'Automatic', 'Choose lighting at export from the scaled mesh radius about its origin: '
+         'Single Probe below 8 world units (24.384 metres), otherwise Per Pixel')]
 
     def poop_lighting_options(self, context):
-        return (self.poop_lighting_legacy_items if utils.get_game() in {'halo3', 'halo3odst'}
-                else self.poop_lighting_items)
+        game = utils.get_game()
+        if game in {'halo2', 'halo3', 'halo3odst'}:
+            return self.poop_lighting_legacy_items
+        if game in {'reach', 'halo4', 'halo2a'}:
+            return self.poop_lighting_auto_items
+        return self.poop_lighting_items
+
+    def get_poop_lighting(self, value, is_set):
+        # Keep normal RNA storage/reset behavior and saved enum numbers.
+        # Games without Automatic retain their Per Pixel default.
+        if not is_set and utils.get_game() not in {'halo2', 'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'}:
+            return 0
+        return value
 
     # POOP PROPERTIES
     
@@ -1049,8 +1068,9 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
         name="Lighting Policy",
         options=set(),
         description="Determines how this instance is lightmapped",
-        default=0,
+        default=3,
         items=poop_lighting_options,
+        get_transform=get_poop_lighting,
         override={'LIBRARY_OVERRIDABLE'},
     )
     

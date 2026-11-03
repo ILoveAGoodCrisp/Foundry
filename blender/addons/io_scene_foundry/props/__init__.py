@@ -1,9 +1,12 @@
 
 
 import bpy
-from . import collection, image, light, material, mesh, object, scene
+from . import collection, image, light, material, mesh, object, scene, render_culling
 
 classes = [
+    render_culling.NWO_RenderCullingCollection,
+    render_culling.NWO_RenderCullingVisibility,
+    render_culling.NWO_RenderCullingSettings,
     collection.NWO_CollectionPropertiesGroup,
     image.NWO_ImagePropertiesGroup,
     light.NWO_LightPropertiesGroup,
