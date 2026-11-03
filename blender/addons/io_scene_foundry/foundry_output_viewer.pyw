@@ -127,6 +127,10 @@ ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))
 
 EXPORT_BANNER_LINE = re.compile(r"^[>►]{3}\s+.*\b(?:EXPORT|IMPORT)\b.*[<◄]{3}$", re.IGNORECASE)
 EXPORT_PROGRESS_LINE = re.compile(r"^---\s+.+\(\d+\s*/\s*\d+\)")
+TOOL_LEAVES_PROGRESS_LINE = re.compile(
+    r"\s*fixing leaves with poor color\.{2,}\s*\d+(?:\.\d+)?%\s*[-|/\\]?\s*"
+    r"\(fixed\s+\d+\s+leaves\)\s*", re.IGNORECASE,
+)
 EXPORT_COMPLETE_LINE = re.compile(r"^(?:Export|Import) Completed in\s+(.+)$", re.IGNORECASE)
 CANCELLED_LINE = re.compile(r"^(?:EXPORT|IMPORT) CANCELLED(?: BY USER)?$", re.IGNORECASE)
 FAILURE_LINE = re.compile(
@@ -767,10 +771,11 @@ class BonoboOutput:
             self.pending_overwrite = False
 
     def _is_overwritable(self, entry):
-        # Tool uses a trailing ellipsis for temporary progress output. Keep
-        # diagnostics in the log even when their message ends in an ellipsis.
+        # Tool's leaf-fixing tracker adds percentages and a fixed-leaf count
+        # after the ellipsis. Keep these temporary updates on the same line.
         return (self._filter_level(entry.level) == "message"
-                and entry.text.rstrip().endswith("..."))
+                and (entry.text.rstrip().endswith("...")
+                     or TOOL_LEAVES_PROGRESS_LINE.fullmatch(entry.text) is not None))
 
     @staticmethod
     def _filter_level(level):
