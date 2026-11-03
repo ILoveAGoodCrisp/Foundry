@@ -510,8 +510,19 @@ class LegacyExportScene(ExportScene):
                 if source.suffix.lower() in {'.jms', '.ass'}:
                     halo3_shader_manifest_path(source).unlink(missing_ok=True)
 
+    @property
+    def halo1_model_type(self):
+        if self.target_game == 'halo1' and utils.get_prefs().halo1_use_invader:
+            return self.export_settings.halo1_model_type
+        return 'gbxmodel'
+
     def _run_import_tool(self, tool_args, **kwargs):
         """Build patches for the executable this invocation actually selects."""
+        if (self.target_game == 'halo1' and tool_args[0] == 'model'
+                and utils.get_prefs().halo1_use_invader):
+            return utils.run_invader_model(
+                tool_args[1], event_level=kwargs.get('event_level'),
+                model_type=self.halo1_model_type)
         if kwargs.get('force_tool') or self.target_game == 'halo1':
             tool_type = 'tool'
             kwargs['force_tool'] = True
@@ -671,7 +682,7 @@ class LegacyExportScene(ExportScene):
                                                source.stem).with_suffix('.scenario_structure_bsp')
                             repair_halo3_shader_references(
                                 destination, self.tags_dir, self.target_game, expected)
-                except subprocess.CalledProcessError:
+                except (subprocess.CalledProcessError, ExportCancelled):
                     tool_failed = True
                     raise
                 finally:
@@ -753,12 +764,10 @@ class LegacyExportScene(ExportScene):
                                        event_level=self.export_settings.event_level,
                                        **halo1_tool_options)
                         base = Path(self.tags_dir, self.asset_path_relative, self.asset_name)
-                        destinations = [base.with_suffix(extension) for extension in ('.gbxmodel', '.model')
-                                        if base.with_suffix(extension).is_file()]
-                        if not destinations:
-                            raise ExportCancelled(f'Model compilation did not create the expected tag: {base}')
-                        for destination in destinations:
-                            self.repair_halo1_shader_paths(destination, expected)
+                        destination = base.with_suffix('.' + self.halo1_model_type)
+                        if not destination.is_file():
+                            raise ExportCancelled(f'Model compilation did not create the expected tag: {destination}')
+                        self.repair_halo1_shader_paths(destination, expected)
                 if physics.is_dir() and any(physics.glob('*.jms')):
                     # Collision triangles and physics mass points share the
                     # same source folder in H1, but need separate imports.
@@ -786,8 +795,10 @@ class LegacyExportScene(ExportScene):
                         render_sources = role_sources
                 destination = Path(self.tags_dir, self.asset_path_relative,
                                    self.asset_name).with_suffix('.render_model')
+                render_sky = (self.asset_type.name == 'SKY'
+                              and self.target_game in {'halo3', 'halo3odst'})
                 with halo3_shader_import_paths(self.tags_dir, render_sources, self.target_game) as expected:
-                    if all(sources.values()):
+                    if all(sources.values()) and not render_sky:
                         command = ('bulk-import-model-folder'
                                    if self.target_game == 'halo2' or self.export_settings.lightmap_structure
                                    else 'bulk-import-model-folder-draft')
@@ -801,8 +812,10 @@ class LegacyExportScene(ExportScene):
                         for role, present in sources.items():
                             if not present:
                                 continue
-                            command = [role, self.asset_path_relative]
-                            if role == 'render' and self.target_game in {'halo3', 'halo3odst'}:
+                            command = ['render-sky' if render_sky and role == 'render' else role,
+                                       self.asset_path_relative]
+                            if (role == 'render' and self.target_game in {'halo3', 'halo3odst'}
+                                    and not render_sky):
                                 command.append('final' if self.export_settings.lightmap_structure else 'draft')
                             self._run_import_tool(command, event_level=self.export_settings.event_level)
                             if role == 'render':
@@ -891,7 +904,7 @@ class LegacyExportScene(ExportScene):
     def validate_halo1_animation_skeleton(self):
         """Never silently accept a template graph with incompatible node indices."""
         base = Path(self.tags_dir, self.asset_path_relative, self.asset_name)
-        model_path = base.with_suffix('.gbxmodel')
+        model_path = base.with_suffix('.' + self.halo1_model_type)
         animation_path = base.with_suffix('.model_animations')
         if not model_path.is_file() or not animation_path.is_file():
             return
@@ -947,10 +960,10 @@ class LegacyExportScene(ExportScene):
             print(f'--- Loaded template {destination}')
 
     def copy_halo1_templates(self, animation_only=False):
-        """Seed H1 tags before Tool imports; explicit component templates win."""
+        """Seed H1 tags before compilation; explicit component templates win."""
         templates = {}
         component_fields = {
-            'model': 'gbxmodel',
+            'model': self.halo1_model_type,
             'animation graph': 'model_animations',
             'collision model': 'model_collision_geometry',
             'physics': 'physics',
@@ -979,7 +992,7 @@ class LegacyExportScene(ExportScene):
                                 templates.setdefault(extension, Path(ref.Filename))
 
         for setting, extension in (
-            ('template_render_model', 'gbxmodel'),
+            ('template_render_model', self.halo1_model_type),
             ('template_collision_model', 'model_collision_geometry'),
             ('template_physics_model', 'physics'),
             ('template_model_animation_graph', 'model_animations'),
@@ -1005,6 +1018,10 @@ class LegacyExportScene(ExportScene):
             if not source.is_file():
                 utils.print_warning(f'Tag template does not exist: {source}')
                 continue
+            if extension in {'model', 'gbxmodel'} and source.suffix.lower() != '.' + extension:
+                raise ExportCancelled(
+                    f'Halo 1 model template must be a .{extension} tag for the selected '
+                    f'export format: {source}')
             if source.resolve() != destination.resolve():
                 copies.append((destination, source.read_bytes()))
         for destination, data in copies:
@@ -1178,7 +1195,11 @@ class LegacyExportScene(ExportScene):
             rewritten = False
             for material in asset.materials:
                 name = halo1_shader_lookup(material.name, model=shader_type == 'shader_model')
-                if name.startswith('+'):
+                # Some stock H1 shaders (for example +ladder stair) have a
+                # leading '+'. Keep their selected paths in the post-compile
+                # repair map; only shaderless compiler materials are skipped.
+                if name.startswith('+') and not (
+                        candidates.get(name, set()) - {INVALID_SHADER_PATH}):
                     continue
                 paths = candidates.get(name, {INVALID_SHADER_PATH})
                 if len(paths) != 1:
@@ -1251,7 +1272,7 @@ class LegacyExportScene(ExportScene):
                         inherited[field] = reference.RelativePathWithExtension
         result = {}
         for field, setting, extension in (
-            ('model', 'template_render_model', 'gbxmodel'),
+            ('model', 'template_render_model', self.halo1_model_type),
             ('collision model', 'template_collision_model', 'model_collision_geometry'),
             ('animation graph', 'template_model_animation_graph', 'model_animations'),
             ('physics', 'template_physics_model', 'physics'),
@@ -1272,7 +1293,7 @@ class LegacyExportScene(ExportScene):
         """Create selected high-level object tags through blam-tags."""
         model_path = Path(self.tags_dir, self.asset_path_relative,
                           self.asset_name).with_suffix(
-                              '.gbxmodel' if self.target_game == 'halo1' else '.model')
+                              '.' + self.halo1_model_type if self.target_game == 'halo1' else '.model')
         if (self.asset_type.name == 'SKY'
                 and self.target_game in {'halo1', 'halo2'}):
             self.write_classic_sky_tag(model_path)
@@ -1686,11 +1707,8 @@ class LegacyExportScene(ExportScene):
                 if signature not in variants:
                     variants[signature] = resolve(face, shader)
                 materials[face] = variants[signature]
-        unassigned = getattr(node.mesh, 'legacy_no_material', None)
-        if unassigned is not None:
-            for face, no_material in enumerate(unassigned):
-                if no_material:
-                    materials[face] = (-1, materials[face][1])
+        # VirtualMesh assigns the invalid material to empty slots. Keep its
+        # resolved index and face properties: Tool rejects -1 on triangles.
         return materials
 
     def vertices(self, node, matrix, weighted=True, implied_root=False, *, ass_uvs=False, unit_scale=None):
@@ -1786,6 +1804,19 @@ class LegacyExportScene(ExportScene):
 
     def jms_asset(self, name, nodes, markers, folder, *, include_physics=False, filter_markers=True):
         asset = jms.JMS(name=name, version=self.jms_version)
+        if (self.target_game in {'halo3', 'halo3odst'}
+                and self.asset_type.name == 'SKY' and folder == 'render'):
+            rotation = Matrix.Rotation(self.rotation_correction, 3, 'Z')
+            # Match Foundry's sky import/generator convention: +Z points at
+            # the light, color stores radiance and energy stores solid angle.
+            # Keep the same stable order (and final sun) as _setup_skylights.
+            for ob in sorted(self.sky_lights, key=utils.skylight_sort_key):
+                if ob.data.type != 'SUN':
+                    continue
+                direction = (rotation @ (ob.matrix_world.to_quaternion()
+                                         @ Vector((0, 0, 1)))).normalized()
+                asset.skylights.append((tuple(direction), tuple(ob.data.color),
+                                        ob.data.energy))
         if self.bones:
             for bone in self.bones:
                 parent = self.bone_parents[bone.name]
@@ -1799,6 +1830,7 @@ class LegacyExportScene(ExportScene):
                 jms.Transform((0, 0, 0, 1), (0, 0, 0))))
         asset.checksum = self.legacy_node_checksum(asset.nodes)
         cache = {}
+        portal_groups = []
         for node in nodes:
             foundry_output._raise_if_cancel_requested()
             if self.target_game == 'halo1' and node.tag_type == 'physics':
@@ -1865,6 +1897,7 @@ class LegacyExportScene(ExportScene):
                 continue
             offset = len(asset.vertices)
             asset.vertices.extend(self.vertices(node, node.matrix_world, implied_root=True))
+            first_triangle = len(asset.triangles)
             for face, triangle in enumerate(node.mesh.indices.reshape((-1, 3))):
                 material, region = materials[face]
                 if region not in asset.regions:
@@ -1873,6 +1906,8 @@ class LegacyExportScene(ExportScene):
                 if node.negative_scaling:
                     indices = indices[0], indices[2], indices[1]
                 asset.triangles.append(jms.Triangle(material, indices, asset.regions.index(region)))
+            if self.target_game == 'halo1' and folder == 'structure':
+                portal_groups.append(range(first_triangle, len(asset.triangles)))
         if (folder == 'physics' or include_physics) and self.jms_version >= 8206:
             for node in markers:
                 marker_type = node.props.get('bungie_marker_type')
@@ -1995,7 +2030,7 @@ class LegacyExportScene(ExportScene):
         if self.target_game == 'halo1' and folder == 'structure':
             from ..legacy.portal_geometry import planarize_halo1_portals
             from ..legacy.structure_geometry import stabilize_halo1_collision_slivers
-            corrected = planarize_halo1_portals(asset)
+            corrected = planarize_halo1_portals(asset, portal_groups=portal_groups)
             # if corrected:
             #     utils.print_step(f'Stabilized {corrected} portal plane(s)')
             repaired = stabilize_halo1_collision_slivers(asset)

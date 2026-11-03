@@ -33,7 +33,7 @@ from ..tags.polyart import export_polyart
 from .process import ExportScene
 
 from ..icons import get_icon_id, get_icon_id_in_directory
-from ..ui.bar import NWO_MT_ProjectChooserMenuDisallowNew, draw_halo1_lightmap_settings
+from ..ui.bar import NWO_MT_ProjectChooserMenuDisallowNew, draw_halo1_lightmap_settings, draw_halo1_model_type
 
 from ..utils import (
     clean_text,
@@ -627,6 +627,7 @@ class NWO_ExportScene(Operator, ExportHelper):
             col.prop(scene_nwo_export, "legacy_generate_checksum")
             if not scene_nwo_export.legacy_generate_checksum:
                 col.prop(scene_nwo_export, "legacy_file_checksum")
+        draw_halo1_model_type(col, scene_nwo, scene_nwo_export, game)
         col.prop(scene_nwo_export, "export_mode", text="")
         col.prop(scene_nwo_export, "event_level", text="")
         if scene_nwo.asset_type == 'camera_track_set':

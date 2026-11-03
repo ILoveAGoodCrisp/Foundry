@@ -45,6 +45,7 @@ from ..tools.scenario.lightmap import run_lightmapper
 from ..tools.light_exporter import export_lights
 from ..tools.decorator_exporter import export_decorators, gather_decorators
 from .pointcloud import is_decorator_geometry, prepare_pointcloud_proxy
+from .lighting_policy import instance_lighting_policy
 from ..tools.decal_exporter import export_decals
 from ..tools.scenario.markers import export_scenario_markers, export_camera_points
 from ..tools.scenario.objects import export_scenario_objects
@@ -59,7 +60,7 @@ from ..tags.model_blender import ModelTag
 from .import_sidecar import SidecarImport
 from .build_sidecar import Sidecar, get_cinematic_scenes
 from .skeleton_validation import ReusedSkeletonChecker
-from .export_info import AdditionalCompression, BoundarySurfaceType, ExportInfo, FaceDrawDistance, FaceMode, FaceSides, FaceType, LightmapType, MeshObbVolumeType, PoopCollisionType, PoopInstanceImposterPolicy, PoopLighting, PoopInstancePathfindingPolicy, MeshTessellationDensity, MeshType, ObjectType
+from .export_info import AdditionalCompression, BoundarySurfaceType, ExportInfo, FaceDrawDistance, FaceMode, FaceSides, FaceType, LightmapType, MeshObbVolumeType, PoopCollisionType, PoopInstanceImposterPolicy, PoopInstancePathfindingPolicy, MeshTessellationDensity, MeshType, ObjectType
 from ..props.mesh import NWO_MeshPropertiesGroup
 from ..props.object import NWO_ObjectPropertiesGroup
 from ..auto_bsp import AutoBSPAssigner
@@ -319,6 +320,7 @@ class ExportScene:
         self.temp_objects = set()
         self.temp_meshes = set()
         self.sky_lights = []
+        self.sky_render = None
         self.sun = None
         self.armature_poses = {}
         self.legacy_armature_modifiers = []
@@ -559,6 +561,17 @@ class ExportScene:
         else:    
             self.export_objects = [ob for ob in proxy_export_objects if ob.nwo.export_this and ob.type in valid_objects]
 
+        if self.asset_type == AssetType.SKY and self.project_game in {'halo3', 'halo3odst', 'reach'}:
+            shader = r'objects\levels\shared\shaders\invisible.shader'
+            if not (self.tags_dir / shader).is_file():
+                raise ExportCancelled(f'Sky export requires the invisible shader: {shader}')
+            # Tool requires render geometry even for a sky containing only lights.
+            # Put this first so it also carries Reach's sky-light properties.
+            self.sky_render = self.make_default_render('sky_export_triangle')
+            if self.limit_perms_to_selection:
+                self.sky_render.nwo.collection_permutation = self.export_settings.export_specific_perm
+            self.export_objects.insert(0, self.sky_render)
+
         self.virtual_scene = VirtualScene(self.asset_type, self.depsgraph, self.corinth, self.tags_dir, self.granny, self.export_settings, utils.time_step(), self.rotation_correction, self.granny_textures, utils.get_project(self.scene_settings.scene_project), self.to_halo_scale, self.unit_factor, self.atten_scalar, self.context, self.halo_transform_scale, self.scene_settings, export_backend=self.export_backend)
         self.has_no_virtual_scene = False
 
@@ -749,6 +762,10 @@ class ExportScene:
                 if result is None:
                     continue
                 props, region, permutation, mesh_props, copy, is_pca, copy_only = result
+
+                if ob is self.sky_render:
+                    mesh_props['material_override'] = r'objects\levels\shared\shaders\invisible.shader'
+                    mesh_props['bungie_face_mode'] = FaceMode.render_only.value
                 
                 is_armature = ob.type == 'ARMATURE'
                 
@@ -1375,8 +1392,9 @@ class ExportScene:
                 self.poop_obs[ob.data].append(False)
             return
 
-        props["bungie_mesh_poop_lighting"] = (0 if nwo.poop_lighting == 'automatic'
-                                             else PoopLighting[nwo.poop_lighting].value)
+        props["bungie_mesh_poop_lighting"] = instance_lighting_policy(
+            ob, nwo.poop_lighting, legacy_export=self.legacy_export,
+            world_unit_scale=self.halo_transform_scale)
         props["bungie_mesh_poop_pathfinding"] = PoopInstancePathfindingPolicy[nwo.poop_pathfinding].value
         if self.corinth:
             props["bungie_mesh_poop_collision_type"] = PoopCollisionType[nwo.poop_collision_type].value
@@ -2930,7 +2948,10 @@ class ExportScene:
         
     def preprocess_tags(self):
         """Tag edits to run before Tool import is called."""
-        self.node_usage_set = self.asset_type != AssetType.CINEMATIC and self.has_animations and self.any_node_usage_override()
+        self.node_usage_set = (not self.legacy_export
+                               and self.asset_type != AssetType.CINEMATIC
+                               and self.has_animations
+                               and self.any_node_usage_override())
         
         if (self.node_usage_set or self.scene_settings.ik_chains or
                 self.exported_animations or self.scene_settings.parent_animation_graph):
@@ -3582,7 +3603,7 @@ class ExportScene:
         lightGen_directions = []
         lightGen_solid_angles = []
         
-        self.sky_lights.sort(key=lambda o: o.name.lower())
+        self.sky_lights.sort(key=utils.skylight_sort_key)
         
         self.sun = self.sky_lights[-1]
 
@@ -3609,8 +3630,8 @@ class ExportScene:
         
         return props
     
-    def make_default_render(self):
-        mesh = bpy.data.meshes.new("default_render")
+    def make_default_render(self, name="default_render"):
+        mesh = bpy.data.meshes.new(name)
         mesh.from_pydata(vertices=[(1, 0, 0), (0, 1, 0), (0, 0, 1)], edges=[], faces=[[0, 1, 2]])
         real_ob = bpy.data.objects.new(mesh.name, mesh)
         self.temp_objects.add(real_ob)
@@ -3619,7 +3640,7 @@ class ExportScene:
         ob.eval_ob = real_ob.evaluated_get(self.depsgraph)
         ob.data = mesh
         ob.material_slots = real_ob.material_slots
-        ob.name = "default_render"
+        ob.name = real_ob.name
         ob.matrix_world = Matrix.Identity(4)
         ob.type = 'MESH'
         ob.nwo = real_ob.nwo

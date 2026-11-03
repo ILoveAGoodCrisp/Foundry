@@ -655,7 +655,7 @@ class VirtualAnimation:
             self.vector_tracks.append(VectorTrack(granny_vector_track, event.name.encode(), granny_track_group))
         
     def validate_pose_overlay(self, scene: 'VirtualScene', pose_overlay_frame_data):
-        if not self.pose_overlay:
+        if not self.pose_overlay or scene.game in {'halo1', 'halo2', 'halo3', 'halo3odst'}:
             return
 
         # The first frame is the reference pose. Wrap events distinguish poses
@@ -1278,7 +1278,6 @@ class VirtualMesh:
         self.proxies = proxies
         self.positions: np.ndarray = None
         self.normals: np.ndarray = None
-        self.legacy_no_material: np.ndarray | None = None
         self.bone_weights: np.ndarray = None
         self.bone_indices: np.ndarray = None
         self.texcoords: list[np.ndarray] = [] # Up to 4 uv layers
@@ -2014,12 +2013,6 @@ class VirtualMesh:
             # Granny's material grouping. Restore editable face order when
             # serializing: Tool's collision splitter is sensitive to ordering.
             self.legacy_face_order = None if sorted_order is None else np.argsort(sorted_order)
-            # Read actual material assignments, including intentionally empty slots.
-            self.legacy_no_material = np.array([
-                face.material_index >= num_materials or self.bpy_materials[face.material_index] is None
-                for face in mesh.polygons], dtype=np.bool_)
-            if sorted_order is not None:
-                self.legacy_no_material = self.legacy_no_material[sorted_order]
 
         if evaluated:
             eval_ob.to_mesh_clear()
