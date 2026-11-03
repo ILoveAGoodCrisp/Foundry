@@ -31,9 +31,8 @@ class NWO_HaloScriptCinematicScene(bpy.types.PropertyGroup):
 
 
 class NWO_HaloScriptCinematicProperties(bpy.types.PropertyGroup):
-    use_override: bpy.props.BoolProperty(name='Override Cinematic', options={'SKIP_SAVE'},
-        description='Choose another cinematic instead of the current asset cinematic')
-    tag_override: bpy.props.StringProperty(name='Cinematic Tag', options={'SKIP_SAVE'})
+    tag_override: bpy.props.StringProperty(name='Cinematic Tag', options={'SKIP_SAVE'},
+        description='A relative cinematic tag path or an absolute path inside the project tags folder')
     loop: bpy.props.BoolProperty(name='Loop', default=True, options={'SKIP_SAVE'})
     reset: bpy.props.BoolProperty(name='Reset', default=False, options={'SKIP_SAVE'},
         description='Reset the current map before any Play button; reset once before playback, even when looping')
@@ -42,21 +41,25 @@ class NWO_HaloScriptCinematicProperties(bpy.types.PropertyGroup):
     scenes: bpy.props.CollectionProperty(type=NWO_HaloScriptCinematicScene, options={'SKIP_SAVE'})
 
 
+def asset_tag(context):
+    project = utils.get_project()
+    if not project or project.game not in remote_cinematic.SUPPORTED_GAMES:
+        raise remote_cinematic.CinematicError('Select a Halo 3 or later project')
+    scene = utils.get_scene_props()
+    if scene.asset_type != 'cinematic' or not scene.sidecar_path:
+        raise remote_cinematic.CinematicError('Open a cinematic asset to use its tag')
+    directory = Path(scene.parent_asset if scene.is_child_asset else utils.get_asset_path())
+    return (directory / (directory.name + '.cinematic')).as_posix()
+
+
 def _source(context):
     props = context.window_manager.nwo_haloscript.cinematic
     project = utils.get_project()
     if not project or project.game not in remote_cinematic.SUPPORTED_GAMES:
         raise remote_cinematic.CinematicError('Select a Halo 3 or later project')
-    if props.use_override:
-        source = props.tag_override.strip()
-        if not source:
-            raise remote_cinematic.CinematicError('Choose a cinematic tag to override the asset')
-    else:
-        scene = utils.get_scene_props()
-        if scene.asset_type != 'cinematic' or not scene.sidecar_path:
-            raise remote_cinematic.CinematicError('Open a cinematic asset or enable Override Cinematic')
-        directory = Path(scene.parent_asset if scene.is_child_asset else utils.get_asset_path())
-        source = str(directory / (directory.name + '.cinematic'))
+    source = props.tag_override.strip()
+    if not source:
+        raise remote_cinematic.CinematicError('Choose a cinematic tag or use the current cinematic asset')
     root = utils.get_tags_path()
     full = (Path(root) / source.strip('"')).resolve()
     stamp = full.stat().st_mtime_ns if full.is_file() else None
@@ -212,7 +215,31 @@ class NWO_OT_HaloScriptBrowseCinematic(bpy.types.Operator):
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
         props = context.window_manager.nwo_haloscript.cinematic
-        props.tag_override, props.use_override = relative, True
+        props.tag_override = relative
+        sync(context, force=True)
+        return {'FINISHED'}
+
+
+class NWO_OT_HaloScriptCinematicUseAsset(bpy.types.Operator):
+    bl_idname = 'nwo.haloscript_cinematic_use_asset'
+    bl_label = 'Use Current Asset Tag'
+    bl_description = 'Fill the cinematic tag selection from the current asset; child assets use their parent cinematic'
+    bl_options = {'INTERNAL'}
+
+    @classmethod
+    def poll(cls, context):
+        try:
+            return bool(asset_tag(context))
+        except (OSError, ValueError, AttributeError, remote_cinematic.CinematicError):
+            return False
+
+    def execute(self, context):
+        try:
+            source = asset_tag(context)
+        except (OSError, ValueError, AttributeError, remote_cinematic.CinematicError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        context.window_manager.nwo_haloscript.cinematic.tag_override = source
         sync(context, force=True)
         return {'FINISHED'}
 
@@ -220,12 +247,16 @@ class NWO_OT_HaloScriptBrowseCinematic(bpy.types.Operator):
 def draw(layout, context, session, busy=False):
     props = context.window_manager.nwo_haloscript.cinematic
     project = utils.get_project()
-    layout.prop(props, 'use_override')
-    if props.use_override:
-        row = layout.row(align=True)
-        row.prop(props, 'tag_override', text='')
-        row.operator('nwo.get_tags_list', text='', icon='VIEWZOOM').list_type = 'haloscript_cinematic'
-        row.operator('nwo.haloscript_browse_cinematic', text='', icon='FILE_FOLDER')
+    if not project or project.game not in remote_cinematic.SUPPORTED_GAMES:
+        layout.label(text='Cinematic controls require Halo 3 or later', icon='INFO')
+        return
+    box = layout.box()
+    box.label(text='Cinematic Tag')
+    row = box.row(align=True)
+    row.prop(props, 'tag_override', text='')
+    row.operator('nwo.get_tags_list', text='', icon='VIEWZOOM').list_type = 'haloscript_cinematic'
+    row.operator('nwo.haloscript_browse_cinematic', text='', icon='FILE_FOLDER')
+    box.operator('nwo.haloscript_cinematic_use_asset', icon='SEQUENCE')
     ready = session is not None and session.info().state == 'connected' and not busy
     try:
         info = info_for(context)
@@ -303,4 +334,5 @@ def clear():
 
 
 property_classes = (NWO_HaloScriptCinematicShot, NWO_HaloScriptCinematicScene, NWO_HaloScriptCinematicProperties)
-operator_classes = (NWO_OT_HaloScriptCinematicOptions, NWO_OT_HaloScriptBrowseCinematic)
+operator_classes = (NWO_OT_HaloScriptCinematicOptions, NWO_OT_HaloScriptBrowseCinematic,
+                    NWO_OT_HaloScriptCinematicUseAsset)

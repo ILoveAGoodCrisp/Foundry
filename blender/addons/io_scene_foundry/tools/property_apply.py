@@ -37,13 +37,16 @@ pathfinding_sphere = {'full': 'pathfinding_sphere:', 'legacy': '#'}
 physics_constraint = {'full': 'constraint:', 'legacy': '$'}
 target = {'full': 'target:', 'legacy': '#'}
 
-all_prefixes = []
-
-for dictionary in [render, decorator, collision, physics, io, structure, instance, seam, portal, water_surface, soft_ceiling, soft_kill, slip_surface, water_physics, rain_blocker, rain_sheet, weather_polyhedron, cookie_cutter, fog, lightmap, streaming, model, game_instance, envfx, lightcone, airprobe, effects, garbage, hint, pathfinding_sphere, physics_constraint, target]:
-    all_prefixes.extend(list(dictionary.values()))
-
-all_prefixes = [p for p in all_prefixes if p != '']
-all_prefixes = set(all_prefixes)
+mesh_prefixes = {prefix for dictionary in (
+    render, decorator, collision, physics, io, structure, instance, seam, portal,
+    water_surface, soft_ceiling, soft_kill, slip_surface, lightmap_region, water_physics,
+    rain_blocker, rain_sheet, weather_polyhedron, cookie_cutter, fog, lightmap, streaming,
+) for prefix in dictionary.values() if prefix}
+marker_prefixes = {prefix for dictionary in (
+    model, game_instance, envfx, lightcone, airprobe, effects, garbage, hint,
+    pathfinding_sphere, physics_constraint, target,
+) for prefix in dictionary.values() if prefix}
+all_prefixes = mesh_prefixes | marker_prefixes
 
 import bpy
 
@@ -157,6 +160,7 @@ def apply_prefix(ob, type, setting):
 types = {
     # Mesh
     '_connected_geometry_mesh_type_default': ('render:', ''),
+    '_connected_geometry_mesh_type_decorator': ('decorator:', ''),
     '_connected_geometry_mesh_type_poop': ('instance:', '%'),
     '_connected_geometry_mesh_type_collision': ('collision:', '@'),
     '_connected_geometry_mesh_type_physics': ('physics:', '$'),
@@ -165,6 +169,7 @@ types = {
     '_connected_geometry_mesh_type_seam': ('seam:', 'seam:'),
     '_connected_geometry_mesh_type_portal': ('portal:', 'portal:'),
     '_connected_geometry_mesh_type_water_surface': ('water:', "'"),
+    '_connected_geometry_mesh_type_water_physics_volume': ('water_physics:', ''),
     '_connected_geometry_mesh_type_poop_vertical_rain_sheet': ('rain_sheet:', '%'),
     '_connected_geometry_mesh_type_planar_fog_volume': ('planar_fog_volume:', 'planar_fog_volume:'),
     '_connected_geometry_mesh_type_lightmap_region': ('lightmap_region:', 'lightmap_region:'),
@@ -175,27 +180,55 @@ types = {
     '_connected_geometry_mesh_type_weather_polyhedron': ('weather_polyhedron:', '+weather_'),
 }
     
+_import_mesh_prefixes = tuple(sorted(mesh_prefixes | {
+    prefix for pair in types.values() for prefix in pair if prefix
+}, key=lambda prefix: (-len(prefix), prefix)))
+_import_marker_prefixes = tuple(sorted(marker_prefixes | {'?machine?', '?scenery?'},
+                                      key=lambda prefix: (-len(prefix), prefix)))
+
+
+def _strip_import_prefixes(name, prefixes):
+    """Consume known leading conventions, retaining the authored base name."""
+    while name:
+        prefix = next((prefix for prefix in prefixes if name.startswith(prefix)), None)
+        if prefix is None:
+            break
+        name = name[len(prefix):]
+        if prefix == '%':
+            # Instance policies have already been decoded into object settings.
+            name = name.lstrip('+-!?*>&^<|')
+    return name
+
+
 def apply_prefix_bulk(objects):
-    setting = get_prefs().apply_prefix
-    if setting == 'none':
+    """Normalize imported object names after adapters have read their properties."""
+    prefs = get_prefs()
+    setting = prefs.apply_prefix
+    if setting == 'none' and not prefs.strip_object_prefixes_on_import:
         return
-    
+
     prefix_type = int(setting == 'legacy')
-    
-    for ob in objects:
-        original_name = ob.name
-        no_prefix = original_name
-        for p in all_prefixes:
-            if original_name.startswith(p):
-                no_prefix = original_name[len(p):]
-                if no_prefix: break
-                
+
+    # A model can return the same armature more than once. Rename each object
+    # once, and never visit bones, vertex groups or animation data.
+    for ob in dict.fromkeys(objects):
         if ob.type in VALID_FRAMES:
             if is_frame(ob):
-                ob.name = f"frame_{no_prefix}"
+                no_prefix = _strip_import_prefixes(ob.name, ('frame_', 'frame ')) or 'frame'
+                prefix = 'frame_'
             else:
-                ob.name = f"{'$' if ob.nwo.marker_type == '_connected_geometry_marker_type_physics_constraint' else '#'}{no_prefix}"
+                no_prefix = _strip_import_prefixes(ob.name, _import_marker_prefixes) or 'marker'
+                prefix = '$' if ob.nwo.marker_type == '_connected_geometry_marker_type_physics_constraint' else '#'
         elif ob.type in VALID_MESHES:
             mesh_type = types.get(ob.data.nwo.mesh_type)
-            if mesh_type is not None:
-                ob.name = f"{mesh_type[prefix_type]}{no_prefix}"
+            if mesh_type is None:
+                continue
+            prefixes = _import_mesh_prefixes
+            if ob.data.nwo.mesh_type in {'_connected_geometry_mesh_type_water_surface',
+                                        '_connected_geometry_mesh_type_water_physics_volume'}:
+                prefixes = ('~',) + prefixes
+            no_prefix = _strip_import_prefixes(ob.name, prefixes) or 'mesh'
+            prefix = mesh_type[prefix_type]
+        else:
+            continue
+        ob.name = ('' if setting == 'none' else prefix) + no_prefix

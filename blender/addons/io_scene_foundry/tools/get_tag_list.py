@@ -114,6 +114,8 @@ class NWO_GetTagsList(bpy.types.Operator):
             return bpy.ops.nwo.haloscript_browse_model(filepath=tag_path)
         if self.list_type == 'haloscript_cinematic':
             return bpy.ops.nwo.haloscript_browse_cinematic(filepath=tag_path)
+        if self.list_type == 'haloscript_scenario':
+            return bpy.ops.nwo.haloscript_browse_scenario(filepath=tag_path)
         if self.list_type in mantini_tag_fields:
             return bpy.ops.nwo.mantini_browse(
                 kind=mantini_tag_fields[self.list_type][0], filepath=tag_path,
@@ -182,6 +184,8 @@ def extensions_from_type(list_type):
             return tuple('.' + kind for kind in reach_model.object_types(project.game if project else None))
         case 'haloscript_cinematic':
             return ('.cinematic',)
+        case 'haloscript_scenario':
+            return ('.scenario',)
         case 'sky_path':
             return ('.sky', '.scenery')
         case "marker_game_instance_tag_name":

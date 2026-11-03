@@ -101,10 +101,14 @@ def read_scenario_objects(scenario, inherited_bsps=()):
     """Keep native authored settings for every supported placement category."""
     from ...tags.scenario_markers import editor_folder_name
     result = []
-    names = [str(scenario.value(row, 'name')) for row in scenario.block(scenario.tag.root(), 'object names')]
+    root = scenario.tag.root()
+    names = [str(scenario.value(row, 'name')) for row in scenario.block(root, 'object names')]
     for block, palette, extension, _ in object_types(scenario.game):
-        definitions = [scenario.reference(row, 'name') for row in scenario.block(scenario.tag.root(), palette)]
-        for index, row in enumerate(scenario.block(scenario.tag.root(), block)):
+        # The game's current schema can include categories absent from older tags.
+        if root.field(block) is None or root.field(palette) is None:
+            continue
+        definitions = [scenario.reference(row, 'name') for row in scenario.block(root, palette)]
+        for index, row in enumerate(scenario.block(root, block)):
             type_index = scenario.value(row, 'type')
             if type_index == -1:
                 continue # Sapien keeps unassigned rows; these are not object placements.

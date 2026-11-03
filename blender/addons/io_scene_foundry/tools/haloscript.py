@@ -5,8 +5,11 @@ from dataclasses import dataclass
 import time
 import bpy
 
-from .. import reach_remote, remote_camera, remote_quick, utils
-from . import camera_sync, haloscript_model, haloscript_cinematic, haloscript_mantini, haloscript_quick
+from . import mantini_help
+
+from .. import object_blend, object_debug, reach_model, reach_remote, remote_camera, remote_custom, remote_quick, sidebar, utils
+from ..icons import get_icon_id
+from . import camera_sync, haloscript_model, haloscript_cinematic, haloscript_mantini, haloscript_quick, haloscript_toggle, haloscript_device, haloscript_blend, haloscript_graphics, haloscript_custom, haloscript_transform, haloscript_capture
 
 _enum_cache = {}  # Keep every returned string alive until unregister.
 _empty_items = [('NONE', 'No launched tools', 'Launch a supported tool with HaloScript Connection enabled', 0, 0)]
@@ -14,7 +17,39 @@ _unselected_items = [('NONE', 'Select a tool', 'Select a launched tool for this 
 _project_selections = {}  # Runtime only, like the connections themselves.
 _running = {}  # id(operator) -> resources that survive Blender removing its RNA.
 _had_sessions = False
+# Mantini is moving to the standalone app under Foundry/mantini. Preserve its
+# modules, but leave its Blender UI, operators and background polling dormant.
+MANTINI_ENABLED = False
 CAMERA_SYNC_INTERVAL = 1 / 60
+COMMAND_RESULT_INTERVAL = 1 / 60
+_PANEL_ITEMS = (
+    ('CONNECTION', 'Connection', 'Connection, custom HaloScript and quick commands', 0),
+    ('SCENARIO', 'Scenario', 'Scenario loading, BSP and zone sets, checkpoints and mission diagnostics', 4),
+    ('OBJECTS', 'Objects', 'Object drop, damage, animation and debug controls', 1),
+    ('TRANSFORMS', 'Live Object Transforms', 'Sync selected scenario object and prefab position, rotation and scale from Blender to the game', 10),
+    ('RECORDING', 'Animation Recording', 'Record the possessed character and import captured JMM animations', 9),
+    ('GAMEPLAY', 'Gameplay', 'Simulation, AI controls and AI diagnostics', 5),
+    ('DISPLAY', 'Debug Display', 'Rendering, HUD, physics and scenario geometry: structure, instances, portals, design and water', 6),
+    ('GRAPHICS', 'Lighting / Graphics', 'Lighting, shadows, exposure, post-processing, fog and lighting diagnostics', 8),
+    ('CHEATS', 'Cheats', 'Cheat actions and toggles for the selected game', 7),
+    ('CINEMATIC', 'Cinematic', 'Cinematic playback controls', 2),
+    ('CAMERA', 'Camera Sync', 'Camera sync, game camera controls and bookmarks', 3),
+)
+_PANEL_FLAG_ITEMS = tuple((identifier, name, description, 1 << number)
+                          for identifier, name, description, number in _PANEL_ITEMS)
+_PANEL_ICONS = {
+    'CONNECTION': 'device_terminal',
+    'SCENARIO': 'scenario',
+    'OBJECTS': 'game_object',
+    'TRANSFORMS': 'marker',
+    'RECORDING': 'animation',
+    'GAMEPLAY': 'biped',
+    'DISPLAY': 'render',
+    'GRAPHICS': 'light',
+    'CHEATS': 'equipment',
+    'CINEMATIC': 'cinematic',
+    'CAMERA': 'camera_track_set',
+}
 
 
 @dataclass
@@ -58,7 +93,7 @@ def _active_operations():
 
 
 def _busy(pid):
-    if haloscript_mantini.busy(int(pid)):
+    if haloscript_mantini.busy(int(pid)) or haloscript_transform.busy(pid):
         return True
     try:
         if getattr(reach_remote.get_session(pid), '_farm_running', False):
@@ -117,22 +152,50 @@ def _expression_updated(self, context):
     # Only the sidebar field supplies this context. Python assignments and file
     # loading must not submit commands. INVOKE_DEFAULT supplies Blender's event
     # so confirming with Enter can be distinguished from clicking away or Tab.
-    if (context.window and getattr(context, 'haloscript_input', None) == self
+    if (not self.expression_use_text and context.window and getattr(context, 'haloscript_input', None) == self
             and bpy.ops.nwo.haloscript_execute.poll()):
         bpy.ops.nwo.haloscript_execute('INVOKE_DEFAULT', from_field=True)
 
 
 class NWO_HaloScriptProperties(bpy.types.PropertyGroup):
+    toggles: bpy.props.CollectionProperty(type=haloscript_toggle.NWO_HaloScriptToggleValue, options={'SKIP_SAVE'})
+    active_panels: bpy.props.EnumProperty(name='Panels', items=_PANEL_FLAG_ITEMS,
+        default={'CONNECTION'}, options={'ENUM_FLAG', 'SKIP_SAVE'})
+    pinned_panels: bpy.props.EnumProperty(name='Pinned Panels', items=_PANEL_FLAG_ITEMS,
+        options={'ENUM_FLAG', 'SKIP_SAVE'})
+    collapsed_panels: bpy.props.EnumProperty(name='Collapsed Panels', items=_PANEL_FLAG_ITEMS,
+        options={'ENUM_FLAG', 'SKIP_SAVE'})
     session: bpy.props.EnumProperty(name='Tool', items=_session_items,
                                     get=_get_session, set=_set_session, options={'SKIP_SAVE'})
     expression: bpy.props.StringProperty(name='HaloScript', default='(+ 1 2)', options={'SKIP_SAVE'},
                                          update=_expression_updated,
                                          description='A HaloScript expression; press Enter to run in the selected tool')
+    expression_text: bpy.props.PointerProperty(name='HaloScript Text', type=bpy.types.Text,
+        options={'SKIP_SAVE'}, description='Run commands from this Blender text; edit it in the Text Editor')
+    expression_use_text: bpy.props.BoolProperty(name='Use HaloScript Text', default=False,
+        options={'SKIP_SAVE'}, description='Use a Blender text datablock instead of the inline command')
+    percent_target: bpy.props.EnumProperty(name='% Target', default='NONE', items=remote_custom.TARGET_ITEMS,
+        options={'SKIP_SAVE'}, description='Replace standalone % variables in code when sending; quoted text and comments stay literal')
+    percent_object: bpy.props.EnumProperty(name='Scenario Object', items=haloscript_custom.object_items,
+        get=haloscript_custom.get_object, set=haloscript_custom.set_object, options={'SKIP_SAVE'})
+    percent_expression: bpy.props.StringProperty(name='Object Expression', default='(player_get 0)',
+        options={'SKIP_SAVE'}, description='A HaloScript expression returning the object to use for %')
+    percent_error: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    loop: bpy.props.BoolProperty(name='Loop', default=False, options={'SKIP_SAVE'},
+        description='Repeat the custom HaloScript in the selected tool until Stop Loop is pressed')
+    loop_time: bpy.props.FloatProperty(name='Loop Time (s)', default=1.0, min=0.0,
+        max=remote_custom.MAX_LOOP_TIME, precision=3, options={'SKIP_SAVE'},
+        description='Seconds to wait after each iteration; converted to game ticks at 30 ticks per second')
     result: bpy.props.StringProperty(options={'SKIP_SAVE'})
     result_session: bpy.props.StringProperty(options={'SKIP_SAVE'})
     model: bpy.props.PointerProperty(type=haloscript_model.NWO_HaloScriptModelProperties, options={'SKIP_SAVE'})
+    device: bpy.props.PointerProperty(type=haloscript_device.NWO_HaloScriptDeviceProperties, options={'SKIP_SAVE'})
+    blend: bpy.props.PointerProperty(type=haloscript_blend.NWO_HaloScriptBlendProperties, options={'SKIP_SAVE'})
     cinematic: bpy.props.PointerProperty(type=haloscript_cinematic.NWO_HaloScriptCinematicProperties, options={'SKIP_SAVE'})
     quick: bpy.props.PointerProperty(type=haloscript_quick.NWO_HaloScriptQuickProperties, options={'SKIP_SAVE'})
+    graphics: bpy.props.PointerProperty(type=haloscript_graphics.NWO_HaloScriptGraphicsProperties, options={'SKIP_SAVE'})
+    transform: bpy.props.PointerProperty(type=haloscript_transform.NWO_HaloScriptTransformProperties, options={'SKIP_SAVE'})
+    capture: bpy.props.PointerProperty(type=haloscript_capture.NWO_HaloScriptCaptureProperties, options={'SKIP_SAVE'})
     camera_target: bpy.props.EnumProperty(name='Blender View', options={'SKIP_SAVE'}, items=(
         ('VIEWPORT', 'Viewport', 'Sync the current 3D viewport'),
         ('CAMERA', 'Scene Camera', 'Sync the active scene camera; create one when reading if needed')),
@@ -150,7 +213,8 @@ class _HaloScriptOperation:
         props.result = 'Continuous camera sync active' if continuous else 'Waiting for the tool…'
         props.result_session = self._pid
         self._wm = context.window_manager
-        self._timer = self._wm.event_timer_add(CAMERA_SYNC_INTERVAL if continuous else 0.1, window=context.window)
+        self._timer = self._wm.event_timer_add(
+            CAMERA_SYNC_INTERVAL if continuous else COMMAND_RESULT_INTERVAL, window=context.window)
         self._wm.modal_handler_add(self)
         _running[id(self)] = _RunningOperation(self, self._pid, self._wm, self._timer,
             future, context.window, getattr(self, '_continuous', False))
@@ -207,7 +271,7 @@ class NWO_OT_HaloScriptExecute(_HaloScriptOperation, bpy.types.Operator):
         except (OSError, ValueError):
             return False
         return (session.info().state == 'connected'
-                and bool(context.window_manager.nwo_haloscript.expression.strip())
+                and haloscript_custom.has_source(context)
                 and not _busy(session.pid))
 
     def invoke(self, context, event):
@@ -219,11 +283,46 @@ class NWO_OT_HaloScriptExecute(_HaloScriptOperation, bpy.types.Operator):
     def execute(self, context):
         try:
             session = _selected(context)
-            future = session.submit(context.window_manager.nwo_haloscript.expression)
+            props = context.window_manager.nwo_haloscript
+            self._looping = props.loop and session.protocol.game in remote_custom.LOOP_GAMES
+            future = haloscript_custom.start(context, session, loop=self._looping)
         except (OSError, ValueError, RuntimeError) as exc:
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
         return self._start(context, session, future)
+
+    def _completed(self, context, result):
+        if getattr(self, '_looping', False):
+            return 'Loop started'
+        return _HaloScriptOperation._completed(self, context, result)
+
+
+class NWO_OT_HaloScriptStopLoop(_HaloScriptOperation, bpy.types.Operator):
+    bl_idname = 'nwo.haloscript_stop_loop'
+    bl_label = 'Stop Loop'
+    bl_description = 'Clear the selected tool\'s native loop_it loop, including one started from its console'
+    bl_options = {'INTERNAL'}
+
+    @classmethod
+    def poll(cls, context):
+        try:
+            session = _selected(context)
+        except (OSError, ValueError):
+            return False
+        return (session.protocol.game in remote_custom.LOOP_GAMES
+                and session.info().state == 'connected' and not _busy(session.pid))
+
+    def execute(self, context):
+        try:
+            session = _selected(context)
+            future = session.submit(remote_custom.stop_command(session.protocol.game))
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        return self._start(context, session, future)
+
+    def _completed(self, context, result):
+        return 'Loop stopped'
 
 
 class NWO_OT_HaloScriptQuickAction(_HaloScriptOperation, bpy.types.Operator):
@@ -233,6 +332,7 @@ class NWO_OT_HaloScriptQuickAction(_HaloScriptOperation, bpy.types.Operator):
     bl_options = {'INTERNAL'}
 
     action: bpy.props.EnumProperty(items=remote_quick.ACTION_ITEMS, options={'SKIP_SAVE'})
+    use_panel_settings: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
     slot: bpy.props.EnumProperty(name='Bookmark', items=(('1', 'Slot 1', ''), ('2', 'Slot 2', ''),
         ('3', 'Slot 3', '')), default='1', options={'SKIP_SAVE'})
     scenario: bpy.props.StringProperty(name='Scenario Tag', subtype='FILE_PATH', options={'SKIP_SAVE'},
@@ -256,6 +356,8 @@ class NWO_OT_HaloScriptQuickAction(_HaloScriptOperation, bpy.types.Operator):
 
     def invoke(self, context, event):
         self._invoked_session = _selected(context)
+        if self.use_panel_settings:
+            return self.execute(context)
         if self.action.startswith('BOOKMARK_') or self.action == 'SWITCH':
             if self.action == 'SWITCH':
                 self.scenario = haloscript_quick.default_scenario()
@@ -283,20 +385,45 @@ class NWO_OT_HaloScriptQuickAction(_HaloScriptOperation, bpy.types.Operator):
             self._capture_connections = session.info().connections
             self._placement = None
             props = context.window_manager.nwo_haloscript.quick
-            if self.action == 'SCREENSHOT':
+            if self.action in {'COLLISION', 'PHYSICS'}:
+                future = haloscript_model.start_debug(context, session, self.action)
+            elif self.action == 'SCREENSHOT':
                 if props.import_screenshot:
                     self._placement = haloscript_quick.capture_placement(context)
                 future = remote_quick.screenshot(session)
             else:
                 destination = ''
-                if self.action == 'SWITCH':
-                    destination = self.destination
-                    choices = remote_quick.read_destinations(utils.get_tags_path(), self.scenario, session.protocol.game)
+                squad = ''
+                source = props.scenario if self.use_panel_settings else self.scenario
+                if self.use_panel_settings and self.action in {'SWITCH', 'PREPARE_ZONE', 'LOAD_SCENARIO'}:
+                    source = haloscript_quick.panel_scenario(props, session)
+                elif not source.strip() and self.action in {'SWITCH', 'PREPARE_ZONE', 'LOAD_SCENARIO'}:
+                    source = remote_quick.loaded_scenario(utils.get_tags_path(), session)
+                if self.action in {'SWITCH', 'PREPARE_ZONE'}:
+                    destination = props.destination if self.use_panel_settings else self.destination
+                    choices = remote_quick.read_destinations(utils.get_tags_path(), source, session.protocol.game)
                     if destination not in {value for value, _ in choices}:
                         raise ValueError('Select a destination from the current scenario tag')
+                elif self.action == 'LOAD_SCENARIO':
+                    source = remote_quick.scenario_tag(utils.get_tags_path(), source)
+                elif self.action == 'AI_SELECT':
+                    source = haloscript_quick.ai_scenario(props, session)
+                    squad = props.squad
+                    if squad not in remote_quick.read_squads(utils.get_tags_path(), source, session.protocol.game):
+                        raise ValueError('Select an AI squad from the currently loaded scenario')
+                    if haloscript_quick.ai_scenario(props, session) != source:
+                        raise ValueError('The loaded scenario changed; select the squad again')
                 expression = remote_quick.command(session.protocol.game, self.action,
                     factor=props.speed if self.action == 'SPEED' else props.gravity,
-                    slot=self.slot, pid=session.pid, destination=destination)
+                    slot=self.slot, pid=session.pid, destination=destination,
+                    scenario=source, difficulty=props.difficulty, players=props.coop_players, squad=squad)
+                if self.action in remote_quick.CAMERA_MODE_ACTIONS:
+                    # A stream in any Blender window can otherwise switch this
+                    # tool back to freecam on its next pose update. Cancel its
+                    # pending pose/startup before queuing the chosen mode.
+                    for operation in tuple(_operations()):
+                        if operation.continuous and operation.pid == str(session.pid):
+                            operation.operator.cancel(context)
                 future = session.submit(expression, timeout=12.0 if self.action == 'SAVE' else 5.0)
         except Exception as exc:
             self.report({'ERROR'}, str(exc))
@@ -305,7 +432,17 @@ class NWO_OT_HaloScriptQuickAction(_HaloScriptOperation, bpy.types.Operator):
 
     def _completed(self, context, result):
         if self.action != 'SCREENSHOT':
+            changes = remote_quick.action_changes(self.action)
+            if changes:
+                haloscript_toggle.state.record_changes(self._capture_session, self._capture_connections, changes)
             label = next(label for action, label, _ in remote_quick.ACTION_ITEMS if action == self.action)
+            if self.action in remote_quick.QUERY_ACTIONS:
+                value = result.value
+                if self.action == 'DIFFICULTY_CURRENT' and type(value) is int and value in range(4):
+                    value = remote_quick.DIFFICULTIES[value].title()
+                elif isinstance(value, bool):
+                    value = 'Yes' if value else 'No'
+                return f'{label}: {value}'
             return 'Safe checkpoint requested' if self.action == 'SAVE' else f'{label}: completed'
         path = str(result)
         context.window_manager.nwo_haloscript.quick.screenshot_path = path
@@ -325,6 +462,104 @@ class NWO_OT_HaloScriptQuickAction(_HaloScriptOperation, bpy.types.Operator):
         return f'Screenshot saved: {path}'
 
 
+class NWO_OT_HaloScriptCapture(_HaloScriptOperation, bpy.types.Operator):
+    bl_idname = 'nwo.haloscript_capture'
+    bl_label = 'Animation Recording'
+    bl_description = 'Start or stop animation capture on the character possessed by the player'
+    bl_options = {'INTERNAL'}
+
+    action: bpy.props.EnumProperty(items=(('START', 'Start Recording', ''), ('STOP', 'Stop Recording', ''),
+                                        ('POSSESS', 'Possess AI', '')),
+        options={'SKIP_SAVE'})
+
+    @classmethod
+    def poll(cls, context):
+        try:
+            session = _selected(context)
+        except (OSError, ValueError):
+            return False
+        return (session.protocol.game in haloscript_capture.animation_capture.GAMES
+                and session.info().state == 'connected' and not _busy(session.pid))
+
+    def execute(self, context):
+        try:
+            session = _selected(context)
+            future = haloscript_capture.prepare(context, session, self)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        return self._start(context, session, future)
+
+    def _completed(self, context, result):
+        return haloscript_capture.completed(context, self, result)
+
+
+class NWO_OT_HaloScriptGraphicsAction(_HaloScriptOperation, bpy.types.Operator):
+    bl_idname = 'nwo.haloscript_graphics_action'
+    bl_label = 'Lighting / Graphics'
+    bl_description = 'Apply the chosen lighting or graphics setting in the selected tool'
+    bl_options = {'INTERNAL'}
+
+    action: bpy.props.StringProperty(options={'SKIP_SAVE'})
+    key: bpy.props.StringProperty(options={'SKIP_SAVE'})
+    enabled: bpy.props.BoolProperty(options={'SKIP_SAVE'})
+
+    @classmethod
+    def poll(cls, context):
+        try:
+            session = _selected(context)
+        except (OSError, ValueError):
+            return False
+        return session.info().state == 'connected' and not _busy(session.pid)
+
+    def execute(self, context):
+        try:
+            session = _selected(context)
+            future = haloscript_graphics.prepare(context, session, self)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        return self._start(context, session, future)
+
+    def _completed(self, context, result):
+        return haloscript_graphics.completed(context, self, result)
+
+
+class NWO_OT_HaloScriptObjectDebug(_HaloScriptOperation, bpy.types.Operator):
+    bl_idname = 'nwo.haloscript_object_debug'
+    bl_label = 'Object Debug'
+    bl_description = 'Apply object debug settings in the selected tool'
+    bl_options = {'INTERNAL'}
+
+    action: bpy.props.EnumProperty(items=object_debug.ACTION_ITEMS, options={'SKIP_SAVE'})
+
+    @classmethod
+    def poll(cls, context):
+        try:
+            session = _selected(context)
+        except (OSError, ValueError):
+            return False
+        props = context.window_manager.nwo_haloscript.model
+        return (session.protocol.game in object_debug.GAMES and session.info().state == 'connected'
+                and not _busy(session.pid) and (session.protocol.game not in object_debug.TRACKED_GAMES
+                or not props.debug_only_dropped or getattr(session, 'model_target', None) is not None))
+
+    @classmethod
+    def description(cls, context, properties):
+        return next(item[2] for item in object_debug.ACTION_ITEMS if item[0] == properties.action)
+
+    def execute(self, context):
+        try:
+            session = _selected(context)
+            if session.info().state != 'connected' or _busy(session.pid):
+                raise RuntimeError('Wait for the tool connection and its current command')
+            future = haloscript_model.start_debug(context, session, self.action)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        return self._start(context, session, future)
+
+
 class NWO_OT_HaloScriptModelAction(_HaloScriptOperation, bpy.types.Operator):
     bl_idname = 'nwo.haloscript_model_action'
     bl_label = 'Preview Model in Tool'
@@ -332,6 +567,7 @@ class NWO_OT_HaloScriptModelAction(_HaloScriptOperation, bpy.types.Operator):
     bl_options = {'INTERNAL'}
     action: bpy.props.EnumProperty(items=(('DROP', 'Drop Object', ''),
         ('VARIANT', 'Apply Variant', ''), ('PERMUTATIONS', 'Apply Permutations', ''),
+        ('REGION_STATE', 'Set Region State', ''), ('MODEL_PROPERTY', 'Set Model Property', ''),
         ('DAMAGE', 'Apply Damage', '')), options={'SKIP_SAVE'})
 
     def execute(self, context):
@@ -342,6 +578,151 @@ class NWO_OT_HaloScriptModelAction(_HaloScriptOperation, bpy.types.Operator):
             if _busy(session.pid):
                 raise RuntimeError('Wait for the current command to finish')
             future = haloscript_model.start(context, session, self.action)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        return self._start(context, session, future)
+
+
+class _GameAnimationOperation(_HaloScriptOperation):
+    _action = 'PLAY'
+
+    @classmethod
+    def poll(cls, context):
+        if not utils.poll_project(cls):
+            return False
+        from .animation.play_game_animation import animation_target, SPEED_GAMES
+        try:
+            session = _selected(context)
+            if cls._action == 'SPEED' and session.protocol.game not in SPEED_GAMES:
+                cls.poll_message_set('Custom animation speed is unavailable in this game')
+                return False
+            if session.info().state != 'connected' or _busy(session.pid):
+                cls.poll_message_set('Wait for the tool connection and its current command')
+                return False
+            animation_target(utils.get_scene_props(), session)
+        except (OSError, ValueError) as exc:
+            cls.poll_message_set(str(exc))
+            return False
+        return True
+
+    def execute(self, context):
+        from .animation.play_game_animation import start_animation, stop_animation, set_animation_speed
+        try:
+            session = _selected(context)
+            if session.info().state != 'connected' or _busy(session.pid):
+                raise RuntimeError('Wait for the tool connection and its current command')
+            action = {'PLAY': start_animation, 'STOP': stop_animation, 'SPEED': set_animation_speed}[self._action]
+            future = action(context, session)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        return self._start(context, session, future)
+
+
+class NWO_OT_PlayGameAnimation(_GameAnimationOperation, bpy.types.Operator):
+    bl_idname = 'nwo.play_game_animation'
+    bl_label = 'Play Animation'
+    bl_description = 'Play the selected animation in the connected tool without blocking Blender'
+    bl_options = {'INTERNAL'}
+
+
+class NWO_OT_StopGameAnimation(_GameAnimationOperation, bpy.types.Operator):
+    bl_idname = 'nwo.stop_game_animation'
+    bl_label = 'Stop Animation'
+    bl_description = 'Stop the target unit’s custom animation, or return scenery and devices to idle'
+    bl_options = {'INTERNAL'}
+    _action = 'STOP'
+
+
+class NWO_OT_SetGameAnimationSpeed(_GameAnimationOperation, bpy.types.Operator):
+    bl_idname = 'nwo.set_game_animation_speed'
+    bl_label = 'Apply Animation Speed'
+    bl_description = 'Apply the speed scale to the target’s current custom animation without restarting it'
+    bl_options = {'INTERNAL'}
+    _action = 'SPEED'
+
+
+class NWO_OT_HaloScriptDeviceAction(_HaloScriptOperation, bpy.types.Operator):
+    bl_idname = 'nwo.haloscript_device_action'
+    bl_label = 'Device Command'
+    bl_description = 'Run the selected device command without blocking Blender'
+    bl_options = {'INTERNAL'}
+    action: bpy.props.EnumProperty(items=haloscript_device.remote_device.ACTION_ITEMS, options={'SKIP_SAVE'})
+    enabled: bpy.props.BoolProperty(options={'SKIP_SAVE'})
+
+    @classmethod
+    def poll(cls, context):
+        try:
+            session = _selected(context)
+        except (OSError, ValueError):
+            return False
+        return session.info().state == 'connected' and not _busy(session.pid)
+
+    @classmethod
+    def description(cls, context, properties):
+        return haloscript_device.remote_device.COMMANDS[properties.action].function
+
+    def execute(self, context):
+        try:
+            session = _selected(context)
+            if session.info().state != 'connected' or _busy(session.pid):
+                raise RuntimeError('Wait for the tool connection and its current command')
+            props = context.window_manager.nwo_haloscript.device
+            self._device_session = f'{session.pid}:{session.info().connections}'
+            spec = haloscript_device.remote_device.COMMANDS[self.action]
+            if 'group' in spec.parameters:
+                self._device_name = props.group
+            elif props.target == 'DROPPED':
+                target = haloscript_device.remote_device.dropped_target(session)
+                self._device_name = Path(target.tag).name
+            else:
+                self._device_name = props.device_name
+            future = haloscript_device.start(context, session, self.action, self.enabled)
+            props.result = ''
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        return self._start(context, session, future)
+
+    def _completed(self, context, result):
+        spec = haloscript_device.remote_device.COMMANDS[self.action]
+        value = 'Completed' if result is None else str(result)
+        if self.action in haloscript_device.remote_device.FLAG_ACTIONS:
+            value = 'Enable requested' if self.enabled else 'Disable requested'
+        text = f'{self._device_name} — {spec.label}: {value}'
+        props = context.window_manager.nwo_haloscript.device
+        props.result, props.result_session = text, self._device_session
+        return text
+
+
+class NWO_OT_HaloScriptBlendAction(_HaloScriptOperation, bpy.types.Operator):
+    bl_idname = 'nwo.haloscript_blend_action'
+    bl_label = 'Blend Screen Debugger'
+    bl_description = 'Apply or clear blend screen debugging without blocking Blender'
+    bl_options = {'INTERNAL'}
+    action: bpy.props.EnumProperty(items=(('APPLY', 'Apply', 'Apply the selected screen and inputs'),
+        ('CENTER', 'Center', 'Apply the selected screen with both inputs at zero'),
+        ('CLEAR', 'Clear', 'Remove the blend override and turn off animation debugging')), options={'SKIP_SAVE'})
+
+    @classmethod
+    def poll(cls, context):
+        try:
+            session = _selected(context)
+        except (OSError, ValueError):
+            return False
+        return (session.info().state == 'connected' and not _busy(session.pid)
+                and session.protocol.game in haloscript_blend.object_blend.GAMES)
+
+    def execute(self, context):
+        try:
+            session = _selected(context)
+            if session.info().state != 'connected' or _busy(session.pid):
+                raise RuntimeError('Wait for the tool connection and its current command')
+            future = haloscript_blend.start(context, session, self.action)
+            if self.action == 'CENTER':
+                props = context.window_manager.nwo_haloscript.blend
+                props.horizontal = props.vertical = 0
         except (OSError, ValueError, RuntimeError) as exc:
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
@@ -400,6 +781,7 @@ class NWO_OT_HaloScriptCinematicAction(_HaloScriptOperation, bpy.types.Operator)
 
 class NWO_OT_MantiniAction(_HaloScriptOperation, bpy.types.Operator):
     bl_idname = 'nwo.mantini_action'
+    description = classmethod(mantini_help.operator_description)
     bl_label = 'Mantini Preview'
     bl_description = 'Control the Reach preview actor in the selected tool; Stop removes only that actor'
     bl_options = {'INTERNAL'}
@@ -409,16 +791,18 @@ class NWO_OT_MantiniAction(_HaloScriptOperation, bpy.types.Operator):
     action: bpy.props.EnumProperty(items=(('CREATE', 'Create / Respawn', ''),
         ('PLAY', 'Play from Start', ''), ('MOVE', 'Move to Destination', ''),
         ('RETURN', 'Return to Start', ''), ('STOP', 'Stop / Remove', ''),
+        ('RELEASE_FOLLOW', 'Release Following', 'Detach owned Mantini followers at their current positions'),
+        ('CHASE', 'Chase Destination', 'Keep chasing the relative destination until stopped'),
+        ('CANCEL_MOVEMENT', 'Stop Movement', 'Cancel movement and chasing; release continuous attachments'),
         ('STATUS', 'Check Status', '')), options={'SKIP_SAVE'})
 
     @classmethod
     def poll(cls, context):
         try:
-            session = _selected(context)
-        except (OSError, ValueError):
+            session = haloscript_mantini._session(context)
+        except (OSError, ValueError, RuntimeError):
             return False
-        return (session.protocol.game == 'reach' and session.info().state == 'connected'
-                and not _busy(session.pid))
+        return not _busy(session.pid)
 
     def execute(self, context):
         try:
@@ -506,7 +890,7 @@ class NWO_OT_CameraSyncFromGame(_CameraSyncOperation, bpy.types.Operator):
 class NWO_OT_CameraSyncToGame(_CameraSyncOperation, bpy.types.Operator):
     bl_idname = 'nwo.camera_sync_to_game'
     bl_label = 'Blender to Game'
-    bl_description = 'Send the Blender view once, or start/stop sending changes with Continuous to Game enabled'
+    bl_description = 'Enable the game debug camera and send the Blender view once, or start/stop sending changes with Continuous to Game enabled'
     bl_options = {'INTERNAL'}
 
     @classmethod
@@ -529,8 +913,11 @@ class NWO_OT_CameraSyncToGame(_CameraSyncOperation, bpy.types.Operator):
             self._continuous = context.window_manager.nwo_haloscript.camera_continuous
             self._connections = session.info().connections
             self._last_text = self._camera_text(context)
-            write = remote_camera.write_continuous if self._continuous else remote_camera.write
-            future = write(session, self._last_text)
+            # Startup selects the debug camera and applies the initial pose in
+            # order. Native stream packets can bypass pending script replies,
+            # so wait for this request before sending any subsequent poses.
+            self._starting = self._continuous
+            future = remote_camera.write(session, self._last_text)
             self._next_update = time.monotonic() + CAMERA_SYNC_INTERVAL
         except (OSError, ValueError, RuntimeError, camera_sync.CameraSyncError) as exc:
             self.report({'ERROR'}, str(exc))
@@ -559,6 +946,14 @@ class NWO_OT_CameraSyncToGame(_CameraSyncOperation, bpy.types.Operator):
                 if (_selected(context) is not self._session or info.state != 'connected'
                         or info.connections != self._connections):
                     raise RuntimeError('Camera sync stopped because the tool or connection changed; start it again when ready')
+                if self._starting:
+                    if not self._future.done():
+                        return {'PASS_THROUGH'}
+                    if self._future.cancelled():
+                        raise RuntimeError('Camera sync startup was cancelled')
+                    self._future.result()
+                    self._set_future(None)
+                    self._starting = False
                 if self._future is not None:
                     if self._future.done():
                         if not self._future.cancelled():
@@ -630,22 +1025,96 @@ def draw(layout, context):
         session = _selected(context)
     except (OSError, ValueError) as exc:
         box.label(text=str(exc))
-        return
-    info = session.info()
-    box.label(text=info.state.replace('_', ' ').title())
-    if info.state != 'connected':
-        box.label(text=info.detail[:85])
-    row = box.row(align=True)
-    row.operator('nwo.haloscript_reconnect', icon='FILE_REFRESH')
-    row.operator('nwo.haloscript_disconnect', icon='UNLINKED')
-    field = box.row()
-    field.context_pointer_set('haloscript_input', props)
-    field.prop(props, 'expression', text='')
+        session = None
+    info = session.info() if session is not None else None
+    if info is not None:
+        box.label(text=info.state.replace('_', ' ').title())
+        if info.state != 'connected':
+            box.label(text=info.detail[:85])
+        row = box.row(align=True)
+        row.operator('nwo.haloscript_reconnect', icon='FILE_REFRESH')
+        row.operator('nwo.haloscript_disconnect', icon='UNLINKED')
+    haloscript_custom.draw(box, context)
+    game = session.protocol.game if session is not None else utils.get_game()
+    loop_supported = game in remote_custom.LOOP_GAMES
+    if loop_supported:
+        row = box.row(align=True)
+        row.prop(props, 'loop')
+        delay = row.row(align=True)
+        delay.enabled = props.loop
+        delay.prop(props, 'loop_time')
     row = box.row()
-    row.enabled = info.state == 'connected' and not _busy(session.pid)
+    row.enabled = info is not None and info.state == 'connected' and not _busy(session.pid)
     row.operator('nwo.haloscript_execute', icon='PLAY').from_field = False
-    if props.result and props.result_session == str(session.pid):
+    if loop_supported:
+        row.operator('nwo.haloscript_stop_loop', icon='PAUSE')
+    if session is not None and props.result and props.result_session == str(session.pid):
         box.label(text=f'Result: {props.result[:100]}')
+
+
+class NWO_OT_HaloScriptPanelSet(bpy.types.Operator):
+    bl_idname = 'nwo.haloscript_panel_set'
+    bl_label = 'Switch HaloScript Panel'
+    bl_options = {'INTERNAL'}
+
+    panel: bpy.props.EnumProperty(items=_PANEL_ITEMS, options={'SKIP_SAVE'})
+    multi: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    pin: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    @classmethod
+    def description(cls, context, properties):
+        description = next(item[2] for item in _PANEL_ITEMS if item[0] == properties.panel)
+        return description + '\n\nShift+Click to select multiple\nCtrl+Click to pin'
+
+    def execute(self, context):
+        props = context.window_manager.nwo_haloscript
+        active, pinned = set(props.active_panels), set(props.pinned_panels)
+        if self.pin:
+            if self.panel in pinned:
+                pinned.remove(self.panel)
+                active.discard(self.panel)
+            else:
+                pinned.add(self.panel)
+                active.add(self.panel)
+        elif self.multi and self.panel in active:
+            active.remove(self.panel)
+        else:
+            active.add(self.panel)
+        if not self.multi and not self.pin:
+            active.intersection_update(pinned | {self.panel})
+        props.active_panels, props.pinned_panels = active, pinned
+        return {'FINISHED'}
+
+    def invoke(self, context, event):
+        self.multi, self.pin = event.shift, event.ctrl
+        return self.execute(context)
+
+
+class NWO_OT_HaloScriptPanelPin(bpy.types.Operator):
+    bl_idname = 'nwo.haloscript_panel_pin'
+    bl_label = 'Pin/Unpin HaloScript Panel'
+    bl_description = 'Keep this panel visible when selecting another panel'
+    bl_options = {'INTERNAL'}
+
+    panel: bpy.props.EnumProperty(items=_PANEL_ITEMS, options={'SKIP_SAVE'})
+
+    def execute(self, context):
+        props = context.window_manager.nwo_haloscript
+        props.pinned_panels = set(props.pinned_panels) ^ {self.panel}
+        return {'FINISHED'}
+
+
+class NWO_OT_HaloScriptPanelExpand(bpy.types.Operator):
+    bl_idname = 'nwo.haloscript_panel_expand'
+    bl_label = 'Expand/Collapse HaloScript Panel'
+    bl_options = {'INTERNAL'}
+
+    panel: bpy.props.EnumProperty(items=_PANEL_ITEMS, options={'SKIP_SAVE'})
+
+    def execute(self, context):
+        props = context.window_manager.nwo_haloscript
+        props.collapsed_panels = set(props.collapsed_panels) ^ {self.panel}
+        return {'FINISHED'}
 
 
 class NWO_PT_HaloScript(bpy.types.Panel):
@@ -657,78 +1126,87 @@ class NWO_PT_HaloScript(bpy.types.Panel):
 
     @classmethod
     def poll(cls, context):
-        project = _project_path()
-        # Keep recovery controls available during reconnects and intentional
-        # disconnects while the launched tool is still open.
-        return project is not None and any(
-            session.state in {'connecting', 'connected', 'reconnecting', 'disconnected'}
-            for session in reach_remote.sessions(project))
+        # Saved custom scripts can be prepared without launching a game tool.
+        return _project_path() is not None
 
     def draw(self, context):
-        draw(self.layout, context)
-
-
-class NWO_PT_HaloScriptQuick(bpy.types.Panel):
-    bl_idname = 'NWO_PT_HaloScriptQuick'
-    bl_label = 'Quick Commands'
-    bl_parent_id = 'NWO_PT_HaloScript'
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = 'HaloScript'
-    bl_order = -1
-
-    def draw(self, context):
-        try:
-            session = _selected(context)
-        except (OSError, ValueError):
-            session = None
-        haloscript_quick.draw(self.layout, context, session, session is not None and _busy(session.pid))
-
-
-class NWO_PT_HaloScriptModel(bpy.types.Panel):
-    bl_idname = 'NWO_PT_HaloScriptModel'
-    bl_label = 'Objects'
-    bl_parent_id = 'NWO_PT_HaloScript'
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = 'HaloScript'
-
-    @classmethod
-    def poll(cls, context):
-        return (utils.get_scene_props().asset_type in {'model', 'animation', 'single_animation', 'scenario'}
-                and NWO_PT_HaloScript.poll(context))
-
-    def draw(self, context):
+        props = context.window_manager.nwo_haloscript
+        show_names = not utils.get_prefs().sidebar_icons_only
+        if show_names:
+            row = self.layout.split(factor=sidebar.name_split_factor(context, (item[1] for item in _PANEL_ITEMS)), align=True)
+        else:
+            row = self.layout.row(align=True)
+        navigation = row.column(align=True).box()
+        content = row.column(align=True)
+        active, pinned = props.active_panels, props.pinned_panels
+        for identifier, name, _, _ in _PANEL_ITEMS:
+            button = navigation.row(align=True)
+            button.scale_x = 1.0 if show_names else 1.2
+            button.scale_y = 1.2
+            button.operator('nwo.haloscript_panel_set', text=name if show_names else '',
+                            icon_value=get_icon_id(_PANEL_ICONS[identifier]),
+                            emboss=identifier in active, depress=identifier in pinned).panel = identifier
         try:
             session = _selected(context)
         except (OSError, ValueError):
             session = None
         busy = session is not None and _busy(session.pid)
-        haloscript_model.draw(self.layout, context, session, busy)
+        content.operator('nwo.haloscript_resync_toggles', icon='FILE_REFRESH')
+        for identifier, name, _, _ in _PANEL_ITEMS:
+            if identifier not in active:
+                continue
+            box = content.box()
+            header = box.row(align=True)
+            collapsed = identifier in props.collapsed_panels
+            header.operator('nwo.haloscript_panel_expand', text='',
+                            icon='TRIA_RIGHT' if collapsed else 'TRIA_DOWN', emboss=False).panel = identifier
+            title = ('Connection / Custom HaloScript' if identifier == 'CONNECTION' else
+                     'Cinematic Controls' if identifier == 'CINEMATIC' else name)
+            header.label(text=title, icon_value=get_icon_id(_PANEL_ICONS[identifier]))
+            header.operator('nwo.haloscript_panel_pin', text='',
+                            icon='PINNED' if identifier in pinned else 'UNPINNED', emboss=False).panel = identifier
+            if not collapsed:
+                _draw_panel_content(box, context, session, busy, identifier)
+        if (('CONNECTION' not in active or 'CONNECTION' in props.collapsed_panels) and session is not None
+                and props.result and props.result_session == str(session.pid)):
+            content.box().label(text=props.result[:100])
 
 
-class NWO_PT_HaloScriptCinematic(bpy.types.Panel):
-    bl_idname = 'NWO_PT_HaloScriptCinematic'
-    bl_label = 'Cinematic Controls'
-    bl_parent_id = 'NWO_PT_HaloScript'
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = 'HaloScript'
-    bl_order = 1
-
-    @classmethod
-    def poll(cls, context):
-        project = utils.get_project()
-        return (utils.get_scene_props().asset_type == 'cinematic'
-                and project and project.game in haloscript_cinematic.remote_cinematic.SUPPORTED_GAMES
-                and NWO_PT_HaloScript.poll(context))
-
-    def draw(self, context):
-        try:
-            session = _selected(context)
-        except (OSError, ValueError):
-            session = None
-        haloscript_cinematic.draw(self.layout, context, session, session is not None and _busy(session.pid))
+def _draw_panel_content(layout, context, session, busy, panel):
+    if panel == 'CONNECTION':
+        draw(layout, context)
+        layout.separator()
+        layout.label(text='Quick Commands', icon='CONSOLE')
+        haloscript_quick.draw(layout, context, session, busy)
+    elif panel == 'OBJECTS':
+        haloscript_model.draw(layout, context, session, busy)
+        object_type = haloscript_model.selected_object_type(context, session)
+        is_unit = object_type in {'biped', 'vehicle', 'giant'}
+        is_device = object_type in reach_model.DEVICE_TYPES
+        if is_unit or is_device or object_type == 'scenery':
+            haloscript_model.draw_animation(layout, context, session, busy)
+        if is_device:
+            haloscript_device.draw(layout, context, session, busy)
+        haloscript_model.draw_debug(layout, context, session, busy)
+    elif panel == 'TRANSFORMS':
+        haloscript_transform.draw(layout, context, session, busy)
+    elif panel == 'CINEMATIC':
+        haloscript_cinematic.draw(layout, context, session, busy)
+    elif panel == 'RECORDING':
+        haloscript_capture.draw(layout, context, session, busy)
+    elif panel == 'CAMERA':
+        draw_camera_sync(layout, context)
+        haloscript_quick.draw_camera(layout, context, session, busy)
+    elif panel == 'SCENARIO':
+        haloscript_quick.draw_scenario(layout, context, session, busy)
+    elif panel == 'GAMEPLAY':
+        haloscript_quick.draw_gameplay(layout, context, session, busy)
+    elif panel == 'DISPLAY':
+        haloscript_quick.draw_display(layout, context, session, busy)
+    elif panel == 'GRAPHICS':
+        haloscript_graphics.draw(layout, context, session, busy)
+    elif panel == 'CHEATS':
+        haloscript_quick.draw_cheats(layout, context, session, busy)
 
 
 def draw_camera_sync(layout, context):
@@ -748,32 +1226,22 @@ def draw_camera_sync(layout, context):
         layout.label(text='Match scene render aspect to the game display')
 
 
-class NWO_PT_HaloScriptCamera(bpy.types.Panel):
-    bl_idname = 'NWO_PT_HaloScriptCamera'
-    bl_label = 'Camera Sync'
-    bl_parent_id = 'NWO_PT_HaloScript'
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = 'HaloScript'
-    bl_order = 2
-
-    @classmethod
-    def poll(cls, context):
-        return (utils.get_scene_props().asset_type == 'scenario'
-                and NWO_PT_HaloScript.poll(context))
-
-    def draw(self, context):
-        draw_camera_sync(self.layout, context)
-
-
 def _redraw():
     global _had_sessions
     _active_operations()  # Also release timers if Blender removed a modal handler.
+    from . import haloscript_blend_pad
+    haloscript_blend_pad.active()  # Release graph resources if its editor/operator was removed.
+    haloscript_transform.active()
+    haloscript_toggle.sync(bpy.context)
     active = bool(reach_remote.sessions())
     project = _project_path()
     if project and reach_remote.sessions(project):
         haloscript_model.sync(bpy.context)
         haloscript_cinematic.sync(bpy.context)
+        props = bpy.context.window_manager.nwo_haloscript
+        if ('OBJECTS' in props.active_panels and 'OBJECTS' not in props.collapsed_panels
+                and props.model.animation_expanded and props.blend.expanded):
+            haloscript_blend.sync(bpy.context)
     # Redraw once after the last session ends so its sidebar tab disappears.
     if active or _had_sessions:
         for window in bpy.context.window_manager.windows:
@@ -785,18 +1253,27 @@ def _redraw():
     return 0.5
 
 
-_classes = (*haloscript_model.property_classes, *haloscript_cinematic.property_classes,
-            *haloscript_mantini.property_classes,
-            *haloscript_quick.property_classes, *haloscript_quick.menu_classes,
-            NWO_HaloScriptProperties, NWO_OT_HaloScriptExecute,
+_classes = (*haloscript_toggle.property_classes, *haloscript_model.property_classes, *haloscript_model.menu_classes, *haloscript_cinematic.property_classes,
+            *haloscript_device.property_classes, *haloscript_blend.property_classes,
+            *haloscript_graphics.property_classes, *haloscript_transform.property_classes, *haloscript_capture.property_classes,
+            *(haloscript_mantini.property_classes if MANTINI_ENABLED else ()),
+            *haloscript_quick.property_classes, *haloscript_quick.menu_classes, *haloscript_quick.operator_classes,
+            NWO_HaloScriptProperties, NWO_OT_HaloScriptExecute, NWO_OT_HaloScriptStopLoop,
+            *haloscript_custom.operator_classes, *haloscript_toggle.operator_classes, *haloscript_transform.operator_classes,
             NWO_OT_HaloScriptQuickAction,
+            NWO_OT_HaloScriptGraphicsAction,
+            NWO_OT_HaloScriptCapture, *haloscript_capture.operator_classes,
+            NWO_OT_HaloScriptObjectDebug,
             NWO_OT_HaloScriptModelAction, *haloscript_model.operator_classes,
+            NWO_OT_PlayGameAnimation, NWO_OT_StopGameAnimation, NWO_OT_SetGameAnimationSpeed,
+            NWO_OT_HaloScriptDeviceAction,
+            NWO_OT_HaloScriptBlendAction, *haloscript_blend.operator_classes,
             NWO_OT_HaloScriptCinematicAction, *haloscript_cinematic.operator_classes,
-            NWO_OT_MantiniAction, *haloscript_mantini.operator_classes,
+            *((NWO_OT_MantiniAction, *haloscript_mantini.operator_classes) if MANTINI_ENABLED else ()),
             NWO_OT_CameraSyncFromGame, NWO_OT_CameraSyncToGame,
             NWO_OT_HaloScriptReconnect, NWO_OT_HaloScriptDisconnect,
-            NWO_PT_HaloScript, NWO_PT_HaloScriptQuick, NWO_PT_HaloScriptModel, NWO_PT_HaloScriptCinematic,
-            *haloscript_mantini.panel_classes, NWO_PT_HaloScriptCamera)
+            NWO_OT_HaloScriptPanelSet, NWO_OT_HaloScriptPanelPin, NWO_OT_HaloScriptPanelExpand, NWO_PT_HaloScript,
+            *(haloscript_mantini.panel_classes if MANTINI_ENABLED else ()))
 
 
 def register():
@@ -804,23 +1281,30 @@ def register():
         bpy.utils.register_class(cls)
     bpy.types.WindowManager.nwo_haloscript = bpy.props.PointerProperty(
         type=NWO_HaloScriptProperties, options={'SKIP_SAVE'})
-    bpy.types.WindowManager.nwo_mantini = bpy.props.PointerProperty(
-        type=haloscript_mantini.NWO_MantiniProperties, options={'SKIP_SAVE'})
-    haloscript_mantini.register_runtime()
+    # Blender restricts bpy.data while enabling add-ons. Populate per-window
+    # toggle rows in _redraw -> sync, after registration has finished.
+    if MANTINI_ENABLED:
+        bpy.types.WindowManager.nwo_mantini = bpy.props.PointerProperty(
+            type=haloscript_mantini.NWO_MantiniProperties, options={'SKIP_SAVE'})
+        haloscript_mantini.register_runtime()
     bpy.app.timers.register(_redraw, first_interval=0.5, persistent=True)
 
 
 def unregister():
     global _had_sessions
-    haloscript_mantini.unregister_runtime()
+    haloscript_transform.close()
+    if MANTINI_ENABLED:
+        haloscript_mantini.unregister_runtime()
     if bpy.app.timers.is_registered(_redraw):
         bpy.app.timers.unregister(_redraw)
     for operation in tuple(_running.values()):
         operation.close(cancel=True)
     _running.clear()
+    haloscript_toggle.clear()
     reach_remote.shutdown()
     del bpy.types.WindowManager.nwo_haloscript
-    del bpy.types.WindowManager.nwo_mantini
+    if MANTINI_ENABLED:
+        del bpy.types.WindowManager.nwo_mantini
     for cls in reversed(_classes):
         bpy.utils.unregister_class(cls)
     _enum_cache.clear()
@@ -828,4 +1312,7 @@ def unregister():
     haloscript_model.clear()
     haloscript_cinematic.clear()
     haloscript_quick.clear()
+    haloscript_blend.clear()
+    haloscript_custom.clear()
+    haloscript_capture.recorder.clear()
     _had_sessions = False

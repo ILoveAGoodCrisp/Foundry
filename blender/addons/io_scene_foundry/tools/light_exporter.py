@@ -69,10 +69,12 @@ class BlamLightDefinition:
         # Only Reach stores attenuation distances at 100 times world units.
         atten_scalar = 100 if utils.get_game() == 'reach' else 1
         nwo = data.nwo
+        from ..light_conversion import halo_node
+        halo_preview = halo_node(data) is not None
         self.data_name = data.name
         self.id = utils.id_from_string(self.data_name)
         self.type = 0
-        light_type = nwo.light_source_type if h3 and nwo.light_source_type in {'POINT', 'SPOT', 'SUN'} else data.type
+        light_type = nwo.light_source_type if h3 and halo_preview and nwo.light_source_type in {'POINT', 'SPOT', 'SUN'} else data.type
         match light_type:
             case 'SPOT':
                 self.type = 1
@@ -88,7 +90,7 @@ class BlamLightDefinition:
         self.hotspot_size = 0
         self.hotspot_cutoff = 0
         if light_type == 'SPOT':
-            if h3 and nwo.light_source_type == 'SPOT':
+            if h3 and halo_preview and nwo.light_source_type == 'SPOT':
                 self.hotspot_cutoff = nwo.light_cone_angle
                 self.hotspot_size = nwo.light_hotspot_angle
             elif h3:
@@ -109,7 +111,7 @@ class BlamLightDefinition:
         self.near_attenuation_end = self.near_attenuation_start
         self.use_near_attenuation = self.near_attenuation_end > 0
         self.use_far_attenuation = True
-        if h3:
+        if h3 and halo_preview:
             self.near_attenuation_start = nwo.light_near_attenuation_start * WU_SCALAR * unit_factor
             self.near_attenuation_end = nwo.light_near_attenuation_end * WU_SCALAR * unit_factor
             self.use_near_attenuation = nwo.light_use_near_attenuation
@@ -117,21 +119,24 @@ class BlamLightDefinition:
         
         if corinth and nwo.light_physically_correct:
             intensity = utils.calc_light_intensity(data, utils.get_import_scale(bpy.context))
-        elif data.use_custom_distance:
+        elif halo_preview:
             intensity = nwo.light_intensity
         else:
             intensity = utils.calc_light_intensity(data, utils.get_import_scale(bpy.context))
 
-        if data.use_custom_distance or (corinth and nwo.light_use_authored_attenuation):
+        if halo_preview and (data.use_custom_distance or (corinth and nwo.light_use_authored_attenuation)):
             self.far_attenuation_start = nwo.light_far_attenuation_start * atten_scalar * WU_SCALAR * unit_factor
             self.far_attenuation_end = nwo.light_far_attenuation_end * atten_scalar * WU_SCALAR * unit_factor
+        elif data.use_custom_distance:
+            self.far_attenuation_start = 0.
+            self.far_attenuation_end = data.cutoff_distance * atten_scalar * WU_SCALAR * unit_factor
         else:
             falloff, cutoff = utils.calc_attenuation(data.energy * unit_factor ** 2)
             self.far_attenuation_start = falloff * atten_scalar * WU_SCALAR
             self.far_attenuation_end = cutoff * atten_scalar * WU_SCALAR
             
         self.color, self.intensity = utils.get_light_final_color_and_intensity(data, intensity)
-        if h3 and data.use_custom_distance and nwo.light_preview_model == 'H3_DYNAMIC':
+        if h3 and halo_preview and nwo.light_preview_model == 'H3_DYNAMIC':
             from ..lighting import H3_FAR_FIELD
             # Runtime C and faux tag intensity are different quantities.
             self.intensity /= H3_FAR_FIELD[light_type]
@@ -169,7 +174,7 @@ class BlamLightDefinition:
         self.indirect_only = 1 if nwo.light_indirect_only else 0
         self.static_analytic = 1 if nwo.light_static_analytic else 0
         
-        self.inverse_squared_falloff = not data.use_custom_distance
+        self.inverse_squared_falloff = not halo_preview or not data.use_custom_distance
 
 class NWO_OT_ExportLights(bpy.types.Operator):
     bl_idname = "nwo.export_lights"

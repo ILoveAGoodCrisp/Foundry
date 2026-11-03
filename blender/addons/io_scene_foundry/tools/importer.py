@@ -25,6 +25,7 @@ from .. import import_transform
 
 from ..tags.cinematic_root import NativeCinematicTag
 from ..tags.cinematic_import import cinematic_animation_shots
+from ..tags.cinematic_lighting import place_cinematic_dynamic_lights
 from ..tags.animation_graph import AnimationGraphTag
 
 from ..tags.decorator_set import DecoratorSetTag
@@ -64,6 +65,7 @@ from ..tags.model import ChildObject, ModelDocument, RenderModelOverrideType
 from ..tags.model_blender import ModelTag
 from ..tools.mesh_to_marker import convert_to_marker
 from ..tags.bitmap import bitmap_to_image, clear_path_cache
+from ..tags.detail_mip_fade import import_mips
 from ..tags.camera_track import CameraTrackTag
 from ..tags.collision_blender import CollisionTag
 from ..tools.clear_duplicate_materials import clear_duplicate_materials
@@ -657,6 +659,10 @@ def draw_halo2_lod(operator, layout):
 
 
 def draw_material_project_option(operator, layout):
+    if hasattr(operator, "use_mips"):
+        row = layout.row()
+        row.enabled = operator.build_blender_materials
+        row.prop(operator, "use_mips")
     if not hasattr(operator, "build_materials_for_project"):
         return
     project = utils.get_project(use_external=False)
@@ -820,6 +826,9 @@ def draw_cinematic_import_sections(operator, layout, corinth):
     reimport.prop(operator, "setup_as_asset", text="Set Up Scene as Export Asset")
     content = import_options_box(viewing_column, "Scene Content")
     content.prop(operator, "tag_import_lights")
+    sh_lighting = content.row()
+    sh_lighting.enabled = operator.tag_import_lights and operator.tag_cinematic_import_actors
+    sh_lighting.prop(operator, "tag_import_sh_lighting")
     content.prop(operator, "tag_sky")
     content.prop(operator, "tag_scenario_import_objects")
     content.prop(operator, "tag_scenario_import_markers")
@@ -1655,6 +1664,13 @@ def bind_sequence_drivers(scene, ob, slot_index):
         curves = [curve for curve in material.node_tree.animation_data.drivers
                   if curve.data_path.endswith('.image_user.frame_offset')
                   or curve.data_path.startswith('["_foundry_driver_')]
+    # Copied and cached materials can still share sequence images. Separate
+    # their GPU caches as well as their frame drivers, including older imports.
+    if curves:
+        for node in material.node_tree.nodes:
+            if (node.type in {'TEX_IMAGE', 'TEX_ENVIRONMENT'} and node.image is not None
+                    and node.image.source == 'SEQUENCE' and node.image.users > 1):
+                node.image = node.image.copy()
     for curve in curves:
         for var in curve.driver.variables:
             if var.targets[0].id_type == 'NODETREE':
@@ -1852,6 +1868,12 @@ class NWO_Import(bpy.types.Operator):
     #     description="Searches the tags folder after import and tries to find shader/material tags which match the name of importer materials",
     #     default=True,
     # )
+    use_mips: bpy.props.BoolProperty(
+        name="Use MIPs",
+        description="Use authored bitmap MIP levels for material previews. Disable to use only the original texture samples",
+        default=True,
+    )
+
     build_blender_materials: bpy.props.BoolProperty(
         name="Generate Materials",
         description="Builds Blender material nodes for materials based off their shader/material tags (if found)",
@@ -2128,6 +2150,12 @@ class NWO_Import(bpy.types.Operator):
         description="Imports the all lights found in scenario_structure_lighting_info tags",
         default=True,
     )
+
+    tag_import_sh_lighting: bpy.props.BoolProperty(
+        name="Import SH Lighting",
+        description="Imports cinematic spherical harmonic and diffuse probe lighting. Does not affect dynamic or analytical lights",
+        default=True,
+    )
     
     tag_animation_filter: bpy.props.StringProperty(
         name="Animation Filter",
@@ -2321,8 +2349,9 @@ class NWO_Import(bpy.types.Operator):
         set_animation_index = scene_nwo.asset_type in {'model', 'animation'}
         scene_collection_map = defaultdict(set)
         scene_datas = []
+        cinematic_dynamic_lights = defaultdict(list)
 
-        with TemporaryDirectory(prefix="foundry_import_info_") as import_info_directory, utils.ExportManager():
+        with import_mips(self.use_mips), TemporaryDirectory(prefix="foundry_import_info_") as import_info_directory, utils.ExportManager():
             utils.clear_output()
             
             if not self.place_at_mouse and scene_nwo_export.show_output:
@@ -2826,7 +2855,8 @@ class NWO_Import(bpy.types.Operator):
                     importer.graph_import_animations = True
                     
                     for file in cinematic_files:
-                        scene_datas, scenario, zone_set = importer.import_cinematic(file, film_aperture, zone_set=self.tag_zone_set)
+                        file_scene_datas, scenario, zone_set = importer.import_cinematic(file, film_aperture, zone_set=self.tag_zone_set)
+                        scene_datas.extend(file_scene_datas)
                         
                         if scenario:
                             scene_nwo.cinematic_scenario = scenario
@@ -2849,7 +2879,7 @@ class NWO_Import(bpy.types.Operator):
                             imported_cinematic_objects.extend(imported_cinematic_scenario_objects)
                             
                         first_scene = True
-                        for sdata in scene_datas:
+                        for sdata in file_scene_datas:
                             if first_scene:
                                 # if scenario_collection is not None:
                                 #     scene_collection_map[sdata.blender_scene].add(scenario_collection)
@@ -2885,12 +2915,21 @@ class NWO_Import(bpy.types.Operator):
 
                             def setup_light(light_ob, camera_shot, receiver_collection, lighting_shot=None):
                                 object_lighting_coll.objects.link(light_ob)
-                                camera_light_mask[camera_shot].add(light_ob)
+                                probe_camera = light_ob.get('foundry_cinematic_camera')
+                                if probe_camera is not None:
+                                    camera_light_mask[probe_camera].add(light_ob)
+                                elif lighting_shot is None:
+                                    camera_light_mask[camera_shot].add(light_ob)
+                                else:
+                                    from ..tags.cinematic_sh import assignment_shots
+                                    for index in assignment_shots(lighting_shot, cin_object.cinematic_lighting,
+                                                                  cin_object.cameras):
+                                        camera_light_mask[cin_object.cameras[index]].add(light_ob)
                                 light_objects_all.append(light_ob)
                                 imported_cinematic_objects.append(light_ob)
                                 scene_imported_objects.append(light_ob)
                                 if receiver_collection is not None:
-                                    light_ob.light_linking.receiver_collection = model_collection
+                                    light_ob.light_linking.receiver_collection = receiver_collection
                             
                             if self.tag_cinematic_import_actors:
                                 camera_actor_mask = {cam: set() for cam in sdata.camera_objects}
@@ -2929,6 +2968,8 @@ class NWO_Import(bpy.types.Operator):
                                         template.lighting = assignment.template
                                         template.marker = assignment.marker
                                         template.persist = assignment.persist
+                                        if assignment.source is not None:
+                                            template.source_data = assignment.source.to_json()
                                     armature.nwo.cinematic_lighting = 'TEMPLATE' if cin_object.cinematic_lighting else 'NONE'
 
                                     for event_index in cin_object.events:
@@ -2970,12 +3011,38 @@ class NWO_Import(bpy.types.Operator):
                                         continue
                                     
                                     utils.print_bullet(f"Adding cinematic lighting for {cin_object.name}")
+                                    if cin_object.object_path and any(a.dynamic_lights for a in cin_object.cinematic_lighting):
+                                        with ObjectTag(path=cin_object.object_path) as object_tag:
+                                            armature['foundry_cinematic_bounding_offset'] = tuple(
+                                                object_tag.value(object_tag.object_struct(), 'bounding offset').to_array())
                                     markers = {m.name: m for m in imported_cinematic_object_objects if m.type == 'EMPTY'}
                                     object_lighting_coll = bpy.data.collections.new(f"{armature.name}_lighting")
                                     object_lighting_collection.children.link(object_lighting_coll)
                                     
-                                    for lighting_shot in cin_object.cinematic_lighting:
+                                    for assignment_index, lighting_shot in enumerate(cin_object.cinematic_lighting):
                                         marker = markers.get(lighting_shot.marker)
+                                        if marker is None and lighting_shot.marker:
+                                            marker = next((m for m in markers.values()
+                                                           if m.nwo.marker_model_group == lighting_shot.marker), None)
+                                        camera = cin_object.cameras.get(lighting_shot.shot_index)
+                                        if camera is None:
+                                            continue
+                                        try:
+                                            from ..tags.cinematic_sh import assignment_shots
+                                            active_cameras = tuple(cin_object.cameras[i] for i in assignment_shots(
+                                                lighting_shot, cin_object.cinematic_lighting, cin_object.cameras))
+                                            rig, preview_lights = lighting_shot.create_preview(
+                                                armature, marker, camera, object_lighting_coll, active_cameras,
+                                                import_sh=self.tag_import_sh_lighting)
+                                        except (ValueError, ArithmeticError) as error:
+                                            utils.print_warning(f'{lighting_shot.template}: cannot preview cinematic lighting: {error}')
+                                        else:
+                                            if rig is not None:
+                                                armature.nwo.cinematic_lighting_templates[assignment_index].preview_rig = rig
+                                                imported_cinematic_objects.append(rig)
+                                                scene_imported_objects.append(rig)
+                                            for light_ob in preview_lights:
+                                                setup_light(light_ob, camera, model_collection, lighting_shot)
                                         for idx, vmf_light in enumerate(lighting_shot.vmf_lights):
                                             c = cin_object.cameras.get(lighting_shot.shot_index)
                                             if c is None:
@@ -2988,8 +3055,11 @@ class NWO_Import(bpy.types.Operator):
                                             if c is None:
                                                 continue
                                             light_name = f"{armature.name}_dynamic_light_{lighting_shot.marker}_shot_{lighting_shot.shot_index + 1}" if (lighting_shot.marker and dynamic_light.use_marker) else f"{armature.name}_dynamic_light_shot_{lighting_shot.shot_index + 1}"
-                                            l_ob = dynamic_light.to_blender(armature, marker, light_name)
+                                            l_ob = dynamic_light.to_blender(armature, marker, light_name, c)
                                             setup_light(l_ob, c, None, lighting_shot)
+                                            shot_start = sdata.shot_frames[lighting_shot.shot_index]
+                                            cinematic_dynamic_lights[sdata.blender_scene, shot_start].append(
+                                                (dynamic_light, l_ob, armature, marker, c))
                                 
                                 for cam, actors in camera_actor_mask.items():
                                     cam_actors = cam.nwo.actors
@@ -3139,6 +3209,7 @@ class NWO_Import(bpy.types.Operator):
                     generator.generate()
 
                 importer.bake_imported_control_rig_actions()
+                place_cinematic_dynamic_lights(context, cinematic_dynamic_lights)
                     
                 # if importer.deferred_parenting:
                 #     for ob, parent in importer.deferred_parenting.items():
@@ -3157,6 +3228,7 @@ class NWO_Import(bpy.types.Operator):
                 if do_vis_bake:
                     for sdata in scene_datas:
                         context.window.scene = sdata.blender_scene
+                        context.view_layer.update()
                         utils.print_step(f"Baking object visibility to keyframes for {sdata.blender_scene.name}")
                         bake_vis_to_keyframes(context)
 
@@ -4510,8 +4582,13 @@ class NWOImporter:
         utils.set_active_object(armature)
         bpy.ops.object.mode_set(mode='EDIT', toggle=False)
         shared_names = {utils.remove_node_prefix(bone.name) for bone in fp_armature.data.bones}
+        weapon_gun_bind = None
         for bone in list(armature.data.edit_bones):
             if utils.remove_node_prefix(bone.name) in shared_names:
+                if utils.remove_node_prefix(bone.name) == 'gun':
+                    # Custom arms can include a gun node with a different rest
+                    # pose. The weapon mesh is bound to the weapon's transform.
+                    weapon_gun_bind = bone.matrix.copy(), bone.length
                 armature.data.edit_bones.remove(bone)
         bpy.ops.object.mode_set(mode='OBJECT', toggle=False)
         fp_armature.select_set(True)
@@ -4519,6 +4596,8 @@ class NWOImporter:
 
         bpy.ops.object.mode_set(mode='EDIT', toggle=False)
         bones = {utils.remove_node_prefix(bone.name): bone for bone in armature.data.edit_bones}
+        if weapon_gun_bind is not None:
+            bones['gun'].matrix, bones['gun'].length = weapon_gun_bind
         # Tool adds camera_control to FP graphs without adding it to either
         # render model. Its default local transform is identity.
         for node in graph_nodes:
@@ -6849,6 +6928,12 @@ class NWO_OT_ImportFromDrop(bpy.types.Operator):
     #     description="Searches the tags folder after import and tries to find shader/material tags which match the name of importer materials",
     #     default=True,
     # )
+    use_mips: bpy.props.BoolProperty(
+        name="Use MIPs",
+        description="Use authored bitmap MIP levels for material previews. Disable to use only the original texture samples",
+        default=True,
+    )
+
     build_blender_materials: bpy.props.BoolProperty(
         name="Generate Materials",
         description="Builds Blender material nodes for materials based off their shader/material tags (if found)",
@@ -7134,6 +7219,12 @@ class NWO_OT_ImportFromDrop(bpy.types.Operator):
     tag_import_lights: bpy.props.BoolProperty(
         name="Import Lights",
         description="Imports the all lights found in scenario_structure_lighting_info tags",
+        default=True,
+    )
+
+    tag_import_sh_lighting: bpy.props.BoolProperty(
+        name="Import SH Lighting",
+        description="Imports cinematic spherical harmonic and diffuse probe lighting. Does not affect dynamic or analytical lights",
         default=True,
     )
     
@@ -7805,6 +7896,12 @@ class NWO_OT_ImportShader(bpy.types.Operator):
         options={"HIDDEN"},
     )
 
+    use_mips: bpy.props.BoolProperty(
+        name="Use MIPs",
+        description="Use authored bitmap MIP levels for material previews. Disable to use only the original texture samples",
+        default=True,
+    )
+
     build_materials_for_project: bpy.props.BoolProperty(
         name="Build Materials for Current Project",
         description="Use the current project's game nodes and convert packed bitmap channels where possible",
@@ -7827,11 +7924,12 @@ class NWO_OT_ImportShader(bpy.types.Operator):
             return {'CANCELLED'}
         mat = bpy.data.materials.new(str(Path(self.filepath).with_suffix("").name))
         try:
-            shader_path = utils.relative_path(self.filepath)
-            mat.name = utils.imported_material_name(mat.name)
-            mat.nwo['shader_path'] = shader_path
-            tag_to_nodes(utils.is_corinth(context), mat, shader_path,
-                         target_game=project.game if self.build_materials_for_project and project else None)
+            with import_mips(self.use_mips):
+                shader_path = utils.relative_path(self.filepath)
+                mat.name = utils.imported_material_name(mat.name)
+                mat.nwo['shader_path'] = shader_path
+                tag_to_nodes(utils.is_corinth(context), mat, shader_path,
+                             target_game=project.game if self.build_materials_for_project and project else None)
         finally:
             utils.clear_external_project()
         
@@ -7883,6 +7981,7 @@ class NWO_OT_ImportShader(bpy.types.Operator):
         project = utils.get_project(use_external=False)
         row.enabled = project is not None and project.game != 'halo2'
         row.prop(self, 'build_materials_for_project')
+        layout.prop(self, "use_mips")
     
 class NWO_FH_ImportShaderAsMaterial(bpy.types.FileHandler):
     bl_idname = "NWO_FH_ImportShaderAsMaterial"
@@ -8106,6 +8205,12 @@ class NWO_ImportGameInstanceTag(bpy.types.Operator):
         options=set(),
     )
     
+    use_mips: bpy.props.BoolProperty(
+        name="Use MIPs",
+        description="Use authored bitmap MIP levels for material previews. Disable to use only the original texture samples",
+        default=True,
+    )
+
     build_blender_materials: bpy.props.BoolProperty(
         name="Generate Materials",
         description="Builds Blender material nodes for materials based off their shader/material tags (if found)",
@@ -8140,30 +8245,31 @@ class NWO_ImportGameInstanceTag(bpy.types.Operator):
         
         importer = NWOImporter(context)
         collection = importer.get_cached_game_object_collection(tag_path_rel, variant)
-        if collection is None:
-            starting_materials = set(bpy.data.materials)
-            starting_meshes = set(bpy.data.meshes)
-            
-            suffix = "Marker"
-            if tag_path_full.suffix.lower() == ".prefab":
-                suffix = "Prefab"
-                collection = importer.import_prefab(ob)
-            elif tag_path_full.suffix.lower() == ".decorator_set":
-                suffix = "Decorator"
-                collection = importer.import_decorator_set(ob, self.build_blender_materials, self.always_extract_bitmaps, single_type=variant, lod=int(self.decorator_lod), only_single_type=True)
-            else:
-                collection = importer.import_object(ob, None)
+        with import_mips(self.use_mips):
             if collection is None:
-                self.report({'WARNING'}, f"No model tag for game object: {tag_path_rel}")
-                return {'CANCELLED'}
-            
-            merged_collection = merge_collection(collection, suffix=suffix)
-            context.scene.collection.children.unlink(collection)
-            collection = importer.cache_game_object_collection(merged_collection, tag_path_rel, variant)
-            
-            setup_materials(context, importer, starting_materials, collection.all_objects, self.build_blender_materials, self.always_extract_bitmaps)
-            set_imported_face_prop_colors(starting_meshes)
-            
+                starting_materials = set(bpy.data.materials)
+                starting_meshes = set(bpy.data.meshes)
+
+                suffix = "Marker"
+                if tag_path_full.suffix.lower() == ".prefab":
+                    suffix = "Prefab"
+                    collection = importer.import_prefab(ob)
+                elif tag_path_full.suffix.lower() == ".decorator_set":
+                    suffix = "Decorator"
+                    collection = importer.import_decorator_set(ob, self.build_blender_materials, self.always_extract_bitmaps, single_type=variant, lod=int(self.decorator_lod), only_single_type=True)
+                else:
+                    collection = importer.import_object(ob, None)
+                if collection is None:
+                    self.report({'WARNING'}, f"No model tag for game object: {tag_path_rel}")
+                    return {'CANCELLED'}
+
+                merged_collection = merge_collection(collection, suffix=suffix)
+                context.scene.collection.children.unlink(collection)
+                collection = importer.cache_game_object_collection(merged_collection, tag_path_rel, variant)
+
+                setup_materials(context, importer, starting_materials, collection.all_objects, self.build_blender_materials, self.always_extract_bitmaps)
+                set_imported_face_prop_colors(starting_meshes)
+
         ob.instance_type = 'COLLECTION'
         ob.instance_collection = collection
         ob.nwo.marker_instance = True
@@ -8178,6 +8284,9 @@ class NWO_ImportGameInstanceTag(bpy.types.Operator):
         layout.use_property_split = False
         layout.use_property_decorate = False
         layout.prop(self, "build_blender_materials")
+        row = layout.row()
+        row.enabled = self.build_blender_materials
+        row.prop(self, "use_mips")
         layout.prop(self, "always_extract_bitmaps")
         if context.object.nwo.marker_game_instance_tag_name.lower().endswith(".decorator_set"):
             layout.prop(self, "decorator_lod")

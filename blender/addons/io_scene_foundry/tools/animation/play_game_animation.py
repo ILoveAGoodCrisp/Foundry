@@ -1,13 +1,241 @@
 from pathlib import Path
+import math
+import textwrap
 import bpy
 
 from ...tags.animation_graph import AnimationGraphTag
-from ... import utils
+from ...tags.backend import read_only_tags
+from ... import reach_model, utils
 
 animation_names = None
 last_graph_path = None
+SPEED_GAMES = {'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'}
 
-def anim_play_cmd_to_clipboard(animation_name: str, graph_path="", scenery=False, loop=False, object_expression="(player_get 0)") -> str:
+def animation_target(nwo, session=None):
+    """Resolve the command kind without sending HaloScript or reading tags."""
+    kind = nwo.animation_cmd_object_type
+    if kind == 'last_dropped':
+        if session is None or session.info().state != 'connected':
+            raise ValueError('Connect to a tool and drop an object first')
+        if session.protocol.game not in reach_model.SUPPORTED_GAMES:
+            raise ValueError('Tracked dropped objects are unavailable in this game')
+        target = getattr(session, 'model_target', None)
+        if target is None:
+            raise ValueError('Drop an object from this panel in the selected tool first')
+        tag_type = Path(target.tag).suffix.lower()
+        scenery = tag_type == '.scenery' or tag_type[1:] in reach_model.DEVICE_TYPES
+        if not scenery and tag_type not in {'.biped', '.vehicle', '.giant'}:
+            raise ValueError(f'Animation commands are not supported for {tag_type or "this object type"}')
+        return reach_model._object_arguments(session.protocol.game, target)[0], scenery
+    if kind == 'player':
+        return '(player_get 0)', False
+    expression = nwo.animation_cmd_expression.strip()
+    if not expression:
+        raise ValueError('Enter an object expression to animate')
+    return expression, kind == 'scenery'
+
+
+def draw_animation_copy_settings(layout, context, session=None):
+    from ...ui.panel import draw_tag_path
+
+    nwo = utils.get_scene_props()
+    game = session.protocol.game if session is not None else utils.get_game()
+    col = layout.column(align=True)
+    col.use_property_split = True
+    col.prop(nwo, 'animation_cmd_object_type')
+    if nwo.animation_cmd_object_type in {'unit', 'scenery'}:
+        col.prop(nwo, 'animation_cmd_expression')
+    elif nwo.animation_cmd_object_type == 'last_dropped':
+        target = getattr(session, 'model_target', None)
+        if target is not None:
+            col.label(text='Target: ' + Path(target.tag).name)
+    scenery = nwo.animation_cmd_object_type == 'scenery'
+    try:
+        _, scenery = animation_target(nwo, session)
+        error = ''
+    except ValueError as exc:
+        error = str(exc)
+    if game != 'halo1':
+        col.prop(nwo, 'animation_cmd_loop')
+    if not scenery:
+        col.prop(nwo, 'animation_cmd_interpolate')
+    if game in SPEED_GAMES:
+        row = col.row(align=True)
+        row.prop(nwo, 'animation_cmd_speed')
+        apply = row.row(align=True)
+        apply.enabled = not error
+        apply.operator('nwo.set_game_animation_speed', text='Apply Speed')
+    draw_tag_path(col, nwo, 'animation_cmd_path', set_row_split=True)
+    row = col.row(align=True)
+    row.prop(nwo, 'animation_cmd_name')
+    if NWO_OT_AnimationNameSearch.poll(context):
+        row.operator('nwo.animation_name_search', text='', icon='VIEWZOOM')
+    if error:
+        for line in textwrap.wrap(error, 48):
+            col.label(text=line)
+    row = col.row(align=True)
+    row.enabled = not error
+    if game == 'halo1':
+        row.operator('nwo.copy_game_animation', icon='COPYDOWN')
+    else:
+        row.operator('nwo.play_game_animation', icon='PLAY')
+        row.operator('nwo.stop_game_animation', icon='PAUSE')
+
+
+def uses_dropped_graph(nwo):
+    return nwo.animation_cmd_object_type == 'last_dropped' and not nwo.animation_cmd_path.strip()
+
+
+def animation_graph_path(context, session=None):
+    """Resolve the same graph for playback and search, only on explicit actions."""
+    nwo = utils.get_scene_props()
+    extension = '.model_animations' if utils.get_game() == 'halo1' else '.model_animation_graph'
+    root = Path(utils.get_tags_path()).resolve()
+    if uses_dropped_graph(nwo):
+        if session is None:
+            from ..haloscript import _selected
+            session = _selected(context)
+        animation_target(nwo, session)
+        target = session.model_target
+        path = reach_model.read_animation_graph(root, target.tag, game=session.protocol.game)
+        if session.model_target is not target:
+            raise ValueError('The dropped object changed; choose its animation again')
+    else:
+        path = utils.relative_path(nwo.animation_cmd_path)
+    if not path.strip('. ') and utils.valid_nwo_asset(context):
+        asset_path = Path(utils.get_asset_path())
+        path = str((asset_path / asset_path.name).with_suffix(extension))
+    if not path.strip('. '):
+        ob = utils.get_rig_prioritize_active(context)
+        if ob is None or not ob.nwo.node_order_source:
+            raise ValueError('No graph path specified')
+        path = str(Path(utils.relative_path(ob.nwo.node_order_source)).with_suffix(extension))
+    full_path = (root / path).resolve()
+    if not full_path.is_relative_to(root):
+        raise ValueError('Choose an animation graph inside the current project tags folder')
+    if not full_path.is_file():
+        raise ValueError(f'Graph path does not exist: {full_path}')
+    return full_path.relative_to(root).as_posix()
+
+
+def animation_settings(context, session=None):
+    nwo = utils.get_scene_props()
+    path = animation_graph_path(context, session)
+    anim_name = nwo.animation_cmd_name.strip()
+    if not anim_name:
+        if not uses_dropped_graph(nwo) and 0 <= nwo.active_animation_index < len(nwo.animations):
+            anim_name = nwo.animations[nwo.active_animation_index].name
+        else:
+            raise ValueError('Choose an animation name from the graph')
+    return anim_name, path, nwo.animation_cmd_loop and utils.get_game() != 'halo1'
+
+
+def animation_name_choices(context, session=None):
+    global animation_names, last_graph_path
+    nwo = utils.get_scene_props()
+    if not nwo.animation_cmd_path.strip() and not uses_dropped_graph(nwo) and nwo.animations:
+        animation_names = [(a.name, a.name, '') for a in nwo.animations]
+        last_graph_path = None
+        return animation_names
+    path = animation_graph_path(context, session)
+    root = Path(utils.get_tags_path()).resolve()
+    stamp = (root / path).stat()
+    cache_key = (str(root), utils.get_game(), path, stamp.st_mtime_ns, stamp.st_size)
+    if animation_names is None or last_graph_path != cache_key:
+        with read_only_tags(), AnimationGraphTag(path=path) as graph:
+            names = graph.animation_names()
+        animation_names = [(name, name, '') for name in dict.fromkeys(names) if name]
+        last_graph_path = cache_key
+    return animation_names
+
+
+def start_animation(context, session, timeout=5):
+    if session.info().state != 'connected':
+        raise ConnectionError('Wait for the selected tool to connect')
+    nwo = utils.get_scene_props()
+    target = getattr(session, 'model_target', None) if nwo.animation_cmd_object_type == 'last_dropped' else None
+    expression, scenery = animation_target(nwo, session)
+    name, path, loop = animation_settings(context, session)
+    function = 'scenery_animation_start' if scenery else 'custom_animation'
+    if loop:
+        function += '_loop'
+    graph = reach_model.quote(path)
+    if session.protocol.game == 'halo2':
+        graph = graph.replace('/', '\\')
+    interpolation = '' if scenery else ' ' + str(nwo.animation_cmd_interpolate).lower()
+    command = (f'({function} {expression} {graph} '
+               f'{reach_model.quote(name.strip().lower().replace(" ", ":"))}{interpolation})')
+    if session.protocol.game in SPEED_GAMES:
+        speed = _speed_command(nwo, session, expression)
+        # Set speed after starting, and only if a unit's start succeeded. Keep
+        # the entire operation under the same exact dropped-object binding.
+        command = (f'(begin {command} {speed})' if scenery else
+                   f'(if {command} (begin {speed} (= 0 0)) (= 0 1))')
+    return _submit_animation(session, target, expression, command, boolean_result=not scenery, timeout=timeout,
+        failure='Animation could not start; check the object, graph and animation name',
+        completed='Animation command completed')
+
+
+def stop_animation(context, session, timeout=5):
+    """Stop the chosen target without needing a graph or animation selection."""
+    if session.info().state != 'connected':
+        raise ConnectionError('Wait for the selected tool to connect')
+    nwo = utils.get_scene_props()
+    target = getattr(session, 'model_target', None) if nwo.animation_cmd_object_type == 'last_dropped' else None
+    expression, scenery = animation_target(nwo, session)
+    function = 'scenery_animation_idle' if scenery else 'unit_stop_custom_animation'
+    return _submit_animation(session, target, expression, f'({function} {expression})', boolean_result=False,
+        timeout=timeout, failure='Animation could not stop; the object may no longer exist',
+        completed='Returned to idle animation' if scenery else 'Animation stopped')
+
+
+def _speed_command(nwo, session, expression):
+    if session.protocol.game not in SPEED_GAMES:
+        raise ValueError('Custom animation speed requires Halo 3, ODST, Reach, Halo 4 or Halo 2AMP')
+    speed = float(nwo.animation_cmd_speed)
+    if not math.isfinite(speed) or speed < 0:
+        raise ValueError('Animation speed must be a finite number greater than or equal to zero')
+    return f'(object_set_custom_animation_speed {expression} {speed:g})'
+
+
+def set_animation_speed(context, session, timeout=5):
+    """Change an already playing custom animation without restarting it."""
+    if session.info().state != 'connected':
+        raise ConnectionError('Wait for the selected tool to connect')
+    nwo = utils.get_scene_props()
+    target = getattr(session, 'model_target', None) if nwo.animation_cmd_object_type == 'last_dropped' else None
+    expression, _ = animation_target(nwo, session)
+    command = _speed_command(nwo, session, expression)
+    return _submit_animation(session, target, expression, command, boolean_result=False, timeout=timeout,
+        failure='Animation speed could not be applied; the object may no longer exist',
+        completed=f'Animation speed set to {nwo.animation_cmd_speed:g}×')
+
+
+def _submit_animation(session, target, expression, command, *, boolean_result, timeout, failure, completed):
+    if target is not None:
+        exists = f'(>= (object_get_health {expression}) 0)'
+        if not boolean_result:
+            command = f'(begin {command} {exists})'
+        command = f'(if {exists} {command} (= 0 1))'
+    reach_model.encode_expression(command, session.protocol)
+
+    def operation(client, deadline):
+        if target is not None:
+            reach_model.validate_target(session, client, deadline, target, check_health=False)
+        datum = reach_model._object_arguments(session.protocol.game, target)[1] if target is not None else None
+        result = reach_model._request(client, deadline, command, object_datum=datum,
+            object_epoch=target.context[-1] if target is not None and target.context is not None else None)
+        expected = 5 if boolean_result or target is not None else 4
+        if result.type_id != expected:
+            raise RuntimeError('The tool returned an unexpected animation result')
+        if expected == 5 and not result.value:
+            raise RuntimeError(failure)
+        return completed
+
+    return session._submit_operation(operation, timeout)
+
+
+def anim_play_cmd_to_clipboard(animation_name: str, graph_path="", scenery=False, loop=False, object_expression="(player_get 0)", interpolate=False) -> str:
     halo1 = utils.get_game() == 'halo1'
     if halo1 and loop:
         raise ValueError('Halo 1 has no looping custom-animation command')
@@ -30,7 +258,7 @@ def anim_play_cmd_to_clipboard(animation_name: str, graph_path="", scenery=False
     command += f' {name}'
     
     if not scenery:
-        command += f" 0"
+        command += f" {int(interpolate)}"
         
     utils.copy_to_clipboard(command)
     return command
@@ -46,10 +274,23 @@ class NWO_OT_AnimationNameSearch(bpy.types.Operator):
     @classmethod
     def poll(cls, context):
         scene_nwo = utils.get_scene_props()
+        if uses_dropped_graph(scene_nwo):
+            # Drawing the panel must not read object/model/animation tags.
+            from ..haloscript import _selected
+            try:
+                animation_target(scene_nwo, _selected(context))
+            except (OSError, ValueError) as exc:
+                cls.poll_message_set(str(exc))
+                return False
+            return True
         if scene_nwo.animations and not scene_nwo.animation_cmd_path.strip():
             return True
-        return (utils.poll_project(cls) and bool(scene_nwo.animation_cmd_path.strip())
-                and Path(utils.get_tags_path(), utils.relative_path(scene_nwo.animation_cmd_path)).is_file())
+        if not utils.poll_project(cls):
+            return False
+        try:
+            return bool(animation_graph_path(context))
+        except (OSError, ValueError):
+            return False
     
     def animation_name_items(self, context):
         if animation_names:
@@ -65,95 +306,58 @@ class NWO_OT_AnimationNameSearch(bpy.types.Operator):
     area: bpy.props.StringProperty()
     
     def execute(self, context):
+        if self.selected_animation_name == 'none' and not animation_names:
+            self.report({'WARNING'}, 'This graph has no animations')
+            return {'CANCELLED'}
         scene_nwo = utils.get_scene_props()
         scene_nwo.animation_cmd_name = self.selected_animation_name
         utils.redraw_area(context, 'VIEW_3D')
         return {'FINISHED'}
     
     def invoke(self, context, event):
-        global animation_names
-        global last_graph_path
-        nwo = utils.get_scene_props()
-        if not nwo.animation_cmd_path.strip() and nwo.animations:
-            animation_names = [(a.name, a.name, "") for a in nwo.animations]
-            last_graph_path = None
-            context.window_manager.invoke_search_popup(self)
-            return {'FINISHED'}
-        if not utils.require_project(self):
+        try:
+            animation_name_choices(context)
+        except Exception as exc:
+            self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
-        path = utils.relative_path(nwo.animation_cmd_path)
-        using_asset_path = False
-        if not nwo.animation_cmd_path and utils.valid_nwo_asset(context):
-            asset_path = Path(utils.get_asset_path())
-            asset_name = asset_path.name
-            path = str(Path(asset_path, asset_name))
-            using_asset_path = True
-            
-        cache_key = (utils.get_tags_path(), path, using_asset_path)
-        if animation_names is None or last_graph_path != cache_key:
-            last_graph_path = cache_key
-            if using_asset_path:
-                if nwo.animations:
-                    animation_names = [(a.name, a.name, "") for a in nwo.animations]
-                else:
-                    animation_names = []
-            else:
-                with AnimationGraphTag(path=path) as animation:
-                    names = animation.animation_names()
-                    animation_names = [(n, n, "") for n in names]
-            
-        wm = context.window_manager
-        wm.invoke_search_popup(self)
-        return {"FINISHED"}
+        context.window_manager.invoke_search_popup(self)
+        return {'FINISHED'}
 
-class NWO_OT_PlayGameAnimation(bpy.types.Operator):
-    bl_idname = "nwo.play_game_animation"
+class NWO_OT_CopyGameAnimation(bpy.types.Operator):
+    bl_idname = "nwo.copy_game_animation"
     bl_label = "Copy Play Animation Command"
     bl_description = "Copies to the clipboard the command to play the selected animation on the given object"
     bl_options = {"REGISTER"}
 
     @classmethod
     def poll(cls, context):
-        return utils.poll_project(cls)
+        if utils.get_game() != 'halo1':
+            return False
+        if not utils.poll_project(cls):
+            return False
+        nwo = utils.get_scene_props()
+        try:
+            session = None
+            if nwo.animation_cmd_object_type == 'last_dropped':
+                from ..haloscript import _selected
+                session = _selected(context)
+            animation_target(nwo, session)
+        except (OSError, ValueError) as exc:
+            cls.poll_message_set(str(exc))
+            return False
+        return True
 
     def execute(self, context):
         if not utils.require_project(self):
             return {'CANCELLED'}
         nwo = utils.get_scene_props()
-        anim_name = nwo.animation_cmd_name.strip()
-        graph_extension = '.model_animations' if utils.get_game() == 'halo1' else '.model_animation_graph'
-        if not anim_name:
-            if nwo.animations and nwo.active_animation_index != -1:
-                anim_name = nwo.animations[nwo.active_animation_index].name
-            else:
-                self.report({'WARNING'}, "No Animation name specified")
-                return {'CANCELLED'}
-            
-        expression = "(player_get 0)"
-        if nwo.animation_cmd_object_type != 'player' and nwo.animation_cmd_expression:
-            expression = nwo.animation_cmd_expression
-        
-        path = utils.relative_path(nwo.animation_cmd_path)
-        if not nwo.animation_cmd_path and utils.valid_nwo_asset(context):
-            asset_path = Path(utils.get_asset_path())
-            asset_name = asset_path.name
-            path = str(Path(asset_path, asset_name).with_suffix(graph_extension))
-            
-        if not path.strip(". "):
-            # See if we can get the graph from the armature
-            ob = utils.get_rig_prioritize_active(context)
-            if ob is None or not ob.nwo.node_order_source:
-                self.report({'WARNING'}, f"No graph path specified")
-                return {'CANCELLED'}
-    
-            path = str(Path(utils.relative_path(ob.nwo.node_order_source)).with_suffix(graph_extension))
-
-        
-        full_path = Path(utils.get_tags_path(), path)
-        if not (full_path.exists() and full_path.is_absolute()):
-            self.report({'WARNING'}, f"Graph path does not exist: {full_path}")
+        try:
+            expression, scenery = animation_target(nwo)
+            anim_name, path, loop = animation_settings(context)
+        except (OSError, ValueError) as exc:
+            self.report({'WARNING'}, str(exc))
             return {'CANCELLED'}
-        
-        command = anim_play_cmd_to_clipboard(anim_name, graph_path=path, scenery=nwo.animation_cmd_object_type == 'scenery', loop=nwo.animation_cmd_loop and utils.get_game() != 'halo1', object_expression=expression)
+        command = anim_play_cmd_to_clipboard(anim_name, graph_path=path, scenery=scenery, loop=loop,
+                                            object_expression=expression, interpolate=nwo.animation_cmd_interpolate)
         self.report({'INFO'}, f"Copied to clipboard: {command}")
         return {"FINISHED"}

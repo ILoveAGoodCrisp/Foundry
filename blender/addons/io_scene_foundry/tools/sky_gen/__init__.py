@@ -207,31 +207,84 @@ def _apply_vertex_colors(attribute: bpy.types.Attribute, colors: np.ndarray):
     attribute.data.foreach_set("color", rgba.ravel())
 
 
+def _ensure_dome_shader() -> str:
+    if utils.is_corinth(bpy.context):
+        return r'levels\shared\shaders\simple\white.material'
+
+    path = r'levels\shared\shaders\simple\white.shader'
+    if utils.get_game() not in {'halo3', 'halo3odst', 'reach'} or Path(utils.get_tags_path(), path).is_file():
+        return path
+
+    from ...tags.shader_converter import Albedo, MaterialModel, ShaderTag, build_templates
+    with ShaderTag(path=path, tag_must_exist=False) as shader:
+        # New shaders already have the target definition's full option count.
+        # This preset needs no textures, specular response or self illumination.
+        shader.block_options.Elements[0].SelectField('short').SetStringData(str(Albedo.CONSTANT_COLOR.value))
+        shader.block_options.Elements[4].SelectField('short').SetStringData(str(MaterialModel.DIFFUSE_ONLY.value))
+        white = (1.0, 1.0, 1.0)
+        parameter = shader._setup_parameter(white, 'albedo_color', 'argb color')
+        shader._setup_function_parameters(white, parameter, 'color')
+        method = shader.required_field(shader.tag.root(), 'render_method').as_struct()
+        shader.required_field(method, 'shader flags').set_flag("don't fog me", True)
+        shader.tag_has_changes = True
+    build_templates([path], from_options=True)
+    return path
+
+
 def _ensure_dome_material() -> bpy.types.Material:
+    shader_path = _ensure_dome_shader()
     material = bpy.data.materials.get(SKY_GEN_DOME_MATERIAL)
     if material is None:
         material = bpy.data.materials.new(SKY_GEN_DOME_MATERIAL)
 
+    # Resolve the game reference before building the generated preview: changing
+    # shader_path can otherwise replace this graph when automatic updates are on.
+    material.nwo.shader_path = shader_path
     material.use_nodes = True
     tree = material.node_tree
     tree.nodes.clear()
 
     node_attribute = tree.nodes.new(type="ShaderNodeAttribute")
     node_attribute.attribute_name = SKY_GEN_COLOR_ATTRIBUTE
-    node_attribute.location = (-320, 0)
+    node_attribute.location = (-600, 100)
 
-    node_emission = tree.nodes.new(type="ShaderNodeBsdfDiffuse")
-    node_emission.location = (-80, 0)
+    node_emission = tree.nodes.new(type="ShaderNodeEmission")
+    node_emission.inputs["Strength"].default_value = 1.0
+    node_emission.location = (-360, 100)
+
+    node_transparent = tree.nodes.new(type="ShaderNodeBsdfTransparent")
+    node_transparent.location = (-360, -80)
+
+    node_path = tree.nodes.new(type="ShaderNodeLightPath")
+    node_path.location = (-800, -180)
+
+    node_geometry = tree.nodes.new(type="ShaderNodeNewGeometry")
+    node_geometry.location = (-600, -440)
+
+    node_cull = tree.nodes.new(type="ShaderNodeMath")
+    node_cull.operation = 'MAXIMUM'
+    node_cull.location = (-360, -260)
+    node_cull.label = "Backfaces and shadows pass through"
+
+    node_mix = tree.nodes.new(type="ShaderNodeMixShader")
+    node_mix.location = (-80, 100)
+    node_mix.label = "Show only the inside of the sky"
 
     node_output = tree.nodes.new(type="ShaderNodeOutputMaterial")
-    node_output.location = (140, 0)
+    node_output.location = (140, 100)
 
     tree.links.new(node_emission.inputs["Color"], node_attribute.outputs["Color"])
-    tree.links.new(node_output.inputs["Surface"], node_emission.outputs[0])
+    tree.links.new(node_cull.inputs[0], node_path.outputs["Is Shadow Ray"])
+    tree.links.new(node_cull.inputs[1], node_geometry.outputs["Backfacing"])
+    tree.links.new(node_mix.inputs[0], node_cull.outputs[0])
+    tree.links.new(node_mix.inputs[1], node_emission.outputs[0])
+    tree.links.new(node_mix.inputs[2], node_transparent.outputs[0])
+    tree.links.new(node_output.inputs["Surface"], node_mix.outputs[0])
 
-    material.use_backface_culling = False
-    
-    material.nwo.shader_path = r'levels\shared\shaders\simple\white.material' if utils.is_corinth(bpy.context) else r'levels\shared\shaders\simple\white.shader'
+    material.use_backface_culling = True
+    material.surface_render_method = 'DITHERED'
+    # The generated directional lights supply illumination; the dome supplies colour.
+    material.cycles.emission_sampling = 'NONE'
     
     return material
 
@@ -365,16 +418,17 @@ class NWO_OT_SkyGenerate(bpy.types.Operator):
 
     build_sky_from_map: bpy.props.EnumProperty(
         name="Sky Source",
-        description="Choose whether to use the analytic sky, the active Blender World image, or a selected image file",
+        description="Choose a generated sky or a latitude-longitude image to color the skydome and sample sky lighting",
         items=[
-            ("NONE", "Generated", "Generate the sky analytically"),
-            ("WORLD", "Scene World Image", "Sample the active Blender scene World image"),
-            ("FILE", "Image File", "Sample a selected image file"),
+            ("NONE", "Generated", "Calculate the sky from the Sky Model, atmosphere and sun settings"),
+            ("WORLD", "Scene World Image", "Sample the original image pixels from an environment or image texture in the scene World"),
+            ("FILE", "Image File", "Sample a latitude-longitude sky image from a file, such as an HDR panorama"),
         ],
         default="NONE",
     )
 
     filter_glob: bpy.props.StringProperty(
+        description="Image file extensions shown in the sky map file browser",
         default=SUPPORTED_SKY_IMAGE_FILTER,
         options={"HIDDEN"},
         maxlen=1024,
@@ -382,51 +436,57 @@ class NWO_OT_SkyGenerate(bpy.types.Operator):
     
     input_sky_map_name: bpy.props.StringProperty(
         name="Sky Map",
-        description="Path to the sky map image to sample. Can be a HDRI map or a regular image",
+        description="Path to an image sampled as a latitude-longitude (equirectangular) panorama; HDR images preserve bright lighting detail",
         subtype="FILE_PATH",
     )
     
     generate_type: bpy.props.EnumProperty(
         name="Generate",
+        description="Choose whether to create a skydome mesh, skylights and a Sun light, or both",
         items=[
-            ("BOTH", "Skylights & Skydome", ""),
-            ("SKYLIGHT", "Skylights Only", ""),
-            ("SKYDOME", "Skydome Only", ""),
+            ("BOTH", "Skylights & Skydome", "Create a vertex-colored skydome mesh, skylights and a Sun light"),
+            ("SKYLIGHT", "Skylights Only", "Create skylights sampled from the sky and a separate Sun light"),
+            ("SKYDOME", "Skydome Only", "Create a skydome mesh with the sky appearance stored in vertex colors"),
         ],
         default="BOTH",
     )
     lit_objects_by_sky: bpy.props.BoolProperty(
         name="Light Selected Meshes",
-        description="Write sky lighting color attributes to selected mesh objects",
+        description="Write or replace sky_color, sun_lighting and sky_lighting vertex color attributes on selected meshes, based on vertex positions and normals",
         default=False,
     )
     generate_light_count: bpy.props.IntProperty(
         name="Skylight Count",
-        default=32,
-        min=1,
+        description="Target number of skylights or mesh lighting samples, in addition to the sun; higher counts capture more sky detail, and 0 uses only the sun",
+        default=99,
+        min=0,
         max=1024,
     )
 
     lattitude_slices: bpy.props.IntProperty(
         name="Latitude Slices",
+        description="Number of vertex rows from the top to the bottom of the dome's vertical coverage; higher values give smoother geometry and finer sky color detail",
         default=24,
         min=2,
         max=256,
     )
     longitude_slices: bpy.props.IntProperty(
         name="Longitude Slices",
+        description="Number of vertex columns around the dome's horizontal coverage; higher values give smoother geometry and finer sky color detail",
         default=48,
         min=2,
         max=512,
     )
     horizontal_fov: bpy.props.FloatProperty(
         name="Horizontal FOV",
+        description="Horizontal coverage of the skydome in degrees; 360 wraps all the way around",
         default=360.0,
         min=1.0,
         max=360.0,
     )
     vertical_fov: bpy.props.FloatProperty(
         name="Vertical FOV",
+        description="Vertical coverage of the skydome and skylight sampling, measured down from straight up in degrees; 90 covers the upper hemisphere and 180 the full sphere",
         default=180.0,
         min=1.0,
         max=180.0,
@@ -434,68 +494,79 @@ class NWO_OT_SkyGenerate(bpy.types.Operator):
 
     sun_theta: bpy.props.FloatProperty(
         name="Sun Zenith",
-        description="Angle from straight up in degrees",
+        description="Sun angle from straight up in degrees; 0 is overhead and 90 is on the horizon. Image sources automatically detect this angle when possible",
         default=45.0,
         min=-180.0,
         max=180.0,
     )
     sun_phi: bpy.props.FloatProperty(
         name="Sun Azimuth",
+        description="Sun direction around the vertical axis in degrees, increasing counterclockwise when viewed from above. Image sources automatically detect this angle when possible",
         default=0.0,
         min=0.0,
         max=360.0,
     )
     turpidity: bpy.props.FloatProperty(
         name="Turbidity",
+        description="Atmospheric haze used to calculate the generated sky and sun light; 2 is clear air and higher values add haze and alter the sun's color and brightness",
         default=3.0,
         min=2.0,
         max=6.0,
     )
     sky_type: bpy.props.EnumProperty(
         name="Sky Model",
+        description="Model used to calculate the sky when Sky Source is Generated",
         items=[
-            ("PREETHAM", "Preetham", ""),
-            ("CIE", "CIE", ""),
-            ("CUSTOM", "Custom", ""),
+            ("PREETHAM", "Preetham", "Calculate a daylight sky with colors based on atmospheric haze and sun direction"),
+            ("CIE", "CIE", "Calculate a grayscale sky using one of 15 standard luminance distributions, from overcast to clear"),
+            ("CUSTOM", "Custom", "Use the Preetham sky with optional zenith and horizon color overrides"),
         ],
         default="PREETHAM",
     )
     cie_sky_number: bpy.props.IntProperty(
         name="CIE Sky Number",
+        description="CIE sky distribution index, numbered 0 to 14 for standard types 1 to 15; presets range from overcast through partly cloudy to clear skies",
         default=12,
         min=0,
         max=14,
     )
     sky_intensity: bpy.props.FloatProperty(
         name="Sky Intensity",
+        description="Scale sky brightness in the skydome, skylights and mesh sky colors; 1 keeps the base brightness and 0 removes the sky contribution",
         default=1.0,
         min=0.0,
     )
     sun_intensity: bpy.props.FloatProperty(
         name="Sun Intensity",
+        description="Scale direct sunlight in the Sun light and mesh lighting colors; 1 keeps the base strength and 0 removes direct sunlight",
         default=1.0,
         min=0.0,
     )
     luminance_only: bpy.props.BoolProperty(
         name="Luminance Only",
+        description="Generate a grayscale Preetham or Custom sky using brightness only; CIE skies are always grayscale",
         default=False,
     )
     exposure: bpy.props.FloatProperty(
         name="Exposure",
+        description="Linear brightness multiplier for skydome and selected-mesh vertex colors; 1 keeps the base brightness and 2 doubles it before color conversion and clamping",
         default=1.0,
         min=0.0,
     )
     sun_cone_angle: bpy.props.FloatProperty(
         name="Sun Size",
+        description="Angular size of the generated Sun light in degrees; larger values produce softer shadows in Blender",
         default=1.0,
         min=0.0,
     )
     custom_sun_color_override: bpy.props.BoolProperty(
         name="Override Sun Color",
+        description="Use Sun Color instead of the atmosphere or image-derived sun color, while preserving the calculated sun brightness",
         default=False,
     )
     sun_color: bpy.props.FloatVectorProperty(
         name="Sun Color",
+        description="Tint for direct sunlight when Override Sun Color is enabled; brightness is calculated separately, and black keeps the automatic color",
         subtype="COLOR",
         default=(1.0, 0.95, 0.9),
         min=0.0,
@@ -504,11 +575,13 @@ class NWO_OT_SkyGenerate(bpy.types.Operator):
     )
     sky_dome_radius: bpy.props.FloatProperty(
         name="Sky Dome Radius",
+        description="Radius of the skydome around the scene origin in meters, converted to the asset scale; also controls the placement of generated light objects",
         default=200,
         min=10,
     )
     zenith_color: bpy.props.FloatVectorProperty(
         name="Zenith Color",
+        description="Tint at the top of the Custom sky when Override Zenith Color is enabled; sky brightness is calculated from the atmosphere settings",
         subtype="COLOR",
         default=(0.22, 0.35, 1.0),
         min=0.0,
@@ -517,6 +590,7 @@ class NWO_OT_SkyGenerate(bpy.types.Operator):
     )
     haze_color: bpy.props.FloatVectorProperty(
         name="Horizon Color",
+        description="Haze tint blended into the Custom sky near the horizon when Override Horizon Color is enabled; sky brightness is calculated separately",
         subtype="COLOR",
         default=(1.0, 0.65, 0.3),
         min=0.0,
@@ -525,20 +599,24 @@ class NWO_OT_SkyGenerate(bpy.types.Operator):
     )
     override_zenith_color: bpy.props.BoolProperty(
         name="Override Zenith Color",
+        description="Use Zenith Color to set the top-of-sky tint in the Custom model when Luminance Only is disabled",
         default=False,
     )
     override_horizon_color: bpy.props.BoolProperty(
         name="Override Horizon Color",
+        description="Blend Horizon Color into the Custom sky using Horizon Haze Height when Luminance Only is disabled",
         default=False,
     )
     horizon_haze_height: bpy.props.FloatProperty(
         name="Horizon Haze Height",
+        description="Control the spread of the custom horizon tint; lower values spread it farther up the sky, higher values concentrate it near the horizon, and 0 tints the whole sky",
         default=1.0,
         min=0.0,
         max=4.0,
     )
     sun_blur: bpy.props.FloatProperty(
         name="Sun Blur",
+        description="Scale the sun's contribution to the generated Sun light and combined sky_lighting vertex colors; higher values increase their brightness",
         default=1.0,
         min=0.01,
         max=4.0,
@@ -761,6 +839,9 @@ class NWO_OT_SkyGenerate(bpy.types.Operator):
             mesh.materials.append(material)
 
         ob = bpy.data.objects.new(SKY_GEN_DOME_OBJECT, mesh)
+        ob.visible_shadow = False
+        ob.visible_diffuse = False
+        ob.visible_volume_scatter = False
         _mark_generated(ob, "dome")
         utils.set_region(ob, _default_region_name())
         utils.set_permutation(ob, _default_permutation_name())

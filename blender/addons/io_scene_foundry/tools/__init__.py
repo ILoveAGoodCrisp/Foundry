@@ -31,8 +31,8 @@ from .animation.rename_importer import NWO_OT_RenameImporter
 from .animation.fcurve_transfer import NWO_OT_MovementDataToPedestal
 from .animation.composites import NWO_OT_AnimationBlendAxisAdd, NWO_OT_AnimationBlendAxisMove, NWO_OT_AnimationBlendAxisRemove, NWO_OT_AnimationDeadZoneAdd, NWO_OT_AnimationDeadZoneMove, NWO_OT_AnimationDeadZoneRemove, NWO_OT_AnimationGroupAdd, NWO_OT_AnimationGroupMove, NWO_OT_AnimationGroupRemove, NWO_OT_AnimationLeafAdd, NWO_OT_AnimationLeafMove, NWO_OT_AnimationLeafRemove, NWO_OT_AnimationPhaseSetAdd, NWO_OT_AnimationPhaseSetMove, NWO_OT_AnimationPhaseSetRemove, NWO_UL_AnimationBlendAxis, NWO_UL_AnimationDeadZone, NWO_UL_AnimationGroup, NWO_UL_AnimationLeaf, NWO_UL_AnimationPhaseSet
 from .animation.copy import NWO_OT_AnimationCopyAdd, NWO_OT_AnimationCopyMove, NWO_OT_AnimationCopyRemove, NWO_UL_AnimationCopies
-from .animation.play_game_animation import NWO_OT_AnimationNameSearch, NWO_OT_PlayGameAnimation
-from .scenario.lightmap import NWO_OT_Lightmap
+from .animation.play_game_animation import NWO_OT_AnimationNameSearch, NWO_OT_CopyGameAnimation
+from .scenario.lightmap import NWO_OT_Lightmap, NWO_OT_LightmapScenario, NWO_OT_LightmapScenarioSettings
 from .tag_templates import NWO_OT_LoadTemplate
 from .cubemap import NWO_OT_Cubemap
 from .scale_models import NWO_OT_AddScaleModel
@@ -69,6 +69,7 @@ from .get_tag_list import NWO_GetTagsList, NWO_MT_ShaderTags, NWO_TagExplore
 from .halo_launcher import NWO_HaloLauncher_Data, NWO_HaloLauncher_Foundation, NWO_HaloLauncher_Granny, NWO_HaloLauncher_Sapien, NWO_HaloLauncher_TagTest, NWO_HaloLauncher_Tags, NWO_OpenFoundationTag
 from .shader_builder import NWO_ListMaterialShaders, NWO_Shader_BuildSingle, NWO_ShaderPropertiesGroup
 from .halo_launcher import NWO_HaloLauncherPropertiesGroup, NWO_MaterialGirl
+from .mantini_launcher import NWO_OT_LaunchMantini
 from .imposter_farm import NWO_ImposterBSP, NWO_OT_InstanceImposterGenerate
 from .object_imposter import NWO_OT_ObjectImposterGenerate
 from .file_split import NWO_OT_FileAggregate, NWO_OT_FileSplit, NWO_OT_OpenLinkedCollection
@@ -135,6 +136,7 @@ classes = (
     NWO_HaloLauncher_Tags,
     NWO_HaloLauncher_Sapien,
     NWO_HaloLauncher_TagTest,
+    NWO_OT_LaunchMantini,
     NWO_HaloLauncher_Granny,
     NWO_ExportBitmapsSingle,
     NWO_OT_ReloadImages,
@@ -233,6 +235,8 @@ classes = (
     # NWO_OT_ZoneSetAdd,
     # NWO_UL_ZoneSets,
     NWO_OT_Lightmap,
+    NWO_OT_LightmapScenario,
+    NWO_OT_LightmapScenarioSettings,
     NWO_UL_AnimationCopies,
     NWO_OT_AnimationCopyAdd,
     NWO_OT_PreviewOverlayGroups,
@@ -281,7 +285,7 @@ classes = (
     NWO_OT_ImportShader,
     NWO_FH_ImportShaderAsMaterial,
     NWO_OT_AnimationNameSearch,
-    NWO_OT_PlayGameAnimation,
+    NWO_OT_CopyGameAnimation,
     NWO_OT_LockChildBoneLocation,
     NWO_OT_LockChildBoneRotation,
     NWO_OT_LockChildBoneScale,
