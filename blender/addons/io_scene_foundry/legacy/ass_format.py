@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 
 from .jms_format import Reader, JMSError, Vertex, Triangle
+from .import_info import FRAME_PREFIXES
 
 
 class ASSError(JMSError):
@@ -200,9 +201,16 @@ class ASS:
         def index(i, records, label):
             if i != -1 and not 0 <= i < len(records):
                 raise ASSError(f'Invalid ASS {label} index {i}')
-        for g in self.geometries:
+        # Max can export signed dimensions for frame display primitives (Turf's
+        # frame root has a BOX height of -10). The importer uses only their node
+        # transforms. Keep validating a geometry also used by a non-frame node.
+        frame_geometries = {i.geometry for i in self.instances
+                            if i.name.casefold().startswith(FRAME_PREFIXES)}
+        frame_geometries.difference_update(i.geometry for i in self.instances
+                                          if not i.name.casefold().startswith(FRAME_PREFIXES))
+        for geometry_index, g in enumerate(self.geometries):
             index(g.material, self.materials, 'material')
-            if any(d < 0 for d in g.dimensions):
+            if geometry_index not in frame_geometries and any(d < 0 for d in g.dimensions):
                 raise ASSError('Negative ASS primitive dimension')
             for t in g.triangles:
                 index(t.material, self.materials, 'material')

@@ -148,11 +148,6 @@ class ASSImporter(JMSImporter):
         if reference:
             ob.rotation_quaternion = ob.rotation_quaternion @ axis_rotation(-self.owner.from_x_rot).to_quaternion()
 
-    def remove_import_info_frames(self):
-        if self.hierarchy_units:
-            return  # These editable transforms retain pivots and source precision.
-        super().remove_import_info_frames()
-
     def store_metadata(self):
         # ASS records are import-time data. Blender objects and Foundry
         # properties are the only persisted authoring state.
@@ -543,7 +538,7 @@ class ASSImporter(JMSImporter):
             else:
                 objects = self.geometry_objects(index)
                 for ob in objects:
-                    ob.name = f'{instance.name}:{ob.nwo.permutation_name}:{ob.nwo.region_name}'
+                    ob.name = instance.name
                     if instance.name.startswith('%'):
                         self.owner.set_poop_policies(ob)
                         if self.is_model:
@@ -570,8 +565,10 @@ class ASSImporter(JMSImporter):
                 else:
                     ob.matrix_world = matrix
             self.instance_objects[index] = objects
-        if not self.import_info_kind and not self.hierarchy_units:
-            self.collapse_frames()
+        # Tag imports use the shared remove_import_info_frames pass after
+        # collision proxies are linked. Direct ASS keeps authored frames.
+        if not self.import_info_kind:
+            self.collapse_frames(unit_frame)
         self.link_collision_proxies()
         bpy.context.view_layer.update()
 
@@ -607,7 +604,7 @@ class ASSImporter(JMSImporter):
             return not physics
         return True
 
-    def collapse_frames(self):
+    def collapse_frames(self, unit_frame=None):
         """Use the imported object as the hierarchy anchor wherever possible.
 
         A split instance with descendants still needs an independent anchor:
@@ -629,14 +626,12 @@ class ASSImporter(JMSImporter):
             instance = self.ass.instances[index]
             if (instance.unique_id == -1 and instance.parent == -1
                     and any(self.ass.instances[i].parent == index for i in self.frame_instances)):
-                # The Max scene root also owns authoring guides outside the
-                # actual export frame. Keep their exclusion after collapsing
-                # helper frames instead of exporting them as BSP surfaces.
-                for child in list(anchor.children):
-                    if child in (self.anchors[i] for i in self.frame_instances):
-                        child.parent = None
-                        child.matrix_world = world_matrices[child]
-                continue
+                # Guides outside the authored export frame must remain excluded
+                # even after removing the synthetic scene root.
+                authored = {self.anchors[i] for i in self.frame_instances}
+                for child in anchor.children:
+                    if child not in authored:
+                        child.nwo.export_this = False
             objects = self.instance_objects.get(index, [])
             if len(objects) > 1 and index in parents:
                 continue
@@ -653,6 +648,15 @@ class ASSImporter(JMSImporter):
                 ob.matrix_world = world_matrices[ob]
             removed.add(anchor)
             del self.anchors[index]
+        if unit_frame is not None:
+            # The unit conversion belongs on the surviving roots, not on an
+            # extra editable frame. Descendants retain their local transforms.
+            for child in list(unit_frame.children):
+                if child in removed:
+                    continue
+                child.parent = None
+                child.matrix_world = world_matrices[child]
+            removed.add(unit_frame)
         self.objects = [ob for ob in self.objects if ob not in removed]
         bpy.data.batch_remove(removed)
         bpy.context.view_layer.update()

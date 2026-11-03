@@ -895,10 +895,11 @@ class JMSImporter:
             ob = self.object('skylight', light)
             vector = self.rotation.to_3x3() @ Vector(direction)
             if vector.length:
-                ob.rotation_euler = vector.to_track_quat('-Z', 'Y').to_euler()
-            peak = max(intensity)
-            light.energy = peak
-            light.color = tuple(c / peak for c in intensity) if peak > 0 else (0, 0, 0)
+                # Stored directions point towards the sky. Match tag imports:
+                # local +Z faces out, so Blender's -Z emission points inward.
+                ob.rotation_euler = vector.to_track_quat('Z', 'Y').to_euler()
+            light.energy = angle
+            light.color = intensity
             # JMS stores solid angle (steradians); Blender expects angular diameter.
             light.angle = 2 * acos(max(-1, min(1, 1 - angle / (2 * pi))))
 
