@@ -60,7 +60,9 @@ def write(session, text, timeout=5.0):
     game = _game(session)
     values = camera_values(text)
     # Reformat parsed numbers so camera text can never inject script syntax.
-    command = '(debug_camera_load_text "' + ' '.join(f'{v:.9g}' for v in values) + '")'
+    # The player director can keep the first-person view even after loading a
+    # camera pose. Switch directors before applying the Blender camera.
+    command = '(begin (director_debug_camera true) (debug_camera_load_text "' + ' '.join(f'{v:.9g}' for v in values) + '"))'
     encode_expression(command, PROTOCOLS[game])
     return session.submit(command, timeout=timeout)
 

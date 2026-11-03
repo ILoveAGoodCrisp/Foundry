@@ -15,6 +15,14 @@ OBJECT_TYPES = ('scenery', 'crate', 'biped', 'vehicle', 'weapon', 'equipment',
                 'creature', 'giant', 'device_machine', 'device_control',
                 'device_terminal', 'device_dispenser', 'effect_scenery')
 SUPPORTED_GAMES = frozenset({'halo2', 'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'})
+DEVICE_TYPES = frozenset({'device_machine', 'device_control', 'device_terminal', 'device_dispenser'})
+BOUND_OBJECT_GAMES = frozenset({'halo2', 'halo3', 'halo3odst'})
+SECTION_DAMAGE_GAMES = BOUND_OBJECT_GAMES
+REGION_STATE_GAMES = SUPPORTED_GAMES
+MODEL_PROPERTY_GAMES = frozenset({'reach', 'halo4', 'halo2a'})
+MODEL_STATES = ('default', 'minor damage', 'medium damage', 'major damage', 'destroyed')
+# The command takes a property index, not a bit mask.
+MODEL_PROPERTIES = ('blurred', 'hella blurred', 'unshielded', 'battery depleted')
 
 
 def object_types(game):
@@ -42,12 +50,19 @@ class ModelInfo:
     regions: dict
     default_variant: str = ''
     game: str = 'reach'
+    damage_sections: tuple = ()
+
+    @property
+    def damage_names(self):
+        return self.damage_sections if self.game in SECTION_DAMAGE_GAMES else tuple(self.regions)
 
 
 @dataclass(frozen=True)
 class DroppedObject:
     tag: str
     entry: tuple
+    context: tuple | None = None
+    connections: int = 0
 
     @property
     def expression(self):
@@ -95,7 +110,30 @@ def read_model_info(tags_root, path, game='reach'):
             variants = tuple(dict.fromkeys(v for v in model.get_model_variants() if v))
             regions = {name: tuple(dict.fromkeys(p for p in permutations if p))
                        for name, permutations in model.render_regions().items() if name}
-            return ModelInfo(relative, variants, regions, default, game)
+            sections = model.get_damage_sections() if game in SECTION_DAMAGE_GAMES else ()
+            return ModelInfo(relative, variants, regions, default, game, sections)
+
+
+def read_animation_graph(tags_root, path, game='reach'):
+    """Follow the dropped object's model reference without modifying any tags."""
+    from .tags.backend import read_only_tags
+    from .tags.object import ObjectDocument
+    from .tags.model import ModelDocument
+
+    relative = object_tag(tags_root, path, game)
+    with read_only_tags(), ObjectDocument(relative, tags_root=tags_root, game=game, must_exist=True) as obj:
+        reference = obj.reference_model.Path
+        if not reference:
+            raise ValueError('The dropped object has no model reference')
+        if not obj.path_exists(reference):
+            raise FileNotFoundError(f'Model tag does not exist: {reference.RelativePathWithExtension}')
+        with ModelDocument(reference, tags_root=tags_root, game=game, must_exist=True) as model:
+            graph = model.reference_animation.Path
+            if not graph:
+                raise ValueError('The dropped object model has no animation graph')
+            if not model.path_exists(graph):
+                raise FileNotFoundError(f'Animation graph does not exist: {graph.RelativePathWithExtension}')
+            return Path(graph.RelativePathWithExtension).as_posix()
 
 
 def permutation_pairs(info, selections):
@@ -117,6 +155,9 @@ def drop_command(info, mode='DEFAULT', variant='', permutations=()):
     if mode not in drop_modes(info.game):
         raise ValueError('This game does not provide the selected drop command')
     tag = quote(info.tag)
+    if info.game == 'halo2':
+        # H2's tag loader explicitly rejects forward slashes in script paths.
+        tag = tag.replace('/', '\\')
     if mode == 'DEFAULT':
         command = f'(drop {tag})'
     elif mode == 'VARIANT':
@@ -134,17 +175,51 @@ def drop_command(info, mode='DEFAULT', variant='', permutations=()):
     return command
 
 
-def _request(client, deadline, command):
+def _request(client, deadline, command, *, object_datum=None, object_epoch=None):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError('Model operation timed out; earlier commands may have executed')
+    if object_datum is not None:
+        return client.request(command, remaining, object_datum=object_datum, object_epoch=object_epoch)
     return client.request(command, remaining)
 
 
-def _health(client, deadline, target):
-    result = _request(client, deadline, f'(object_get_health {target.expression})')
+def _object_arguments(game, target):
+    return ('NONE', target.entry[1]) if game in BOUND_OBJECT_GAMES else (target.expression, None)
+
+
+def _health(client, deadline, target, game='reach'):
+    obj, datum = _object_arguments(game, target)
+    result = _request(client, deadline, f'(object_get_health {obj})', object_datum=datum,
+                      object_epoch=target.context[-1] if target.context is not None else None)
     if result.type_id != 6 or result.value < 0:
         raise ModelCommandError('The dropped object no longer exists; drop it again')
+
+
+def refresh_target(session):
+    """Invalidate map/reconnect bindings with process reads, never script polls."""
+    target = getattr(session, 'model_target', None)
+    if target is None:
+        return
+    if target.connections and target.connections != session.info().connections:
+        session.model_target = None
+        return
+    if target.context is not None:
+        try:
+            current = session.process.model_context()
+        except (OSError, ValueError, RuntimeError):
+            session.model_target = None
+        else:
+            if current != target.context:
+                session.model_target = None
+                return
+    try:
+        entries, _ = session.process.dropped_objects()
+    except (OSError, ValueError, RuntimeError):
+        session.model_target = None
+    else:
+        if target.entry not in entries:
+            session.model_target = None
 
 
 def drop(session, info, *, mode='DEFAULT', variant='', permutations=(), timeout=30):
@@ -154,25 +229,29 @@ def drop(session, info, *, mode='DEFAULT', variant='', permutations=(), timeout=
 
     def operation(client, deadline):
         session.model_target = None
-        if info.game != 'reach':
-            # These games' documented drop functions return void. Completion
-            # acknowledges the command, not an object handle or successful spawn.
-            _request(client, deadline, command)
-            return f'Drop command completed: {Path(info.tag).name}'
+        context = session.process.model_context() if hasattr(session.process, 'model_context') else None
+        connections = session.info().connections if hasattr(session, 'info') else 0
         before, cursor = session.process.dropped_objects()
         _request(client, deadline, command)
         while True:
             if client.socket.fileno() < 0:
                 raise ConnectionError('Disconnected while waiting for the dropped object')
             entries, after = session.process.dropped_objects()
-            if after != cursor:
+            if after != cursor or entries != before:
                 if after != (cursor + 1) % 32:
                     raise ModelCommandError('Another drop occurred at the same time; drop again to select a target')
                 entry = entries[cursor]
                 if 0xffffffff in entry or entry == before[cursor]:
                     raise ModelCommandError('The tool did not create a usable object')
-                target = DroppedObject(info.tag, entry)
-                _health(client, deadline, target)
+                if context is not None and session.process.model_context() != context:
+                    raise ModelCommandError('The scenario changed while dropping the object; drop it again')
+                if hasattr(session.process, 'dropped_tag_name'):
+                    actual = session.process.dropped_tag_name(entry[0]).replace('\\', '/').casefold()
+                    expected = Path(info.tag).with_suffix('').as_posix().casefold()
+                    if actual != expected:
+                        raise ModelCommandError('A different tag was dropped at the same time; drop again')
+                target = DroppedObject(info.tag, entry, context, connections)
+                _health(client, deadline, target, info.game)
                 session.model_target = target
                 return f'Dropped {Path(info.tag).name}'
             if time.monotonic() >= deadline:
@@ -189,12 +268,34 @@ def target_for(session, info):
     return target
 
 
-def change(session, info, action, *, variant='', permutations=(), regions=(), amount=100, timeout=10):
-    if info.game != 'reach':
-        raise ModelCommandError('Changes to a tracked dropped object currently require Reach')
+def validate_target(session, client, deadline, target, *, check_health=True):
+    """Validate the exact tracked instance before editing it or its debug filter."""
+    refresh_target(session)
+    entries, _ = session.process.dropped_objects()
+    if getattr(session, 'model_target', None) is not target or target.entry not in entries:
+        session.model_target = None
+        raise ModelCommandError('The drop target changed or was removed; drop this tag again')
+    if check_health:
+        try:
+            _health(client, deadline, target, getattr(session, 'protocol', PROTOCOLS['reach']).game)
+        except ModelCommandError:
+            session.model_target = None
+            raise
+
+
+def change(session, info, action, *, variant='', permutations=(), regions=(), amount=100,
+           state_region='', state='default', model_property='blurred', property_enabled=True, timeout=10):
+    if getattr(session, 'protocol', PROTOCOLS['reach']).game != info.game:
+        raise ModelCommandError('The selected tool belongs to a different game')
+    if action == 'REGION_STATE' and info.game not in REGION_STATE_GAMES:
+        raise ValueError('This game does not support setting region states')
+    if action == 'MODEL_PROPERTY' and info.game not in MODEL_PROPERTY_GAMES:
+        raise ValueError('Model-state properties require Reach, Halo 4 or Halo 2AMP')
     target = target_for(session, info)
-    obj = target.expression
+    obj, datum = _object_arguments(info.game, target)
     if action == 'VARIANT':
+        if info.game == 'halo2':
+            raise ValueError('Halo 2 does not support changing a dropped object variant; drop it again')
         if variant not in info.variants:
             raise ValueError('Select a model variant')
         commands = [f'(object_set_variant {obj} {quote(variant)})']
@@ -203,14 +304,35 @@ def change(session, info, action, *, variant='', permutations=(), regions=(), am
         if not pairs:
             raise ValueError('Select at least one region permutation')
         commands = [f'(object_set_permutation {obj} {quote(r)} {quote(p)})' for r, p in pairs]
+    elif action == 'REGION_STATE':
+        if state not in MODEL_STATES:
+            raise ValueError('Select a valid model state')
+        if not isinstance(state_region, str) or state_region and state_region not in info.regions:
+            raise ValueError('The selected region is no longer in the model; refresh tag options')
+        # Legacy HS calls the undamaged state "standard", although model tags
+        # label it "default". Multiword HS enum values must be quoted.
+        token = 'standard' if state == 'default' and info.game in BOUND_OBJECT_GAMES else state
+        commands = [f'(object_set_region_state {obj} {quote(state_region)} {quote(token)})']
+    elif action == 'MODEL_PROPERTY':
+        if model_property not in MODEL_PROPERTIES or type(property_enabled) is not bool:
+            raise ValueError('Select a valid model-state property and enabled value')
+        index = MODEL_PROPERTIES.index(model_property)
+        commands = [f'(object_set_model_state_property {obj} {index} {str(property_enabled).lower()})']
     elif action == 'DAMAGE':
         if not math.isfinite(amount) or amount <= 0:
             raise ValueError('Damage must be a finite positive number')
+        if info.game in SECTION_DAMAGE_GAMES and amount > 100:
+            raise ValueError('Section damage must be a percentage between zero and 100')
         if not regions:
             raise ValueError('Select at least one damage region')
-        if any(region not in info.regions for region in regions):
-            raise ValueError('A selected damage region is no longer in the model; refresh tag options')
-        commands = [f'(damage_object {obj} {quote(region)} {amount:.9g})' for region in dict.fromkeys(regions)]
+        if any(region not in info.damage_names for region in regions):
+            raise ValueError('A selected damage region or section is no longer in the model; refresh tag options')
+        section_damage = info.game in SECTION_DAMAGE_GAMES
+        function = 'object_damage_damage_section' if section_damage else 'damage_object'
+        # The section command takes normalized damage [0,1], independent of
+        # body health. Render regions are not interchangeable with sections.
+        damage = amount / 100 if section_damage else amount
+        commands = [f'({function} {obj} {quote(region)} {damage:.9g})' for region in dict.fromkeys(regions)]
     else:
         raise ValueError('Unknown model operation')
     # Validate existence on the engine thread in the same expression as each
@@ -220,18 +342,18 @@ def change(session, info, action, *, variant='', permutations=(), regions=(), am
     exists = f'(>= (object_get_health {obj}) 0)'
     commands = [f'(begin (if {exists} {command}) {exists})' for command in commands]
     for command in commands:
-        encode_expression(command)
+        encode_expression(command, PROTOCOLS[info.game])
 
     def operation(client, deadline):
-        entries, _ = session.process.dropped_objects()
-        if getattr(session, 'model_target', None) is not target or target.entry not in entries:
-            raise ModelCommandError('The drop target changed or was removed; drop this tag again')
-        _health(client, deadline, target)
+        validate_target(session, client, deadline, target)
         for command in commands:
-            reply = _request(client, deadline, command)
+            reply = _request(client, deadline, command, object_datum=datum,
+                             object_epoch=target.context[-1] if target.context is not None else None)
             if reply.type_id != 5 or not reply.value:
+                session.model_target = None
                 raise ModelCommandError('The dropped object was removed during the operation; drop it again')
         return {'VARIANT': 'Variant applied', 'PERMUTATIONS': 'Permutations applied',
+                'REGION_STATE': 'Region state applied', 'MODEL_PROPERTY': 'Model-state property applied',
                 'DAMAGE': 'Damage applied'}[action]
 
     return session._submit_operation(operation, timeout)

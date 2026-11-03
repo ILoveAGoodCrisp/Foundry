@@ -69,6 +69,7 @@ class RemoteSession:
         self._detail = 'Waiting for the tool to finish loading'
         self._connections = 0
         self.model_target = None
+        self._model_check_at = 0.0
         self._on_closed = on_closed
         self._thread = threading.Thread(target=self._run, name=f'Foundry HaloScript {self.pid}', daemon=True)
 
@@ -271,6 +272,10 @@ class RemoteSession:
                     self._drop(str(exc))
                     next_retry = time.monotonic() + self.RETRY_INTERVAL
                     continue
+                if self.model_target is not None and time.monotonic() >= self._model_check_at:
+                    from .reach_model import refresh_target
+                    refresh_target(self)
+                    self._model_check_at = time.monotonic() + 0.5
                 with self._lock:
                     item = self._pending.popleft() if self._pending else None
                 if item:
@@ -336,7 +341,7 @@ def _remove(session):
             del _sessions[session.pid]
 
 
-def launch(command, cwd, *, memory_patches=(), game=None, mouse_plan=None, version_plan=None):
+def launch(command, cwd, *, memory_patches=(), game=None, mouse_plan=None, version_plan=None, sapien_plan=None):
     """Launch a verified tool with remote commands; apply loop_it fixes to Reach."""
     from .reach_remote_patch import Image, ReachProcess
     image = Image(Path(command[0]).read_bytes())
@@ -352,6 +357,8 @@ def launch(command, cwd, *, memory_patches=(), game=None, mouse_plan=None, versi
         runtime_options = {'mouse_plan': mouse_plan} if mouse_plan is not None else {}
         if version_plan is not None:
             runtime_options['version_plan'] = version_plan
+        if sapien_plan is not None:
+            runtime_options['sapien_plan'] = sapien_plan
         process = ReachProcess(command, cwd, listener.getsockname()[1], image=image,
                                memory_patches=memory_patches, **runtime_options)
         session = RemoteSession(process, listener, cwd, on_closed=_remove,

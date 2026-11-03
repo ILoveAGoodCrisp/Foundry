@@ -203,7 +203,7 @@ class _Code:
 
 
 def bootstrap(profile, base, memory, register_unwind, *, unwind_table=0x1100, unwind_count=2,
-              owned_endpoint=None):
+              owned_endpoint=None, model_update=0):
     """Poll an async connect on the engine thread, then run the original update.
 
     Control DWORD: bit 31 enables connection, low bits are a request generation.
@@ -281,6 +281,8 @@ def bootstrap(profile, base, memory, register_unwind, *, unwind_table=0x1100, un
     c.emit(b'\x33\xc0')
     c.rip(b'\x48\x89\x05', state + 16)
     c.label('update')
+    if model_update:
+        c.call(model_update)
     c.call(base + p.update)
     c.emit(b'\x48\x83\xc4\x28\xc3')
     code = c.finish()
@@ -304,7 +306,7 @@ def process_image_base(query, handle, read, bits):
 
 
 class ReachProcess:
-    def __init__(self, command, cwd, port, *, image=None, memory_patches=(), mouse_plan=None, version_plan=None):
+    def __init__(self, command, cwd, port, *, image=None, memory_patches=(), mouse_plan=None, version_plan=None, sapien_plan=None):
         if os.name != 'nt' or C.sizeof(C.c_void_p) != 8:
             raise OSError('HaloScript connections require 64-bit Windows Python')
         import _winapi
@@ -329,7 +331,7 @@ class ReachProcess:
             fn = getattr(self.k, name)
             fn.argtypes, fn.restype = args, result
         startup = subprocess.STARTUPINFO()
-        self.h, self.thread, self.pid, _ = _winapi.CreateProcess(
+        self.h, self.thread, self.pid, self.main_thread_id = _winapi.CreateProcess(
             str(self.exe), subprocess.list2cmdline([str(self.exe), *map(str, command[1:])]),
             None, None, False, 4 | 0x08000000, None, str(cwd), startup)
         try:
@@ -337,7 +339,11 @@ class ReachProcess:
             query.argtypes = [W.HANDLE, W.ULONG, C.c_void_p, W.ULONG, C.POINTER(W.ULONG)]
             query.restype = C.c_long
             self.base = process_image_base(query, self.h, self.read, self.image.bits)
+            from . import dropped_object_native
+            dropped_object_native.install(self)
             self.install(port)
+            from . import camera_sync_native
+            camera_sync_native.install(self)
             for offset, replacement, original in memory_patches:
                 self.patch(self.base + self.image.rva(offset), original, replacement)
             if mouse_plan is not None:
@@ -346,6 +352,9 @@ class ReachProcess:
             if version_plan is not None:
                 from .build_version import install
                 install(self.h, self.base, version_plan)
+            if sapien_plan is not None:
+                from .sapien_launch import install
+                install(self.h, self.base, sapien_plan)
             if self.k.ResumeThread(self.thread) == 0xffffffff:
                 raise C.WinError(C.get_last_error())
             _winapi.CloseHandle(self.thread)
@@ -390,12 +399,15 @@ class ReachProcess:
 
     def install(self, port):
         p, base = self.image.profile, self.base
-        from . import mantini_native
+        from . import mantini_native, debug_camera_native, animation_capture_native
         movement_callback = mantini_native.supported(self.image)
+        camera_callback = debug_camera_native.supported(self.image)
+        capture_callback = animation_capture_native.supported(self.image)
         start = (base + self.image.size + 0xffff) & ~0xffff
         memory = None
         for address in range(start, start + 0x4000000, 0x10000):
-            memory = self.k.VirtualAllocEx(self.h, address, 0x4000 if movement_callback else 0x2000, 0x3000, 4)
+            size = 0x7000 if capture_callback else 0x6000 if movement_callback else 0x3000 if camera_callback else 0x2000
+            memory = self.k.VirtualAllocEx(self.h, address, size, 0x3000, 4)
             if memory:
                 break
         if not memory:
@@ -416,8 +428,10 @@ class ReachProcess:
             return
         from . import object_imposter_native
         snapshot_callback = object_imposter_native.supported(self.image)
-        extra_callbacks = snapshot_callback or movement_callback
-        code = bootstrap(p, base, memory, rtl, unwind_count=4 if extra_callbacks else 2)
+        extra_callbacks = snapshot_callback or movement_callback or camera_callback
+        unwind_count = 6 if movement_callback else 4 if snapshot_callback else 2
+        code = bootstrap(p, base, memory, rtl, unwind_count=unwind_count + int(camera_callback) + int(capture_callback),
+                         model_update=getattr(self, '_object_update_callback', 0))
         self.write(memory, code)
         rel = memory - base
         bootstrap_unwind = 0x1160 if extra_callbacks else 0x1120
@@ -460,6 +474,12 @@ class ReachProcess:
             object_imposter_native.install(self, memory)
         if movement_callback:
             mantini_native.install(self, memory)
+            from . import mantini_spatial_native
+            mantini_spatial_native.install(self, memory)
+        if camera_callback:
+            debug_camera_native.install(self, memory, unwind_slot=unwind_count)
+        if capture_callback:
+            animation_capture_native.install(self, memory, unwind_slot=unwind_count + int(camera_callback))
         self.protect(memory, 0x1000, 0x20)
         self.check(self.k.FlushInstructionCache(self.h, memory, 0x1000))
         self.patch(base + p.update_call, b'\xe8' + struct.pack('<i', p.update - p.update_call - 5),
@@ -487,7 +507,8 @@ class ReachProcess:
 
     def dropped_objects(self):
         if self.image.profile.game != 'reach':
-            raise RuntimeError('Model asset controls currently require a Reach connection')
+            from .dropped_object_native import history
+            return history(self)
         address = self.base + DROPPED_OBJECT_TABLES[self.image.profile.tool]
         previous = self.read(address, 260)
         for _ in range(4):
@@ -499,6 +520,32 @@ class ReachProcess:
                 return tuple(struct.iter_unpack('<II', current[:256])), cursor
             previous = current
         raise RuntimeError('Dropped-object history is changing; try again')
+
+    def bind_script_object(self, request_id, datum, epoch=None):
+        from .dropped_object_native import arm_binding
+        arm_binding(self, request_id, datum, epoch)
+
+    def clear_script_object(self):
+        from .dropped_object_native import clear_binding
+        clear_binding(self)
+
+    def model_context(self):
+        from types import SimpleNamespace
+        from .scenario_live import loaded_map
+        from .dropped_object_native import CONTEXT
+        game = self.image.profile.game
+        loaded = loaded_map(SimpleNamespace(process=self, protocol=SimpleNamespace(game=game)))
+        if not loaded.name or not loaded.address:
+            raise RuntimeError('No scenario is loaded')
+        memory = getattr(self, '_model_memory', None)
+        epoch = struct.unpack('<I', self.read(memory + CONTEXT + 12, 4))[0] if memory is not None else 0
+        return loaded.name, loaded.datum, loaded.address, epoch
+
+    def dropped_tag_name(self, datum):
+        from types import SimpleNamespace
+        from .scenario_live import loaded_map
+        return loaded_map(SimpleNamespace(process=self, protocol=SimpleNamespace(game=self.image.profile.game)),
+                          tag_datum=datum).name
 
     def poll(self):
         code = self.api.GetExitCodeProcess(self.h)

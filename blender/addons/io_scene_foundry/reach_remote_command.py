@@ -140,11 +140,13 @@ class RemoteCommandConnection:
         if connection.getpeername()[0] != '127.0.0.1':
             raise ValueError('Only IPv4 localhost connections are supported')
         self.socket = connection
+        # All HaloScript traffic consists of small command/reply packets, not
+        # only continuous camera updates. Send without Nagle batching.
+        self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.protocol = protocol
         self.decoder = FrameDecoder()
         self.lock = threading.Lock()
         self.on_poll = None  # Session worker may send a pending native camera packet.
-        self._camera_no_delay = False
 
     def close(self):
         self.socket.close()
@@ -156,11 +158,6 @@ class RemoteCommandConnection:
         with another socket writer. Keep backpressure bounded as well.
         """
         try:
-            if not self._camera_no_delay:
-                # A stream of small packets with no application replies must
-                # not wait for Nagle/delayed-ACK batching between camera poses.
-                self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                self._camera_no_delay = True
             self.socket.settimeout(min(timeout, 0.1))
             self.socket.sendall(frame)
         except OSError:
