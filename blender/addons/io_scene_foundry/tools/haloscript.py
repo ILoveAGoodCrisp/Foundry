@@ -7,7 +7,8 @@ import bpy
 
 from . import mantini_help
 
-from .. import object_blend, object_debug, reach_model, reach_remote, remote_camera, remote_custom, remote_quick, sidebar, utils
+from ..game import object_blend, object_debug, reach_model, reach_remote, remote_camera, remote_custom, remote_quick
+from .. import sidebar, utils
 from ..icons import get_icon_id
 from . import camera_sync, haloscript_model, haloscript_cinematic, haloscript_mantini, haloscript_quick, haloscript_toggle, haloscript_device, haloscript_blend, haloscript_graphics, haloscript_custom, haloscript_transform, haloscript_capture
 

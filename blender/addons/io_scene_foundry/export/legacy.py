@@ -7,7 +7,7 @@ the reusable legacy format models and writes files below the data asset folder.
 from ..exceptions import ExportCancelled
 from ..coordinate_system import geometry_matrix
 from ..lightmap_regions import lightmap_region_triangles
-from ..patches import ToolPatcher
+from ..game.patches import ToolPatcher
 from collections import defaultdict
 from contextlib import nullcontext
 from copy import copy

@@ -7,7 +7,8 @@ import bpy
 
 from . import mantini_help
 
-from .. import mantini_performances as performances, remote_mantini as runtime, utils
+from ..mantini import mantini_performances as performances, remote_mantini as runtime
+from .. import utils
 
 _syncing = False
 _enum_items = {}
@@ -308,7 +309,7 @@ class NWO_OT_PerformanceEdit(bpy.types.Operator):
                 elif self.action == 'STOP':
                     future = runtime.start(session, 'PERFORMANCE_STOP', owner=doc.owner)
                 else:
-                    from ..reach_model import quote
+                    from ..game.reach_model import quote
                     if self.action in {'ACTIVATE', 'STOP_SELECTED'}:
                         if doc.dirty: raise ValueError('Save the scenario and reload the map first')
                         function = 'thespian_performance_activate' if self.action == 'ACTIVATE' else 'thespian_performance_kill_by_name'

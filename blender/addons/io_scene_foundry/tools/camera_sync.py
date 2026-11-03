@@ -6,7 +6,7 @@ import bpy
 from mathutils import Matrix, Vector
 
 from .. import utils
-from ..camera_fov import H3_CAMERA_GAMES, observer_hfov_from_render_hfov, render_hfov_from_observer_hfov
+from ..game.camera_fov import H3_CAMERA_GAMES, observer_hfov_from_render_hfov, render_hfov_from_observer_hfov
 
 
 CAMERA_SYNC_NAME = utils.CAMERA_SYNC_DEBUG_NAME

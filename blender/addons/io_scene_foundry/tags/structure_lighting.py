@@ -494,7 +494,7 @@ class ScenarioStructureLightingInfoTag(BlenderTag, TagDocument):
         return objects
 
     def _from_corinth_light_instances(self, definitions: dict[int: bpy.types.Light], cinematic_cameras: list[bpy.types.Object]):
-        from ..corinth_lighting import configure_object
+        from ..rendering.corinth_lighting import configure_object
         objects = []
 
         def decode_shot_flags(value, base_shot=1):

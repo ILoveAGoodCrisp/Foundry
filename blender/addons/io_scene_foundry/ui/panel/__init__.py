@@ -2631,7 +2631,7 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
 
         if is_light:
             is_sun = data.type == 'SUN'
-            from ...light_conversion import halo_node
+            from ...rendering.light_conversion import halo_node
             halo_light = halo_node(data) is not None
             row.prop(data, "type", expand=True)
             col = box.column()

@@ -8,8 +8,9 @@ import time
 
 import bpy
 
-from .. import farm_validation, reach_remote, remote_farm, utils
-from ..reach_remote_patch import Image, resolve_tool
+from ..game import farm_validation, reach_remote, remote_farm
+from .. import utils
+from ..game.reach_remote_patch import Image, resolve_tool
 
 _jobs = {}  # One source-cache owner per project, including after UI cancellation.
 _operators = {}  # Resources must outlive a modal operator's Blender RNA.
@@ -103,9 +104,9 @@ class FarmRun:
             raise ValueError('The capture cache must be inside this project')
         executable = resolve_tool(self.project, 'tag_test', self.game)
         remote_farm.profile_for(Image(executable.read_bytes()), kind)
-        from ..game_runtime_patches import background_patch_records
+        from ..game.game_runtime_patches import background_patch_records
         background_patch_records(executable, self.game, 'tag_test')
-        from ..mouse_capture import prepare
+        from ..game.mouse_capture import prepare
         unlocked = utils.get_launcher_props().start_mouse_unlocked
         prepare(executable, self.game, 'tag_test', unlocked)
         text = remote_farm.init_text(self.game, scenario).encode('ascii')

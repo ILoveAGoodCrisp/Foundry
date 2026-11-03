@@ -180,7 +180,7 @@ def extensions_from_type(list_type):
     halo1 = project is not None and project.game == 'halo1'
     match list_type:
         case 'haloscript_object':
-            from .. import reach_model
+            from ..game import reach_model
             return tuple('.' + kind for kind in reach_model.object_types(project.game if project else None))
         case 'haloscript_cinematic':
             return ('.cinematic',)

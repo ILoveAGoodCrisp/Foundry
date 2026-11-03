@@ -11,7 +11,7 @@ There are no image edits or manual green inversions; UV-less projections work.
 import bpy
 from pathlib import Path
 
-from ..material_shader_library import parameter_key
+from ..rendering.material_shader_library import parameter_key
 
 REVISION = 1
 

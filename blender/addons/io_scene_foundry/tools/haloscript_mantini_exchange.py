@@ -6,7 +6,7 @@ import bpy
 
 from . import mantini_help
 
-from .. import mantini_exchange as exchange, mantini_settings, mantini_library, mantini_tasks, mantini_spatial, remote_mantini
+from ..mantini import mantini_exchange as exchange, mantini_settings, mantini_library, mantini_tasks, mantini_spatial, remote_mantini
 
 KINDS = (('TASKS', 'Task Sets', ''), ('POINTS', 'Point Sets', ''), ('SQUADS', 'Squads', ''))
 
@@ -62,7 +62,7 @@ def editor_files(context, kind):
         name = props.task_points[props.point_index].name.partition('/')[0]
         rows = tuple(mantini_tasks.NamedPoint(**{f.name: getattr(p, f.name) for f in fields(mantini_tasks.NamedPoint)})
                      for p in props.task_points if p.name.startswith(name + '/'))
-        from ..mantini_pose import preview_reference
+        from ..mantini.mantini_pose import preview_reference
         files = exchange.squad_files(squads, {preview_reference(row) for row in rows})
         files['point_sets/' + exchange.filename(name)] = exchange.point_xml(name, rows)
         return files

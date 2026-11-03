@@ -6,8 +6,9 @@ import time
 
 import bpy
 
-from .. import object_imposter as capture, reach_model, reach_remote, remote_farm, utils
-from ..reach_remote_patch import Image, resolve_tool
+from ..game import object_imposter as capture, reach_model, reach_remote, remote_farm
+from .. import utils
+from ..game.reach_remote_patch import Image, resolve_tool
 from . import tag_farm
 
 

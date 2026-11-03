@@ -6,8 +6,8 @@ import json
 from pathlib import Path
 import bpy
 from .. import utils
-from .. import sapien_launch
-from ..reach_remote_patch import resolve_tool as get_reach_exe
+from ..game import sapien_launch
+from ..game.reach_remote_patch import resolve_tool as get_reach_exe
 import xml.etree.ElementTree as ET
 from .halo1_guerilla import prepare_guerilla_config
 from ..ui.bar import draw_game_launcher_pruning, draw_game_launcher_settings, game_launcher_has_pruning

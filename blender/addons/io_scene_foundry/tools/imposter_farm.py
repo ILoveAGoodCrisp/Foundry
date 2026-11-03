@@ -3,7 +3,8 @@
 import bpy
 import os
 import time
-from .. import farm_validation, instance_imposter, utils
+from ..game import farm_validation, instance_imposter
+from .. import utils
 from contextlib import ExitStack
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed

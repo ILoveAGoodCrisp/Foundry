@@ -29,7 +29,7 @@ class NWO_LightPropertiesGroup(bpy.types.PropertyGroup):
 
     def update_corinth_controls(self, context):
         if utils.is_corinth():
-            from ..corinth_lighting import sync_controls
+            from ..rendering.corinth_lighting import sync_controls
             sync_controls(self.id_data)
         elif self.id_data.get('foundry_h2_specular_light') is not None:
             from ..tags.halo2_light import sync_specular
@@ -37,11 +37,11 @@ class NWO_LightPropertiesGroup(bpy.types.PropertyGroup):
 
     def update_corinth_mode(self, context):
         if utils.is_corinth():
-            from ..corinth_lighting import update_mode
+            from ..rendering.corinth_lighting import update_mode
             update_mode(self.id_data)
 
     def update_h4_sun(self, context):
-        from ..corinth_lighting import H4_GROUP_NAME, preview_node, sync_controls
+        from ..rendering.corinth_lighting import H4_GROUP_NAME, preview_node, sync_controls
         node = preview_node(self.id_data)
         if node is not None and node.node_tree.name == H4_GROUP_NAME:
             sync_controls(self.id_data)
@@ -59,7 +59,7 @@ class NWO_LightPropertiesGroup(bpy.types.PropertyGroup):
                      and (n.node_tree.name == 'Halo Light'
                           or n.node_tree.get('foundry_h2_source_group') == 'Halo Light')), None)
         if node is not None:
-            from ..lighting_preview import configure_light
+            from ..rendering.lighting_preview import configure_light
             configure_light(light, node, utils.get_game())
             if node.node_tree.get('foundry_h2_source_group') == 'Halo Light':
                 from ..tags.halo2_light import sync_specular

@@ -36,7 +36,7 @@ def register():
     detail_mip_lod.register()
 
 def unregister():
-    from . import h1_tag_reload
+    from .game import h1_tag_reload
     h1_tag_reload.stop_all()
     addon = bpy.context.preferences.addons.get(__package__)
     if addon is not None:

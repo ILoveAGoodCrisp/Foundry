@@ -10,7 +10,7 @@ import re
 import bpy
 
 from .. import utils
-from ..material_shader_library import MATERIAL_LIBRARIES, source_shader
+from ..rendering.material_shader_library import MATERIAL_LIBRARIES, source_shader
 from .material_bitmap_mapping import DataTextureBaker
 
 

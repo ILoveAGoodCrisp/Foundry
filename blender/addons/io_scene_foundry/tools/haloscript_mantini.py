@@ -8,7 +8,8 @@ import bpy
 
 from . import mantini_help
 
-from .. import remote_mantini, mantini_tasks, mantini_live, mantini_pose, utils
+from ..mantini import remote_mantini, mantini_tasks, mantini_live, mantini_pose
+from .. import utils
 from . import haloscript_performances, haloscript_mantini_spatial, haloscript_mantini_live, haloscript_mantini_exchange, haloscript_mantini_markers
 
 _jobs = {}
@@ -587,7 +588,7 @@ def clear():
     haloscript_mantini_markers.clear()
     haloscript_mantini_live.clear()
     haloscript_mantini_spatial.clear()
-    from .. import mantini_performances
+    from ..mantini import mantini_performances
     mantini_performances.clear()
     for job in tuple(_jobs.values()):
         try:
@@ -672,7 +673,7 @@ class NWO_OT_MantiniPlaylist(bpy.types.Operator):
         return {'RUNNING_MODAL'}
 
     def execute(self, context):
-        from .. import mantini_playlist
+        from ..mantini import mantini_playlist
         from . import haloscript
         try:
             props = _props(context)
@@ -912,7 +913,7 @@ class NWO_OT_MantiniScriptText(bpy.types.Operator):
     def execute(self, context):
         try:
             from . import haloscript
-            from .. import mantini_scripts, mantini_legacy
+            from ..mantini import mantini_scripts, mantini_legacy
             props = _props(context)
             session = haloscript._selected(context)
             if session and haloscript._busy(session.pid): raise ValueError('Stop playback before changing scripts')
@@ -1001,7 +1002,7 @@ class NWO_OT_MantiniLibraryImport(bpy.types.Operator):
         return {'RUNNING_MODAL'}
 
     def execute(self, context):
-        from .. import mantini_library
+        from ..mantini import mantini_library
         try:
             project = str(Path(_project().project_path).resolve())
             if self.project_path and self.project_path != project: raise ValueError('Project changed; reopen the picker')
@@ -1036,7 +1037,7 @@ class NWO_OT_MantiniLibraryExport(bpy.types.Operator):
     project_path: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
 
     def invoke(self, context, event):
-        from .. import mantini_library
+        from ..mantini import mantini_library
         try:
             self.project_path = str(Path(_project().project_path).resolve())
             item = _task_set(_props(context))
@@ -1050,7 +1051,7 @@ class NWO_OT_MantiniLibraryExport(bpy.types.Operator):
         return {'RUNNING_MODAL'}
 
     def execute(self, context):
-        from .. import mantini_library
+        from ..mantini import mantini_library
         try:
             project = str(Path(_project().project_path).resolve())
             if self.project_path and self.project_path != project: raise ValueError('Project changed; reopen the picker')
@@ -1217,7 +1218,7 @@ class NWO_OT_MantiniPresets(bpy.types.Operator):
             if self.action == 'NEW':
                 _load_task_set(props, mantini_tasks.TaskSet('Untitled', 'Custom', (), main_count=props.main_count), project)
             elif self.action == 'UPGRADE':
-                from ..mantini_legacy import upgrade
+                from ..mantini.mantini_legacy import upgrade
                 item = replace(_task_set(props), source=props.preset_path)
                 _load_task_set(props, upgrade(item), project)
             elif self.action == 'REFRESH':
@@ -1599,7 +1600,7 @@ def _editor(layout, props, metadata=None):
         if task.legacy_xml:
             box.prop(props, 'show_legacy_details')
             if props.show_legacy_details:
-                from ..mantini_legacy import xml_root
+                from ..mantini.mantini_legacy import xml_root
                 try:
                     elements = xml_root(task.legacy_xml.encode('utf8')).iter()
                     next(elements)  # The root has no parameter value.

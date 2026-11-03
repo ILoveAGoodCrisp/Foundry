@@ -38,7 +38,7 @@ from ..tags.structure_lighting import ScenarioStructureLightingInfoTag
 from ..tags.structure_design_blender import StructureDesignTag
 
 from ..tags.globals import FPARMS, GlobalsTag
-from ..camera_fov import read_cinematic_film_aperture
+from ..game.camera_fov import read_cinematic_film_aperture
 
 from ..tags.backend import ImportInfoSource, TagDocument
 from ..tags.prefab import PrefabTag

@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import bpy
 from ..coordinate_system import axis_rotation
-from ..camera_fov import MIN_CINEMATIC_HFOV, MAX_CINEMATIC_HFOV, tag_focal_from_final_hfov
+from ..game.camera_fov import MIN_CINEMATIC_HFOV, MAX_CINEMATIC_HFOV, tag_focal_from_final_hfov
 
 from ..tags.cinematic_lighting import CinematicLightingTag
 from ..tags.cinematic_script import script_from_text

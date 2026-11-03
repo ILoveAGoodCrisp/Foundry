@@ -1633,7 +1633,7 @@ class ShaderTag(BlenderTag, TagDocument):
         if self.game == 'halo2':
             self._to_nodes_halo2(blender_material)
             self._import_classic_emission(blender_material)
-            from ..halo2_preview import finish_material_import, import_resource
+            from ..rendering.halo2_preview import finish_material_import, import_resource
             utils.update_foundry_material(blender_material, self.game, arrange_nodes=False,
                                           group_override=import_resource('shared_nodes', 'Foundry Node'))
             finish_material_import(blender_material)
@@ -2933,7 +2933,7 @@ class ShaderTag(BlenderTag, TagDocument):
                          if template_reference is not None else '')
         # As with H4, prefer the named template resource. Keep the basic shader
         # available as the established fallback for templates not reviewed yet.
-        from ..halo2_preview import import_resource
+        from ..rendering.halo2_preview import import_resource
         group_tree = (import_resource('h2_nodes', template_name)
                       if template_name else None)
         if group_tree is None and template_name == 'illum_detail':

@@ -5,7 +5,7 @@ import bpy
 
 from . import mantini_help
 
-from .. import mantini_references as references
+from ..mantini import mantini_references as references
 from . import haloscript_mantini_spatial as spatial
 
 _choices = {}  # Keep enum strings alive until Blender closes its search popup.
@@ -18,7 +18,7 @@ def validate(context, entry):
         raise ValueError('Reference settings changed; browse markers again')
     if session is not None:
         from . import haloscript
-        from .. import mantini_spatial_native as native
+        from ..mantini import mantini_spatial_native as native
         if (haloscript._selected(context) is not session or session.info().state != 'connected'
                 or session.info().connections != generation or native.map_snapshot(session) != loaded_map):
             raise ValueError('Reference connection or map changed; browse markers again')

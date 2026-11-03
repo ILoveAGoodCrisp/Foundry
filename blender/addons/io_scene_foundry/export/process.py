@@ -17,7 +17,7 @@ import numpy as np
 import time
 
 from ..tags.globals import GlobalsTag
-from ..camera_fov import read_cinematic_film_aperture
+from ..game.camera_fov import read_cinematic_film_aperture
 
 from ..tags.frame_event_list import dump_frame_animation_events
 from ..tags.animation_graph import AnimationGraphTag, VehicleSuspensionUpdate
@@ -27,7 +27,7 @@ from ..tags.shader import MaterialMetadataTag, ShaderMetadataTag
 
 from ..tags.decorator_set import DecoratorSetTag
 
-from ..patches import ToolPatcher
+from ..game.patches import ToolPatcher
 
 from ..tags.prefab import ScenarioStructureBspMetadataTag
 

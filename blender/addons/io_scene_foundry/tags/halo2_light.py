@@ -10,8 +10,8 @@ from zlib import crc32
 import bpy
 
 from .. import import_transform, utils
-from ..halo2_preview import import_resource
-from ..lighting_preview import light_attribute
+from ..rendering.halo2_preview import import_resource
+from ..rendering.lighting_preview import light_attribute
 from .bitmap import bitmap_to_image
 from .connected_material import Function
 from .metadata import enum_index

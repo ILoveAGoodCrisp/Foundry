@@ -1,7 +1,7 @@
 from pathlib import Path
 import bpy
 
-from ...patches import ToolPatcher
+from ...game.patches import ToolPatcher
 from ... import utils
 import os
 import time

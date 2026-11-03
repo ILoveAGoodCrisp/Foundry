@@ -5,7 +5,8 @@ import bpy
 from bpy_extras.io_utils import ImportHelper
 from mathutils import Matrix
 
-from .. import animation_capture, import_transform, remote_quick, utils
+from ..game import animation_capture, remote_quick
+from .. import import_transform, utils
 from ..animation_events import set_animation_enum
 from . import haloscript_custom, haloscript_quick, haloscript_toggle
 

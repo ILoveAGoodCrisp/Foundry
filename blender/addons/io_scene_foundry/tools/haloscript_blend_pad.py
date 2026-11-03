@@ -3,7 +3,8 @@ from dataclasses import dataclass
 
 import bpy
 
-from .. import blend_pad, object_blend
+from .. import blend_pad
+from ..game import object_blend
 
 
 @dataclass

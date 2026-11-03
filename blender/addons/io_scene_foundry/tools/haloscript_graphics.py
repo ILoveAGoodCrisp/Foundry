@@ -1,7 +1,8 @@
 """Game-filtered lighting controls and explicitly applied numeric adjustments."""
 import bpy
 
-from .. import remote_graphics, utils
+from ..game import remote_graphics
+from .. import utils
 from . import haloscript_toggle
 
 _adjustment_items = {game: tuple((key, spec.label,

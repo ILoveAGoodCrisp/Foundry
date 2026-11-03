@@ -4,7 +4,7 @@ The allowlists follow the kit material shader sources, not bitmap usage or a
 substring search for 'detail'. In particular, detail_map in energy/Forerunner
 effects, skybox detail, water, control maps and emission retain their sampling.
 """
-from ..material_shader_library import parameter_key, shader_key, source_shader
+from ..rendering.material_shader_library import parameter_key, shader_key, source_shader
 
 
 SURFACE_FAMILIES = (

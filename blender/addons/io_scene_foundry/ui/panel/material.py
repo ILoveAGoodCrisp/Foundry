@@ -27,8 +27,8 @@ class NWO_OT_MaterialPreviewToggle(bpy.types.Operator):
         return context.scene is not None and context.mode == 'OBJECT'
 
     def execute(self, context):
-        from ...emissive_conversion import scene_objects_with_instances
-        from ...material_preview import switch_materials, TERRAIN_ERROR
+        from ...rendering.emissive_conversion import scene_objects_with_instances
+        from ...rendering.material_preview import switch_materials, TERRAIN_ERROR
         objects = list(scene_objects_with_instances(context.scene))
         converted, skipped = switch_materials(objects, self.restore, keep_emission=self.keep_emission,
             material_colors=self.material_colors, terrain_blending=self.terrain_blending)
@@ -81,9 +81,9 @@ class NWO_OT_EmissiveAreaLights(bpy.types.Operator):
                 layout.prop(self, prop)
 
     def execute(self, context):
-        from ...emissive_conversion import scene_objects_with_instances
-        from ...emissive_lights import convert_to_area_lights, restore_area_lights
-        from ...material_preview import suspend_previews, resume_previews
+        from ...rendering.emissive_conversion import scene_objects_with_instances
+        from ...rendering.emissive_lights import convert_to_area_lights, restore_area_lights
+        from ...rendering.material_preview import suspend_previews, resume_previews
         objects = list(context.selected_objects if self.selected_only else scene_objects_with_instances(context.scene))
         previews = suspend_previews(objects)
         try:
@@ -126,12 +126,12 @@ class NWO_OT_EmissivePreviewToggle(bpy.types.Operator):
         self.layout.prop(self, 'selected_only')
 
     def execute(self, context):
-        from ...emissive_conversion import scene_objects_with_instances, switch_emissives
-        from ...material_preview import resume_previews, suspend_previews
+        from ...rendering.emissive_conversion import scene_objects_with_instances, switch_emissives
+        from ...rendering.material_preview import resume_previews, suspend_previews
         objects = list(context.selected_objects if self.selected_only else scene_objects_with_instances(context.scene))
         previews = suspend_previews(objects)
         try:
-            from ...emissive_lights import restore_area_lights
+            from ...rendering.emissive_lights import restore_area_lights
             objects = [ob for ob in objects if not ob.get('foundry_area_light_source_object')]
             restore_area_lights(objects)
             converted, skipped = switch_emissives(objects, self.halo)

@@ -7,7 +7,7 @@ from pathlib import Path
 import bpy
 from subprocess import CalledProcessError
 
-from ...patches import ToolPatcher
+from ...game.patches import ToolPatcher
 
 from ...tags.lightmapper_globals import LightmapperGlobalsTag
 

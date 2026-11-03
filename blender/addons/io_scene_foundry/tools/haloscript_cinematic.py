@@ -2,7 +2,8 @@
 from pathlib import Path
 import bpy
 
-from .. import remote_cinematic, utils
+from ..game import remote_cinematic
+from .. import utils
 
 _loaded = None
 

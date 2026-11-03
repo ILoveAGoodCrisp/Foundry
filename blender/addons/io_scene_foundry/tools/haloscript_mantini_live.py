@@ -5,7 +5,8 @@ import time
 
 import bpy
 
-from .. import mantini_live as live, mantini_spatial, blend_pad
+from ..mantini import mantini_live as live, mantini_spatial
+from .. import blend_pad
 from . import haloscript_mantini_spatial as spatial
 
 _dirty = set()

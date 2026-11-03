@@ -1,5 +1,5 @@
 import bpy
-from ...light_conversion import switch_lights
+from ...rendering.light_conversion import switch_lights
 
 class NWO_OT_HaloLightToggle(bpy.types.Operator):
     bl_idname = "nwo.halo_light_toggle"

@@ -1,5 +1,6 @@
 """Mantini workspaces using the shared Foundry / HaloScript navigation style."""
-from .. import mantini_tasks, remote_mantini, sidebar, utils
+from ..mantini import mantini_tasks, remote_mantini
+from .. import sidebar, utils
 from . import (haloscript_mantini as ui, haloscript_mantini_exchange,
                haloscript_mantini_live, haloscript_mantini_spatial, haloscript_performances)
 

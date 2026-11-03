@@ -4,7 +4,8 @@ import textwrap
 
 import bpy
 
-from .. import object_debug, reach_model, utils
+from ..game import object_debug, reach_model
+from .. import utils
 from . import haloscript_toggle
 
 _loaded = None

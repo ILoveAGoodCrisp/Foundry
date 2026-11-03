@@ -5,7 +5,7 @@ import os
 import bpy
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 
-from .. import haloscript_library as library, remote_custom
+from ..game import haloscript_library as library, remote_custom
 
 _object_cache = {}
 _object_items = {}

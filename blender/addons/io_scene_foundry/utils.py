@@ -948,16 +948,16 @@ def _create_patched_tool_process(command, cwd, stdout, stderr, tool_patches, std
     try:
         _apply_tool_memory_patches(process_info.hProcess, Path(command[0]), tool_patches)
         if mouse_plan is not None:
-            from .mouse_capture import install
+            from .game.mouse_capture import install
             install(process_info.hProcess, _get_remote_image_base(process_info.hProcess), mouse_plan)
         if version_plan is not None:
-            from .build_version import install
+            from .game.build_version import install
             install(process_info.hProcess, _get_remote_image_base(process_info.hProcess), version_plan)
         if sapien_plan is not None:
-            from .sapien_launch import install
+            from .game.sapien_launch import install
             install(process_info.hProcess, _get_remote_image_base(process_info.hProcess), sapien_plan)
         if h1_reload_plan is not None:
-            from .h1_tag_reload import install
+            from .game.h1_tag_reload import install
             h1_reload_session = install(process_info.hProcess, _get_remote_image_base(process_info.hProcess), h1_reload_plan)
         if kernel32.ResumeThread(process_info.hThread) == 0xFFFFFFFF:
             raise ctypes.WinError(ctypes.get_last_error())
@@ -1546,7 +1546,7 @@ def run_ek_cmd(args: list, in_background=False, *, reach_remote=False, backgroun
     if project.game == 'reach' and mouse_tool in {'tag_test', 'tag_play'} and reach_font_scale != 1.0:
         if not in_background:
             raise ValueError('Debug font scaling requires an asynchronous TagTest launch')
-        from .reach_font import patch_records
+        from .game.reach_font import patch_records
         runtime_patches.extend(patch_records(executable, project.game, mouse_tool, reach_font_scale))
     mouse_plan = None
     version_plan = None
@@ -1554,29 +1554,29 @@ def run_ek_cmd(args: list, in_background=False, *, reach_remote=False, backgroun
     if h1_tag_reload and project.game == 'halo1' and executable.stem.casefold() == 'sapien':
         if not in_background:
             raise ValueError('H1 tag reload requires an asynchronous Sapien launch')
-        from .h1_tag_reload import prepare
+        from .game.h1_tag_reload import prepare
         h1_reload_plan = prepare(executable, project.game, 'sapien', project.tags_directory)
         if h1_reload_plan is None:
             print_warning('No verified H1 tag reload patch for this Sapien build; using its native behaviour')
     if version_tool is not None:
         if not in_background:
             raise ValueError('Build labels require an asynchronous editor/game launch')
-        from .build_version import prepare
+        from .game.build_version import prepare
         version_plan = prepare(executable, project.game, version_tool)
     if mouse_tool is not None:
         if not in_background:
             raise ValueError('Mouse capture options require an asynchronous TagTest launch')
-        from .mouse_capture import prepare
+        from .game.mouse_capture import prepare
         mouse_plan = prepare(executable, project.game, mouse_tool, start_mouse_unlocked)
     if background_tool is not None:
         if not in_background:
             raise ValueError('Run in Background requires an asynchronous editor/game launch')
-        from .game_runtime_patches import background_patch_records
+        from .game.game_runtime_patches import background_patch_records
         runtime_patches.extend(background_patch_records(executable, project.game, background_tool))
     if snapshot_tool is not None and project.game in {'reach', 'halo4'} and snapshot_tool in {'tag_test', 'sapien'}:
         if not in_background:
             raise ValueError('Snapshot fixes require an asynchronous editor/game launch')
-        from .object_snapshot_patch import patch_records
+        from .game.object_snapshot_patch import patch_records
         records = patch_records(executable, project.game, snapshot_tool)
         if not records:
             print_warning(f'No verified object_snapshot fix for {executable.name}; using its native behaviour')
@@ -1584,7 +1584,7 @@ def run_ek_cmd(args: list, in_background=False, *, reach_remote=False, backgroun
     if reach_remote:
         if project.game not in {'halo2', 'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'} or not in_background:
             raise ValueError('HaloScript connections require an asynchronous Halo 2, Halo 3, ODST, Reach, Halo 4 or 2AMP tool launch')
-        from . import reach_remote as remote
+        from .game import reach_remote as remote
         runtime_options = {'mouse_plan': mouse_plan} if mouse_plan is not None else {}
         if version_plan is not None:
             runtime_options['version_plan'] = version_plan
@@ -3000,13 +3000,13 @@ def get_light_intensity_factor(light_type=""):
         
 def calc_light_intensity(light_data, scale):
     if get_game() in {'halo3', 'halo3odst'} and light_data.type in {'POINT', 'SPOT', 'SUN'}:
-        from .lighting import h3_baked_intensity
+        from .rendering.lighting import h3_baked_intensity
         return h3_baked_intensity(light_data.energy, light_data.type, 3.048 * scale)
     if light_data.type == 'SUN':
         return light_data.energy
 
     if is_corinth():
-        from .lighting import corinth_light_intensity
+        from .rendering.lighting import corinth_light_intensity
         return corinth_light_intensity(light_data.energy, light_data.type, scale,
                                        light_data.nwo.light_physically_correct)
     else:
@@ -3014,13 +3014,13 @@ def calc_light_intensity(light_data, scale):
 
 def calc_light_energy(light_data, intensity, scale):
     if get_game() in {'halo3', 'halo3odst'} and light_data.type in {'POINT', 'SPOT', 'SUN'}:
-        from .lighting import h3_baked_energy
+        from .rendering.lighting import h3_baked_energy
         return h3_baked_energy(intensity, light_data.type, 3.048 * scale)
     if light_data.type == 'SUN':
         return intensity
 
     if is_corinth():
-        from .lighting import corinth_light_energy
+        from .rendering.lighting import corinth_light_energy
         return corinth_light_energy(intensity, light_data.type, scale,
                                     light_data.nwo.light_physically_correct)
     else:
@@ -3316,7 +3316,7 @@ material_shader_fallbacks = {
 
 def add_node_from_resources(blend_name, name, check_multiple=False) -> bpy.types.NodeGroup | None:
     if blend_name in {'h4_nodes', 'h2amp_nodes'}:
-        from .material_shader_library import load_group
+        from .rendering.material_shader_library import load_group
         library = Path(MATERIAL_RESOURCES, f'{blend_name}.blend')
         if library.is_file():
             return load_group(library, name, link=get_prefs().link_resource_nodes, fallback=check_multiple)
@@ -4049,7 +4049,7 @@ def transform_scene(context: bpy.types.Context, scale_factor, rotation, old_forw
                 camera.ortho_scale *= scale_factor
                 camera.dof.focus_distance *= scale_factor
                 
-            from .corinth_lighting import GROUP_NAMES
+            from .rendering.corinth_lighting import GROUP_NAMES
             for light in lights:
                 light.nwo.light_far_attenuation_start *= scale_factor
                 light.nwo.light_far_attenuation_end *= scale_factor
@@ -6630,7 +6630,7 @@ def update_foundry_mesh(mesh, game=None, *, arrange_nodes=True, update_materials
             for props in (mesh.nwo.face_props, *(mat.nwo.material_props for mat in mesh.materials if mat is not None))
             for prop in props)
         if needs_patch_area:
-            from .lighting_preview import patch_areas
+            from .rendering.lighting_preview import patch_areas
             values['foundry_emissive_area'] = patch_areas(mesh, values, WU_SCALAR * get_unit_conversion_factor(bpy.context))
         changed = False
         for name in ('foundry_two_sided', 'foundry_invisible', 'foundry_lightmap_only',
@@ -7056,7 +7056,7 @@ def make_halo_emissive(data: bpy.types.Mesh, primary_scale="", secondary_scale="
     pass
 
 def make_blender_light(data: bpy.types.Light, *, ob=None):
-    from .light_conversion import configure_blender_light
+    from .rendering.light_conversion import configure_blender_light
     configure_blender_light(data, ob)
     if data.get('foundry_h2_specular_light') is not None:
         from .tags.halo2_light import remove_specular
@@ -7079,7 +7079,7 @@ def make_halo_light(data: bpy.types.Light, primary_scale="", secondary_scale="",
     # Keep its upstream animation and textures when converting explicitly.
     original_inputs = None
     if intensity_from_power:
-        from .light_conversion import socket_value
+        from .rendering.light_conversion import socket_value
         output = next((n for n in tree.nodes if n.type == 'OUTPUT_LIGHT' and n.is_active_output), None)
         emission = output.inputs[0].links[0].from_node if output and output.inputs[0].is_linked else None
         if emission is not None and emission.type == 'EMISSION':
@@ -7093,10 +7093,10 @@ def make_halo_light(data: bpy.types.Light, primary_scale="", secondary_scale="",
     if group_override is not None:
         light_node.node_tree = group_override
     elif legacy_sun:
-        from .light_conversion import directional_group
+        from .rendering.light_conversion import directional_group
         light_node.node_tree = directional_group()
     elif corinth:
-        from .corinth_lighting import node_group
+        from .rendering.corinth_lighting import node_group
         # The new H4 model is only selected when an importer creates a light.
         # Normal conversions retain the previous model; no update path exists.
         light_node.node_tree = node_group(game if new_import else None)
@@ -7107,7 +7107,7 @@ def make_halo_light(data: bpy.types.Light, primary_scale="", secondary_scale="",
     
     tree.links.new(input=output_node.inputs[0], output=light_node.outputs[0])
     if original_inputs is not None:
-        from .light_conversion import connect
+        from .rendering.light_conversion import connect
         for name, value in original_inputs.items():
             connect(tree, value, light_node.inputs[name])
     
@@ -7155,7 +7155,7 @@ def make_halo_light(data: bpy.types.Light, primary_scale="", secondary_scale="",
         return light_node
 
     if corinth:
-        from .corinth_lighting import configure
+        from .rendering.corinth_lighting import configure
         configure(data, light_node)
         arrange(tree)
         return light_node
@@ -7169,7 +7169,7 @@ def make_halo_light(data: bpy.types.Light, primary_scale="", secondary_scale="",
     data.use_custom_distance = True
     data.cutoff_distance = data.nwo.light_far_attenuation_end
 
-    from .lighting_preview import configure_light
+    from .rendering.lighting_preview import configure_light
     configure_light(data, light_node, game, model)
     arrange(tree)
 

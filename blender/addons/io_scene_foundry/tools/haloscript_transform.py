@@ -4,7 +4,8 @@ import math
 
 import bpy
 
-from .. import object_transform, prefab_transform, utils
+from ..game import object_transform, prefab_transform
+from .. import utils
 
 SCENARIO_OBJECT = '_connected_geometry_marker_type_scenario_object'
 GAME_INSTANCE = '_connected_geometry_marker_type_game_instance'

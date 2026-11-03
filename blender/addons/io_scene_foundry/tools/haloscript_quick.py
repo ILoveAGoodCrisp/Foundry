@@ -6,7 +6,8 @@ import math
 import bpy
 from mathutils import Vector
 
-from .. import remote_quick, utils
+from ..game import remote_quick
+from .. import utils
 from . import haloscript_toggle
 
 _destination_cache = {}

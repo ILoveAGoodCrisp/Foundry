@@ -8,7 +8,9 @@ import bpy
 
 from . import mantini_help
 
-from .. import mantini_spatial as spatial, remote_camera, remote_quick, utils
+from ..mantini import mantini_spatial as spatial
+from ..game import remote_camera, remote_quick
+from .. import utils
 
 _captures = {}
 _active = set()
@@ -170,7 +172,7 @@ def tick(context, selected):
                     props(context).status = 'Screenshot loaded without a camera: the camera moved during capture. Hold the view still and capture again.'
                 else:
                     props(context).camera = json.dumps(capture.camera)
-                    from .. import mantini_spatial_native as native
+                    from ..mantini import mantini_spatial_native as native
                     try: native.require(session); mode = 'ENGINE'
                     except ValueError: mode = 'SURFACE'
                     props(context).pick_mode = mode
@@ -288,7 +290,7 @@ class NWO_OT_MantiniSpatialFile(bpy.types.Operator):
         try:
             if self.project and self.project != scope(context)[0]: raise ValueError('Project changed; reopen the picker')
             if self.scenario:
-                from ..remote_mantini import tag_path
+                from ..mantini.remote_mantini import tag_path
                 props(context).scenario = tag_path(Path(scope(context)[0]) / 'tags', self.filepath, 'scenario')
                 sync(context)
             else: load_image(context, self.filepath)
@@ -355,7 +357,7 @@ def relative_point(context, target):
     if target in {'SCREEN', 'ANCHOR', 'PERFORMANCE'}: return None
     row = target_row(context, target)
     if row.space == 'WORLD': return None
-    from ..remote_mantini import Point
+    from ..mantini.remote_mantini import Point
     point = Point(space=row.space, object_name=row.object_name, marker=row.marker, actor_index=row.actor_index, follow=row.follow)
     point.validate()
     return point
@@ -381,7 +383,7 @@ def set_target(context, target, world, origin_offset, *, local=None):
 
 
 def engine_begin(picker, context):
-    from .. import mantini_spatial_native as native
+    from ..mantini import mantini_spatial_native as native
     from . import haloscript_mantini as ui, haloscript
     session = ui._session(context)
     if haloscript._busy(session.pid): raise ValueError('Wait for the current game operation before picking')
@@ -406,17 +408,17 @@ def engine_validate(picker, context):
 
 
 def engine_query(picker, context, ray):
-    from .. import mantini_spatial_native as native
+    from ..mantini import mantini_spatial_native as native
     engine_validate(picker, context)
     if picker.relative_point is not None:
-        from .. import mantini_references as references
+        from ..mantini import mantini_references as references
         picker.pending = references.pick(picker.session, picker.relative_point, ray=ray, distance=picker.distance, expected=picker.engine_map)
     else: picker.pending = native.collision(picker.session, *ray, distance=picker.distance, expected=picker.engine_map)
     picker.message = 'Picking collision in the loaded game map…'
 
 
 def relative_query(picker, context, world):
-    from .. import mantini_references as references
+    from ..mantini import mantini_references as references
     engine_validate(picker, context)
     picker.pending = references.pick(picker.session, picker.relative_point, world=world, expected=picker.engine_map)
     picker.message = 'Converting the selected point into the live reference frame…'
@@ -427,11 +429,11 @@ def engine_result(picker, context):
     if picker.pending is None or not picker.pending.done(): return False, None
     future, picker.pending = picker.pending, None
     point = future.result()
-    from ..mantini_references import Pick
+    from ..mantini.mantini_references import Pick
     picker.relative_value = point.local if isinstance(point, Pick) else None
     if isinstance(point, Pick): point = point.world
     # A result may have sat in the UI queue across a map reload.
-    from .. import mantini_spatial_native as native
+    from ..mantini import mantini_spatial_native as native
     if native.map_snapshot(picker.session) != picker.engine_map: raise ValueError('The game map changed; reopen the picker')
     return True, point
 

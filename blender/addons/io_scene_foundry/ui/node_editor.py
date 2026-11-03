@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 import bpy
 from .. import utils
-from ..material_shader_library import group_name
+from ..rendering.material_shader_library import group_name
 
 SHADER_LIBRARIES = {
     'halo1': ('h1_nodes.blend', 'foundry_h1.'),

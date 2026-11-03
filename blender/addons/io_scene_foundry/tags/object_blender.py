@@ -114,7 +114,7 @@ class ObjectTag(BlenderTag, ObjectDocument):
             for marker in matching_markers:
                 ob = bpy.data.objects.new(data.name, data)
                 if self.corinth:
-                    from ..corinth_lighting import configure_object
+                    from ..rendering.corinth_lighting import configure_object
                     configure_object(ob)
                 collection.objects.link(ob)
                 ob.parent = marker

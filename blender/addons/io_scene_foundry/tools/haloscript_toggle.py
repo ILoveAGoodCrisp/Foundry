@@ -1,7 +1,7 @@
 """Checkboxes initialized once, with explicit writes and user-requested re-sync."""
 import bpy
 
-from .. import object_debug, remote_graphics, remote_quick, remote_toggle
+from ..game import object_debug, remote_graphics, remote_quick, remote_toggle
 
 state = remote_toggle.LiveState()
 COMPLETION_INTERVAL = 1 / 60

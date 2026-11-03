@@ -12,7 +12,7 @@ from .cubemap import CubemapFarm
 
 from .imposter_farm import ImposterFarm
 
-from ..patches import ToolPatcher
+from ..game.patches import ToolPatcher
 
 from .scenario.lightmap import run_lightmapper, run_halo1_lightmapper
 from .cache_profiles import CACHE_PROFILES, cache_build_command

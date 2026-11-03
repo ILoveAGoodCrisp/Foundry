@@ -5,7 +5,8 @@ import bpy
 
 from ...tags.animation_graph import AnimationGraphTag
 from ...tags.backend import read_only_tags
-from ... import reach_model, utils
+from ...game import reach_model
+from ... import utils
 
 animation_names = None
 last_graph_path = None

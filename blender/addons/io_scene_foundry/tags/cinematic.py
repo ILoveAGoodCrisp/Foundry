@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from .backend import TagDocument
 from .blender import BlenderTag
 from .cinematic_script import encode_script_data
-from ..camera_fov import final_hfov_from_tag_focal, tag_focal_from_final_hfov
+from ..game.camera_fov import final_hfov_from_tag_focal, tag_focal_from_final_hfov
 
 
 def cinematic_tag_lens(blender_lens: float, blender_gate: float, film_aperture: float,

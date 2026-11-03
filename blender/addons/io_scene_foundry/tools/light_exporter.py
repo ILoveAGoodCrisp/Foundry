@@ -69,7 +69,7 @@ class BlamLightDefinition:
         # Only Reach stores attenuation distances at 100 times world units.
         atten_scalar = 100 if utils.get_game() == 'reach' else 1
         nwo = data.nwo
-        from ..light_conversion import halo_node
+        from ..rendering.light_conversion import halo_node
         halo_preview = halo_node(data) is not None
         self.data_name = data.name
         self.id = utils.id_from_string(self.data_name)
@@ -137,7 +137,7 @@ class BlamLightDefinition:
             
         self.color, self.intensity = utils.get_light_final_color_and_intensity(data, intensity)
         if h3 and halo_preview and nwo.light_preview_model == 'H3_DYNAMIC':
-            from ..lighting import H3_FAR_FIELD
+            from ..rendering.lighting import H3_FAR_FIELD
             # Runtime C and faux tag intensity are different quantities.
             self.intensity /= H3_FAR_FIELD[light_type]
             

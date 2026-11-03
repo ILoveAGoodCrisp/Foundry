@@ -156,7 +156,7 @@ class DynamicLight(CinematicLight):
             
         ob = bpy.data.objects.new(light_name, data)
         if utils.is_corinth():
-            from ..corinth_lighting import configure_object
+            from ..rendering.corinth_lighting import configure_object
             configure_object(ob)
         self.place(ob, armature, marker, camera)
         self._set_metadata(ob, "dynamic")

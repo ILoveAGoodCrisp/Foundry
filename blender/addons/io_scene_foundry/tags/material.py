@@ -18,7 +18,7 @@ from .. import utils
 import bpy
 
 from ..constants import MATERIAL_SHADERS_DIR
-from ..material_shader_library import (MATERIAL_LIBRARIES, find_shader_tag,
+from ..rendering.material_shader_library import (MATERIAL_LIBRARIES, find_shader_tag,
                                        group_name, parameter_key, source_shader)
 
 srgb_names = "color map", "control map", "self illum"

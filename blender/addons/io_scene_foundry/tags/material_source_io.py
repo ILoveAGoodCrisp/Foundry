@@ -1,6 +1,6 @@
 """Populate and export independently sampled textures in source-built templates."""
 import bpy
-from ..material_shader_library import parameter_key
+from ..rendering.material_shader_library import parameter_key
 from .material_vectors import _time
 
 

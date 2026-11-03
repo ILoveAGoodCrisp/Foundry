@@ -2422,7 +2422,7 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
         get=get_light_preview_dynamic, options={'HIDDEN'})
 
     def update_h4_light_mode(self, context):
-        from ..corinth_lighting import update_instance
+        from ..rendering.corinth_lighting import update_instance
         update_instance(self.id_data)
 
     light_mode: bpy.props.EnumProperty(

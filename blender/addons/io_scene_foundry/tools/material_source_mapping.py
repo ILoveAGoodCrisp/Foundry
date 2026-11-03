@@ -6,7 +6,7 @@ their coordinate branches are copied into a private destination instance.
 from collections import defaultdict
 import json
 
-from ..material_shader_library import parameter_key
+from ..rendering.material_shader_library import parameter_key
 
 
 def _samples(tree):

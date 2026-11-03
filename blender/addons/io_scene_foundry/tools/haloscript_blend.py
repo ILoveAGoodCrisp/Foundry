@@ -4,7 +4,8 @@ import textwrap
 
 import bpy
 
-from .. import object_blend, utils
+from ..game import object_blend
+from .. import utils
 
 _loaded = {}
 _items = {}

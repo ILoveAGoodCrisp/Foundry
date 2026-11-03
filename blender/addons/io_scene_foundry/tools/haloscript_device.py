@@ -4,7 +4,8 @@ import textwrap
 
 import bpy
 
-from .. import remote_device, utils
+from ..game import remote_device
+from .. import utils
 
 
 def _game():
