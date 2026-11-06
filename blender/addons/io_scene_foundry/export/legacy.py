@@ -87,6 +87,12 @@ def legacy_instance_name(name: str, props: dict, mesh_type: int,
     # from the current properties once, so editing a policy can clear it too.
     base_name = base_name.lstrip('+-!?*>&^<|')
 
+    if target_game in {'halo3', 'halo3odst'}:
+        from ..legacy.instance_fade import instance_pixel_fade_name
+        base_name = instance_pixel_fade_name(
+            base_name, props.get('bungie_mesh_poop_fade_pixels_start', 0),
+            props.get('bungie_mesh_poop_fade_pixels_end', 0))
+
     pathfinding = {0: '-', 2: '+'}.get(props.get('bungie_mesh_poop_pathfinding'), '')
     lighting = {1: '>', 2: '!', 3: '?'}.get(props.get('bungie_mesh_poop_lighting'), '')
     flags = ''.join((

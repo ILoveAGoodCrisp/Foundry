@@ -1393,11 +1393,14 @@ class ExportScene:
             return
 
         props["bungie_mesh_poop_lighting"] = instance_lighting_policy(
-            ob, nwo.poop_lighting, legacy_export=self.legacy_export,
+            ob, nwo.poop_lighting, game=self.project_game, legacy_export=self.legacy_export,
             world_unit_scale=self.halo_transform_scale)
         props["bungie_mesh_poop_pathfinding"] = PoopInstancePathfindingPolicy[nwo.poop_pathfinding].value
         if self.corinth:
             props["bungie_mesh_poop_collision_type"] = PoopCollisionType[nwo.poop_collision_type].value
+        if self.project_game in {'halo3', 'halo3odst'}:
+            props["bungie_mesh_poop_fade_pixels_start"] = nwo.poop_fade_pixels_start
+            props["bungie_mesh_poop_fade_pixels_end"] = nwo.poop_fade_pixels_end
         if not self.legacy_export:
             if self.export_settings.force_imposter_policy_never:
                 props["bungie_mesh_poop_imposter_policy"] = PoopInstanceImposterPolicy.never.value
