@@ -47,7 +47,7 @@ LIGHT_FORWARD_IDENTITY = Matrix(((1.0, 0.0, 0.0, 0.0),
         (0.0, -1.0, 0, 0.0),
         (0.0, 0.0, 0.0, 1.0)))
 
-class NormalType:
+class NormalType(Enum):
     OPENGL = 0
     DIRECTX = 1
 
