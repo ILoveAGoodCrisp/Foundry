@@ -5,7 +5,7 @@ from ctypes import wintypes
 import subprocess
 import threading
 
-from . import foundry_output
+from . import foundry_output, crash_report
 from .tool_process import shader_prompt_error, ToolOutputNormalizer
 
 
@@ -80,6 +80,8 @@ def run_console_command(command, cwd, output_stream):
     attributes_ready = False
     process_info = _ProcessInfo()
     reader = None
+    crash_monitor = None
+    diagnose_crashes = crash_report.ENABLED
     prompt_errors = []
     try:
         if not kernel32.CreatePipe(ctypes.byref(input_read), ctypes.byref(input_write), None, 0):
@@ -108,10 +110,16 @@ def run_console_command(command, cwd, output_stream):
         command_line = ctypes.create_unicode_buffer(subprocess.list2cmdline(command))
         if not kernel32.CreateProcessW(
                 str(command[0]), command_line, None, None, False,
-                _EXTENDED_STARTUPINFO_PRESENT, None, str(cwd),
+                _EXTENDED_STARTUPINFO_PRESENT | (4 if diagnose_crashes else 0), None, str(cwd),
                 ctypes.byref(startup), ctypes.byref(process_info)):
             raise ctypes.WinError(ctypes.get_last_error())
         foundry_output.register_tool_process_handle(process_info.process)
+        if diagnose_crashes:
+            crash_monitor = crash_report.start(process_info.process_id, command[0], cwd, output_stream)
+            kernel32.ResumeThread.argtypes = (wintypes.HANDLE,)
+            kernel32.ResumeThread.restype = wintypes.DWORD
+            if kernel32.ResumeThread(process_info.thread) == 0xffffffff:
+                raise ctypes.WinError(ctypes.get_last_error())
         # Keep the pipe ends passed to ConPTY open through CreateProcess.
         kernel32.CloseHandle(input_read)
         input_read = wintypes.HANDLE()
@@ -143,12 +151,18 @@ def run_console_command(command, cwd, output_stream):
         kernel32.ClosePseudoConsole(pseudo_console)
         pseudo_console = ctypes.c_void_p()
         reader.join()
+        if crash_monitor is not None:
+            crash_monitor.finish()
         if prompt_errors:
             raise prompt_errors[0]
         if exit_code.value:
             raise subprocess.CalledProcessError(exit_code.value, command)
         return 0
     finally:
+        if process_info.process and reader is None:
+            if crash_monitor is not None:
+                crash_monitor.stop()
+            kernel32.TerminateProcess(process_info.process, 1)
         if process_info.thread:
             kernel32.CloseHandle(process_info.thread)
         if process_info.process:
