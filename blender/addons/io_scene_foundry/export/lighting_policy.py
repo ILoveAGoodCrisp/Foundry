@@ -1,4 +1,4 @@
-"""Resolve instance lighting before writing the GR2 properties."""
+"""Resolve instance lighting before writing export properties."""
 import numpy as np
 
 from .export_info import PoopLighting
@@ -10,14 +10,17 @@ from .export_info import PoopLighting
 AUTOMATIC_LIGHTING_RADIUS_WU = 8.0
 
 
-def instance_lighting_policy(ob, policy, *, legacy_export, world_unit_scale):
+def instance_lighting_policy(ob, policy, *, game, legacy_export, world_unit_scale):
     """Return a Tool lighting value without changing the authored policy.
 
-    Keep ASS's unmarked automatic choice. For GR2 (Reach/H4/H2AMP), apply the
+    Keep ASS's unmarked automatic choice, including unsupported Single Probe
+    lighting in Halo 2. For GR2 (Reach/H4/H2AMP), apply the
     legacy cutoff to each evaluated instance, including its placement scale.
     Translation must not affect radius; the mesh origin remains its center,
     matching the legacy heuristic rather than a bounding-box approximation.
     """
+    if game == 'halo2' and policy == 'single_probe':
+        policy = 'automatic'
     if policy != 'automatic':
         return PoopLighting[policy].value
     if legacy_export:
