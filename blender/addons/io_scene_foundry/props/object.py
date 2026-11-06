@@ -757,6 +757,9 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
         description="Scenario file name in the asset scenario folder; leave empty to author in the asset scenario")
     scenario_object_unique_name: bpy.props.BoolProperty(name="Unique Name", default=True, options=set(),
         description="Use the Blender object name in the scenario object names block, for scripting and attachments")
+    scenario_object_identifier: bpy.props.StringProperty(name="Scenario Object ID", options={'HIDDEN'},
+        description="Preserved scenario placement identity used for unnamed live object sync")
+    scenario_object_source_scenario: bpy.props.StringProperty(name="Source Scenario", options={'HIDDEN'})
     def get_scenario_object_tag(self):
         return self.marker_game_instance_tag_name
     def set_scenario_object_tag(self, value):
@@ -1013,15 +1016,30 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
         ),
     ]
     poop_lighting_legacy_items = [*poop_lighting_items,
-        ('automatic', 'Automatic', 'Let Tool select the lighting policy for this instance')]
+        ('automatic', 'Automatic', 'Halo 3 MCC Tool selects Per Vertex for Automatic lighting, regardless of instance size')]
+    poop_lighting_halo2_items = [*poop_lighting_items[:2],
+        ('single_probe', 'Single Probe (uses Automatic)',
+         'Halo 2 does not support Single Probe instance lighting. Uses Automatic instead'),
+        ('automatic', 'Automatic', "Halo 2 Tool uses the geometry definition's bounding-sphere radius "
+         '(half the bounding-box diagonal): Per Vertex at or below 0.5 world units (1.524 metres), '
+         'otherwise Per Pixel. Placement scale does not affect the choice')]
+    poop_lighting_halo3odst_items = [*poop_lighting_items,
+        ('automatic', 'Automatic', "Halo 3: ODST Tool uses the geometry definition's mesh radius about its origin: "
+         'Single Probe below 8 world units (24.384 metres), otherwise Per Pixel. '
+         'Placement scale does not affect the choice')]
     poop_lighting_auto_items = [*poop_lighting_items,
-        ('automatic', 'Automatic', 'Choose lighting at export from the scaled mesh radius about its origin: '
+        ('automatic', 'Automatic', "Foundry chooses at export from the evaluated mesh's radius about its origin, "
+         'including instance placement scale: '
          'Single Probe below 8 world units (24.384 metres), otherwise Per Pixel')]
 
     def poop_lighting_options(self, context):
         game = utils.get_game()
-        if game in {'halo2', 'halo3', 'halo3odst'}:
+        if game == 'halo2':
+            return self.poop_lighting_halo2_items
+        if game == 'halo3':
             return self.poop_lighting_legacy_items
+        if game == 'halo3odst':
+            return self.poop_lighting_halo3odst_items
         if game in {'reach', 'halo4', 'halo2a'}:
             return self.poop_lighting_auto_items
         return self.poop_lighting_items
@@ -1108,6 +1126,26 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
         options=set(),
         description="How this instanced is assessed when the game builds a pathfinding representation of the map",
         items=poop_pathfinding_items,
+        override={'LIBRARY_OVERRIDABLE'},
+    )
+
+    poop_fade_pixels_start: bpy.props.IntProperty(
+        name="Fade Pixels Start",
+        options=set(),
+        description="Screen size in pixels of the instance bounding sphere at which fading starts. Set both fade sizes to 0 to use the BSP defaults",
+        default=0,
+        min=0,
+        max=32767,
+        override={'LIBRARY_OVERRIDABLE'},
+    )
+
+    poop_fade_pixels_end: bpy.props.IntProperty(
+        name="Fade Pixels End",
+        options=set(),
+        description="Screen size in pixels of the instance bounding sphere at which it disappears. Set both fade sizes to 0 to use the BSP defaults",
+        default=0,
+        min=0,
+        max=32767,
         override={'LIBRARY_OVERRIDABLE'},
     )
 
