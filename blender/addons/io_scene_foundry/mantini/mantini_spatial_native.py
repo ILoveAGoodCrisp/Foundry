@@ -21,6 +21,7 @@ HIT, MISS, CREATED, MAP_CHANGED, NO_SET, FULL = range(1, 7)
 OBJECT, APPLIED, NO_OBJECT, ATTACHED = range(7, 11)
 POSE_FAILED = 11
 NO_MARKER, WRONG_PARENT = 12, 13
+AMBIGUOUS_OBJECT = 14
 
 
 @dataclass(frozen=True)
@@ -38,6 +39,26 @@ class PointCommand:
         if not self.point_set.startswith('fm_'): raise ValueError('XYZ creation is restricted to Foundry preview point sets')
         xyz(self.position)
         if any(not math.isfinite(v) or abs(v) > 100000 for v in (self.yaw, self.pitch)): raise ValueError('Invalid point facing')
+
+
+@dataclass(frozen=True)
+class CollisionHit:
+    position: tuple
+    kind: int
+    object_handle: int | None
+
+
+def collision_hit(result):
+    """Verified Reach x64 collision_result: kind +0, object datum +0x40.
+
+    The engine's assertions at RVA 0x41c599 require a null object datum for
+    every result type except 4. Keep the salt; a slot index is not identity.
+    """
+    kind = struct.unpack_from('<I', result, 0xa0)[0]
+    handle = struct.unpack_from('<I', result, 0xe0)[0]
+    if kind not in range(1, 5): raise ValueError('Invalid engine collision result')
+    return CollisionHit(xyz(struct.unpack_from('<3f', result, 0x80)), kind,
+                        handle if kind == 4 and handle != 0xffffffff else None)
 
 
 def require(session):
@@ -59,7 +80,7 @@ def map_snapshot(session, scenario=''):
     return found
 
 
-def _request(session, client, deadline, operation, position, vector, *, point=None, expected=None, index=-1, handle=0xffffffff, up=(0, 0, 1), marker='', parent=0xffffffff, ai=0xffffffff, actor_state=None):
+def _request(session, client, deadline, operation, position, vector, *, point=None, expected=None, index=-1, handle=0xffffffff, up=(0, 0, 1), marker='', parent=0xffffffff, ai=0xffffffff, actor_state=None, details=False, pick_objects=False, identifier=None, include_scale=False):
     process = require(session)
     before = map_snapshot(session)
     if expected is not None and before != expected: raise ValueError('The game map changed; reopen the picker')
@@ -70,10 +91,18 @@ def _request(session, client, deadline, operation, position, vector, *, point=No
     struct.pack_into('<IIII', data, 0, token, 0, 0, operation)
     struct.pack_into('<I4xQ', data, 0x10, before.datum, before.address)
     struct.pack_into('<6f', data, 0x20, *xyz(position), *vector)
+    if pick_objects:
+        if operation != 1 or getattr(process, 'mantini_pose_version', 0) < 10:
+            raise ValueError('Relaunch Reach TagTest through Foundry to enable live object picking')
+        struct.pack_into('<I', data, 0x3c, 1)
     struct.pack_into('<iI', data, 0x180, index, handle)
     struct.pack_into('<3f', data, 0x1b4, *up)
     struct.pack_into('<I', data, 0x1c0, parent)
     struct.pack_into('<I', data, 0x1d0, ai)
+    if identifier is not None:
+        if operation != 22:
+            raise ValueError('An object identifier requires a UID lookup request')
+        data[0x2d0:0x2d8] = identifier.pack()
     if actor_state is not None:
         from .mantini_actor_state import PAYLOAD, PAYLOAD_SIZE
         if operation not in (14, 16, 17, 18, 19) or len(actor_state) > PAYLOAD_SIZE: raise ValueError('Invalid actor-state request')
@@ -113,6 +142,17 @@ def _request(session, client, deadline, operation, position, vector, *, point=No
     if status == POSE_FAILED: raise ValueError('The engine could not apply this object orientation')
     if status == NO_MARKER: raise ValueError(f'Object marker is absent: {marker or "root"}')
     if status == WRONG_PARENT: raise ValueError('Preview attachment changed; release following and place it again')
+    if status == AMBIGUOUS_OBJECT: raise ValueError('More than one live object has this scenario identifier; sync was not applied')
+    if operation == 23:
+        if status != APPLIED: raise RuntimeError('Object batch request failed')
+        return None
+    if operation == 24:
+        if status != OBJECT: raise RuntimeError('Runtime object snapshot failed')
+        return None
+    if operation == 22:
+        if status != OBJECT: raise RuntimeError('Scenario UID lookup failed')
+        handle = struct.unpack_from('<I', result, 0x184)[0]
+        return None if handle == 0xffffffff else (handle, struct.unpack_from('<I', result, 0x1cc)[0])
     if operation in (13, 14, 15, 16, 17, 18, 19):
         if status == MISS: return None
         if status != OBJECT: raise RuntimeError('Actor-state request failed')
@@ -140,9 +180,11 @@ def _request(session, client, deadline, operation, position, vector, *, point=No
         if operation == 6:
             return tuple(struct.unpack_from('<13f', result, offset) for offset in (0x338, 0x380))
         values = struct.unpack_from('<9f', result, 0x190)
-        return tuple(xyz(values[i:i+3]) for i in (0, 3, 6))
+        pose = tuple(xyz(values[i:i+3]) for i in (0, 3, 6))
+        return (*pose, struct.unpack_from('<f', result, 0x1d4)[0]) if include_scale else pose
     if status == MISS: return None
     if status != HIT: raise RuntimeError('Engine collision query failed')
+    if details: return collision_hit(result)
     return xyz(struct.unpack_from('<3f', result, 0x80))
 
 
@@ -159,9 +201,11 @@ def update_point(session, client, deadline, point, index):
     return _request(session, client, deadline, 3, point.position, (0, 0, -1000), point=point, index=index)
 
 
-def object_pose(session, client, deadline, handle, *, orientation=None):
+def object_pose(session, client, deadline, handle, *, orientation=None, include_scale=False):
     """Read a salted object's root pose, or orient an owned preview in place."""
     require_pose(session)
+    if include_scale:
+        require_transform_readback(session)
     if type(handle) is not int or not 0 <= handle < 0xffffffff: raise ValueError('Reference object is absent')
     forward, up = orientation if orientation is not None else ((1, 0, 0), (0, 0, 1))
     forward, up = xyz(forward), xyz(up)
@@ -169,13 +213,32 @@ def object_pose(session, client, deadline, handle, *, orientation=None):
             or abs(sum(a*b for a, b in zip(forward, up))) > .001):
         raise ValueError('Object orientation must be an orthonormal basis')
     return _request(session, client, deadline, 5 if orientation is not None else 4,
-                    (0, 0, 0), forward, handle=handle, up=up)
+                    (0, 0, 0), forward, handle=handle, up=up, include_scale=include_scale)
 
 
 def require_pose(session):
     process = require(session)
     if getattr(process, 'mantini_pose_version', 0) < 1:
         raise ValueError('Roll and object-relative points need a TagTest launched with this version of Foundry; relaunch the tool')
+
+
+def require_object_identifier(session):
+    require_pose(session)
+    if getattr(session.process, 'mantini_pose_version', 0) < 11:
+        raise ValueError('Relaunch Reach TagTest through Foundry to enable unnamed object UID sync')
+
+
+def require_transform_readback(session):
+    require_pose(session)
+    if getattr(session.process, 'mantini_pose_version', 0) < 11:
+        raise ValueError('Relaunch Reach TagTest through Foundry to enable linked marker transform readback')
+
+
+def object_by_identifier(session, client, deadline, identifier):
+    """Resolve an authored identifier to one current salted handle and tag datum."""
+    require_object_identifier(session)
+    identifier.pack()
+    return _request(session, client, deadline, 22, (0, 0, 0), (1, 0, 0), identifier=identifier)
 
 
 def move_object(session, client, deadline, handle, position, orientation):
@@ -189,7 +252,10 @@ def move_object(session, client, deadline, handle, position, orientation):
     if (any(abs(sum(v*v for v in axis)-1) > .001 for axis in (forward, up))
             or abs(sum(a*b for a, b in zip(forward, up))) > .001):
         raise ValueError('Object orientation must be orthonormal')
-    return _request(session, client, deadline, 21, xyz(position), forward, handle=handle, up=up)
+    position = xyz(position)
+    if any(abs(v) > 32768 for v in position):
+        raise ValueError('Reach object coordinates must be between -32,768 and +32,768 game units')
+    return _request(session, client, deadline, 21, position, forward, handle=handle, up=up)
 
 
 def require_frames(session):
@@ -263,17 +329,17 @@ def restore_performance_actor(session, client, deadline, instance, handle, ai, r
                     handle=handle, ai=ai, parent=instance & 0xffffffff, index=role)
 
 
-def collision(session, origin, direction, *, distance=1000, expected=None, timeout=5):
+def collision(session, origin, direction, *, distance=1000, expected=None, timeout=5, details=False, pick_objects=False):
     require(session)
     origin, direction = xyz(origin), xyz(direction)
     length = math.sqrt(sum(v*v for v in direction))
     if length < 1e-8 or not math.isfinite(distance) or not 0 < distance <= 10000:
         raise ValueError('Choose a ray distance between 0 and 10000 game units')
     vector = tuple(v/length*distance for v in direction)
-    return session._submit_operation(lambda client, deadline: _request(session, client, deadline, 1, origin, vector, expected=expected), timeout)
+    return session._submit_operation(lambda client, deadline: _request(session, client, deadline, 1, origin, vector, expected=expected, details=details, pick_objects=pick_objects), timeout)
 
 
-def handler_code(base, memory):
+def handler_code(base, memory, batch=0, runtime=0):
     from ..game.reach_remote_patch import _Code
     c = _Code(memory + CODE)
     c.emit(bytes.fromhex('53 48 83 ec 40'))  # RBX and 64 bytes of aligned shadow/local space.
@@ -303,6 +369,18 @@ def handler_code(base, memory):
     c.rip(b'\x8b\x05', base + 0x1e04bf8)
     c.emit(bytes.fromhex('3b 43 10'))
     c.jump(b'\x0f\x85', 'map_changed')
+    if runtime:
+        c.emit(bytes.fromhex('83 7b 0c 18'));c.jump(b'\x0f\x85','not_runtime')
+        c.call(runtime);c.emit(bytes.fromhex('b8 07 00 00 00'));c.jump(b'\xe9','publish')
+        c.label('not_runtime')
+    if batch:
+        c.emit(bytes.fromhex('83 7b 0c 17'))
+        c.jump(b'\x0f\x85', 'not_batch')
+        c.call(batch)
+        c.jump(b'\xe9', 'publish')
+        c.label('not_batch')
+    c.emit(bytes.fromhex('83 7b 0c 16'))
+    c.jump(b'\x0f\x84', 'object_identifier')
     c.emit(bytes.fromhex('83 7b 0c 02'))
     c.jump(b'\x0f\x84', 'point')
     c.emit(bytes.fromhex('83 7b 0c 03'))
@@ -320,11 +398,25 @@ def handler_code(base, memory):
     c.emit(bytes.fromhex('83 7b 0c 14')); c.jump(b'\x0f\x84', 'attachment_release')
     c.emit(bytes.fromhex('83 7b 0c 01'))
     c.jump(b'\x0f\x85', 'map_changed')
+    # Match the console's random_seed_allow/disallow scope for engine queries.
+    # This permits deterministic RNG access; it is not a physics lock.
+    c.call(base + 0x1b6700)
     # collision_test_vector(flags, origin, vector, NONE, NONE, result, NONE).
     c.rip(b'\x48\x8b\x0d', base + 0x4518708)
+    # Editor picking includes non-pathfindable objects such as bipeds. Reach's
+    # all-object-types mask is 0x7ffe (initializer RVA 0x17d20). Bit zero enables
+    # the object query (required by the assertion at 0x41c375). Include world
+    # structure, instances and both face directions without gameplay filters.
+    c.emit(bytes.fromhex('83 7b 3c 00'))
+    c.jump(b'\x0f\x84', 'collision_flags')
+    c.emit(b'\x48\xb9' + struct.pack('<Q', 0x00007fff00001809))
+    c.label('collision_flags')
     c.emit(bytes.fromhex('48 8d 53 20 4c 8d 43 2c 41 b9 ff ff ff ff c7 44 24 20 ff ff ff ff'))
     c.emit(bytes.fromhex('48 8d 83 a0 00 00 00 48 89 44 24 28 c7 44 24 30 ff ff ff ff'))
     c.call(base + 0x41b920)
+    c.emit(bytes.fromhex('88 43 7c'))
+    c.call(base + 0x1b67f0)
+    c.emit(bytes.fromhex('8a 43 7c'))
     c.emit(bytes.fromhex('84 c0'))
     c.jump(b'\x0f\x84', 'miss')
     c.emit(bytes.fromhex('f3 0f 6f 83 a8 00 00 00 f3 0f 7f 83 80 00 00 00'))
@@ -370,6 +462,25 @@ def handler_code(base, memory):
     c.label('created')
     c.emit(bytes.fromhex('b8 03 00 00 00'))
     c.jump(b'\xe9', 'publish')
+    c.label('object_identifier')
+    # Verified Reach object iterator: 32 bytes, object pointer +0, salted datum
+    # +0x18. Initialization matches d3163c..d3166a; no remote thread is created.
+    c.emit(bytes.fromhex('48 8d 8b e0 02 00 00 33 d2 45 33 c0 45 33 c9 c7 44 24 20 ff ff ff ff'))
+    c.call(base + 0xd49c10)
+    c.emit(bytes.fromhex('c7 83 84 01 00 00 ff ff ff ff c7 83 d8 02 00 00 00 00 01 00'))
+    c.label('identifier_next')
+    c.emit(bytes.fromhex('48 8d 8b e0 02 00 00'))
+    c.call(base + 0xd49ca0)
+    c.emit(bytes.fromhex('84 c0')); c.jump(b'\x0f\x84', 'object_read')
+    c.emit(bytes.fromhex('ff 8b d8 02 00 00')); c.jump(b'\x0f\x84', 'ambiguous_object')
+    # Runtime identifier is at object+0x88 (d3170f); engine equality compares
+    # UID, type and source, plus origin BSP for source=structure.
+    c.emit(bytes.fromhex('48 8b 83 e0 02 00 00 48 8d 88 88 00 00 00 48 8d 93 d0 02 00 00'))
+    c.call(base + 0xd3b700)
+    c.emit(bytes.fromhex('84 c0')); c.jump(b'\x0f\x84', 'identifier_next')
+    c.emit(bytes.fromhex('83 bb 84 01 00 00 ff')); c.jump(b'\x0f\x85', 'ambiguous_object')
+    c.emit(bytes.fromhex('8b 83 f8 02 00 00 89 83 84 01 00 00 48 8b 83 e0 02 00 00 8b 00 89 83 cc 01 00 00'))
+    c.jump(b'\xe9', 'identifier_next')
     c.label('object')
     c.emit(bytes.fromhex('8b 8b 84 01 00 00 ba ff ff ff ff'))
     c.call(base + 0xd54f20)  # Salt-checked, nullable object lookup.
@@ -397,6 +508,9 @@ def handler_code(base, memory):
         c.emit(b'\xf2\x0f\x11\x83' + struct.pack('<I', target))
         c.emit(b'\x8b\x50' + bytes([source+8]))
         c.emit(b'\x89\x93' + struct.pack('<I', target+8))
+    # Object root scale, not a cached animated-node matrix. Read alongside the
+    # root pose so marker readback stays coherent while the game is paused.
+    c.emit(bytes.fromhex('8b 90 80 00 00 00 89 93 d4 01 00 00'))
     c.emit(bytes.fromhex('83 7b 0c 04'))
     c.jump(b'\x0f\x84', 'object_read')
     c.jump(b'\xe9', 'set_pose')
@@ -404,8 +518,16 @@ def handler_code(base, memory):
     c.emit(bytes.fromhex('3b 93 c0 01 00 00'))
     c.jump(b'\x0f\x85', 'wrong_parent')
     c.label('set_pose')
-    # Match the paired main-thread physics access scope used by the native
-    # console evaluator (35a16d / 35a374), including paused game sessions.
+    # Validate root-position bounds before the setter: its failure path can
+    # still change orientation. IEEE absolute bits also reject NaN/infinity.
+    c.emit(bytes.fromhex('83 7b 0c 15'))
+    c.jump(b'\x0f\x85', 'position_valid')
+    for offset in (0x20, 0x24, 0x28):
+        c.emit(b'\x8b\x43' + bytes([offset]) + bytes.fromhex('25 ff ff ff 7f 3d') + struct.pack('<f', 32768.))
+        c.jump(b'\x0f\x87', 'pose_failed')
+    c.label('position_valid')
+    # Match random_seed_allow/disallow in the main-thread console evaluator
+    # (35a16d / 35a374). The setter owns simulation/physics synchronization.
     c.call(base + 0x1b6700)
     c.emit(bytes.fromhex('8b 8b 84 01 00 00 33 d2 4c 8d 43 2c 4c 8d 8b b4 01 00 00'))
     c.emit(bytes.fromhex('83 7b 0c 07'))
@@ -496,7 +618,7 @@ def handler_code(base, memory):
     emit(c, base, memory)
     for label, status in (('miss', MISS), ('map_changed', MAP_CHANGED), ('no_set', NO_SET), ('full', FULL),
                           ('object_read', OBJECT), ('no_object', NO_OBJECT), ('attached', ATTACHED), ('pose_failed', POSE_FAILED),
-                          ('no_marker', NO_MARKER), ('wrong_parent', WRONG_PARENT)):
+                          ('no_marker', NO_MARKER), ('wrong_parent', WRONG_PARENT), ('ambiguous_object', AMBIGUOUS_OBJECT)):
         c.label(label); c.emit(b'\xb8' + struct.pack('<I', status)); c.jump(b'\xe9', 'publish')
     c.label('publish')
     c.emit(bytes.fromhex('89 43 08 8b 4c 24 38 89 4b 04'))
@@ -519,6 +641,7 @@ def install(process, memory):
     for rva, size in ((0x41b920, 16), (0x1390e50, 16), (0x1278ca0, 16), (0x1284800, 16),
                       (0xeae10, 16), (0xeb730, 16), (0x8e670, 16), (0x1267bb0, 25),
                       (0xd54f20, 16), (0xd52600, 16), (0xd52920, 16), (0x1b6700, 16), (0x1b67f0, 16),
+                      (0xd49c10, 16), (0xd49ca0, 16), (0xd3b700, 16), (0xd3170f, 12),
                       (0xd47970, 16), (0xd3b0e0, 16), (0xd47a20, 16), (0xee120, 16),
                       (0x84790, 16), (0x12980a0, 16), (0x1288d20, 16), (0x1289170, 16), (0x128b750, 16),
                       (0xdf3f40, 16), (0xd78c90, 16), (0xd771b0, 16), (0xe23500, 16),
@@ -537,7 +660,8 @@ def install(process, memory):
         if process.read(process.base+rva, size) != process.image.data[offset:offset+size]:
             raise ValueError('Native collision/point code differs from the verified build')
     from .mantini_action_state import attachment_guard, PARENT_CHECK
-    code = handler_code(process.base, memory)
+    code = handler_code(process.base, memory, getattr(process, 'reach_object_batch_code', 0),
+                        getattr(process,'runtime_snapshot_code',0))
     guard_at = CODE + ((len(code)+15) & ~15)
     guard = attachment_guard(process.base, memory+guard_at, memory)
     if guard_at+len(guard) > CODE+CODE_SIZE: raise ValueError('Spatial callback exceeds its allocation')
@@ -553,4 +677,4 @@ def install(process, memory):
     process.patch(process.base+PARENT_CHECK, bytes.fromhex('83 78 14 ff 75 04 b0 01 eb 07'),
                   b'\xe9'+struct.pack('<i', memory+guard_at-process.base-PARENT_CHECK-5)+b'\x90'*5)
     process.mantini_spatial_mailbox = memory+MAILBOX
-    process.mantini_pose_version = 9
+    process.mantini_pose_version = 11

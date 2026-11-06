@@ -113,7 +113,7 @@ def emit(c, base, memory):
     c.label('actions_restore')
     b('8b 10 3b 93 00 02 00 00'); branch('0f 85', 'miss')
     b('48 89 44 24 20 c7 83 a4 02 00 00 00 00 00 00 c7 83 a0 02 00 00 00 00 00 00')
-    c.call(base+0x1b6700)  # Same physics-write scope as native console evaluation.
+    c.call(base+0x1b6700)  # random_seed_allow, as in native console evaluation.
     c.label('action_weapon')
     weapon_record()
     b('41 83 3a ff'); branch('0f 84', 'action_weapon_next')
