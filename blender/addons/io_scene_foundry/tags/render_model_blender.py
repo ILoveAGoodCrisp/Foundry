@@ -394,7 +394,7 @@ class RenderModelTag(RenderModelMetadataTag):
                 
             objects.extend(ios)
             
-        for cmesh in clone_meshes:
+        for cmesh in clone_meshes if utils.scene_set_registration_enabled() else ():
             tmesh = original_meshes_by_perm_name.get(cmesh.permutation.clone_name)
             if tmesh is None:
                 continue

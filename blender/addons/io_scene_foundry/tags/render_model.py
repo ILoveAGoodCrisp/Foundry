@@ -5,6 +5,7 @@ from typing import cast
 
 from .backend import TagDocument
 from .blender import BlenderTag
+from .render_geometry import with_legacy_index_topology
 from .prefab import (ScenarioStructureBspMetadataTag, StructureBspCompressionBounds,
                      StructureBspRenderMaterial, StructureBspRenderMesh,
                      StructureBspRenderPart, StructureBspRenderWater)
@@ -407,6 +408,7 @@ class RenderModelMetadataTag(BlenderTag, TagDocument):
 
     def render_meshes(self) -> list[StructureBspRenderMesh]:
         """Decode every model mesh through blam-tags' cross-game decoder."""
+        decode_tag = with_legacy_index_topology(self.tag)
         instance_mesh_index = self.instance_mesh_index()
         if instance_mesh_index >= 0:
             # The decoder emits triangle ranges per part, whereas placements
@@ -414,7 +416,8 @@ class RenderModelMetadataTag(BlenderTag, TagDocument):
             # as its own part so material batching cannot merge placements.
             # Use a detached tag: the source's parts and strip offsets must not
             # be changed, and the decoder must convert each strip separately.
-            decode_tag = self.api.TagFile.read_from_bytes(self.tag.write_to_bytes())
+            if decode_tag is self.tag:
+                decode_tag = self.api.TagFile.read_from_bytes(self.tag.write_to_bytes())
             geometry = self.required_field(decode_tag.root(), 'render geometry').as_struct()
             mesh = self.block(geometry, 'meshes')[instance_mesh_index]
             parts = self.block(mesh, 'parts')
@@ -430,9 +433,7 @@ class RenderModelMetadataTag(BlenderTag, TagDocument):
                 self.required_field(part, 'subpart count').set(1)
             for index in reversed(range(original_count)):
                 parts.delete(index)
-            decoded = decode_tag.render_model_meshes()
-        else:
-            decoded = self.tag.render_model_meshes()
+        decoded = decode_tag.render_model_meshes()
         records = []
         for index, mesh in enumerate(decoded):
             node_indices = tuple(tuple(map(int, value)) for value in mesh['node_indices'])

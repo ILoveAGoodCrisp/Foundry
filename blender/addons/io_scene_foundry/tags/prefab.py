@@ -26,6 +26,7 @@ from ..constants import (
 from .backend import TagDocument, TagReference
 from .blender import BlenderTag
 from .metadata import enum_index
+from .render_geometry import with_legacy_index_topology
 from .. import utils
 
 
@@ -186,6 +187,8 @@ class StructureBspInstance:
     disallow_lighting_samples: bool
     streaming: int
     world_bound_sphere_radius: float
+    fade_pixels_start: int = 0
+    fade_pixels_end: int = 0
 
 
 @dataclass(frozen=True)
@@ -939,6 +942,8 @@ class ScenarioStructureBspMetadataTag(BlenderTag, TagDocument):
                     element, 'streaming priority', ('default', 'higher', 'highest'), 0),
                 world_bound_sphere_radius=float(optional_value(
                     element, 'world bounding sphere radius', 0.0)),
+                fade_pixels_start=int(optional_value(element, 'fade pixels start', 0)),
+                fade_pixels_end=int(optional_value(element, 'fade pixels end', 0)),
                 **vectors,
             ))
         return records
@@ -1094,7 +1099,7 @@ class ScenarioStructureBspMetadataTag(BlenderTag, TagDocument):
                     'compression bounds')
             compression_indices[definition.mesh_index] = definition.compression_index
 
-        decoded = self.tag.sbsp_render_meshes(compression_indices)
+        decoded = with_legacy_index_topology(self.tag).sbsp_render_meshes(compression_indices)
         if len(decoded) != mesh_count:
             raise ValueError(
                 f'{self.path}: decoded {len(decoded)} of {mesh_count} render meshes')

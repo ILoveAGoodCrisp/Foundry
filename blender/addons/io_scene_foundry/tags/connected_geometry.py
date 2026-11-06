@@ -517,6 +517,8 @@ class Instance:
         instance.not_block_aoe = record.not_block_aoe
         instance.decal = record.decal
         instance.imposter_transition = record.imposter_transition
+        instance.fade_pixels_start = getattr(record, 'fade_pixels_start', 0)
+        instance.fade_pixels_end = getattr(record, 'fade_pixels_end', 0)
         instance.pathfinding = PathfindingPolicy(record.pathfinding)
         instance.lightmapping = LightmappingPolicy(record.lightmapping)
         instance.imposter = ImposterPolicy(record.imposter)
@@ -569,6 +571,8 @@ class Instance:
         nwo.poop_imposter_brightness = self.imposter_brightness
         nwo.poop_imposter_transition_distance = self.imposter_transition * (1 / WU_SCALAR)
         nwo.poop_imposter_transition_distance_auto = self.imposter_transition <= 0
+        nwo.poop_fade_pixels_start = self.fade_pixels_start
+        nwo.poop_fade_pixels_end = self.fade_pixels_end
         nwo.poop_lightmap_resolution_scale = self.lightmap_res
         
         # Large render-only sky meshes can fail Tool's plane-through-point

@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from .backend import TagDocument, TagPathInput, TagReference
 from .blender import BlenderTag
 from .scenario_markers import block_definition, block_fields
+from .scenario_node_orientations import ScenarioNodeOrientations, read_node_orientations
 
 if TYPE_CHECKING:
     import blam_tags
@@ -44,6 +45,7 @@ class ScenarioObjectPlacement:
     parent_index: int
     bsps: frozenset[int]
     not_automatically: bool = False
+    node_orientations: ScenarioNodeOrientations | None = None
 
 
 @dataclass(frozen=True)
@@ -1068,7 +1070,7 @@ class ScenarioMetadataTag(BlenderTag, ScenarioDocument):
         if children is None:
             return []
         return [reference for element in children
-                if (reference := self.reference(element, 'tag')) is not None
+                if (reference := self.reference(element, 'child scenario' if self.game == 'halo1' else 'tag')) is not None
                 and self.path_exists(reference)]
 
     def object_placements(self):
@@ -1164,6 +1166,7 @@ class ScenarioMetadataTag(BlenderTag, ScenarioDocument):
                     parent_index=parent_index,
                     bsps=frozenset(bsps),
                     not_automatically=not_automatically,
+                    node_orientations=read_node_orientations(object_data),
                 ))
         return len(object_names), folders, placements
 
