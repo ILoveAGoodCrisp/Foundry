@@ -40,7 +40,7 @@ from ..tags.structure_design_blender import StructureDesignTag
 from ..tags.globals import FPARMS, GlobalsTag
 from ..game.camera_fov import read_cinematic_film_aperture
 
-from ..tags.backend import ImportInfoSource, TagDocument
+from ..tags.backend import ImportInfoSource, TagDocument, read_only_tags
 from ..tags.prefab import PrefabTag
 from ..tags.scenario import ScenarioMetadataTag
 from ..tags.sky_blender import SkyTag
@@ -93,7 +93,7 @@ from .. import utils, foundry_output
 from ..coordinate_system import CoordinateSystem
 from .model_to_instance import ModelInstance
 from .import_mesh import make_mesh_editable
-from functools import partial
+from functools import partial, wraps
 
 IMPORT_DIALOG_WIDTH = 600
 
@@ -771,6 +771,7 @@ def draw_scenario_import_sections(operator, layout, corinth, show_template=True,
     if show_scenario_content:
         view_box.prop(operator, "tag_scenario_import_objects")
         view_box.prop(operator, "tag_scenario_import_markers")
+        view_box.prop(operator, "tag_scenario_import_ai_points")
         view_box.prop(operator, "tag_scenario_import_decals")
         view_box.prop(operator, "tag_scenario_import_decorators",
                       text="Import Detail Objects" if game == 'halo1' else "Import Decorators")
@@ -832,6 +833,7 @@ def draw_cinematic_import_sections(operator, layout, corinth):
     content.prop(operator, "tag_sky")
     content.prop(operator, "tag_scenario_import_objects")
     content.prop(operator, "tag_scenario_import_markers")
+    content.prop(operator, "tag_scenario_import_ai_points")
     content.prop(operator, "tag_scenario_import_decals")
     content.prop(operator, "tag_scenario_import_decorators")
     view = import_options_box(viewing_column, "Blender Viewing")
@@ -1075,58 +1077,47 @@ def add_decorator_cloud_instancer(cloud: bpy.types.Object, game_object_collectio
     source = _decorator_instance_source_empty(cloud, game_object_collection)
     return _add_decorator_cloud_instance_nodes(cloud, source)
 
-def _armature_pose_bones_in_node_order(armature: bpy.types.Object, node_count: int) -> list[bpy.types.PoseBone]:
-    pose_bones = armature.pose.bones
-    return [
-        pose_bones[bone.name]
-        for bone in armature.data.bones[:node_count]
-        if bone.name in pose_bones
-    ]
-
-def _pose_bone_rest_local_matrix(bone: bpy.types.PoseBone) -> Matrix:
-    matrix = bone.bone.matrix_local.copy()
-    if bone.parent is not None:
-        return bone.parent.bone.matrix_local.inverted_safe() @ matrix
-
-    return matrix
-
-def _apply_scenario_node_orientations(armature: bpy.types.Object, node_mask: list[bool], orientations) -> int:
-    if armature is None or armature.type != 'ARMATURE' or not node_mask or not orientations:
+def _apply_scenario_node_orientations(armature: bpy.types.Object, pose, nodes) -> int:
+    if armature is None or armature.type != 'ARMATURE' or pose is None:
         return 0
+    # The engine ignores saved poses whose skeleton no longer matches the model.
+    if pose.node_count != len(nodes):
+        utils.print_warning(f'{armature.name}: scenario pose has {pose.node_count} nodes, model has {len(nodes)}; ignoring pose')
+        return 0
+    missing = [node.name for node in nodes if node.name not in armature.pose.bones]
+    if missing:
+        raise ValueError(f'{armature.name}: scenario pose bones are missing: {", ".join(missing)}')
 
-    orientation_iter = iter(orientations)
-    pose_bones = _armature_pose_bones_in_node_order(armature, len(node_mask))
-    applied_count = 0
-
-    for idx, bone in enumerate(pose_bones):
-        if not node_mask[idx]:
-            continue
-
-        try:
-            orientation = next(orientation_iter)
-        except StopIteration:
-            break
-
-        orientation = orientation.copy() if isinstance(orientation, Quaternion) else Quaternion(orientation)
+    targets = {}
+    matrices = []
+    for index, node in enumerate(nodes):
+        rotation = pose.rotations[index] or node.rotation
+        translation = pose.translations[index] or node.translation
+        orientation = Quaternion((rotation[3], *rotation[:3]))
         if orientation.magnitude <= 1e-6:
             orientation = Quaternion((1.0, 0.0, 0.0, 0.0))
         else:
             orientation.normalize()
+        local = Matrix.LocRotScale(Vector(translation) * 100, orientation, Vector.Fill(3, 1))
+        local = import_transform.armature_bone_matrix(local, root=node.parent_index < 0)
+        if node.parent_index >= index:
+            raise ValueError(f'{armature.name}: scenario pose model nodes are not in parent-first order')
+        matrix = matrices[node.parent_index] @ local if node.parent_index >= 0 else local
+        matrices.append(matrix)
+        targets[node.name] = matrix
 
-        base_matrix = _pose_bone_rest_local_matrix(bone)
-
-        translation, _, scale = base_matrix.decompose()
-        if bone.parent is None:
-            orientation = import_transform.quaternion(orientation)
-
-        target_matrix = Matrix.LocRotScale(translation, orientation, scale)
-        pose_matrix = base_matrix.inverted_safe() @ target_matrix
-
+    # Blender orders bones by hierarchy, not the tag's node indices. Resolve
+    # names and convert absolute targets through the actual Blender rest pose.
+    for node in nodes:
+        bone = armature.pose.bones[node.name]
+        parent_args = {}
+        if bone.parent is not None:
+            parent_args = dict(parent_matrix=targets.get(bone.parent.name, bone.parent.matrix),
+                               parent_matrix_local=bone.parent.bone.matrix_local)
         bone.rotation_mode = 'QUATERNION'
-        bone.matrix_basis = pose_matrix
-        applied_count += 1
-
-    return applied_count
+        bone.matrix_basis = bone.bone.convert_local_to_pose(
+            targets[node.name], bone.bone.matrix_local, invert=True, **parent_args)
+    return len(nodes)
 
 variant_items = []
 last_used_variant = ""
@@ -1836,6 +1827,7 @@ class NWO_Import(bpy.types.Operator):
 
     hide_props_region: bpy.props.BoolProperty(default=True, options={'HIDDEN', 'SKIP_SAVE'})
     show_import_options: bpy.props.BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
+    cancel_on_failure: bpy.props.BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
 
     directory: bpy.props.StringProperty(subtype='DIR_PATH', options={'SKIP_SAVE', 'HIDDEN'})
     files: bpy.props.CollectionProperty(type=bpy.types.OperatorFileListElement, options={'SKIP_SAVE', 'HIDDEN'})
@@ -2100,6 +2092,11 @@ class NWO_Import(bpy.types.Operator):
         description="Select a specific cinematic scene to import, or all (default)",
     )
     
+    tag_scenario_import_ai_points: bpy.props.BoolProperty(
+        name="Import AI Spawn References", default=False,
+        description="Import AI starting points and formation anchors into their native squad/group hierarchy; reference import only",
+    )
+
     tag_scenario_import_markers: bpy.props.BoolProperty(
         name="Import Metadata", default=False,
         description="Import scenario Player Starting points, Cutscene Camera Points, Cutscene Flags, and Airprobes",
@@ -2310,7 +2307,6 @@ class NWO_Import(bpy.types.Operator):
             return {'CANCELLED'}
 
         self.place_at_mouse = (self.place_at_mouse and scene_nwo.asset_type == 'scenario'
-                               and utils.valid_nwo_asset(context)
                                and Path(filepaths[0]).suffix.lower() in OBJECT_TAG_EXTS | {'.prefab', '.decorator_set'})
         
         start = time.perf_counter()
@@ -2685,6 +2681,7 @@ class NWO_Import(bpy.types.Operator):
                     importer.tag_import_design = self.tag_import_design
                     importer.tag_scenario_import_objects = self.tag_scenario_import_objects
                     importer.tag_scenario_import_markers = self.tag_scenario_import_markers
+                    importer.tag_scenario_import_ai_points = self.tag_scenario_import_ai_points
                     importer.tag_scenario_import_decals = self.tag_scenario_import_decals
                     importer.tag_scenario_import_decorators = self.tag_scenario_import_decorators
                     importer.decorator_lod = int(self.decorator_lod)
@@ -2871,6 +2868,7 @@ class NWO_Import(bpy.types.Operator):
                             importer.tag_import_lights = self.tag_import_lights
                             importer.tag_scenario_import_objects = self.tag_scenario_import_objects
                             importer.tag_scenario_import_markers = self.tag_scenario_import_markers
+                            importer.tag_scenario_import_ai_points = self.tag_scenario_import_ai_points
                             importer.tag_scenario_import_decals = self.tag_scenario_import_decals
                             importer.tag_scenario_import_decorators = self.tag_scenario_import_decorators
                             importer.tag_sky = self.tag_sky
@@ -3305,6 +3303,7 @@ class NWO_Import(bpy.types.Operator):
         
         clear_cache()
         utils.clear_external_project()
+        if self.cancel_on_failure and (failed or self.nothing_imported):return {'CANCELLED'}
         return {'FINISHED'}
     
     def link_anchor(self, context, objects):
@@ -3649,6 +3648,18 @@ class PCAInfo:
         self.pca_groups = {}
         self.pca_path = None
 
+def _game_object_import(import_method):
+    @wraps(import_method)
+    def wrapped(self, *args, **kwargs):
+        source = args[0] if args else kwargs.get('paths', kwargs.get('file'))
+        if isinstance(source, bpy.types.Object):
+            # Includes nested child models and compiled, GR2, and JMS sources.
+            with utils.suspend_scene_set_registration():
+                return import_method(self, *args, **kwargs)
+        return import_method(self, *args, **kwargs)
+    return wrapped
+
+
 class NWOImporter:
     @property
     def tag_bsp_import_havok(self):
@@ -3705,6 +3716,7 @@ class NWOImporter:
         self.tag_import_design = False
         self.tag_scenario_import_objects = False
         self.tag_scenario_import_markers = False
+        self.tag_scenario_import_ai_points = False
         self.tag_scenario_import_decals = False
         self.tag_scenario_import_decorators = False
         self.decorator_lod = 0
@@ -4059,7 +4071,8 @@ class NWOImporter:
             return self.game_object_collection_cache
 
         self.game_object_collection_cache = {
-            (collection.nwo.game_object_path, collection.nwo.game_object_variant): collection
+            (collection.nwo.game_object_path, collection.nwo.game_object_variant,
+             collection.get('foundry_object_permutations', '')): collection
             for collection in self._scene_game_object_collections()
             if collection.nwo.game_object_path
             and collection.get('foundry_source_tags_root') == str(self.tags_path.resolve())
@@ -4067,17 +4080,20 @@ class NWOImporter:
         }
         return self.game_object_collection_cache
 
-    def get_cached_game_object_collection(self, tag_path: str, variant: str=""):
-        return self._ensure_game_object_collection_cache().get((tag_path, variant))
+    def get_cached_game_object_collection(self, tag_path: str, variant: str="", *, permutations=()):
+        selection = json.dumps(sorted(permutations)) if permutations else ''
+        return self._ensure_game_object_collection_cache().get((tag_path, variant, selection))
 
-    def cache_game_object_collection(self, collection: bpy.types.Collection, tag_path: str, variant: str=""):
+    def cache_game_object_collection(self, collection: bpy.types.Collection, tag_path: str, variant: str="", *, permutations=()):
         collection.nwo.game_object_path = tag_path
         collection.nwo.game_object_variant = variant
         # A relative tag path can exist in several kits. Never reuse a preview
         # from the destination kit (or an older collection of unknown origin).
         collection['foundry_source_tags_root'] = str(self.tags_path.resolve())
         collection['foundry_source_game'] = self.game
-        self._ensure_game_object_collection_cache()[(tag_path, variant)] = collection
+        selection = json.dumps(sorted(permutations)) if permutations else ''
+        collection['foundry_object_permutations'] = selection
+        self._ensure_game_object_collection_cache()[(tag_path, variant, selection)] = collection
         return collection
 
     def register_control_rig_actions(self, armature: bpy.types.Object, actions):
@@ -4210,6 +4226,8 @@ class NWOImporter:
     def _ensure_region_entry(self, region: str, set_type: utils.SetType | None = None):
         if not region:
             return
+        if not utils.scene_set_registration_enabled():
+            return region
 
         entry = self.scene_nwo.regions_table.get(region, 0)
         if not entry:
@@ -4224,6 +4242,8 @@ class NWOImporter:
     def _ensure_permutation_entry(self, permutation: str, set_type: utils.SetType | None = None):
         if not permutation:
             return
+        if not utils.scene_set_registration_enabled():
+            return permutation
 
         entry = self.scene_nwo.permutations_table.get(permutation, 0)
         if not entry:
@@ -4683,7 +4703,8 @@ class NWOImporter:
         self._create_fp_game_camera(fp_collection, armature, utils.get_pose_bone(armature, "camera_control"), fp_camera_fov)
         return fp_objects, fp_arms_path, change_colors
 
-    def import_object(self, paths, existing_armature, pose=None, make_non_export=False, for_instance_conversion=False, return_cin_stuff=False, blender_scene=None, parent_collection=None) -> tuple[list[bpy.types.Object], list] | bpy.types.Collection:
+    @_game_object_import
+    def import_object(self, paths, existing_armature, pose=None, make_non_export=False, for_instance_conversion=False, return_cin_stuff=False, blender_scene=None, parent_collection=None, *, region_permutations=()) -> tuple[list[bpy.types.Object], list] | bpy.types.Collection:
         imported_objects = []
         imported_animations = []
         armature = None
@@ -4813,7 +4834,7 @@ class NWOImporter:
                                     temp_variant = model.get_model_variants()[0]
 
                             cache_key = None
-                            if self._should_cache_object_import(existing_armature, pose, make_non_export, for_instance_conversion, return_cin_stuff):
+                            if not region_permutations and self._should_cache_object_import(existing_armature, pose, make_non_export, for_instance_conversion, return_cin_stuff):
                                 cache_key = self._get_object_import_cache_key(source_file, temp_variant)
                                 cached = self.get_cached_object_import(cache_key, scene_collection)
                                 if cached is not None:
@@ -4823,6 +4844,13 @@ class NWOImporter:
                             
                             allowed_region_permutations = (model.get_halo1_region_permutations(self.tag_permutation) if obj.game == 'halo1'
                                                            else model.get_variant_regions_and_permutations(temp_variant, self.tag_state))
+                            if region_permutations:
+                                overrides = dict(region_permutations)
+                                if not allowed_region_permutations:
+                                    allowed_region_permutations = {(region, permutation)
+                                        for region, choices in model.render_regions().items() for permutation in choices}
+                                allowed_region_permutations = {(r, p) for r, p in allowed_region_permutations if r not in overrides}
+                                allowed_region_permutations.update(overrides.items())
                             selection = temp_variant or self.tag_permutation
                             if selection:
                                 model_collection = bpy.data.collections.new(f"{model.tag_path.ShortName} [{selection}]")
@@ -4852,7 +4880,7 @@ class NWOImporter:
                                 
                             # possible compass driver = abs(var/pi / (2*pi))
                             if render:
-                                render_objects, armature = self.import_render_model(render, model_collection, None if weapon_parent is not None or vehicle_biped is not None else existing_armature, allowed_region_permutations, allow_control_rig=(not uses_fp_arms))
+                                render_objects, armature = self.import_render_model(render, model_collection, None if weapon_parent is not None or vehicle_biped is not None else existing_armature, allowed_region_permutations, allow_control_rig=(not uses_fp_arms and not pose))
                                 set_variant_property(armature, model, selection)
                                 if obj.game == 'halo1':
                                     set_shader_permutation_property(
@@ -4861,8 +4889,9 @@ class NWOImporter:
                                 if pose:
                                     print(f"--- Posing {obj.tag_path.ShortName}")
                                     self.context.view_layer.update()
-                                    node_mask, orientations = pose
-                                    _apply_scenario_node_orientations(armature, node_mask, orientations)
+                                    with utils.TagImportMover(self.tags_dir, render) as pose_mover:
+                                        with RenderModelTag(path=pose_mover.tag_path) as pose_model:
+                                            _apply_scenario_node_orientations(armature, pose, pose_model.nodes())
                                     self.context.view_layer.update()
                                 
                                 if self.tag_import_attachments:
@@ -5200,7 +5229,9 @@ class NWOImporter:
         #     imported_objects.extend(imported_file_objects)
         #     return imported_objects
         
-        with ObjectTag(path=child_object.child_object, raise_on_error=False) as obj:
+        with ObjectTag(path=child_object.child_object, tag_must_exist=True, raise_on_error=False) as obj:
+            if not obj.valid:
+                return imported_objects
             model_path = obj.get_model_tag_path_full()
             if not model_path or not Path(model_path).exists():
                 return imported_objects
@@ -5760,42 +5791,24 @@ class NWOImporter:
     
     def _scenario_objects_to_blender(self, scenario, parent_collection=None, bvh=None, bsp_indices=None):
         from .scenario.objects import read_scenario_objects, apply_object_properties, object_import_matrix
+        from .scenario.object_collections import ObjectCollections
         from ..tags.scenario_objects import object_types
         records = read_scenario_objects(scenario)
         authored = {(point.block, point.name): point for point, _, _ in records}
         named = {index: (point, parent) for point, parent, index in records if point.unique_name}
-        object_name_count, folder_records, placements = scenario.object_placements()
+        object_name_count, _, placements = scenario.object_placements()
         objects = []
         child_objects = {}
         skeleton_poses = []
 
-        objects_collection = bpy.data.collections.new(name=f"{scenario.tag_path.ShortName}_objects")
-        if parent_collection is None:
-            bpy.context.scene.collection.children.link(objects_collection)
-        else:
-            parent_collection.children.link(objects_collection)
-
-        folders = []
-        for record in folder_records:
-            folder = bpy.data.collections.new(record.name)
-            folders.append(folder)
-        for folder, record in zip(folders, folder_records):
-            if 0 <= record.parent_index < len(folders):
-                folders[record.parent_index].children.link(folder)
-            else:
-                objects_collection.children.link(folder)
-
+        hierarchy = None
         named_objects = [None] * object_name_count
-        used_folders = set()
         for block_name, *_ in object_types(scenario.game):
             block_placements = [placement for placement in placements
                                 if placement.block_name == block_name]
             if not block_placements:
                 continue
             print(f"Creating Scenario {block_name.capitalize()} Objects")
-            collection = bpy.data.collections.new(name=block_name)
-            objects_collection.children.link(collection)
-            used_collection = False
             for placement in block_placements:
                 if placement.definition is None:
                     continue
@@ -5817,21 +5830,15 @@ class NWOImporter:
                     named_objects[placement.name_index] = ob
                 if placement.parent_index >= 0:
                     child_objects[ob] = placement.parent_index
-                if 0 <= placement.folder_index < len(folders):
-                    folder = folders[placement.folder_index]
-                    folder.objects.link(ob)
-                    used_folders.add(folder)
-                else:
-                    collection.objects.link(ob)
-                    used_collection = True
+                if hierarchy is None:
+                    hierarchy = ObjectCollections(bpy.context.scene, parent=parent_collection, source=scenario.path,
+                                                  blocks=(point.block for point, _, _ in records))
+                hierarchy.place(ob, block_name, point.editor_folder)
                 if placement.not_automatically:
                     ob.hide_set(True)
                     ob.hide_render = True
                 objects.append(ob)
-                skeleton_poses.append(None)
-
-            if not used_collection:
-                bpy.data.collections.remove(collection)
+                skeleton_poses.append(placement.node_orientations)
 
         for ob, parent_index in child_objects.items():
             if 0 <= parent_index < len(named_objects):
@@ -5840,12 +5847,6 @@ class NWOImporter:
                     world = ob.matrix_world.copy()
                     ob.parent = parent
                     ob.matrix_world = world
-
-        for folder in folders:
-            if folder in used_folders:
-                continue
-            if not any(child in used_folders for child in folder.children_recursive):
-                bpy.data.collections.remove(folder)
 
         return objects, skeleton_poses
 
@@ -6120,6 +6121,11 @@ class NWOImporter:
                                             
                     def import_scenario_data(child_scenario, child_collection):
                         first_object = len(imported_objects)
+                        if self.tag_scenario_import_ai_points and child_scenario is scenario:
+                            from ..tags.scenario_ai import read as read_ai
+                            from .scenario.ai import import_catalog
+                            catalog = read_ai(self.tags_dir, scenario.path, scenario.game)
+                            imported_objects.extend(import_catalog(self.context, catalog, child_collection))
                         if self.tag_scenario_import_objects:
                             game_objects, skeleton_poses = self._scenario_objects_to_blender(
                                 child_scenario, child_collection, structure_collision, bsp_indices)
@@ -6146,7 +6152,7 @@ class NWOImporter:
                                         if game_object_collection is None:
                                             continue
                                         
-                                        merged_collection = merge_collection(game_object_collection, has_skeleton_pose) 
+                                        merged_collection = merge_collection(game_object_collection, keep_pose=has_skeleton_pose)
                                         imported_objects.extend(game_object_collection.all_objects)
                                         self.scene_collection.children.unlink(game_object_collection)
                                         # bpy.data.collections.link(game_object_collection)
@@ -6213,6 +6219,7 @@ class NWOImporter:
                     import_content = (
                         self.tag_scenario_import_objects
                         or self.tag_scenario_import_markers
+                        or self.tag_scenario_import_ai_points
                         or self.tag_scenario_import_decals
                         or self.tag_scenario_import_decorators
                     )
@@ -6420,6 +6427,7 @@ class NWOImporter:
         
         return assign_region(design_objects)
     
+    @_game_object_import
     def import_prefab(self, file, bsp_collection=None):
         imported_objects = []
         is_game_object = isinstance(file, bpy.types.Object)
@@ -6523,6 +6531,7 @@ class NWOImporter:
             
         return particle_model_objects
     
+    @_game_object_import
     def import_decorator_set(self, file, build_materials, extract_bitmaps, single_type=None, lod=0, only_single_type=False, sprite_index=None):
         print("Importing Decorator Set")
         
@@ -6706,13 +6715,16 @@ class NWOImporter:
         return objects
 
 
-    def set_poop_policies(self, ob):
+    def set_poop_policies(self, ob, *, fade_name=None):
         # ASS geometry copies share a template object. Instance policy must
         # come from this name, rather than inherited flags on the first copy.
         for name in ('poop_lighting', 'poop_pathfinding', 'poop_render_only', 'poop_chops_portals',
                      'poop_does_not_block_aoe', 'poop_excluded_from_lightprobe', 'poop_decal_spacing'):
             ob.nwo.property_unset(name)
         if self.game in {'halo3', 'halo3odst'}:
+            from ..legacy.instance_fade import instance_pixel_fade
+            ob.nwo.poop_fade_pixels_start, ob.nwo.poop_fade_pixels_end = instance_pixel_fade(
+                ob.name if fade_name is None else fade_name)
             # Unmarked instances let Tool choose, which can vary by geometry.
             # Keep that editable choice instead of forcing a lighting policy.
             ob.nwo.poop_lighting = 'automatic'
@@ -7170,6 +7182,11 @@ class NWO_OT_ImportFromDrop(bpy.types.Operator):
         items=items_cinematic_scene,
     )
     
+    tag_scenario_import_ai_points: bpy.props.BoolProperty(
+        name="Import AI Spawn References", default=False,
+        description="Import AI starting points and formation anchors into their native squad/group hierarchy; reference import only",
+    )
+
     tag_scenario_import_markers: bpy.props.BoolProperty(
         name="Import Metadata", default=False,
         description="Import scenario Player Starting points, Cutscene Camera Points, Cutscene Flags, and Airprobes",
@@ -7485,13 +7502,10 @@ class NWO_OT_ImportFromDrop(bpy.types.Operator):
             self.report({'WARNING'}, 'Only asset sidecar.xml files can be imported')
             utils.clear_external_project()
             return {'CANCELLED'}
+        # Scenario drops are placements, even with an armature selected or before saving the asset.
         self.place_at_mouse = (not self.from_file_browser and not self.from_asset_wizard
-                               and scene_nwo.asset_type == 'scenario' and utils.valid_nwo_asset(context)
+                               and scene_nwo.asset_type == 'scenario'
                                and (suffix == '.prefab' or suffix == '.decorator_set' or suffix in OBJECT_TAG_EXTS))
-        if suffix == '.weapon' and self.attach_weapon_to_selected_armature and _selected_weapon_parent(context) is not None:
-            self.place_at_mouse = False
-        if suffix == '.vehicle' and self.attach_selected_biped_to_vehicle and _selected_weapon_parent(context) is not None:
-            self.place_at_mouse = False
         self.has_variants = False
         self.has_permutations = False
         self.has_zone_sets = False
@@ -7993,13 +8007,16 @@ class NWO_FH_ImportShaderAsMaterial(bpy.types.FileHandler):
     def poll_drop(cls, context):
         return (context.area and context.area.type in {'NODE_EDITOR', 'VIEW_3D', 'PROPERTIES'})
     
-def merge_collection(collection: bpy.types.Collection, suffix="Marker"):
-    """Reduces a collection down to just the meshes. Clearing markers and armatures"""
+def merge_collection(collection: bpy.types.Collection, suffix="Marker", *, keep_pose=False):
+    """Collect preview meshes/lights, retaining rig dependencies for saved poses."""
     # utils.deselect_all_objects()
     # any_parents = False
     # to_remove_objects = []
     # to_remove_data = []
     allowed_types = {'MESH', 'LIGHT'}
+    if keep_pose:
+        # Keep pose and attachment dependencies evaluated after unlinking the source.
+        allowed_types.update({'ARMATURE', 'EMPTY'})
     merged_collection = bpy.data.collections.new(f"{collection.name} {suffix}")
     # if keep_armature:
     #     allowed_types.add('ARMATURE')
@@ -8178,6 +8195,59 @@ def setup_materials(context: bpy.types.Context, importer: NWOImporter, starting_
                     layout_nodes(mat.node_tree)
 
 
+def import_game_instance_geometry(context, ob, *, use_mips=True, build_blender_materials=True,
+                                  always_extract_bitmaps=False, decorator_lod=1, permutations=()):
+    """Attach the same cached render preview used by scenario object markers."""
+    tag_path_rel = utils.relative_path(ob.nwo.marker_game_instance_tag_name)
+    tag_path_full = Path(utils.get_tags_path(), tag_path_rel)
+    variant = ob.nwo.marker_game_instance_tag_variant_name.lower()
+    if not tag_path_full.is_file():
+        raise ValueError(f'Tag does not exist: {tag_path_full}')
+
+    importer = NWOImporter(context)
+    preview_variant = (f'{variant}:sprite:{ob.nwo.detail_object_sprite_index}'
+                       if tag_path_full.suffix.lower() == '.detail_object_collection' else variant)
+    collection = importer.get_cached_game_object_collection(tag_path_rel, preview_variant, permutations=permutations)
+    with read_only_tags(), import_mips(use_mips):
+        if collection is None:
+            starting_objects, starting_collections = set(bpy.data.objects), set(bpy.data.collections)
+            starting_materials, starting_meshes = set(bpy.data.materials), set(bpy.data.meshes)
+            try:
+                suffix = 'Marker'
+                if tag_path_full.suffix.lower() == '.prefab':
+                    suffix = 'Prefab'
+                    collection = importer.import_prefab(ob)
+                elif tag_path_full.suffix.lower() in {'.decorator_set', '.detail_object_collection'}:
+                    suffix = 'Decorator'
+                    collection = importer.import_decorator_set(ob, build_blender_materials, always_extract_bitmaps,
+                        single_type=ob.nwo.marker_game_instance_tag_variant_name, lod=decorator_lod, only_single_type=True,
+                        sprite_index=ob.nwo.detail_object_sprite_index if tag_path_full.suffix.lower() == '.detail_object_collection' else None)
+                else:
+                    collection = importer.import_object(ob, None, region_permutations=permutations)
+                if collection is None:
+                    raise ValueError(f'No model tag for game object: {tag_path_rel}')
+
+                merged = merge_collection(collection, suffix=suffix)
+                context.scene.collection.children.unlink(collection)
+                setup_materials(context, importer, starting_materials, merged.all_objects,
+                                build_blender_materials, always_extract_bitmaps)
+                set_imported_face_prop_colors(starting_meshes)
+                collection = importer.cache_game_object_collection(merged, tag_path_rel, preview_variant, permutations=permutations)
+            except Exception:
+                # An unsuccessful preview must not leave loose imported geometry
+                # in the scene or disturb another marker's cached collection.
+                bpy.data.batch_remove((set(bpy.data.objects) - starting_objects)
+                                      | (set(bpy.data.collections) - starting_collections))
+                raise
+
+    ob.instance_type = 'COLLECTION'
+    ob.instance_collection = collection
+    ob.nwo.marker_instance = True
+    ob.select_set(True)
+    context.view_layer.objects.active = ob
+    return collection
+
+
 class NWO_ImportGameInstanceTag(bpy.types.Operator):
     bl_idname = "nwo.import_game_instance_tag"
     bl_label = "Import Game Tag"
@@ -8231,52 +8301,13 @@ class NWO_ImportGameInstanceTag(bpy.types.Operator):
     def execute(self, context):
         if not utils.require_project(self):
             return {'CANCELLED'}
-        ob = context.object
-        scene_nwo = utils.get_scene_props()
-        tag_path = ob.nwo.marker_game_instance_tag_name
-        variant = ob.nwo.marker_game_instance_tag_variant_name.lower()
-        
-        tag_path_rel = utils.relative_path(tag_path)
-        tag_path_full = Path(utils.get_tags_path(), tag_path_rel)
-        
-        if not tag_path_full.exists():
-            self.report({'WARNING'}, f"Tag does not exist: {tag_path_full}")
+        try:
+            import_game_instance_geometry(context, context.object, use_mips=self.use_mips,
+                build_blender_materials=self.build_blender_materials,
+                always_extract_bitmaps=self.always_extract_bitmaps, decorator_lod=int(self.decorator_lod))
+        except ValueError as exc:
+            self.report({'WARNING'}, str(exc))
             return {'CANCELLED'}
-        
-        importer = NWOImporter(context)
-        collection = importer.get_cached_game_object_collection(tag_path_rel, variant)
-        with import_mips(self.use_mips):
-            if collection is None:
-                starting_materials = set(bpy.data.materials)
-                starting_meshes = set(bpy.data.meshes)
-
-                suffix = "Marker"
-                if tag_path_full.suffix.lower() == ".prefab":
-                    suffix = "Prefab"
-                    collection = importer.import_prefab(ob)
-                elif tag_path_full.suffix.lower() == ".decorator_set":
-                    suffix = "Decorator"
-                    collection = importer.import_decorator_set(ob, self.build_blender_materials, self.always_extract_bitmaps, single_type=variant, lod=int(self.decorator_lod), only_single_type=True)
-                else:
-                    collection = importer.import_object(ob, None)
-                if collection is None:
-                    self.report({'WARNING'}, f"No model tag for game object: {tag_path_rel}")
-                    return {'CANCELLED'}
-
-                merged_collection = merge_collection(collection, suffix=suffix)
-                context.scene.collection.children.unlink(collection)
-                collection = importer.cache_game_object_collection(merged_collection, tag_path_rel, variant)
-
-                setup_materials(context, importer, starting_materials, collection.all_objects, self.build_blender_materials, self.always_extract_bitmaps)
-                set_imported_face_prop_colors(starting_meshes)
-
-        ob.instance_type = 'COLLECTION'
-        ob.instance_collection = collection
-        ob.nwo.marker_instance = True
-        
-        ob.select_set(True)
-        context.view_layer.objects.active = ob
-        
         return {"FINISHED"}
     
     def draw(self, context):

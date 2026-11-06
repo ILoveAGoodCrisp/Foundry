@@ -9,6 +9,7 @@ from .tools.decal_exporter import export_decals
 from .tools.decorator_exporter import export_decorators
 from .tools.airprobe_exporter import export_airprobes
 from .tools.scenario.metadata import export_scenario_metadata
+from .tools.scenario.objects import export_scenario_objects
 
 from . import utils, runtime_state
 
@@ -168,6 +169,10 @@ def save_object_positions_to_tags(dummy):
         return
 
     asset_type = nwo.asset_type
+
+    if nwo.scenario_objects_export_on_save and asset_type == 'scenario':
+        print("Exporting Scenario Objects")
+        export_scenario_objects(context=bpy.context)
 
     if nwo.scenario_metadata_export_on_save and asset_type == 'scenario':
         print("Exporting Scenario Metadata")

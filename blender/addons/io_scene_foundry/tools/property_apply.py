@@ -51,7 +51,8 @@ all_prefixes = mesh_prefixes | marker_prefixes
 import bpy
 
 from ..constants import VALID_FRAMES, VALID_MESHES
-from ..utils import is_corinth, get_prefs, is_frame, material_add_visibility
+from ..utils import is_corinth, get_prefs, get_game, is_frame, material_add_visibility, poll_ui
+from ..legacy.instance_fade import strip_instance_pixel_fade
 from ..tools.materials import convention_materials, find_standard_material
 
 special_materials = (
@@ -228,6 +229,11 @@ def apply_prefix_bulk(objects):
                                         '_connected_geometry_mesh_type_water_physics_volume'}:
                 prefixes = ('~',) + prefixes
             no_prefix = _strip_import_prefixes(ob.name, prefixes) or 'mesh'
+            if get_game() in {'halo3', 'halo3odst'} and (
+                    ob.data.nwo.mesh_type == '_connected_geometry_mesh_type_poop'
+                    or (ob.data.nwo.mesh_type == '_connected_geometry_mesh_type_default'
+                        and poll_ui(('scenario', 'prefab', 'multi_prefab')))):
+                no_prefix = strip_instance_pixel_fade(no_prefix) or 'mesh'
             prefix = mesh_type[prefix_type]
         else:
             continue

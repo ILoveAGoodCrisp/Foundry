@@ -10,6 +10,11 @@ def main():
     sln_dir_path = abs_file.parent.parent.parent
     extension_path = Path(sln_dir_path, "blender", "addons", "io_scene_foundry")
 
+    # The live viewport ships its capture helper; rebuild from checked-in source.
+    import subprocess
+    subprocess.run([sys.executable, str(sln_dir_path / 'blender/build_game_view_capture.py')], check=True)
+    subprocess.run([sys.executable, str(sln_dir_path / 'blender/build_crash_report.py')], check=True)
+
     # Store the package's build time, not a launch time or installed file mtime.
     sys.path.insert(0, str(extension_path))
     from build_metadata import package_build

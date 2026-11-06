@@ -221,6 +221,12 @@ class NWO_HaloLauncherGameSettings(bpy.types.Panel):
         row = col.row()
         row.prop(scene_nwo_halo_launcher, "game_default", expand=True)
         draw_game_launcher_settings(scene_nwo_halo_launcher, col)
+        from .. import features
+        if features.LIVE_VIEW:
+            from ..tools.game_view_launch import draw_launch_settings
+            col.separator()
+            col.label(text="Live View")
+            draw_launch_settings(col,context)
 
 def draw_game_launcher_settings(scene_nwo_halo_launcher, col):
     game = utils.project_game_for_mcc(bpy.context)
@@ -232,7 +238,7 @@ def draw_game_launcher_settings(scene_nwo_halo_launcher, col):
         # Use the selected project, rather than the Reach/H4 engine split.
         if game == 'Halo1':
             col.prop(scene_nwo_halo_launcher, 'h1_tag_reload')
-        if game in {'Halo2', 'Halo3', 'Halo3ODST'}:
+        if game in {'Halo1', 'Halo2', 'Halo3', 'Halo3ODST'}:
             col.prop(scene_nwo_halo_launcher, 'enable_haloscript')
         for prop in ("use_play", "insertion_point_index", "initial_zone_set",
                      "custom_functions", "show_debugging", "run_game_scripts", "forge"):
@@ -1684,6 +1690,13 @@ def foundry_toolbar(layout, context, *, standalone=False):
             text="" if icons_only else "Tag Test",
             icon_value=get_icon_id("tag_test"),
         )
+        from .. import features
+        if features.LIVE_VIEW:
+            sub1.operator(
+                "nwo.game_view_launch",
+                text="" if icons_only else "Live View",
+                icon='RESTRICT_VIEW_OFF',
+            ).from_bar=True
         _draw_toolbar_popover(sub1, "NWO_PT_HaloLauncherGameSettings")
         sub2 = row.row(align=True)
         sub2.operator(

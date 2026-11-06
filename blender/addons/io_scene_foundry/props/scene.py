@@ -3497,6 +3497,17 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
     asset_editor_pinned: bpy.props.BoolProperty(options=set())
     output_tags_expanded: bpy.props.BoolProperty(default=True, options=set())
     asset_editor_expanded: bpy.props.BoolProperty(default=True, options=set())
+    scenario_settings_tab: bpy.props.EnumProperty(
+        name="Scenario Settings",
+        description="Scenario settings to display in the Asset Editor",
+        items=[
+            ('setup', "Setup", "Scenario template, export setup, and skies"),
+            ('content', "Content", "Objects, markers, cameras, decals, decorators, and prefabs"),
+            ('lighting', "Lighting", "Lights, lightmapping, and airprobes"),
+        ],
+        default='setup',
+        options=set(),
+    )
     # model_overrides_expanded: bpy.props.BoolProperty(default=False, options=set())
     scenario_expanded: bpy.props.BoolProperty(default=False, options=set())
     lighting_expanded: bpy.props.BoolProperty(default=False, options=set())
@@ -3742,6 +3753,12 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
     decorators_export_on_save : bpy.props.BoolProperty(
         name="Export Decorators on Blender Save",
         description="Exports all decorators from Blender whenever the Blend file is saved",
+    )
+
+    scenario_objects_export_on_save: bpy.props.BoolProperty(
+        name="Export Scenario Objects on Blender Save",
+        description="Export scenario object categories enabled for authoring in Blender whenever the Blend file is saved",
+        default=False, options=set(),
     )
 
     scenario_metadata_export_on_save: bpy.props.BoolProperty(
@@ -4383,11 +4400,16 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
 
 
 from ..tags.scenario_objects import OBJECT_TYPES, authoring_property
-from .scenario_authoring import get_scenario_authoring_all, set_scenario_authoring_all
+from .scenario_authoring import (get_scenario_authoring_all, set_scenario_authoring_all,
+                                 get_scenario_export_all_on_save, set_scenario_export_all_on_save)
 NWO_ScenePropertiesGroup.__annotations__['scenario_authoring_all'] = bpy.props.BoolProperty(
     name="All Scenario Data Authored From Blender", options=set(),
     description="Enable or disable all scenario authoring categories supported by the current game",
     get=get_scenario_authoring_all, set=set_scenario_authoring_all)
+NWO_ScenePropertiesGroup.__annotations__['scenario_export_all_on_save'] = bpy.props.BoolProperty(
+    name="Export All on Save", options=set(),
+    description="Enable or disable all supported scenario Export on Save options, using the existing authoring choices",
+    get=get_scenario_export_all_on_save, set=set_scenario_export_all_on_save)
 for _block, *_ in OBJECT_TYPES:
     NWO_ScenePropertiesGroup.__annotations__[authoring_property(_block)] = bpy.props.BoolProperty(
         name=f"{_block.title()} Authored From Blender", default=False, options=set(),

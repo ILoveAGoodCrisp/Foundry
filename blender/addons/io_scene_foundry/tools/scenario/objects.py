@@ -6,11 +6,12 @@ import bpy
 from mathutils import Euler, Matrix, Vector
 
 from ... import utils, import_transform
+from ...scenario_object_identity import ObjectIdentifier
 from ...props.scenario_objects import authored_options, expansion_property
 from ...tags.backend import read_only_tags
 from ...tags.scenario import ScenarioDocument
 from ...tags.scenario_objects import (ObjectExport, object_types, object_fields, native_field,
-    placement_path, replace_objects, authoring_property, supports_child_scenarios, bsp_references)
+    placement_path, placement_identifier, replace_objects, authoring_property, supports_child_scenarios, bsp_references, object_identifier)
 from .targets import scenario_targets
 
 SCENARIO_OBJECT = '_connected_geometry_marker_type_scenario_object'
@@ -71,7 +72,9 @@ def object_placement(ob, game, scenario):
     return ObjectExport(nwo.scenario_object_type, ob.name, utils.relative_path(nwo.marker_game_instance_tag_name.strip()),
         tuple(position), (euler.z, -euler.y, euler.x), abs(scale.x), nwo.scenario_object_unique_name,
         authored_options(nwo, game), origin_bsp=origin, mirrored=placement.determinant() < 0,
-        parent_name=parent_name, editor_folder=nwo.scenario_editor_folder)
+        parent_name=parent_name, editor_folder=nwo.scenario_editor_folder,
+        identifier=ObjectIdentifier.decode(getattr(nwo, 'scenario_object_identifier', '')) if game != 'halo1' else None,
+        source_scenario=getattr(nwo, 'scenario_object_source_scenario', ''))
 
 
 def export_scenario_objects(*, context=None, objects=None, scenario_path=None, tags_root=None, game=None):
@@ -83,17 +86,41 @@ def export_scenario_objects(*, context=None, objects=None, scenario_path=None, t
     if objects is None:
         objects = gather_scenario_objects(context or bpy.context)
     objects = [ob for ob in objects if ob.nwo.scenario_object_type in enabled]
+    from ..haloscript_dropped_placements import validate_export
+    validate_export(objects)
+    if game != 'halo1':
+        owners = set()
+        for ob in objects:
+            owner = ob.nwo.as_pointer()
+            if owner in owners:
+                raise ValueError(f'{ob.name}: use Make Instances Real before exporting; each scenario placement needs its own saved object ID')
+            owners.add(owner)
+    updates = []
     with scenario_targets(objects, scenario_path=scenario_path or utils.get_asset_tag('.scenario', True),
             tags_root=tags_root or utils.get_tags_path(), game=game, include_existing_children=True) as targets:
         ids = set()
+        keys = set()
         if game != 'halo1':
             for scenario, _ in targets:
                 for block, *_ in object_types(game):
                     if block not in enabled:
-                        ids.update(native_field(row, ('object data', 'object id', 'unique id')).value
-                                   for row in scenario.block(scenario.tag.root(), block))
-        for scenario, objects_ in targets:
-            replace_objects(scenario, [object_placement(ob, game, scenario) for ob in objects_], enabled, ids)
+                        for row in scenario.block(scenario.tag.root(), block):
+                            identity = object_identifier(row)
+                            if identity is not None:
+                                ids.add(identity.uid)
+                                keys.add(identity.key)
+        prepared = [(scenario, objects_, [object_placement(ob, game, scenario) for ob in objects_])
+                    for scenario, objects_ in targets]
+        preserved = {p.identifier.uid for _, _, points in prepared for p in points if p.identifier is not None}
+        for scenario, objects_, points in prepared:
+            identities = replace_objects(scenario, points, enabled, ids, preserved, reserved_identifiers=keys)
+            updates.extend((ob.nwo, identity, scenario.path) for ob, identity in zip(objects_, identities))
+    # Store newly allocated IDs only after the tag transaction has succeeded.
+    for nwo, identity, source in updates:
+        nwo.scenario_object_identifier = identity.encode() if identity is not None else ''
+        nwo.scenario_object_source_scenario = source if identity is not None else ''
+    from ..haloscript_dropped_placements import exported
+    exported(objects)
     return len(objects)
 
 
@@ -158,7 +185,9 @@ def read_scenario_objects(scenario, inherited_bsps=()):
                     folder = editor_folder_name(scenario, folder_field.value)
             result.append((ObjectExport(block, name, definition, position,
                 (rotation.yaw, rotation.pitch, rotation.roll), scale, unique_name, options,
-                mirrored=mirrored, editor_folder=folder), parent_index, name_index))
+                mirrored=mirrored, editor_folder=folder,
+                identifier=placement_identifier(scenario.game, block, index, row),
+                source_scenario=scenario.path), parent_index, name_index))
     return result
 
 
@@ -169,6 +198,8 @@ def apply_object_properties(nwo, point, game):
     nwo.scenario_object_type = point.block
     nwo.marker_game_instance_tag_name = point.definition
     nwo.scenario_object_unique_name = point.unique_name
+    nwo.scenario_object_identifier = point.identifier.encode() if point.identifier is not None else ''
+    nwo.scenario_object_source_scenario = point.source_scenario if point.identifier is not None else ''
     nwo.scenario_editor_folder = point.editor_folder
     for field in object_fields(game, point.block):
         if field.path not in point.options:
@@ -205,6 +236,105 @@ def object_import_matrix(point, parent_index, named, game):
     return import_transform.marker_matrix(world)
 
 
+def recover_scenario_object_ids(context, *, scenario_path, tags_root, game, validate=None):
+    """Link legacy markers without replacing geometry or overwriting edits.
+
+    Old imports have no persistent identity. An unnamed marker must still match
+    exactly one authored tag and world transform; names such as tree:12 are only
+    display names and cannot prove identity after a placement list is reordered.
+    """
+    from collections import Counter
+    from ...game.object_transform import key
+    tags_root = Path(tags_root).resolve()
+    candidates, visited = [], set()
+
+    def read(path):
+        full_path = (tags_root / path).resolve()
+        if not full_path.is_relative_to(tags_root):
+            raise ValueError('Scenario references must be inside the project tags folder')
+        if full_path in visited:
+            return
+        visited.add(full_path)
+        with ScenarioDocument(full_path, tags_root=tags_root, game=game, must_exist=True) as scenario:
+            records = read_scenario_objects(scenario)
+            named = {index: (point, parent) for point, parent, index in records if point.unique_name}
+            for point, parent, _ in records:
+                if point.identifier is not None:
+                    candidates.append((point, object_import_matrix(point, parent, named, game)))
+            if supports_child_scenarios(game):
+                for row in scenario.block(scenario.tag.root(), 'child scenarios'):
+                    ref = scenario.reference(row, 'child scenario' if game == 'halo1' else 'tag')
+                    if ref is not None:
+                        read(ref.RelativePathWithExtension)
+
+    with read_only_tags():
+        read(str(scenario_path).removesuffix('.scenario') + '.scenario')
+    markers = [ob for ob in context.scene.objects if ob.type == 'EMPTY' and ob.nwo.marker_type == SCENARIO_OBJECT]
+    def address(identity, source):
+        return (identity.key, key(source)) if game == 'halo1' else identity.key
+    identities = Counter(address(point.identifier, point.source_scenario) for point, _ in candidates)
+    claimed = Counter()
+    for ob in markers:
+        try:
+            identity = ObjectIdentifier.decode(ob.nwo.scenario_object_identifier)
+        except ValueError:
+            continue
+        if identity is not None:
+            claimed[address(identity, ob.nwo.scenario_object_source_scenario)] += 1
+
+    pending, missing = [], 0
+    for ob in markers:
+        source = ob.nwo.scenario_object_source_scenario
+        if ob.nwo.scenario_object_identifier and source:
+            continue
+        missing += 1
+        # Newly kept drops acquire their identity by export. They must never
+        # borrow an existing placement merely because their poses coincide.
+        if ob.nwo.get('live_drop_kept', False):
+            continue
+        try:
+            identity = ObjectIdentifier.decode(ob.nwo.scenario_object_identifier)
+        except ValueError:
+            continue
+        definition = key(utils.relative_path(ob.nwo.marker_game_instance_tag_name))
+        matches = []
+        for point, world in candidates:
+            if key(point.definition) != definition or source and key(point.source_scenario) != key(source):
+                continue
+            if identity is not None:
+                if point.identifier.key == identity.key:
+                    matches.append(point)
+                continue
+            if point.unique_name != ob.nwo.scenario_object_unique_name:
+                continue
+            if point.unique_name:
+                if point.name.casefold() != ob.name.casefold():
+                    continue
+            elif any(abs(ob.matrix_world[r][c] - world[r][c]) > (.001 if c == 3 else .0001)
+                     for r in range(3) for c in range(4)):
+                continue
+            matches.append(point)
+        if len(matches) == 1:
+            point = matches[0]
+            identity_key = address(point.identifier, point.source_scenario)
+            if identities[identity_key] == 1 and claimed[identity_key] == (1 if identity is not None else 0):
+                pending.append((ob, point))
+    # Two Blender copies must not both acquire the same placement identity.
+    claims = Counter(address(point.identifier, point.source_scenario) for _, point in pending)
+    # Automatic recovery must not publish IDs from a map that changed while
+    # reading the scenario. Validate before changing any Blender properties.
+    if validate is not None:
+        validate()
+    recovered = []
+    for ob, point in pending:
+        if claims[address(point.identifier, point.source_scenario)] != 1:
+            continue
+        ob.nwo.scenario_object_identifier = point.identifier.encode()
+        ob.nwo.scenario_object_source_scenario = point.source_scenario
+        recovered.append(ob)
+    return recovered, missing - len(recovered)
+
+
 def refresh_scenario_objects(context, *, scenario_path=None, tags_root=None, game=None):
     settings = utils.get_scene_props()
     game = game or utils.get_project(settings.scene_project).game
@@ -239,10 +369,13 @@ def refresh_scenario_objects(context, *, scenario_path=None, tags_root=None, gam
     old_collections = [collection for collection in context.scene.collection.children_recursive
                        if collection.get('nwo_scenario_object_placements')]
     generated = []
+    from .object_collections import ObjectCollections, PATH
+    old_nodes = list(dict.fromkeys(c for root in old_collections for c in root.children_recursive if c.get(PATH)))
+    collections = []
     try:
-        collection = bpy.data.collections.new('Scenario Objects')
-        collection['nwo_scenario_object_placements'] = True
-        context.scene.collection.children.link(collection)
+        source = (tags_root / scenario_path).resolve().relative_to(tags_root.resolve())
+        hierarchy = ObjectCollections(context.scene, source=source, created=collections, reuse=False,
+                                      blocks=(point.block for _, rows in records for point, _, _ in rows))
         for child_name, placements in records:
             named = {}
             parents = []
@@ -254,7 +387,7 @@ def refresh_scenario_objects(context, *, scenario_path=None, tags_root=None, gam
                 apply_object_properties(ob.nwo, point, game)
                 ob.nwo.scenario_child_scenario = child_name
                 ob.matrix_world = object_import_matrix(point, parent_index, native_named, game)
-                collection.objects.link(ob)
+                hierarchy.place(ob, point.block, point.editor_folder)
                 if point.unique_name:
                     named[name_index] = ob
                 parents.append((ob, parent_index))
@@ -266,18 +399,35 @@ def refresh_scenario_objects(context, *, scenario_path=None, tags_root=None, gam
     except Exception:
         for ob in generated:
             bpy.data.objects.remove(ob, do_unlink=True)
-        if 'collection' in locals():
+        for collection in reversed(collections):
             bpy.data.collections.remove(collection)
         raise
     # Free original names before giving the imported objects their exact scripted names.
     for ob in old:
         bpy.data.objects.remove(ob, do_unlink=True)
-    for old_collection in old_collections:
+    for old_collection in (*reversed(old_nodes), *old_collections):
         if not old_collection.all_objects:
             bpy.data.collections.remove(old_collection)
+    hierarchy.restore_names()
     for ob, point in zip(generated, (p for _, placements in records for p, _, _ in placements)):
         ob.name = point.name
     return generated
+
+
+class NWO_OT_ResetScenarioObjectID(bpy.types.Operator):
+    bl_idname = 'nwo.reset_scenario_object_id'
+    bl_label = 'Reset Object ID'
+    bl_description = 'Give this copied or changed Scenario Object a new ID on its next export; live UID sync resumes after exporting and reloading the map'
+    bl_options = {'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.object is not None and context.object.nwo.marker_type == SCENARIO_OBJECT
+
+    def execute(self, context):
+        context.object.nwo.scenario_object_identifier = ''
+        context.object.nwo.scenario_object_source_scenario = ''
+        return {'FINISHED'}
 
 
 class NWO_OT_RefreshScenarioObjects(bpy.types.Operator):
@@ -408,6 +558,8 @@ def _expandable_box(layout, nwo, path, title):
 
 
 def draw_scenario_object(layout, nwo, game):
+    from ..haloscript_dropped_placements import draw as draw_kept_drop
+    draw_kept_drop(layout, bpy.context)
     from ...ui.panel import draw_tag_path
     layout.prop(nwo, 'scenario_object_type')
     layout.prop(utils.get_scene_props(), authoring_property(nwo.scenario_object_type))
@@ -415,6 +567,8 @@ def draw_scenario_object(layout, nwo, game):
     layout.operator('nwo.import_game_instance_tag', text='Import Object Geometry', icon='IMPORT')
     layout.prop(nwo, 'scenario_object_unique_name')
     if game != 'halo1':
+        if nwo.scenario_object_identifier:
+            layout.operator('nwo.reset_scenario_object_id', icon='FILE_REFRESH')
         layout.prop(nwo, 'scenario_editor_folder')
     groups = {}
     for field in object_fields(game, nwo.scenario_object_type):

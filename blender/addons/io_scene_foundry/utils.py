@@ -1,5 +1,6 @@
 from collections import Counter, defaultdict
 from contextlib import contextmanager
+from contextvars import ContextVar
 import colorsys
 import copy
 import ctypes
@@ -786,6 +787,7 @@ class _PatchedToolProcess:
         self.stdout = stdout_file
         self.stderr = stderr_file
         self.returncode = None
+        self.crash_monitor = None
 
     def poll(self):
         if self.returncode is not None:
@@ -798,6 +800,9 @@ class _PatchedToolProcess:
             return None
 
         self.returncode = code.value
+        if self.crash_monitor is not None:
+            self.crash_monitor.finish()
+            self.crash_monitor = None
         return self.returncode
 
     def wait(self, timeout=None):
@@ -811,9 +816,14 @@ class _PatchedToolProcess:
         return self.poll()
 
     def kill(self):
+        if self.crash_monitor is not None:
+            self.crash_monitor.stop()
+            self.crash_monitor = None
         kernel32, _ntdll = _windows_patch_api()
         kernel32.TerminateProcess(self._process_handle, 1)
         self.returncode = 1
+
+    terminate = kill
 
     def __del__(self):
         try:
@@ -879,8 +889,9 @@ def _check_windows_call(result):
 
 
 def _popen_tool(command, cwd, stdout=None, stderr=None, tool_patches=None, stdin=None):
-    if tool_patches and os.name == "nt":
-        return _create_patched_tool_process(command, cwd, stdout, stderr, tool_patches, stdin=stdin)
+    from . import crash_report
+    if os.name == "nt" and (tool_patches or crash_report.ENABLED):
+        return _create_patched_tool_process(command, cwd, stdout, stderr, tool_patches or (), stdin=stdin)
 
     creationflags = _CREATE_NO_WINDOW if os.name == "nt" and (stdout is not None or stderr is not None) else 0
     process = Popen(command, stdin=stdin, stdout=stdout, stderr=stderr, cwd=cwd, creationflags=creationflags)
@@ -899,6 +910,7 @@ def _create_patched_tool_process(command, cwd, stdout, stderr, tool_patches, std
     files_to_close = []
     inherit_handles = False
     h1_reload_session = None
+    crash_monitor = None
 
     try:
         if stdin is not None or stdout is not None or stderr is not None:
@@ -959,11 +971,16 @@ def _create_patched_tool_process(command, cwd, stdout, stderr, tool_patches, std
         if h1_reload_plan is not None:
             from .game.h1_tag_reload import install
             h1_reload_session = install(process_info.hProcess, _get_remote_image_base(process_info.hProcess), h1_reload_plan)
+        from . import crash_report
+        crash_monitor = crash_report.start(process_info.dwProcessId, command[0], cwd,
+                                           foundry_output.child_stream())
         if kernel32.ResumeThread(process_info.hThread) == 0xFFFFFFFF:
             raise ctypes.WinError(ctypes.get_last_error())
         if h1_reload_session is not None:
             h1_reload_session.start()
-    except Exception as e:
+    except BaseException as e:
+        if crash_monitor is not None:
+            crash_monitor.stop()
         if h1_reload_session is not None:
             h1_reload_session.stop()
         kernel32.TerminateProcess(process_info.hProcess, 1)
@@ -975,10 +992,14 @@ def _create_patched_tool_process(command, cwd, stdout, stderr, tool_patches, std
             stderr_file.close()
         if isinstance(e, _ToolMemoryPatchError):
             raise
+        if not isinstance(e, Exception):
+            raise
         raise _ToolMemoryPatchError(f"Failed to apply in-memory Tool patch: {e}") from e
 
     kernel32.CloseHandle(process_info.hThread)
-    return _PatchedToolProcess(process_info.hProcess, process_info.dwProcessId, stdout_file, stderr_file)
+    process = _PatchedToolProcess(process_info.hProcess, process_info.dwProcessId, stdout_file, stderr_file)
+    process.crash_monitor = crash_monitor
+    return process
 
 
 def _stdio_child_handle(stream, std_handle_id, devnull_mode, handles_to_close, files_to_close):
@@ -1042,6 +1063,8 @@ def _duplicate_inheritable_handle(handle):
 
 
 def _apply_tool_memory_patches(process_handle, tool_path: Path, tool_patches):
+    if not tool_patches:
+        return
     image_base = _get_remote_image_base(process_handle)
     sections = _read_pe_sections(tool_path)
     for offset, patch, original in tool_patches:
@@ -1529,8 +1552,10 @@ def set_project_in_registry(project=None):
 
 def run_ek_cmd(args: list, in_background=False, *, reach_remote=False, background_tool=None,
                mouse_tool=None, start_mouse_unlocked=True, version_tool=None, snapshot_tool=None,
-               sapien_plan=None, h1_tag_reload=False, reach_font_scale=1.0):
+               sapien_plan=None, h1_tag_reload=False, reach_font_scale=1.0, start_hidden=False, close_with_parent=False):
     """Executes a cmd line argument at the root editing kit directory"""
+    if start_hidden and not reach_remote:raise ValueError('Hidden game launches require the HaloScript connection')
+    if close_with_parent and not reach_remote:raise ValueError('Game View lifetime requires the HaloScript connection')
     project = get_project()
     if project is None or not getattr(project, 'available', True):
         raise ValueError('Select an available Foundry project before launching editing kit tools')
@@ -1582,10 +1607,12 @@ def run_ek_cmd(args: list, in_background=False, *, reach_remote=False, backgroun
             print_warning(f'No verified object_snapshot fix for {executable.name}; using its native behaviour')
         runtime_patches.extend(records)
     if reach_remote:
-        if project.game not in {'halo2', 'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'} or not in_background:
-            raise ValueError('HaloScript connections require an asynchronous Halo 2, Halo 3, ODST, Reach, Halo 4 or 2AMP tool launch')
+        if project.game not in {'halo1', 'halo2', 'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'} or not in_background:
+            raise ValueError('HaloScript connections require an asynchronous supported tool launch')
         from .game import reach_remote as remote
         runtime_options = {'mouse_plan': mouse_plan} if mouse_plan is not None else {}
+        if start_hidden:runtime_options['start_hidden']=True
+        if close_with_parent:runtime_options['close_with_parent']=True
         if version_plan is not None:
             runtime_options['version_plan'] = version_plan
         if sapien_plan is not None:
@@ -1597,7 +1624,14 @@ def run_ek_cmd(args: list, in_background=False, *, reach_remote=False, backgroun
                      if executable.stem.casefold() in {"tool", "tool_fast"}
                      else subprocess.DEVNULL)
     creationflags = _CREATE_NO_WINDOW if os.name == "nt" and output_stream is not None else 0
-    if runtime_patches or mouse_plan is not None or version_plan is not None or sapien_plan is not None or h1_reload_plan is not None:
+    from . import crash_report
+    diagnose_crashes = crash_report.ENABLED and os.name == 'nt' and (background_tool is not None or version_tool is not None or
+        executable.stem.casefold() in {'tool', 'tool_fast', 'sapien', 'sapien_play',
+            'tag_test', 'tag_play', 'halo_tag_test', 'halo_tag_play', 'halo2_tag_test', 'halo2_tag_play',
+            'halo3_tag_test', 'halo3_tag_play', 'atlas_tag_test', 'atlas_tag_play',
+            'reach_tag_test', 'reach_tag_play', 'reach_tag_test_telnet', 'reach_sapien',
+            'halo4_tag_test', 'halo4_tag_play', 'halo2a_tag_test', 'halo2a_tag_play'})
+    if runtime_patches or mouse_plan is not None or version_plan is not None or sapien_plan is not None or h1_reload_plan is not None or diagnose_crashes:
         # Editors are independent of import cancellation and must survive the
         # import-console job being stopped, just like ordinary editor launches.
         runtime_options = {'mouse_plan': mouse_plan} if mouse_plan is not None else {}
@@ -1607,9 +1641,10 @@ def run_ek_cmd(args: list, in_background=False, *, reach_remote=False, backgroun
             runtime_options['sapien_plan'] = sapien_plan
         if h1_reload_plan is not None:
             runtime_options['h1_reload_plan'] = h1_reload_plan
-        return _create_patched_tool_process(
+        process = _create_patched_tool_process(
             command, project.project_path, output_stream, output_stream,
             runtime_patches, register_tool=False, **runtime_options)
+        return process if in_background else process.wait()
     # print(command)
     if in_background:
         return Popen(command, cwd=project.project_path, stdout=output_stream, stderr=output_stream, creationflags=creationflags)
@@ -1715,6 +1750,10 @@ def get_prop_from_collection(ob, valid_type):
             if ob in tuple(c.objects):
                 for collection_list in get_collection_parent_chains(c, all_collections):
                     value = get_prop_from_collection_chain(collection_list, valid_type)
+                    # Sapien's generated type/folder hierarchy organizes existing
+                    # markers without overriding their authored BSP/category links.
+                    if not value and c.get('nwo_scenario_objects_path'):
+                        continue
                     if valid_type == 'exclude' and value:
                         return True
                     matches.append(value)
@@ -4949,20 +4988,32 @@ class SetType(IntEnum):
     DEFAULT = 0
     MODEL = 1
     SCENARIO = 2
-    
+
+
+_scene_set_registration = ContextVar('scene_set_registration', default=True)
+
+
+def scene_set_registration_enabled():
+    return _scene_set_registration.get()
+
+
+@contextmanager
+def suspend_scene_set_registration():
+    """Keep preview geometry's model sets out of the owning scene's tables."""
+    token = _scene_set_registration.set(False)
+    try:
+        yield
+    finally:
+        _scene_set_registration.reset(token)
+
+
 def set_region(ob, region, set_type=SetType.DEFAULT):
-    regions_table = get_scene_props().regions_table
-    entry = regions_table.get(region, 0)
-    if not entry:
-        regions_table.add()
-        entry = regions_table[-1]
-        entry.old = region
-        entry.name = region
-        entry.set_type = set_type.name
-        
+    add_region(region, set_type)
     ob.nwo.region_name = region
     
 def add_region(region, set_type=SetType.DEFAULT) -> str:
+    if not scene_set_registration_enabled():
+        return region
     regions_table = get_scene_props().regions_table
     entry = regions_table.get(region, 0)
     if not entry:
@@ -4975,18 +5026,12 @@ def add_region(region, set_type=SetType.DEFAULT) -> str:
     return entry.name
 
 def set_permutation(ob, permutation, set_type=SetType.DEFAULT):
-    permutations_table = get_scene_props().permutations_table
-    entry = permutations_table.get(permutation, 0)
-    if not entry:
-        permutations_table.add()
-        entry = permutations_table[-1]
-        entry.old = permutation
-        entry.name = permutation
-        entry.set_type = set_type.name
-        
+    add_permutation(permutation, set_type)
     ob.nwo.permutation_name = permutation
     
 def add_permutation(permutation, set_type=SetType.DEFAULT) -> str:
+    if not scene_set_registration_enabled():
+        return permutation
     permutations_table = get_scene_props().permutations_table
     entry = permutations_table.get(permutation, 0)
     if not entry:
@@ -7400,6 +7445,11 @@ def clear_constraints(id):
         id.constraints.remove(con)
         
 def get_scene_props():
+    # A standalone Live View scene has its own project and coordinate settings,
+    # even when the blend contains an asset's designated main scene.
+    current = bpy.context.scene
+    if current is not None and current.nwo.get('game_view_scene', False):
+        return current.nwo
     for s in bpy.data.scenes:
         if s.nwo.is_main_scene:
             return s.nwo

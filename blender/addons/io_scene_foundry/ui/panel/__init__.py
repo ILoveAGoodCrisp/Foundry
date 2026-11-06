@@ -17,6 +17,7 @@ import bpy
 from ...props.object import IgnoreReason
 from ...tools.object_visibility import visibility_items
 from ...tools.asset_types import draw_asset_type_menu
+from ...tools.physics_preview import PREVIEW_SOURCE
 
 FOUNDRY_DOCS = r"https://halomods.com/Tools/Foundry"
 FOUNDRY_GITHUB = r"https://github.com/ILoveAGoodCrisp/Foundry"
@@ -564,6 +565,12 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
 
     def draw_asset_editor(self):
         box = self.box
+        if self.context.scene.get(PREVIEW_SOURCE):
+            box.label(text='Physics Preview', icon='PHYSICS')
+            box.label(text='Play the timeline to simulate.')
+            box.label(text='Socket limits approximate game physics.')
+            box.operator('nwo.clear_physics_preview', icon='LOOP_BACK')
+            return
         nwo = self.scene_nwo
         project = utils.get_project(nwo.scene_project, use_external=False)
         col = box.column()
@@ -630,21 +637,7 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                 self.draw_rig_ui(self.context, nwo)
                 
             elif nwo.asset_type == "scenario":
-                self.box.prop(nwo, 'scenario_authoring_all')
-                self.draw_expandable_box(self.box.box(), nwo, 'scenario')
-                # self.draw_expandable_box(self.box.box(), nwo, 'zone_sets')
-                self.draw_expandable_box(self.box.box(), nwo, 'lighting')
-                project = utils.get_project(nwo.scene_project)
-                game = utils.get_game(nwo.scene_project, use_external=False)
-                self.draw_expandable_box(self.box.box(), nwo, 'decals')
-                self.draw_expandable_box(self.box.box(), nwo, 'decorators')
-                self.draw_expandable_box(self.box.box(), nwo, 'scenario_metadata')
-                self.draw_expandable_box(self.box.box(), nwo, 'scenario_objects')
-                if capabilities.supports(game, 'airprobes'):
-                    self.draw_expandable_box(self.box.box(), nwo, 'airprobes')
-                # self.draw_expandable_box(self.box.box(), nwo, 'objects')
-                if self.h4:
-                    self.draw_expandable_box(self.box.box(), nwo, 'prefabs')
+                self.draw_scenario_settings(self.box, nwo)
                 
             elif nwo.asset_type == 'camera_track_set':
                 box = self.box.box()
@@ -952,7 +945,7 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                 col.prop(item, "frame_frame")
                 col.prop(item, "import_name")
     
-    def draw_expandable_box(self, box: bpy.types.UILayout, nwo, name, panel_display_name='', ob=None, material=None):
+    def draw_expandable_box(self, box: bpy.types.UILayout, nwo, name, panel_display_name='', ob=None, material=None, *, compact=False):
         if not panel_display_name:
             panel_display_name = f"{name.replace('_', ' ').title()}"
         panel_expanded = getattr(nwo, f"{name}_expanded")
@@ -968,12 +961,18 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         if panel_expanded:
             draw_panel = getattr(self, f"draw_{name}")
             if callable(draw_panel):
+                if compact:
+                    row = box.row()
+                    row.separator()
+                    box = row.column()
                 if ob:
                     draw_panel(box, ob)
                 elif material:
                     draw_panel(box, material)
                 else:
                     draw_panel(box, nwo)
+                if compact:
+                    box.separator(factor=0.5)
                     
                 return panel_expanded
             
@@ -983,13 +982,44 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         row = layout.row(align=True)
         row.prop(prop_group, text_prop if getattr(prop_group, use_text_prop) else script_prop)
         row.prop(prop_group, use_text_prop, text="", icon='TEXT', toggle=True)
+
+    def draw_scenario_settings(self, layout: bpy.types.UILayout, nwo):
+        layout.prop(nwo, 'scenario_authoring_all', text="Author All Scenario Data in Blender")
+        layout.prop(nwo, 'scenario_export_all_on_save')
+        layout.separator(factor=0.5)
+        layout.row(align=True).prop(nwo, 'scenario_settings_tab', expand=True)
+        layout.separator(factor=0.5)
+
+        match nwo.scenario_settings_tab:
+            case 'setup':
+                sections = [('scenario', "Scenario & Skies")]
+            case 'content':
+                sections = [
+                    ('scenario_objects', "Objects"),
+                    ('scenario_metadata', "Markers & Cameras"),
+                    ('decals', "Decals"),
+                    ('decorators', "Decorators"),
+                ]
+                if self.h4:
+                    sections.append(('prefabs', "Prefabs"))
+            case 'lighting':
+                sections = [('lighting', "Lightmapping & Lights")]
+                game = utils.get_game(nwo.scene_project, use_external=False)
+                if capabilities.supports(game, 'airprobes'):
+                    sections.append(('airprobes', "Airprobes"))
+
+        for name, label in sections:
+            self.draw_expandable_box(layout.column(align=True), nwo, name, label, compact=True)
     
     def draw_scenario_objects(self, box: bpy.types.UILayout, nwo):
         from ...tags.scenario_objects import object_types, authoring_property
         project = utils.get_project(nwo.scene_project)
+        box.label(text="Authored in Blender")
+        grid = box.grid_flow(row_major=True, columns=0, even_columns=True, align=True)
         for block, *_ in object_types(project.game if project else 'reach'):
-            box.prop(nwo, authoring_property(block))
+            grid.prop(nwo, authoring_property(block), text=block.title())
         box.operator('nwo.refresh_scenario_objects', icon='FILE_REFRESH')
+        box.prop(nwo, 'scenario_objects_export_on_save', text="Export on Save")
 
     def draw_scenario(self, box: bpy.types.UILayout, nwo):
         tag_path = utils.get_asset_tag(".scenario")
@@ -1001,7 +1031,8 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         col.prop(nwo, "scenario_add_globals")
         col.prop(nwo, "scenario_auto_bsp_by_origin")
         col.separator()
-        col.prop(nwo, "skies_authored_from_blender")
+        col.label(text="Skies")
+        col.prop(nwo, "skies_authored_from_blender", text="Author in Blender")
         row = col.row()
         row.template_list("NWO_UL_ScenarioSkies", "", nwo, "scenario_skies", nwo, "active_scenario_sky_index", rows=3)
         buttons = row.column(align=True)
@@ -1020,40 +1051,38 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         col.operator("nwo.scenario_skies_update", text="Update Scenario Skies", icon_value=get_icon_id('sky'))
         
     def draw_decals(self, box: bpy.types.UILayout, nwo):
-        box.prop(nwo, "decals_from_blender")
+        box.prop(nwo, "decals_from_blender", text="Author in Blender")
         if nwo.decals_from_blender:
             box.operator("nwo.export_decals", icon='EXPORT')
-            box.prop(nwo, "decals_export_on_save")
+            box.prop(nwo, "decals_export_on_save", text="Export on Save")
 
     def draw_decorators(self, box: bpy.types.UILayout, nwo):
-        box_decorators = box.box()
-        box_decorators.label(text="Decorators")
-        box_decorators.prop(nwo, "decorators_from_blender")
+        box.operator('nwo.create_decorator_cloud', icon='OUTLINER_OB_POINTCLOUD')
+        box.prop(nwo, "decorators_from_blender", text="Author in Blender")
         if self.h4:
-            row = box_decorators.row(align=True)
-            row.prop(nwo, "decorators_from_blender_child_scenario")
+            row = box.row(align=True)
+            row.prop(nwo, "decorators_from_blender_child_scenario", text="Child Scenario")
             row.operator('nwo.select_child_scenario', text='', icon='VIEWZOOM').scene_property = 'decorators_from_blender_child_scenario'
         if not nwo.decorators_from_blender:
             return
-        box_decorators.operator("nwo.export_decorators", icon='EXPORT')
-        box_decorators.prop(nwo, "decorators_export_on_save")
+        box.operator("nwo.export_decorators", icon='EXPORT')
+        box.prop(nwo, "decorators_export_on_save", text="Export on Save")
 
     def draw_scenario_metadata(self, box: bpy.types.UILayout, nwo):
         from ...props.scenario_authoring import METADATA_PROPERTIES, scenario_metadata_enabled
+        box.label(text="Authored in Blender")
         for prop in METADATA_PROPERTIES:
-            box.prop(nwo, prop)
+            box.prop(nwo, prop, text=prop.removesuffix('_from_blender').replace('_', ' ').title())
         if scenario_metadata_enabled(nwo):
             box.operator('nwo.export_scenario_metadata', icon='EXPORT')
-            box.prop(nwo, 'scenario_metadata_export_on_save')
+            box.prop(nwo, 'scenario_metadata_export_on_save', text="Export on Save")
 
     def draw_airprobes(self, box: bpy.types.UILayout, nwo):
-        box_airprobes = box.box()
-        box_airprobes.label(text="Airprobes")
-        box_airprobes.prop(nwo, "airprobes_from_blender")
+        box.prop(nwo, "airprobes_from_blender", text="Author in Blender")
         if not nwo.airprobes_from_blender:
             return
-        box_airprobes.operator("nwo.export_airprobes", icon='EXPORT')
-        box_airprobes.prop(nwo, "airprobes_export_on_save")
+        box.operator("nwo.export_airprobes", icon='EXPORT')
+        box.prop(nwo, "airprobes_export_on_save", text="Export on Save")
         
     def draw_lighting(self, box: bpy.types.UILayout, nwo):
         scene_nwo_export = self.scene_nwo_export
@@ -1066,7 +1095,7 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
             lighting_name = "Lightmap Model"
         
         if capabilities.supports(game, 'lighting_info'):
-            box_lights = box.box()
+            box_lights = box.column() if self.asset_type == 'scenario' else box.box()
             box_lights.label(text="Lights")
             box_lights.operator("nwo.export_lights", icon='EXPORT')
             box_lights.prop(nwo, "lights_export_on_save")
@@ -1084,7 +1113,7 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                 if tag_path:
                     box.operator('nwo.open_foundation_tag', icon_value=utils.get_tag_editor_icon_id(), text=f"Open Lighting Tag").tag_path = tag_path
         
-        box_lightmapping = box.box()
+        box_lightmapping = box.column() if self.asset_type == 'scenario' else box.box()
         box_lightmapping.label(text="Lightmapping")
         if self.asset_type == "scenario":
             draw_lightmap_settings(box_lightmapping, scene_nwo_export)
@@ -1093,7 +1122,7 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
     
     def draw_prefabs(self, box: bpy.types.UILayout, nwo):
         box.operator("nwo.export_prefabs", icon='EXPORT')
-        box.prop(nwo, "prefabs_export_on_save")
+        box.prop(nwo, "prefabs_export_on_save", text="Export on Save")
     
     # def draw_zone_sets(self, box: bpy.types.UILayout, nwo):
     #     row = box.row()
@@ -2921,6 +2950,7 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                     self.draw_table_menus(col, nwo, ob)
 
             if nwo.mesh_type == "_connected_geometry_mesh_type_physics":
+                col.operator('nwo.preview_physics', icon='PHYSICS')
                 row = col.row(align=True)
                 row.prop(nwo, "global_material", text="Physics Material")
                 row.menu("NWO_MT_AddGlobalMaterial", text="", icon='DOWNARROW_HLT')
@@ -3105,7 +3135,10 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                         text="Pathfinding Policy",
                     )
 
-                    if not legacy:
+                    if game in {'halo3', 'halo3odst'}:
+                        col.prop(nwo, "poop_fade_pixels_start")
+                        col.prop(nwo, "poop_fade_pixels_end")
+                    elif not legacy:
                         col.prop(
                             nwo,
                             "poop_imposter_policy",
@@ -3314,6 +3347,8 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                 if h4:
                     col.prop(nwo, 'cutscene_flag_source_bsp')
             elif nwo.marker_type == "_connected_geometry_marker_type_game_instance":
+                from ...tools.haloscript_dropped_placements import draw as draw_kept_drop
+                draw_kept_drop(col, context)
                 draw_tag_path(col, nwo, "marker_game_instance_tag_name")
                 tag_name = Path(nwo.marker_game_instance_tag_name).suffix.lower()
                 project = utils.get_project()
@@ -3404,6 +3439,7 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                 nwo.marker_type
                 == "_connected_geometry_marker_type_physics_constraint"
             ):
+                col.operator('nwo.preview_physics', icon='PHYSICS')
                 col.prop(
                     nwo,
                     "physics_constraint_parent",
@@ -4772,7 +4808,10 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
             col.operator("nwo.open_mod_folder", icon='FILE_FOLDER')
         
     def draw_camera_sync(self, box: bpy.types.UILayout, nwo):
-        if utils.get_game() in {'halo2', 'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'}:
+        from ...game import reach_remote
+        game = utils.get_game()
+        if (game in {'halo2', 'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'}
+                or game == 'halo1' and reach_remote.sessions(utils.get_project_path())):
             from ...tools.haloscript import draw_camera_sync
             box.label(text='Uses the tool selected in N > HaloScript')
             draw_camera_sync(box, bpy.context)

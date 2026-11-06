@@ -3,10 +3,11 @@
 import bpy
 
 from .decorator_exporter import NWO_OT_DecoratorCloudToInstances, NWO_OT_ExportDecorators, NWO_OT_GetDecoratorTypes
+from .decorator_cloud import NWO_OT_CreateDecoratorCloud
 from .airprobe_exporter import NWO_OT_ExportAirprobes
 from .scenario.metadata import NWO_OT_ExportScenarioMetadata
 from .decal_exporter import NWO_OT_ExportDecals
-from .scenario.objects import NWO_OT_RefreshScenarioObjects, NWO_OT_SelectChildScenario, NWO_OT_GetScenarioAirprobes
+from .scenario.objects import NWO_OT_RefreshScenarioObjects, NWO_OT_SelectChildScenario, NWO_OT_GetScenarioAirprobes, NWO_OT_ResetScenarioObjectID
 
 from .scenario.wetness import NWO_OT_GenerateWetnessData
 from .scenario.decal_export import NWO_OT_ExportHalo1DecalPlacements
@@ -56,6 +57,7 @@ from .export_bitmaps import NWO_ExportBitmapsSingle, NWO_OT_ReloadImages
 from .importer import NWO_FH_Import, NWO_FH_ImportCollision, NWO_FH_ImportGR2, NWO_FH_ImportSidecar, NWO_FH_ImportAI, NWO_FH_ImportCinematic, NWO_FH_ImportBitmapAsImage, NWO_FH_ImportBitmapAsNode, NWO_FH_ImportShaderAsMaterial, NWO_Import, NWO_ImportGameInstanceTag, NWO_OT_ConvertScene, NWO_OT_ImportBitmap, NWO_OT_ImportFromDrop, NWO_OT_ImportShader, NWO_OT_InstancerToInstance
 from .import_mesh import NWO_OT_MakeMeshesEditable
 from .wrinkle_tension import NWO_OT_SetupWrinkleTension
+from .physics_preview import NWO_OT_PreviewPhysics, NWO_OT_ClearPhysicsPreview
 from .mesh_to_marker import NWO_MeshToMarker
 from .set_sky_permutation_index import NWO_ScenarioSkyAdd, NWO_ScenarioSkyMove, NWO_ScenarioSkyRemove, NWO_ScenarioSkiesUpdate, NWO_SetDefaultSky, NWO_SetSky, NWO_UL_ScenarioSkies
 from .sets_manager import NWO_BSPContextMenu, NWO_BSPInfo, NWO_BSPSetLightmapRes, NWO_FaceRegionAdd, NWO_FaceRegionAssignSingle, NWO_MaterialRegionAssignSingle, NWO_ModelVariantViewerNameItem, NWO_ModelVariantViewerRegion, NWO_OT_HideObjectType, NWO_OT_ModelVariantViewer, NWO_PermutationAdd, NWO_PermutationAssign, NWO_PermutationAssignSingle, NWO_PermutationHide, NWO_PermutationHideSelect, NWO_PermutationMove, NWO_PermutationRemove, NWO_PermutationRename, NWO_PermutationSelect, NWO_RegionAdd, NWO_RegionAssign, NWO_RegionAssignSingle, NWO_RegionHide, NWO_RegionHideSelect, NWO_RegionMove, NWO_RegionRemove, NWO_RegionRename, NWO_RegionSelect, NWO_SeamAssignSingle, NWO_UpdateSets
@@ -98,6 +100,8 @@ from .halo_join import NWO_JoinHalo
 # PROPERTIES MANAGER TOOL
 
 classes = (
+    NWO_OT_PreviewPhysics,
+    NWO_OT_ClearPhysicsPreview,
     NWO_OT_SetupWrinkleTension,
     NWO_OT_SetAssetType,
     NWO_MT_AssetType,
@@ -302,10 +306,12 @@ classes = (
     NWO_OT_ExportAirprobes,
     NWO_OT_ExportDecals,
     NWO_OT_RefreshScenarioObjects,
+    NWO_OT_ResetScenarioObjectID,
     NWO_OT_GetScenarioAirprobes,
     NWO_OT_SelectChildScenario,
     NWO_OT_GetDecoratorTypes,
     NWO_OT_DecoratorCloudToInstances,
+    NWO_OT_CreateDecoratorCloud,
     NWO_OT_InstancerToInstance,
     NWO_OT_ExportBMF,
 )
@@ -317,6 +323,8 @@ def register():
     register_asset_wizard()
     from . import haloscript
     haloscript.register()
+    from . import game_view
+    game_view.register()
         
     bpy.types.Scene.nwo_shader_build = bpy.props.PointerProperty(
         type=NWO_ShaderPropertiesGroup,
@@ -331,6 +339,8 @@ def register():
     )
     
 def unregister():
+    from . import game_view
+    game_view.unregister()
     from . import tag_farm
     tag_farm.shutdown()
     from . import haloscript

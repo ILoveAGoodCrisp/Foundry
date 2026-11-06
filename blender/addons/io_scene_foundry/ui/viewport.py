@@ -774,6 +774,11 @@ def add_halo_join(self, context):
 def add_make_meshes_editable(self, context):
     self.layout.operator("nwo.make_meshes_editable", icon='MESH_DATA')
     
+def add_decorator_cloud_button(self, context):
+    if utils.poll_ui(('scenario', 'resource')):
+        self.layout.operator('nwo.create_decorator_cloud', icon='OUTLINER_OB_POINTCLOUD')
+
+
 def add_halo_scale_model_button(self, context):
     self.layout.operator(
         "nwo.add_scale_model",
