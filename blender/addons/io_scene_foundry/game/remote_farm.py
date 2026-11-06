@@ -59,7 +59,8 @@ def init_text(game, scenario):
         raise ValueError('The scenario path contains unsupported characters')
     scenario.encode('ascii')
     prune = 'prune_globals' if game in {'halo4', 'halo2a'} else 'prune_global'
-    return f'{prune} 1\nrun_game_scripts 0\ngame_start "{scenario}"\n'
+    load_all_tags = 'scenario_load_all_tags 1\n' if game in {'halo3', 'halo3odst'} else ''
+    return f'{load_all_tags}{prune} 1\nrun_game_scripts 0\ngame_start "{scenario}"\n'
 
 
 def capture(session, kind, directory, bsps, cancelled, progress, *, load_timeout=300,

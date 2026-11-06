@@ -72,7 +72,8 @@ from .halo2_remote_patch_data import PROFILES as _HALO2_DATA
 HALO2_PROFILES = {digest: Profile(**fields) for digest, fields in _HALO2_DATA.items()}
 from .odst_remote_patch_data import PROFILES as _ODST_DATA
 ODST_PROFILES = {digest: Profile(**fields) for digest, fields in _ODST_DATA.items()}
-ALL_PROFILES = {**PROFILES, **CORINTH_PROFILES, **HALO3_PROFILES, **HALO2_PROFILES, **ODST_PROFILES}
+from .halo1_remote_patch import PROFILES as HALO1_PROFILES
+ALL_PROFILES = {**HALO1_PROFILES, **PROFILES, **CORINTH_PROFILES, **HALO3_PROFILES, **HALO2_PROFILES, **ODST_PROFILES}
 
 TOOL_FILES = {
     'tag_test': ('reach_tag_test.exe', 'tag_test.exe'),
@@ -96,9 +97,9 @@ def resolve_tool(project_path, name, game='reach'):
     rewritten, and no saved project path is changed. A renamed different tool
     cannot pass selection just because its binary is otherwise supported.
     """
-    if game not in {'halo2', 'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'}:
-        raise ValueError('HaloScript connections support Halo 2, Halo 3, ODST, Reach, Halo 4 and 2AMP')
-    prefix = 'atlas' if game == 'halo3odst' else game
+    if game not in {'halo1', 'halo2', 'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'}:
+        raise ValueError('HaloScript connections support Halo 1 TagTest, Halo 2, Halo 3, ODST, Reach, Halo 4 and 2AMP')
+    prefix = 'halo' if game == 'halo1' else 'atlas' if game == 'halo3odst' else game
     names = TOOL_FILES[name] if game == 'reach' else {
         'tag_test': (f'{prefix}_tag_test.exe', 'tag_test.exe'),
         'tag_play': (f'{prefix}_tag_play.exe', 'tag_play.exe'),
@@ -135,11 +136,11 @@ class Image:
         self.build = ConnectionBuild(digest) if digest in ALL_PROFILES and digest not in PROFILES else identify_build(data)
         self.profile = ALL_PROFILES.get(self.build.sha256)
         if self.profile is None:
-            raise UnsupportedReachBuild('HaloScript connection requires a verified H2, H3, ODST, Reach, H4 or 2AMP tool build')
+            raise UnsupportedReachBuild('HaloScript connection requires a verified H1 TagTest, H2, H3, ODST, Reach, H4 or 2AMP tool build')
         pe = struct.unpack_from('<I', data, 0x3c)[0]
         magic = struct.unpack_from('<H', data, pe + 24)[0]
         self.bits = 32 if magic == 0x10b else 64 if magic == 0x20b else 0
-        if self.bits != (32 if self.profile.game == 'halo2' else 64):
+        if self.bits != (32 if self.profile.game in {'halo1', 'halo2'} else 64):
             raise ValueError('Unexpected HaloScript tool architecture')
         self.size = struct.unpack_from('<I', data, pe + 80)[0]
         count = struct.unpack_from('<H', data, pe + 6)[0]
@@ -306,18 +307,21 @@ def process_image_base(query, handle, read, bits):
 
 
 class ReachProcess:
-    def __init__(self, command, cwd, port, *, image=None, memory_patches=(), mouse_plan=None, version_plan=None, sapien_plan=None):
+    def __init__(self, command, cwd, port, *, image=None, memory_patches=(), mouse_plan=None, version_plan=None, sapien_plan=None, start_hidden=False, close_with_parent=False):
         if os.name != 'nt' or C.sizeof(C.c_void_p) != 8:
             raise OSError('HaloScript connections require 64-bit Windows Python')
         import _winapi
         self.api = _winapi
         self.h = self.thread = None
+        self.mouse_capture = None
+        self.crash_monitor = None
+        self._game_view_visibility = None
         self._control_lock = threading.Lock()
         self._generation = 1
         self._request_id = 0
         self.exe = Path(command[0]).resolve()
         self.image = image or Image(self.exe.read_bytes())
-        if not 1 <= port <= 65535:
+        if not 1 <= port <= 65535 and not (port == 0 and self.image.profile.game == 'halo1'):
             raise ValueError('Invalid localhost port')
         self.k = C.WinDLL('kernel32', use_last_error=True)
         for name, args, result in (
@@ -331,10 +335,16 @@ class ReachProcess:
             fn = getattr(self.k, name)
             fn.argtypes, fn.restype = args, result
         startup = subprocess.STARTUPINFO()
+        if start_hidden:
+            startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startup.wShowWindow = 0
         self.h, self.thread, self.pid, self.main_thread_id = _winapi.CreateProcess(
             str(self.exe), subprocess.list2cmdline([str(self.exe), *map(str, command[1:])]),
             None, None, False, 4 | 0x08000000, None, str(cwd), startup)
         try:
+            if close_with_parent:
+                from .game_view_lifetime import bind
+                bind(self.h)
             query = C.WinDLL('ntdll').NtQueryInformationProcess
             query.argtypes = [W.HANDLE, W.ULONG, C.c_void_p, W.ULONG, C.POINTER(W.ULONG)]
             query.restype = C.c_long
@@ -344,22 +354,31 @@ class ReachProcess:
             self.install(port)
             from . import camera_sync_native
             camera_sync_native.install(self)
+            from . import game_input_native
+            game_input_native.install(self)
             for offset, replacement, original in memory_patches:
                 self.patch(self.base + self.image.rva(offset), original, replacement)
             if mouse_plan is not None:
                 from .mouse_capture import install
-                install(self.h, self.base, mouse_plan)
+                self.mouse_capture = install(self.h, self.base, mouse_plan)
             if version_plan is not None:
                 from .build_version import install
                 install(self.h, self.base, version_plan)
             if sapien_plan is not None:
                 from .sapien_launch import install
                 install(self.h, self.base, sapien_plan)
+            if start_hidden:
+                from .game_view_window import Visibility
+                Visibility(self, hidden=True)
+            from .. import crash_report, foundry_output
+            self.crash_monitor = crash_report.start(self.pid, self.exe, cwd, foundry_output.child_stream())
             if self.k.ResumeThread(self.thread) == 0xffffffff:
                 raise C.WinError(C.get_last_error())
             _winapi.CloseHandle(self.thread)
             self.thread = None
         except BaseException:
+            if self.crash_monitor is not None:
+                self.crash_monitor.stop()
             self.terminate()
             self.close()
             raise
@@ -400,20 +419,25 @@ class ReachProcess:
     def install(self, port):
         p, base = self.image.profile, self.base
         from ..mantini import mantini_native
-        from . import debug_camera_native, animation_capture_native
+        from . import debug_camera_native, animation_capture_native, reach_object_batch
+        from .halo1_object_native import ALLOCATION as H1_OBJECT_ALLOCATION
         movement_callback = mantini_native.supported(self.image)
         camera_callback = debug_camera_native.supported(self.image)
         capture_callback = animation_capture_native.supported(self.image)
         start = (base + self.image.size + 0xffff) & ~0xffff
         memory = None
         for address in range(start, start + 0x4000000, 0x10000):
-            size = 0x7000 if capture_callback else 0x6000 if movement_callback else 0x3000 if camera_callback else 0x2000
+            size = H1_OBJECT_ALLOCATION if p.game == 'halo1' else reach_object_batch.ALLOCATION if movement_callback else 0x7000 if capture_callback else 0x3000 if camera_callback else 0x2000
             memory = self.k.VirtualAllocEx(self.h, address, size, 0x3000, 4)
             if memory:
                 break
         if not memory:
             raise OSError('Cannot allocate HaloScript connection bootstrap')
         self.state = memory + 0x1000
+        if p.game == 'halo1':
+            from .halo1_remote_patch import install
+            install(self, memory)
+            return
         if p.game == 'halo2':
             if memory + 0x2000 > 1 << 32:
                 raise OSError('H2 HaloScript allocation is outside the 32-bit address space')
@@ -431,7 +455,10 @@ class ReachProcess:
         snapshot_callback = object_imposter_native.supported(self.image)
         extra_callbacks = snapshot_callback or movement_callback or camera_callback
         unwind_count = 6 if movement_callback else 4 if snapshot_callback else 2
-        code = bootstrap(p, base, memory, rtl, unwind_count=unwind_count + int(camera_callback) + int(capture_callback),
+        own_unwind_count = unwind_count + int(camera_callback) + int(capture_callback)
+        extra_records = getattr(self, '_object_unwind_records', ())
+        code = bootstrap(p, base, memory, rtl, unwind_table=0x1a00,
+                         unwind_count=own_unwind_count + len(extra_records) + int(movement_callback),
                          model_update=getattr(self, '_object_update_callback', 0))
         self.write(memory, code)
         rel = memory - base
@@ -475,12 +502,19 @@ class ReachProcess:
             object_imposter_native.install(self, memory)
         if movement_callback:
             mantini_native.install(self, memory)
+            reach_object_batch.install(self, memory)
             from ..mantini import mantini_spatial_native
             mantini_spatial_native.install(self, memory)
         if camera_callback:
             debug_camera_native.install(self, memory, unwind_slot=unwind_count)
         if capture_callback:
             animation_capture_native.install(self, memory, unwind_slot=unwind_count + int(camera_callback))
+        records = list(struct.iter_unpack('<III', self.read(memory + 0x1100, own_unwind_count * 12)))
+        records.extend(extra_records)
+        if movement_callback:
+            records.append(self.reach_object_batch_unwind)
+        records.sort()
+        self.write(memory + 0x1a00, b''.join(struct.pack('<III', *record) for record in records))
         self.protect(memory, 0x1000, 0x20)
         self.check(self.k.FlushInstructionCache(self.h, memory, 0x1000))
         self.patch(base + p.update_call, b'\xe8' + struct.pack('<i', p.update - p.update_call - 5),
@@ -531,6 +565,9 @@ class ReachProcess:
         clear_binding(self)
 
     def model_context(self):
+        if self.image.profile.game == 'halo1':
+            from .halo1_remote_patch import model_context
+            return model_context(self)
         from types import SimpleNamespace
         from .scenario_live import loaded_map
         from .dropped_object_native import CONTEXT
@@ -558,6 +595,7 @@ class ReachProcess:
             self.api.TerminateProcess(self.h, 1)
 
     def close(self):
+        if getattr(self,'_game_view_visibility',None) is not None:self._game_view_visibility.close()
         for name in ('thread', 'h'):
             handle = getattr(self, name, None)
             if handle:

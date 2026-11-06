@@ -7,8 +7,15 @@ import time
 
 from .reach_model import quote
 from .reach_remote_command import encode_expression
+from . import animation_capture_origin, reach_model, remote_custom
 
 GAMES = {'reach', 'halo4', 'halo2a'}
+ORIGIN_ITEMS = (
+    ('PLAYER', 'The Player', 'Use the first player as the capture origin'),
+    ('DROPPED', 'Last Dropped Object', 'Use the last object dropped from this panel in the selected tool'),
+    ('NAMED', 'Named Scenario Object', 'Choose an origin object from the loaded scenario'),
+    ('CUSTOM', 'Custom Expression', 'Use a HaloScript expression that returns the origin object'),
+)
 
 
 def supported(session):
@@ -109,7 +116,8 @@ class Recorder:
     def clear(self):
         self.captures.clear()
 
-    def start(self, session, name, origin='', timeout=10, *, origin_binding=None):
+    def start(self, session, name, origin='', timeout=10, *, origin_binding=None,
+              origin_mode=None, origin_expression='', origin_catalog=None):
         if not supported(session):
             raise ValueError('Recording requires Reach or a verified H4 / 2AMP TagTest launched with HaloScript enabled')
         previous = self.get(session)
@@ -127,9 +135,36 @@ class Recorder:
             raise ValueError('Load a scenario and enter the game first')
         path = capture_path(session.project_path, name)
         capture = Capture(session, session.info().connections, context, path, file_stamp(path))
+        mode = origin_mode or ('NAMED' if origin.strip() else 'PLAYER')
+        target = None
+        if mode == 'PLAYER':
+            expression = '(player_get 0)'
+        elif mode == 'DROPPED':
+            target = getattr(session, 'model_target', None)
+            if target is None:
+                raise ValueError('Drop an object from this panel in the selected tool first')
+            expression = reach_model._object_arguments(session.protocol.game, target)[0]
+        elif mode == 'NAMED':
+            if not origin.strip():
+                raise ValueError('Choose an origin object from the loaded scenario')
+            expression = quote(origin.strip())
+        elif mode == 'CUSTOM':
+            expression = remote_custom._console_body(origin_expression)
+            if remote_custom.has_placeholder(expression):
+                raise ValueError('The origin expression cannot contain $')
+            if not expression.startswith(('(', '"')) and any(c.isspace() for c in expression):
+                expression = f'({expression})'
+        else:
+            raise ValueError('Choose a capture origin type')
+        # list_get evaluates object expressions once. A tracked drop already
+        # has its datum: numeric object literals cannot be parsed as object_list.
+        resolve = f'(list_get {expression} 0)' if target is None else None
+        if resolve is not None:
+            encode_expression(resolve, session.protocol)
+        capture_spec = animation_capture_origin.require_idle(session.process)
         # Empty string explicitly clears a previous capture's named origin.
         commands = (f'(animation_capture_set_file_name {quote(capture.path.stem)})',
-                    f'(animation_capture_set_origin_object_name {quote(origin.strip())})',
+                    f'(animation_capture_set_origin_object_name {quote(origin.strip() if mode == "NAMED" else "")})',
                     '(animation_capture_start_recording)')
         for command in commands:
             encode_expression(command, session.protocol)
@@ -145,14 +180,40 @@ class Recorder:
                 result = client.request('(list_count (players))', max(.01, deadline - time.monotonic()))
                 if not isinstance(result.value, (int, float)) or result.value < 1:
                     raise ValueError('Enter the game and possess a living character before recording')
+                capture.validate()
+                if origin_catalog is not None and not origin_catalog.current():
+                    raise ValueError('Scenario object names changed; select the origin again')
+                if target is not None:
+                    reach_model.validate_target(session, client, deadline, target)
+                    datum = target.entry[1]
+                else:
+                    result = reach_model._request(client, deadline, resolve)
+                    datum = result.raw_value if result.type_id > 11 else None
+                if type(datum) is not int or not 0 <= datum < 0xffffffff:
+                    raise ValueError('The selected capture origin does not exist in game')
+                handle = datum if datum < 0x80000000 else datum - 0x100000000
+                health = reach_model._request(client, deadline, f'(object_get_health {handle})')
+                if health.type_id != 6 or health.value < 0:
+                    raise ValueError('The selected capture origin no longer exists in game')
+                animation_capture_origin.require_idle(session.process)
                 # Capture configuration/start are console commands. Keep each
                 # top-level, serialized in one operation on the selected tool.
                 for command in commands:
                     capture.validate()
+                    if command == commands[-1] and mode != 'NAMED':
+                        if target is not None:
+                            reach_model.validate_target(session, client, deadline, target)
+                            capture.validate()
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError('Recording request expired before setting its origin')
+                        animation_capture_origin.set_object(session.process, datum)
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise TimeoutError('Recording request expired; check the game before retrying')
                     client.request(command, remaining)
+                capture.validate()
+                if session.process.read(session.process.base + capture_spec.recording, 1) != b'\1':
+                    raise ValueError('The game did not start recording; possess a living character and try again')
                 capture.status = 'RECORDING'
                 return capture
             except Exception:

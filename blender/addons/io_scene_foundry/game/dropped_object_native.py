@@ -253,6 +253,7 @@ def update_code(profile, tick_profile, base, memory):
 
 
 def install(process):
+    from . import dropped_object_pose
     digest = process.image.build.sha256
     tick_profile = TICK_PROFILES.get(digest)
     if tick_profile is None:
@@ -262,11 +263,13 @@ def install(process):
     base = process.base
     start = (base + process.image.size + 0xffff) & ~0xffff
     memory = None
+    from . import runtime_object_native
+    size = runtime_object_native.ALLOCATION if runtime_object_native.profile(process) else 0x2000
     for address in range(start, start + 0x4000000, 0x10000):
-        memory = process.k.VirtualAllocEx(process.h, address, 0x2000, 0x3000, 4)
+        memory = process.k.VirtualAllocEx(process.h, address, size, 0x3000, 4)
         if memory:
             break
-    if not memory or bits == 32 and memory + 0x2000 > 1 << 32:
+    if not memory or bits == 32 and memory + size > 1 << 32:
         raise OSError('Cannot allocate dropped-object tracking')
     functions = ([(0, capture_code(profile, base, memory), 0x38),
                   (CALLBACK, binding_code(profile, base, memory), 0x28),
@@ -287,8 +290,10 @@ def install(process):
     if profile:
         process._object_binding_callback = memory + CALLBACK
     process._object_unwind_records = records
+    runtime_object_native.install(process,memory)
     process.write(memory + UPDATE, update_code((bits,), tick_profile, base, memory))
     process._object_update_callback = memory + UPDATE
+    dropped_object_pose.install(process, memory)
     process.protect(memory, 0x1000, 0x20)
     process.check(process.k.FlushInstructionCache(process.h, memory, 0x1000))
     if profile:

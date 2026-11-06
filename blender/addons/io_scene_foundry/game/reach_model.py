@@ -26,6 +26,9 @@ MODEL_PROPERTIES = ('blurred', 'hella blurred', 'unshielded', 'battery depleted'
 
 
 def object_types(game):
+    if game == 'halo1':
+        from .halo1_object_native import GROUPS
+        return tuple(GROUPS.values())
     excluded = {'device_terminal', 'giant', 'effect_scenery'} if game == 'halo2' else set()
     if game not in {'halo4', 'halo2a'}:
         excluded.add('device_dispenser')
@@ -222,10 +225,14 @@ def refresh_target(session):
             session.model_target = None
 
 
-def drop(session, info, *, mode='DEFAULT', variant='', permutations=(), timeout=30):
+def drop(session, info, *, mode='DEFAULT', variant='', permutations=(), timeout=30, import_marker=False):
+    permutations = tuple(permutations)
     if getattr(session, 'protocol', PROTOCOLS['reach']).game != info.game:
         raise ModelCommandError('The selected tool belongs to a different game')
     command = drop_command(info, mode, variant, permutations)
+    if import_marker:
+        from . import dropped_object_sync
+        dropped_object_sync.supported(session)
 
     def operation(client, deadline):
         session.model_target = None
@@ -253,7 +260,16 @@ def drop(session, info, *, mode='DEFAULT', variant='', permutations=(), timeout=
                 target = DroppedObject(info.tag, entry, context, connections)
                 _health(client, deadline, target, info.game)
                 session.model_target = target
-                return f'Dropped {Path(info.tag).name}'
+                message = f'Dropped {Path(info.tag).name}'
+                if import_marker:
+                    try:
+                        pose = dropped_object_sync.read_pose(session, client, deadline, target)
+                    except Exception as exc:
+                        raise ModelCommandError(f'{message}, but its linked marker could not be read: {exc}') from exc
+                    return dropped_object_sync.DropResult(message, target, pose,
+                        variant if mode == 'VARIANT' else info.default_variant,
+                        permutations if mode == 'PERMUTATIONS' else ())
+                return message
             if time.monotonic() >= deadline:
                 raise TimeoutError('No dropped object was reported; check the tool console. The command is not replayed')
             time.sleep(0.02)
@@ -284,7 +300,8 @@ def validate_target(session, client, deadline, target, *, check_health=True):
 
 
 def change(session, info, action, *, variant='', permutations=(), regions=(), amount=100,
-           state_region='', state='default', model_property='blurred', property_enabled=True, timeout=10):
+           state_region='', state='default', model_property='blurred', property_enabled=True, timeout=10,
+           capture_appearance=False):
     if getattr(session, 'protocol', PROTOCOLS['reach']).game != info.game:
         raise ModelCommandError('The selected tool belongs to a different game')
     if action == 'REGION_STATE' and info.game not in REGION_STATE_GAMES:
@@ -318,6 +335,8 @@ def change(session, info, action, *, variant='', permutations=(), regions=(), am
             raise ValueError('Select a valid model-state property and enabled value')
         index = MODEL_PROPERTIES.index(model_property)
         commands = [f'(object_set_model_state_property {obj} {index} {str(property_enabled).lower()})']
+    elif action == 'WAKE':
+        commands = [f'(object_wake_physics {obj})']
     elif action == 'DAMAGE':
         if not math.isfinite(amount) or amount <= 0:
             raise ValueError('Damage must be a finite positive number')
@@ -352,8 +371,13 @@ def change(session, info, action, *, variant='', permutations=(), regions=(), am
             if reply.type_id != 5 or not reply.value:
                 session.model_target = None
                 raise ModelCommandError('The dropped object was removed during the operation; drop it again')
-        return {'VARIANT': 'Variant applied', 'PERMUTATIONS': 'Permutations applied',
+        message = {'VARIANT': 'Variant applied', 'PERMUTATIONS': 'Permutations applied',
                 'REGION_STATE': 'Region state applied', 'MODEL_PROPERTY': 'Model-state property applied',
-                'DAMAGE': 'Damage applied'}[action]
+                'DAMAGE': 'Damage applied', 'WAKE': 'Dropped object physics awake'}[action]
+        if capture_appearance and action in {'VARIANT', 'PERMUTATIONS'}:
+            from .dropped_object_sync import AppearanceResult
+            return AppearanceResult(message, target, variant if action == 'VARIANT' else None,
+                                    tuple(pairs) if action == 'PERMUTATIONS' else ())
+        return message
 
     return session._submit_operation(operation, timeout)

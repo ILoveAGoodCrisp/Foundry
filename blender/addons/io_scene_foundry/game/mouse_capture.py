@@ -1,18 +1,22 @@
 """Mouse ownership for Foundry's own suspended TagTest launches.
 
 Keep the DirectInput device alive while unlocked, but remove it from the native
-poller. Restore it on Ctrl+M or a client-area click. No global hotkeys, polling
+poller. Restore it on Ctrl+M, a client-area click, or an explicit focus request. No global hotkeys, polling
 thread, remote script, or on-disk executable changes are involved.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import ctypes as C
 from ctypes import wintypes as W
 import hashlib
+import os
 from pathlib import Path
 import struct
 
 from .mouse_patch_data import PROFILES
 from .reach_remote_patch import _Code
+
+CAPTURE_MESSAGE = 'Foundry.TagTest.CaptureMouse.v1'
+CAPTURE_ACK = 0x464d4331
 
 
 @dataclass(frozen=True)
@@ -20,6 +24,13 @@ class MousePlan:
     profile: dict
     size: int
     unlocked: bool
+    capture_message: int = 0
+
+
+@dataclass(frozen=True)
+class MouseHook:
+    memory: int
+    capture_message: int
 
 
 def prepare(path, game, tool, unlocked=True):
@@ -118,6 +129,27 @@ def code64(plan, base, memory, rtl):
     chunks[0x400] = c.finish()
 
     c = _Code(memory + 0x500)
+    if plan.capture_message:
+        # A dedicated, idempotent request: never simulate a click or toggle an
+        # already captured device. Return an acknowledgement to the caller.
+        c.emit(b'\x81\xfa' + struct.pack('<I', plan.capture_message))
+        c.jump(b'\x0f\x85', 'click')
+        c.rip(b'\x48\x8b\x05', saved)
+        c.emit(b'\x48\x85\xc0')
+        c.jump(b'\x0f\x84', 'captured')
+        c.rip(b'\x48\x89\x05', device)
+        c.emit(b'\x31\xc0')
+        c.rip(b'\x48\x89\x05', saved)
+        c.emit(b'\xb0\x01')
+        c.rip(b'\x88\x05', enabled)
+        c.label('captured')
+        c.rip(b'\x48\x8b\x05', device)
+        c.emit(b'\x48\x85\xc0')
+        c.jump(b'\x0f\x84', 'capture_return')
+        c.emit(b'\xb8' + struct.pack('<I', CAPTURE_ACK))
+        c.label('capture_return')
+        c.emit(b'\xc3')
+        c.label('click')
     c.emit(bytes.fromhex('81 fa 01 02 00 00'))  # WM_LBUTTONDOWN, client area only
     c.jump(b'\x0f\x85', 'forward')
     c.rip(b'\x48\x8b\x05', saved)
@@ -190,6 +222,41 @@ def code32(plan, base, memory):
     chunks[0x400] = c.finish()
 
     c = _Code(memory + 0x500)
+    if p.get('foreground'):
+        # H1 handles WM_SETCURSOR before DefWindowProc. Preserve native
+        # captured gameplay and non-client resize cursors, but always show
+        # the arrow over an inactive or explicitly unlocked client area.
+        c.emit(bytes.fromhex('83 7c 24 08 20'))
+        c.jump(b'\x0f\x85', 'capture')
+        c.emit(bytes.fromhex('66 83 7c 24 10 01'))
+        c.jump(b'\x0f\x85', 'capture')
+        c.emit(b'\xff\x15' + word(base + p['foreground']))
+        c.emit(bytes.fromhex('3b 44 24 04'))
+        c.jump(b'\x0f\x85', 'arrow')
+        c.emit(b'\x83\x3d' + word(device) + b'\x00')
+        c.jump(b'\x0f\x85', 'forward')
+        c.label('arrow')
+        c.emit(bytes.fromhex('68 00 7f 00 00 6a 00'))  # IDC_ARROW, system cursor.
+        c.emit(b'\xff\x15' + word(base + p['load_cursor']))
+        c.emit(b'\x50\xff\x15' + word(base + p['set_cursor']))
+        c.emit(bytes.fromhex('b8 01 00 00 00 c2 10 00'))
+        c.label('capture')
+    if plan.capture_message:
+        c.emit(b'\x81\x7c\x24\x08' + word(plan.capture_message))
+        c.jump(b'\x0f\x85', 'click')
+        c.emit(b'\xa1' + word(saved) + b'\x85\xc0')
+        c.jump(b'\x0f\x84', 'captured')
+        c.emit(b'\xa3' + word(device) + b'\x31\xc0\xa3' + word(saved))
+        if secondary:
+            c.emit(b'\xa1' + word(saved + 4) + b'\xa3' + word(secondary))
+            c.emit(b'\x31\xc0\xa3' + word(saved + 4))
+        c.label('captured')
+        c.emit(b'\xa1' + word(device) + b'\x85\xc0')
+        c.jump(b'\x0f\x84', 'capture_return')
+        c.emit(b'\xb8' + word(CAPTURE_ACK))
+        c.label('capture_return')
+        c.emit(b'\xc2\x10\x00')
+        c.label('click')
     c.emit(bytes.fromhex('81 7c 24 08 01 02 00 00'))
     c.jump(b'\x0f\x85', 'key')
     c.emit(b'\xa1' + word(saved) + b'\x85\xc0')
@@ -216,12 +283,19 @@ def code32(plan, base, memory):
     entry = next(((rva, original) for name, rva, original in p.get('sites', ())
                   if name == 'window_entry'), None)
     if entry:
-        # H2 consumes WM_LBUTTONDOWN itself, without reaching DefWindowProc.
+        # H1 consumes WM_SETCURSOR and H2 consumes WM_LBUTTONDOWN before
+        # reaching DefWindowProc.
         # Forward all other messages (including clicks while already captured)
         # through the original WndProc, with its arguments and stack untouched.
         rva, original = entry
         prologue = bytes.fromhex(original)
-        c.emit(prologue)
+        if p.get('window_entry_call'):
+            # H1's overwritten prologue includes a relative CALL. Replay it
+            # against the relocated image, never copy its old displacement.
+            c.emit(prologue[:3])
+            branch(c, b'\xe8', base + p['window_entry_call'])
+        else:
+            c.emit(prologue)
         branch(c, b'\xe9', base + rva + len(prologue))
     else:
         c.emit(b'\xff\x25' + word(base + p['defwindow']))
@@ -246,6 +320,12 @@ def site_patch(name, address, memory, original):
 
 def install(handle, base, plan):
     """Install before ResumeThread; the caller owns failure cleanup of its child."""
+    user = C.WinDLL('user32', use_last_error=True)
+    user.RegisterWindowMessageW.argtypes = [W.LPCWSTR]
+    user.RegisterWindowMessageW.restype = W.UINT
+    message = user.RegisterWindowMessageW(CAPTURE_MESSAGE)
+    if not message: raise C.WinError(C.get_last_error())
+    plan = replace(plan, capture_message=message)
     k = C.WinDLL('kernel32', use_last_error=True)
     for name, args, result in (
         ('VirtualAllocEx', [W.HANDLE, C.c_void_p, C.c_size_t, W.DWORD, W.DWORD], C.c_void_p),
@@ -303,3 +383,78 @@ def install(handle, base, plan):
             protect(address, len(data), old)
     if not k.FlushInstructionCache(handle, None, 0):
         raise C.WinError(C.get_last_error())
+    return MouseHook(memory, message)
+
+
+def focus_supported(session):
+    return (session is not None and session.info().state == 'connected'
+            and 'tag_test' in session.executable.lower()
+            and getattr(session.process, 'mouse_capture', None) is not None)
+
+
+class FocusRequest:
+    """One explicit UI handoff to the selected, Foundry-launched TagTest."""
+    def __init__(self, session):
+        from .game_view_capture import find_window, windows_api
+        if not focus_supported(session):
+            raise ValueError('Relaunch TagTest through Foundry to enable Focus TagTest')
+        self.session = session
+        self.connections = session.info().connections
+        self.context = session.process.model_context()
+        self.hook = session.process.mouse_capture
+        _, self.user = windows_api()
+        for name, args, result in (
+            ('GetForegroundWindow', [], W.HWND),
+            ('SetForegroundWindow', [W.HWND], W.BOOL),
+            ('ShowWindow', [W.HWND, C.c_int], W.BOOL),
+            ('ClientToScreen', [W.HWND, C.POINTER(W.POINT)], W.BOOL),
+            ('SetCursorPos', [C.c_int, C.c_int], W.BOOL),
+            ('SendMessageTimeoutW', [W.HWND, W.UINT, W.WPARAM, W.LPARAM, W.UINT,
+                                     W.UINT, C.POINTER(C.c_size_t)], C.c_ssize_t),
+        ):
+            fn = getattr(self.user, name); fn.argtypes, fn.restype = args, result
+        self.hwnd = find_window(session.pid, include_minimized=True, include_hidden=True)
+        self.origin = self.user.GetForegroundWindow()
+        if self.owner(self.origin) != os.getpid():
+            raise ValueError('Click Focus TagTest from the active Blender window')
+
+    def owner(self, hwnd):
+        pid = W.DWORD()
+        self.user.GetWindowThreadProcessId(hwnd, C.byref(pid))
+        return pid.value
+
+    def send(self, message):
+        reply = C.c_size_t()
+        # SMTO_BLOCK | SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT. Bounded waits avoid
+        # tying Blender's input queue to an unresponsive game window.
+        if not self.user.SendMessageTimeoutW(self.hwnd, message, 0, 0, 0x23, 250, C.byref(reply)):
+            raise OSError('TagTest is not responding; try Focus TagTest again')
+        return reply.value
+
+    def focus(self):
+        session = self.session
+        if (session.info().state != 'connected' or session.info().connections != self.connections
+                or session.process.model_context() != self.context or session.process.poll() is not None
+                or self.owner(self.hwnd) != session.pid):
+            raise ValueError('The game changed; click Focus TagTest again')
+        if self.user.GetForegroundWindow() != self.origin:
+            raise ValueError('Window focus changed; click Focus TagTest again')
+        visibility = getattr(session.process, '_game_view_visibility', None)
+        if visibility is not None:
+            visibility.reveal()
+            if self.user.GetForegroundWindow() != self.origin:
+                raise ValueError('Window focus changed; click Focus TagTest again')
+        if self.user.IsIconic(self.hwnd): self.user.ShowWindow(self.hwnd, 9)  # SW_RESTORE
+        if not self.user.SetForegroundWindow(self.hwnd):
+            raise OSError('Windows could not focus TagTest; click Focus TagTest again')
+        self.send(0)  # WM_NULL waits for the foreground activation to complete.
+        if self.user.GetForegroundWindow() != self.hwnd:
+            raise OSError('TagTest did not receive focus; click Focus TagTest again')
+        rect = W.RECT()
+        if not self.user.GetClientRect(self.hwnd, C.byref(rect)):
+            raise OSError('The TagTest window closed')
+        point = W.POINT((rect.left + rect.right)//2, (rect.top + rect.bottom)//2)
+        if not self.user.ClientToScreen(self.hwnd, C.byref(point)) or not self.user.SetCursorPos(point.x, point.y):
+            raise OSError('Could not move the mouse into TagTest')
+        if self.send(self.hook.capture_message) != CAPTURE_ACK:
+            raise ValueError('TagTest could not capture the mouse; relaunch it through Foundry')

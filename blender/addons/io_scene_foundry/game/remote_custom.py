@@ -9,12 +9,13 @@ from . import reach_model
 LOOP_GAMES = frozenset({'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'})
 # sleep takes a signed short tick count. Keep 30 * seconds below its limit.
 MAX_LOOP_TIME = 1092.0
+OBJECT_PLACEHOLDER = '$'
 TARGET_ITEMS = (
-    ('NONE', 'None', 'Leave % unchanged'),
-    ('PLAYER', 'The Player', 'Replace % with the first player'),
-    ('DROPPED', 'Last Dropped Object', 'Replace % with the last object dropped from this panel in the selected tool'),
-    ('NAMED', 'Named Scenario Object', 'Replace % with a name from the loaded scenario'),
-    ('CUSTOM', 'Custom Expression', 'Replace % with an expression that returns an object'),
+    ('NONE', 'None', 'Leave $ unchanged'),
+    ('PLAYER', 'The Player', 'Replace $ with the first player'),
+    ('DROPPED', 'Last Dropped Object', 'Replace $ with the last object dropped from this panel in the selected tool'),
+    ('NAMED', 'Named Scenario Object', 'Replace $ with a name from the loaded scenario'),
+    ('CUSTOM', 'Custom Expression', 'Replace $ with an expression that returns an object'),
 )
 
 
@@ -50,10 +51,14 @@ def code_tokens(text, *, include_strings=False):
             yield start, index, text[start:index]
 
 
+def has_placeholder(text):
+    return any(token == OBJECT_PLACEHOLDER for _, _, token in code_tokens(text))
+
+
 def substitute(text, replacement):
     output, end = [], 0
     for start, stop, token in code_tokens(text):
-        if token != '%': continue
+        if token != OBJECT_PLACEHOLDER: continue
         output.extend((text[end:start], replacement))
         end = stop
     return ''.join((*output, text[end:]))
@@ -103,16 +108,16 @@ def submit(session, expression, *, mode='NONE', custom='', name='', catalog=None
            loop=False, loop_time=1, from_text=False):
     """Resolve placeholders at Run time, retaining the stored source verbatim."""
     tokens = tuple(code_tokens(expression))
-    if mode == 'NONE' or not any(token == '%' for _, _, token in tokens):
+    if mode == 'NONE' or not any(token == OBJECT_PLACEHOLDER for _, _, token in tokens):
         return session.submit(command(session.protocol.game, expression, loop=loop, loop_time=loop_time, from_text=from_text))
     target, datum = None, None
     game = session.protocol.game
     if mode == 'PLAYER':
-        replacement = '(player_get 0)'
+        replacement = '(unit (list_get (players) 0))' if game == 'halo1' else '(player_get 0)'
     elif mode == 'CUSTOM':
         replacement = _console_body(custom)
-        if any(token == '%' for _, _, token in code_tokens(replacement)):
-            raise ValueError('The custom object expression cannot contain %')
+        if has_placeholder(replacement):
+            raise ValueError('The custom object expression cannot contain $')
         if not replacement.startswith(('(', '"')) and any(c.isspace() for c in replacement):
             replacement = f'({replacement})'
     elif mode == 'NAMED':
@@ -128,11 +133,11 @@ def submit(session, expression, *, mode='NONE', custom='', name='', catalog=None
             # The legacy request binder replaces typed NONE literals in its
             # compiled syntax. loop_it compiles a separate script later.
             if loop or any(token.casefold() == 'loop_it' for _, _, token in tokens):
-                raise ValueError('Last Dropped Object supports one-shot commands in H2/H3/ODST; turn Loop off or choose another % target')
+                raise ValueError('Last Dropped Object supports one-shot commands in H2/H3/ODST; turn Loop off or choose another target')
             if any(token.strip('"').casefold() == 'none' for _, _, token in code_tokens(expression, include_strings=True)):
                 raise ValueError('H2/H3/ODST cannot mix Last Dropped Object with explicit NONE literals in the same command')
     else:
-        raise ValueError('Choose a valid % target')
+        raise ValueError('Choose a valid object target')
     expression = command(game, substitute(expression, replacement), loop=loop, loop_time=loop_time, from_text=from_text)
     connections = session.info().connections
 

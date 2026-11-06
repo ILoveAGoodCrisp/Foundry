@@ -8,8 +8,9 @@ from .game_patch_data import BACKGROUND_ADDITIONAL_SITES, BACKGROUND_PROFILES
 def background_patch_records(path, game, tool, *, data=None):
     """Validate the selected executable before returning any memory writes.
 
-    These records bypass only the native focus-loss pause transition. Input
-    focus, explicit pause commands and editor dialogs keep their normal rules.
+    These records bypass the native focus-loss pause transition and let H1's
+    DirectSound buffers play in the background. Input focus, explicit pause
+    commands and editor dialogs keep their normal rules.
     No script is sent and nothing is written to the executable on disk.
     """
     if tool not in {'sapien', 'sapien_play', 'tag_test', 'tag_play'}:

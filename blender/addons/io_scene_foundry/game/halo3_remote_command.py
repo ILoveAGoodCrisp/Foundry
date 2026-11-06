@@ -67,7 +67,8 @@ class MemoryReplyConnection(RemoteCommandConnection):
                         _, status, type_id, value = reply
                         if status == 2:
                             # Object results are salted 32-bit datums, not pointers.
-                            object_types = range(65, 72) if self.protocol.game == 'halo3' else range(67, 74) if self.protocol.game == 'halo3odst' else ()
+                            object_types = {'halo2': range(50, 56), 'halo3': range(65, 72),
+                                            'halo3odst': range(67, 74)}.get(self.protocol.game, ())
                             if not 4 <= type_id <= 8 and type_id not in object_types:
                                 raise ScriptExecutionError(
                                     f'Command completed, but HaloScript return type {type_id} is not supported yet')

@@ -9,12 +9,24 @@ import uuid
 from .reach_remote_command import PROTOCOLS, encode_expression
 
 GAMES = frozenset({'halo2', 'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'})
+SUPPORTED_GAMES = GAMES | {'halo1'}  # H1 exposes only the explicit subset below.
 LATER = GAMES - {'halo2'}
 CORINTH = frozenset({'halo4', 'halo2a'})
 REACH_PLUS = frozenset({'reach'}) | CORINTH
 DIFFICULTIES = ('easy', 'normal', 'heroic', 'legendary')
 QUERY_ACTIONS = frozenset({'CURRENT_ZONE', 'SAFE_TO_SAVE', 'SAVE_IN_PROGRESS', 'DIFFICULTY_CURRENT'})
 CAMERA_MODE_ACTIONS = ('CAMERA_ON', 'CAMERA_OFF', 'CAMERA_THIRD_PERSON')
+
+
+def gameplay_camera_command(game):
+    """Restore the gameplay director, including while the player is respawning.
+
+    The named camera tools deliberately bind a particular unit. A live player
+    view must instead let the engine choose its next living player/cinematic.
+    """
+    if game in REACH_PLUS:
+        return '(begin (director_debug_camera false) (camera_control false))'
+    return command(game, 'CAMERA_OFF')
 
 
 @dataclass(frozen=True)
@@ -29,6 +41,8 @@ class Command:
 COMMANDS = {
     'TELEPORT': Command('Teleport Player to Camera', 'CAMERA', '(cheat_teleport_to_camera)', 'Move the player to the game camera'),
     'CAMERA_ON': Command('Freecam', 'CAMERA', '(director_debug_camera true)', 'Stop camera sync and enable the free-flying debug camera'),
+    'PAUSE': Command('Pause Game', 'GAMEPLAY', '(set game_speed 0)', 'Pause the game simulation'),
+    'RESUME': Command('Resume Game', 'GAMEPLAY', '(set game_speed 1)', 'Resume the game simulation at normal speed'),
     'AI': Command('Toggle AI', 'GAMEPLAY', '(ai_enable (not (ai_enabled)))', 'Turn AI on or off using its current engine state'),
     'IGNORE': Command('AI Ignore Players', 'GAMEPLAY', '(ai_disregard (players) true)', 'Make actors disregard the living players'),
     'ACKNOWLEDGE': Command('AI Acknowledge Players', 'GAMEPLAY', '(ai_disregard (players) false)', 'Let actors acknowledge players again'),
@@ -37,6 +51,8 @@ COMMANDS = {
     'BREAKABLES': Command('Reset Breakable Surfaces', 'SCENARIO', '(breakable_surfaces_reset)', 'Restore all breakable surfaces for another test'),
     'SAVE': Command('Save Checkpoint', 'SCENARIO', '(game_save)', 'Request a safe checkpoint; the engine may give up after eight seconds'),
     'REVERT': Command('Revert to Checkpoint', 'SCENARIO', '(game_revert)', 'Return to the previous saved checkpoint'),
+    'CORE_SAVE': Command('Core Save', 'SCENARIO', '(core_save)', 'Save debug game state to core/core.bin'),
+    'CORE_LOAD': Command('Core Load', 'SCENARIO', '(core_load)', 'Restore debug game state from core/core.bin'),
     'RESTART': Command('Restart Map', 'SCENARIO', '(map_reset)', 'Start the loaded map from the beginning'),
     'RESTART_RANDOM': Command('Restart with New Seed', 'SCENARIO', '(map_reset_random)', 'Restart the map with a new random seed', LATER),
     'SAVE_CANCEL': Command('Cancel Pending Save', 'SCENARIO', '(game_save_cancel)', 'Cancel a pending checkpoint save'),
@@ -103,6 +119,7 @@ for _key, _label, _variable, _master in (
 ):
     _toggle(_key, _label, _variable, master=_master)
 _toggle('FIRST_PERSON', 'First-Person Model', 'render_first_person', games=LATER)
+_toggle('CHEAT_AI_IGNORE', 'AI Ignore Player', 'ai_debug_invisible_player', group='CHEATS')
 for _key, _label, _variable, _group, _games, _master in (
     ('SCENARIO_CONTENT_DEBUG', 'Content Status', 'debug_scenario_content_status', 'SCENARIO', REACH_PLUS, None),
     ('SCRIPT_DEBUG', 'Script Debugging', 'debug_scripting', 'SCENARIO', frozenset({'halo2'}), None),
@@ -318,7 +335,7 @@ CHEAT_ACTIONS = (
     'CHEAT_POWERUPS', 'CHEAT_WEAPONS', 'CHEAT_VEHICLES', 'TELEPORT',
     'CHEAT_CAMOUFLAGE_ON', 'CHEAT_CAMOUFLAGE_OFF',
     'CHEAT_PLAYER_CAMOUFLAGE_ON', 'CHEAT_PLAYER_CAMOUFLAGE_OFF', 'CHEATS_LOAD',
-    'DEATHLESS', 'AMMO', 'CLIP',
+    'DEATHLESS', 'AMMO', 'CLIP', 'CHEAT_AI_IGNORE', 'H1_AI_IGNORE', 'H1_AI_ACKNOWLEDGE',
 )
 for _key, _label, _variable, _games in (
     ('CHEAT_VALHALLA', 'Valhalla', 'cheat_valhalla', GAMES),
@@ -361,6 +378,7 @@ SPECIAL = {
     'PREPARE_ZONE': ('Prepare Zone Set', 'SCENARIO', 'Prepare the selected zone set before switching', LATER),
     'CURRENT_ZONE': ('Current BSP / Zone Set', 'SCENARIO', 'Report the currently active BSP or zone-set index', GAMES),
     'LOAD_SCENARIO': ('Load Scenario', 'SCENARIO', 'Launch the chosen scenario with the selected difficulty and player count', GAMES),
+    'INSERTION_POINT': ('Set Insertion Point', 'SCENARIO', 'Set the game insertion point index', LATER),
     'AI_SELECT': ('Select Squad', 'GAMEPLAY', 'Select a squad from the loaded scenario for AI diagnostics; turns off All Actors', GAMES),
     'SCREENSHOT': ('Take Screenshot', '', 'Save a screenshot, optionally importing an image reference into Blender', GAMES),
     'CHEAT_PLAYER_CAMOUFLAGE_ON': ('Enable Active Camouflage (Player 1)', 'CHEATS',
@@ -368,11 +386,15 @@ SPECIAL = {
     'CHEAT_PLAYER_CAMOUFLAGE_OFF': ('Disable Active Camouflage (Player 1)', 'CHEATS',
                                    'Remove active camouflage from the first player', GAMES),
 }
+from . import halo1_debug
+halo1_debug.register(COMMANDS, SPECIAL, _toggle, Command)
 ACTION_ITEMS = tuple((key, entry.label, entry.description) for key, entry in COMMANDS.items()) + tuple(
     (key, value[0], value[2]) for key, value in SPECIAL.items())
 
 
 def available(game, action):
+    if game == 'halo1':
+        return action in halo1_debug.SUPPORTED
     return game in (COMMANDS[action].games if action in COMMANDS else SPECIAL.get(action, ('', '', '', ()))[3])
 
 
@@ -390,7 +412,7 @@ def toggle_read(game, action):
         'AI': '(ai_enabled)', 'DEBUGGING': 'terminal_render',
         'INSTANCE_COLLISION': 'debug_instanced_geometry_collision_geometry',
         'INSTANCE_NAMES': 'debug_instanced_geometry_names',
-        'WIREFRAME': 'rasterizer_wireframe' if game == 'halo2' else None,
+        'WIREFRAME': 'rasterizer_wireframe' if game in {'halo1', 'halo2'} else None,
     }.get(action)
 
 
@@ -411,13 +433,21 @@ def toggle_changes(game, action, enabled):
     return changes
 
 
-def command(game, action, *, factor=1.0, slot='1', pid=0, destination='', scenario='', difficulty='normal', players=1, enabled=None, squad=''):
+def command(game, action, *, factor=1.0, slot='1', pid=0, destination='', scenario='', difficulty='normal', players=1, enabled=None, squad='', insertion_point=None):
     if not available(game, action):
         raise ValueError('This quick command is not available for the selected game')
     state = toggle_read(game, action)
     if enabled is not None and (type(enabled) is not bool or state is None):
         raise ValueError('This command has no readable boolean state')
-    if action in AI_TOGGLES or action in BSP_TOGGLES:
+    if game == 'halo1' and action in halo1_debug.OVERRIDES:
+        expression = halo1_debug.OVERRIDES[action]
+    elif game == 'halo1' and action in halo1_debug.GAINS:
+        if not math.isfinite(factor) or not 0 <= factor <= 1:
+            raise ValueError('Use a volume between zero and one')
+        expression = f'({halo1_debug.GAINS[action][1]} {factor:.9g})'
+    elif action == 'INSERTION_POINT':
+        expression = insertion_command(insertion_point)
+    elif action in AI_TOGGLES or action in BSP_TOGGLES:
         value = ('true' if enabled else 'false') if enabled is not None else f'(not {state})'
         expression = f'(set {state} {value})'
         prerequisites = _ai_prerequisites(action) if action in AI_TOGGLES else _bsp_prerequisites(game, action)
@@ -431,8 +461,10 @@ def command(game, action, *, factor=1.0, slot='1', pid=0, destination='', scenar
         expression = f'(begin (ai_select {quote(squad)}) (set ai_render true) (set ai_render_all_actors false))'
     elif action in {'CAMERA_OFF', 'CAMERA_THIRD_PERSON'}:
         third_person = action == 'CAMERA_THIRD_PERSON'
-        if game == 'halo2':
-            expression = '(director_debug_camera false)'
+        if game == 'halo1':
+            expression = '(camera_control false)'
+        elif game == 'halo2':
+            expression = '(begin (director_debug_camera false) (camera_control false))'
         elif game in {'halo3', 'halo3odst'}:
             # H3/ODST camera functions take an output-user index, not a unit.
             commands = ['(director_debug_camera false)',
@@ -451,6 +483,8 @@ def command(game, action, *, factor=1.0, slot='1', pid=0, destination='', scenar
             expression = '(begin ' + ' '.join(commands) + ')'
     elif action in COMMANDS:
         expression = COMMANDS[action].expression
+        if game == 'halo1' and action in {'PAUSE', 'RESUME'}:
+            expression = f'(set game_speed_value {0 if action == "PAUSE" else 1})'
     elif action in {'CHEAT_PLAYER_CAMOUFLAGE_ON', 'CHEAT_PLAYER_CAMOUFLAGE_OFF'}:
         # H2/H3/ODST take a player index; Reach/H4/2AMP take a player datum,
         # not the unit datum returned by player_get.
@@ -458,18 +492,26 @@ def command(game, action, *, factor=1.0, slot='1', pid=0, destination='', scenar
         enabled = 'true' if action == 'CHEAT_PLAYER_CAMOUFLAGE_ON' else 'false'
         expression = f'(cheat_active_camouflage_by_player {player} {enabled})'
     elif action == 'CURRENT_ZONE':
-        expression = '(structure_bsp_index)' if game == 'halo2' else '(current_zone_set)'
+        expression = '(structure_bsp_index)' if game in {'halo1', 'halo2'} else '(current_zone_set)'
     elif action == 'LOAD_SCENARIO':
         if difficulty not in DIFFICULTIES or type(players) is not int or not 1 <= players <= 4:
             raise ValueError('Choose a supported difficulty and one to four players')
         from .reach_model import quote
         source = scenario.strip().replace('\\', '/')
         path = Path(source)
-        if (not source or path.is_absolute() or ':' in source or '..' in path.parts
+        if (not source or path.anchor or ':' in source or '..' in path.parts
                 or path.suffix.lower() != '.scenario'):
             raise ValueError('Choose a scenario tag relative to the project tags folder')
         source = path.with_suffix('').as_posix()
         expression = f'(begin (game_difficulty {difficulty}) (game_coop_players {players}) (game_start {quote(source)}))'
+        if game in LATER and insertion_point is not None:
+            expression = expression.replace('(game_start ', insertion_command(insertion_point) + ' (game_start ', 1)
+        if game == 'halo1':
+            # H1 uses the original difficulty enum and requires backslashes in
+            # tag paths. Validate the string before introducing its separators.
+            h1_difficulty = {'easy': 'easy', 'normal': 'normal', 'heroic': 'hard', 'legendary': 'impossible'}[difficulty]
+            h1_scenario = quote(source).replace('/', '\\')
+            expression = f'(begin (game_difficulty_set {h1_difficulty}) (map_name {h1_scenario}))'
     elif action == 'DEBUGGING':
         # Use the tool's current terminal state, so launch settings, console
         # changes and switching between sessions cannot stale a Blender flag.
@@ -491,11 +533,13 @@ def command(game, action, *, factor=1.0, slot='1', pid=0, destination='', scenar
         if not math.isfinite(factor) or factor < 0 or (action == 'SPEED' and factor > 10):
             raise ValueError('Use a finite, nonnegative factor (game speed: 0 to 10)')
         expression = f'(set game_speed {factor:.9g})' if action == 'SPEED' else f'(physics_set_gravity {factor:.9g})'
+        if game == 'halo1' and action == 'SPEED':
+            expression = f'(set game_speed_value {factor:.9g})'
     elif action.startswith('HUD_'):
-        function = 'show_hud' if game == 'halo2' else 'hud_show' if game in CORINTH else 'chud_show'
+        function = 'show_hud' if game in {'halo1', 'halo2'} else 'hud_show' if game in CORINTH else 'chud_show'
         expression = f'({function} {"true" if action == "HUD_ON" else "false"})'
     elif action == 'WIREFRAME':
-        expression = '(set rasterizer_wireframe (not rasterizer_wireframe))' if game == 'halo2' else '(toggle_wireframe)'
+        expression = '(set rasterizer_wireframe (not rasterizer_wireframe))' if game in {'halo1', 'halo2'} else '(toggle_wireframe)'
     elif action.startswith('BOOKMARK_'):
         if slot not in {'1', '2', '3'} or type(pid) is not int or pid <= 0:
             raise ValueError('Choose a camera bookmark slot and a launched tool')
@@ -503,7 +547,7 @@ def command(game, action, *, factor=1.0, slot='1', pid=0, destination='', scenar
         expression = f'(debug_camera_{verb}_name "foundry_bookmark_{pid}_{slot}")'
     elif action in {'SWITCH', 'PREPARE_ZONE'}:
         # Destinations are validated against the selected tag again by the UI.
-        if game == 'halo2':
+        if game in {'halo1', 'halo2'}:
             if not destination.isdecimal() or not 0 <= int(destination) <= 32767:
                 raise ValueError('Choose a valid BSP index')
             expression = f'(switch_bsp {int(destination)})'
@@ -520,6 +564,12 @@ def command(game, action, *, factor=1.0, slot='1', pid=0, destination='', scenar
     return expression
 
 
+def insertion_command(index):
+    if type(index) is not int or not 0 <= index <= 32767:
+        raise ValueError('Use an insertion point index between 0 and 32767')
+    return f'(game_insertion_point_set {index})'
+
+
 def scenario_tag(tags_root, source):
     """Validate a chosen scenario without changing it or permitting another kit."""
     root = Path(tags_root).resolve()
@@ -533,6 +583,8 @@ def loaded_scenario(tags_root, session):
     """Read the selected tool's actual map without a HaloScript request."""
     if session.info().state != 'connected':
         raise ValueError('Connect the selected tool to detect its loaded scenario')
+    if session.protocol.game == 'halo1':
+        return scenario_tag(tags_root, session.process.model_context()[0] + '.scenario')
     if session.protocol.game not in GAMES or not hasattr(session, 'process'):
         raise ValueError('Automatic scenario detection is unavailable for this tool')
     from .scenario_live import loaded_map
@@ -555,9 +607,9 @@ def read_destinations(tags_root, source, game):
     path = root / scenario_tag(root, source)
     with read_only_tags(), TagDocument(path, tags_root=root, game=game, must_exist=True) as doc:
         result = []
-        block = 'structure bsps' if game == 'halo2' else 'zone sets'
+        block = 'structure bsps' if game in {'halo1', 'halo2'} else 'zone sets'
         for index, row in enumerate(doc.block(doc.tag.root(), block)):
-            if game == 'halo2':
+            if game in {'halo1', 'halo2'}:
                 reference = doc.reference(row, 'structure bsp')
                 if reference is not None:
                     result.append((str(index), f'{index}: {reference.ShortName}'))

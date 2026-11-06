@@ -246,7 +246,8 @@ def play_command(info, *, checked=None, loop=False):
     return f'(loop_it {{(begin {body})}})'
 
 
-def start(session, action, info=None, *, checked=None, loop=False, prune=False, reset=False):
+def start(session, action, info=None, *, checked=None, loop=False, prune=False, reset=False,
+          game_camera=False, before_play=None):
     game = session.protocol.game
     if game not in SUPPORTED_GAMES or (info is not None and info.game != game):
         raise CinematicError('Select a cinematic from the connected tool project')
@@ -269,6 +270,10 @@ def start(session, action, info=None, *, checked=None, loop=False, prune=False, 
                 raise CinematicError('This playback selection is too large or contains unsupported text; select fewer shots') from exc
 
     validate(command)
+    # The caller owns Blender camera writers. Release those on the calling
+    # thread after local validation, before the worker can start playback.
+    if playing and game_camera and before_play is not None:
+        before_play()
 
     def operation(client, deadline):
         # Resolve the previous target on the serialized worker: an earlier queued
@@ -356,6 +361,11 @@ def start(session, action, info=None, *, checked=None, loop=False, prune=False, 
             if resetting:
                 check_cinematic()
             request(f'(set prune_cinematic_header_footer_scripts {str(bool(prune)).lower()})')
+        if game_camera:
+            # All supported cinematic engines have this director override.
+            # Release it after cleanup/reset, immediately before playback;
+            # the cinematic's own scripts choose the actual camera.
+            request('(director_debug_camera false)')
         state.cinematic = info  # Stop still knows the target if the reply is lost.
         result = request(command)
         if game in NATIVE_GAMES:

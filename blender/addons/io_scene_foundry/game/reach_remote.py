@@ -31,6 +31,7 @@ class SessionInfo:
     port: int
     connections: int
     game: str = 'reach'
+    live_view: bool = False
 
 
 def _project_key(path):
@@ -46,6 +47,12 @@ def _close_socket(sock):
         sock.close()
 
 
+def _close_client(client):
+    if client.socket is not None:
+        _close_socket(client.socket)
+    client.close()
+
+
 class RemoteSession:
     RETRY_INTERVAL = 2.0
     MAX_QUEUED = 128
@@ -56,7 +63,7 @@ class RemoteSession:
         self.pid = process.pid
         self.executable = str(process.exe)
         self.project_path = _project_key(project_path)
-        self.port = listener.getsockname()[1]
+        self.port = listener.getsockname()[1] if listener is not None else 0
         self._listener = listener
         self._lock = threading.RLock()
         self._pending = deque()
@@ -69,6 +76,7 @@ class RemoteSession:
         self._detail = 'Waiting for the tool to finish loading'
         self._connections = 0
         self.model_target = None
+        self.live_view = False  # Explicit launch intent; ordinary TagTest stays separate.
         self._model_check_at = 0.0
         self._on_closed = on_closed
         self._thread = threading.Thread(target=self._run, name=f'Foundry HaloScript {self.pid}', daemon=True)
@@ -80,7 +88,7 @@ class RemoteSession:
     def info(self):
         with self._lock:
             return SessionInfo(self.pid, self.executable, self.project_path, self._state,
-                               self._detail, self.port, self._connections, self.protocol.game)
+                               self._detail, self.port, self._connections, self.protocol.game,self.live_view)
 
     def _status(self, state, detail):
         with self._lock:
@@ -156,7 +164,7 @@ class RemoteSession:
     def _interrupt_connection(self):
         with self._lock:
             if self._client:
-                _close_socket(self._client.socket)
+                _close_client(self._client)
 
     def disconnect(self):
         with self._lock:
@@ -187,7 +195,7 @@ class RemoteSession:
                 self._camera_pending = None
             self.model_target = None
             if self._client:
-                _close_socket(self._client.socket)
+                _close_client(self._client)
                 self._client = None
             self._status('reconnecting', detail)
 
@@ -240,17 +248,22 @@ class RemoteSession:
                     if time.monotonic() >= next_retry:
                         self.process.connect()
                         next_retry = time.monotonic() + self.RETRY_INTERVAL
-                    readable, _, _ = select.select([self._listener], [], [], 0.05)
-                    if not readable:
-                        continue
-                    connection, peer = self._listener.accept()
-                    if peer[0] != '127.0.0.1':
-                        connection.close()
-                        continue
-                    with self._lock:
-                        self._client = (MemoryReplyConnection(connection, self.process, self.protocol)
-                                        if self.protocol.game in {'halo2', 'halo3', 'halo3odst'}
-                                        else RemoteCommandConnection(connection, self.protocol))
+                    if self.protocol.game == 'halo1':
+                        from .halo1_remote_command import MailboxConnection
+                        with self._lock:
+                            self._client = MailboxConnection(self.process, self.protocol)
+                    else:
+                        readable, _, _ = select.select([self._listener], [], [], 0.05)
+                        if not readable:
+                            continue
+                        connection, peer = self._listener.accept()
+                        if peer[0] != '127.0.0.1':
+                            connection.close()
+                            continue
+                        with self._lock:
+                            self._client = (MemoryReplyConnection(connection, self.process, self.protocol)
+                                            if self.protocol.game in {'halo2', 'halo3', 'halo3odst'}
+                                            else RemoteCommandConnection(connection, self.protocol))
                     try:
                         # A socket alone does not establish scripting readiness.
                         result = self._client.request('(+ 0 0)', 3.0)
@@ -289,17 +302,21 @@ class RemoteSession:
                     try:
                         result = (expression(self._client, deadline) if callable(expression)
                                   else self._client.request(expression, remaining))
-                    except (OSError, ValueError) as exc:
-                        # This request is finished, even if reconnect succeeds.
-                        future.set_exception(exc)
-                        self._drop(str(exc))
-                        next_retry = time.monotonic() + self.RETRY_INTERVAL
                     except Exception as exc:
-                        # Local operation checks (e.g. an object was deleted) do
-                        # not imply that the transport needs reconnecting.
+                        # Compound operations also raise ValueError/OSError for
+                        # local validation, cancelled picks and stale bindings.
+                        # The transport closes its socket on a failed exchange
+                        # (including a timeout with an uncertain reply). Only
+                        # those failures require reconnecting; never replay work.
                         future.set_exception(exc)
+                        if self._client.closed or isinstance(exc, ProtocolError):
+                            self._drop(str(exc))
+                            next_retry = time.monotonic() + self.RETRY_INTERVAL
                     else:
                         future.set_result(result)
+                    continue
+                if self.protocol.game == 'halo1':
+                    self._stop.wait(CAMERA_POLL_INTERVAL)
                     continue
                 try:
                     readable, _, _ = select.select([self._client.socket], [], [], CAMERA_POLL_INTERVAL)
@@ -322,7 +339,8 @@ class RemoteSession:
             except OSError:
                 pass
             self._interrupt_connection()
-            self._listener.close()
+            if self._listener is not None:
+                self._listener.close()
             self._expire(all_requests=True)
             self.process.close()
             if self._state not in {'exited', 'error'}:
@@ -341,25 +359,28 @@ def _remove(session):
             del _sessions[session.pid]
 
 
-def launch(command, cwd, *, memory_patches=(), game=None, mouse_plan=None, version_plan=None, sapien_plan=None):
+def launch(command, cwd, *, memory_patches=(), game=None, mouse_plan=None, version_plan=None, sapien_plan=None, start_hidden=False, close_with_parent=False):
     """Launch a verified tool with remote commands; apply loop_it fixes to Reach."""
     from .reach_remote_patch import Image, ReachProcess
     image = Image(Path(command[0]).read_bytes())
     if game is not None and image.profile.game != game:
         raise ValueError('The HaloScript executable does not match the selected project game')
-    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener = None if image.profile.game == 'halo1' else socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     process = None
     try:
-        if os.name == 'nt':
-            listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        listener.bind(('127.0.0.1', 0))
-        listener.listen(4)
+        if listener is not None:
+            if os.name == 'nt':
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            listener.bind(('127.0.0.1', 0))
+            listener.listen(4)
         runtime_options = {'mouse_plan': mouse_plan} if mouse_plan is not None else {}
+        if start_hidden: runtime_options['start_hidden'] = True
+        if close_with_parent: runtime_options['close_with_parent'] = True
         if version_plan is not None:
             runtime_options['version_plan'] = version_plan
         if sapien_plan is not None:
             runtime_options['sapien_plan'] = sapien_plan
-        process = ReachProcess(command, cwd, listener.getsockname()[1], image=image,
+        process = ReachProcess(command, cwd, listener.getsockname()[1] if listener is not None else 0, image=image,
                                memory_patches=memory_patches, **runtime_options)
         session = RemoteSession(process, listener, cwd, on_closed=_remove,
                                 protocol=PROTOCOLS[image.profile.game])
@@ -367,7 +388,8 @@ def launch(command, cwd, *, memory_patches=(), game=None, mouse_plan=None, versi
             _sessions[session.pid] = session
         return session.start()
     except BaseException:
-        listener.close()
+        if listener is not None:
+            listener.close()
         if process:
             with _sessions_lock:
                 _sessions.pop(process.pid, None)
