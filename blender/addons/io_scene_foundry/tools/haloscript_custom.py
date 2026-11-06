@@ -57,7 +57,7 @@ def start(context, session, *, loop=False):
     props = context.window_manager.nwo_haloscript
     text = source(props)
     name, catalog, map_context = '', None, None
-    if props.percent_target == 'NAMED' and any(token == '%' for _, _, token in remote_custom.code_tokens(text)):
+    if props.percent_target == 'NAMED' and remote_custom.has_placeholder(text):
         selected = props.percent_object
         binding, catalog = object_source(context)
         if selected == 'NONE' or binding[0] is not session:
@@ -215,6 +215,16 @@ class NWO_OT_HaloScriptSave(bpy.types.Operator, ExportHelper):
         return {'FINISHED'}
 
 
+class NWO_MT_HaloScriptFiles(bpy.types.Menu):
+    bl_label = 'Script Files'
+    bl_description = 'Save or load HaloScript files in the project bin folder'
+
+    def draw(self, context):
+        self.layout.operator_context = 'INVOKE_DEFAULT'
+        self.layout.operator('nwo.haloscript_save', text='Save / Export', icon='FILE_TICK')
+        self.layout.operator('nwo.haloscript_load', text='Load / Import', icon='FILE_FOLDER')
+
+
 def draw(layout, context):
     props = context.window_manager.nwo_haloscript
     field = layout.row(align=True)
@@ -224,10 +234,10 @@ def draw(layout, context):
         field.context_pointer_set('haloscript_input', props)
         field.prop(props, 'expression', text='')
     field.prop(props, 'expression_use_text', text='', icon='TEXT', toggle=True)
-    row = layout.row(align=True)
-    row.operator('nwo.haloscript_save', text='Save / Export', icon='FILE_TICK')
-    row.operator('nwo.haloscript_load', text='Load / Import', icon='FILE_FOLDER')
-    layout.prop(props, 'percent_target')
+    field.menu('NWO_MT_HaloScriptFiles', text='', icon='FILE_FOLDER')
+    # Keep the target available before typing a command or choosing a Text.
+    # Substitution still only applies to standalone $ tokens in script code.
+    layout.prop(props, 'percent_target', text='$ Object')
     if props.percent_target == 'NAMED':
         row = layout.row(align=True)
         row.prop(props, 'percent_object')
@@ -248,3 +258,4 @@ def draw(layout, context):
 
 
 operator_classes = (NWO_OT_HaloScriptNewText, NWO_OT_HaloScriptLoad, NWO_OT_HaloScriptSave, NWO_OT_HaloScriptRefreshObjects)
+menu_classes = (NWO_MT_HaloScriptFiles,)

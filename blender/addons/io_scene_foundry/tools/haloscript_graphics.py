@@ -136,10 +136,11 @@ def _group(layout, context, session, game, title):
         return
     box = layout.box()
     box.label(text='Exposure / Post-processing' if title == 'Image' else title)
+    column = box.column(align=True)
     for key, spec in toggles:
-        haloscript_toggle.draw(box, context, 'GRAPHICS:' + key, spec.label, session)
+        haloscript_toggle.draw(column, context, 'GRAPHICS:' + key, spec.label, session)
     for key, spec in switches:
-        _switch(box, key, spec)
+        _switch(column, key, spec)
 
 
 def draw(layout, context, session, busy=False):
@@ -154,14 +155,16 @@ def draw(layout, context, session, busy=False):
         _group(controls, context, session, game, title)
     box = controls.box()
     box.label(text='Adjustments')
-    box.prop(props, 'adjustment', text='')
-    row = box.row(align=True)
+    column = box.column(align=True)
+    column.prop(props, 'adjustment', text='')
+    row = column.row(align=True)
     row.prop(props, 'value', text='Value')
     row.operator('nwo.haloscript_graphics_action', text='Read').action = 'READ'
     row.operator('nwo.haloscript_graphics_action', text='Apply').action = 'APPLY'
     box = controls.box()
-    box.prop(props, 'view')
-    row = box.row(align=True)
+    column = box.column(align=True)
+    column.prop(props, 'view')
+    row = column.row(align=True)
     row.operator('nwo.haloscript_graphics_action', text='Apply View').action = 'VIEW'
     row.operator('nwo.haloscript_graphics_action', text='Normal View').action = 'VIEW_RESET'
     box = controls.box()

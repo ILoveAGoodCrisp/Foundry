@@ -23,8 +23,12 @@ def _origin_names(self, context, edit_text):
 class NWO_HaloScriptCaptureProperties(bpy.types.PropertyGroup):
     filename: bpy.props.StringProperty(name='Filename', default='animation_capture', maxlen=59,
         options={'SKIP_SAVE'}, description='JMM filename in the project root; each recording overwrites this file. Change the name to keep separate takes')
-    origin: bpy.props.StringProperty(name='Origin Object', options={'SKIP_SAVE'}, search=_origin_names,
-        search_options={'SUGGESTION'}, description='Optional named scenario object used as the capture origin; leave blank to clear the named origin')
+    origin_mode: bpy.props.EnumProperty(name='Origin Object', items=animation_capture.ORIGIN_ITEMS,
+        default='PLAYER', options={'SKIP_SAVE'})
+    origin: bpy.props.StringProperty(name='Scenario Object', options={'SKIP_SAVE'}, search=_origin_names,
+        search_options={'SUGGESTION'}, description='Named object in the loaded scenario used as the capture origin')
+    origin_expression: bpy.props.StringProperty(name='Object Expression', default='(player_get 0)',
+        options={'SKIP_SAVE'}, description='HaloScript expression returning the capture origin object')
     auto_import: bpy.props.BoolProperty(name='Import on Completion', default=True, options={'SKIP_SAVE'},
         description='Import the completed JMM onto the chosen armature after Stop Recording')
     downsample: bpy.props.BoolProperty(name='Downsample to 30 FPS', default=True, options={'SKIP_SAVE'},
@@ -145,13 +149,14 @@ def prepare(context, session, operator):
         return session._submit_operation(possess, 5)
     if operator.action == 'START':
         origin = props.origin.strip()
-        origin_binding = None
-        if origin:
+        origin_binding, catalog = None, None
+        if props.origin_mode == 'NAMED':
             binding, catalog = haloscript_custom.object_source(context)
             if binding[0] is not session or origin not in catalog.names:
-                raise ValueError('Choose an origin object from the loaded scenario, or leave it blank')
+                raise ValueError('Choose an origin object from the loaded scenario')
             origin_binding = binding[1], binding[-1]
-        future = recorder.start(session, props.filename, origin, origin_binding=origin_binding)
+        future = recorder.start(session, props.filename, origin, origin_binding=origin_binding,
+            origin_mode=props.origin_mode, origin_expression=props.origin_expression, origin_catalog=catalog)
         props.filepath = str(recorder.get(session).path)
         return future
     # Never prevent Stop from saving the capture because an import target is
@@ -228,6 +233,7 @@ class NWO_OT_HaloScriptImportCapture(bpy.types.Operator, ImportHelper):
 
 
 def draw(layout, context, session, busy):
+    layout = layout.column(align=True)
     props = context.window_manager.nwo_haloscript.capture
     game = session.protocol.game if session else utils.get_game()
     supported = animation_capture.supported(session) if session else game == 'reach'
@@ -237,11 +243,18 @@ def draw(layout, context, session, busy):
         layout.label(text='Recording requires Reach or H4 / 2AMP TagTest', icon='INFO')
         if game in {'halo4', 'halo2a'}:
             layout.label(text='Launch a supported TagTest with HaloScript enabled')
-    setup = layout.column()
+    setup = layout.column(align=True)
     setup.enabled = supported and not recording and not busy
     setup.prop(props, 'filename')
     setup.label(text='Saves in project root; overwrites the same filename')
-    setup.prop(props, 'origin')
+    setup.prop(props, 'origin_mode')
+    if props.origin_mode == 'NAMED':
+        setup.prop(props, 'origin')
+    elif props.origin_mode == 'CUSTOM':
+        setup.prop(props, 'origin_expression')
+    elif props.origin_mode == 'DROPPED':
+        target = getattr(session, 'model_target', None)
+        setup.label(text='Origin: ' + Path(target.tag).name if target else 'Drop an object in the selected tool first')
     layout.label(text='Records the character possessed by the player')
     row = layout.row(align=True)
     row.enabled = supported and session is not None and session.info().state == 'connected' and not busy
@@ -253,7 +266,7 @@ def draw(layout, context, session, busy):
     stop.operator('nwo.haloscript_capture', text='Stop Recording', icon='PAUSE').action = 'STOP'
     if recording:
         layout.label(text=f'{capture.status.title()}: {capture.path.name}', icon='REC')
-    imports = layout.box()
+    imports = layout.box().column(align=True)
     imports.prop(props, 'armature')
     imports.prop(props, 'auto_import')
     imports.prop(props, 'downsample')
@@ -264,6 +277,7 @@ def draw(layout, context, session, busy):
     row.operator('nwo.haloscript_import_capture', text='', icon='FILE_FOLDER').choose_file = True
     possession = layout.box()
     possession.label(text='Character Possession')
+    possession = possession.column(align=True)
     haloscript_toggle.draw(possession, context, 'QUICK:CHEAT_BUMP_POSSESSION', 'Bump Possession', session)
     possession.label(text='Walk into a character to take control')
     if game in {'halo4', 'halo2a'}:

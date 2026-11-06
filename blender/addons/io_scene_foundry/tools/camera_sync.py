@@ -252,6 +252,23 @@ def viewport_region_3d(context: bpy.types.Context) -> bpy.types.RegionView3D:
     return space.region_3d
 
 
+def view_camera(context: bpy.types.Context) -> bpy.types.Object | None:
+    """Camera shown by this viewport, including its local camera override."""
+    return context.space_data.camera if context.space_data.use_local_camera else context.scene.camera
+
+
+def resolve_camera_target(context: bpy.types.Context, target: str) -> str:
+    if target != 'AUTO':
+        return target
+    return 'CAMERA' if viewport_region_3d(context).view_perspective == 'CAMERA' else 'VIEWPORT'
+
+
+def active_view_camera_state(context: bpy.types.Context) -> CameraState:
+    if resolve_camera_target(context, 'AUTO') == 'CAMERA':
+        return scene_camera_state(context, camera=view_camera(context))
+    return viewport_camera_state(context)
+
+
 def camera_sync_render_aspect(context: bpy.types.Context) -> float:
     """Use the scene's output aspect as the target game display aspect."""
     render = context.scene.render
@@ -321,8 +338,9 @@ def viewport_camera_state(context: bpy.types.Context) -> CameraState:
     return state_from_blender_matrix(matrix, viewport_fov(context))
 
 
-def scene_camera_state(context: bpy.types.Context) -> CameraState:
-    camera = context.scene.camera
+def scene_camera_state(context: bpy.types.Context, *, camera=None) -> CameraState:
+    if camera is None:
+        camera = context.scene.camera
     if not camera:
         raise CameraSyncError("Scene has no active camera")
     if camera.data.type != 'PERSP' or camera.data.shift_x or camera.data.shift_y:
@@ -363,8 +381,9 @@ def apply_to_viewport(context: bpy.types.Context, state: CameraState):
         context.area.tag_redraw()
 
 
-def apply_to_scene_camera(context: bpy.types.Context, state: CameraState):
-    camera = context.scene.camera
+def apply_to_scene_camera(context: bpy.types.Context, state: CameraState, *, camera=None):
+    if camera is None:
+        camera = context.scene.camera
     if not camera:
         name = "Game Camera"
         camera_data = bpy.data.cameras.new(name)

@@ -115,7 +115,7 @@ class NWO_HaloScriptQuickProperties(bpy.types.PropertyGroup):
     squad_source: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
     scenario_tags_root: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
     scenario: bpy.props.StringProperty(name='Scenario Tag', update=_scenario_updated,
-        options={'SKIP_SAVE'}, description='Scenario tag to load or switch zones in; leave blank to use the scenario loaded in the selected tool where detection is supported')
+        options={'SKIP_SAVE'}, description='Scenario tag to import, load or switch zones in; leave blank to use the scenario loaded in the selected tool where detection is supported')
     destination: bpy.props.EnumProperty(name='BSP / Zone Set', items=destination_items,
         get=_get_destination, set=_set_destination, options={'SKIP_SAVE'})
     destination_error: bpy.props.StringProperty(options={'SKIP_SAVE'})
@@ -123,6 +123,8 @@ class NWO_HaloScriptQuickProperties(bpy.types.PropertyGroup):
         items=tuple((name, name.title(), '') for name in remote_quick.DIFFICULTIES))
     coop_players: bpy.props.IntProperty(name='Players', default=1, min=1, max=4, options={'SKIP_SAVE'},
         description='Cooperative player count for the next scenario launch')
+    insertion_point: bpy.props.IntProperty(name='Insertion Point', default=0, min=0, max=32767, options={'SKIP_SAVE'},
+        description='Insertion point index to apply when loading the scenario; Set also changes it in the running game')
     speed: bpy.props.FloatProperty(name='Game Speed', default=1.0, min=0.0, max=10.0,
         subtype='FACTOR', precision=2, options={'SKIP_SAVE'},
         description='Simulation speed factor; zero pauses, one is normal. Click Apply to send')
@@ -289,7 +291,7 @@ def _game(session):
 
 
 def _controls(layout, session, busy):
-    controls = layout.column()
+    controls = layout.column(align=True)
     controls.enabled = session is not None and session.info().state == 'connected' and not busy
     controls.operator_context = 'INVOKE_DEFAULT'
     return controls
@@ -360,10 +362,50 @@ def draw_simulation(layout, context):
         row.operator('nwo.haloscript_quick_action', text='Apply').action = action
 
 
+def draw_quick_commands(layout, context, game, *, session=None):
+    from . import game_view
+    row = layout.row(align=True)
+    for action in ('PAUSE', 'RESUME'):
+        _action(row, game, action)
+    _action(layout, game, 'DEBUGGING')
+    row = layout.row(align=True)
+    row.prop(context.window_manager.nwo_haloscript.quick, 'speed')
+    _action(row, game, 'SPEED', text='Apply')
+    layout.separator()
+    row = layout.row(align=True)
+    for action in remote_quick.CAMERA_MODE_ACTIONS:
+        _action(row, game, action)
+    _action(layout, game, 'TELEPORT')
+    game_view.draw_follow_toggle(layout, context, session)
+    layout.separator()
+    for actions in (('SAVE', 'REVERT'), ('CORE_SAVE', 'CORE_LOAD')):
+        row = layout.row(align=True)
+        for action in actions:
+            _action(row, game, action)
+    row = layout.row(align=True)
+    _action(row, game, 'RESTART', text='Map Reset')
+    _action(row, game, 'RESTART_RANDOM', text='Map Reset (Random Seed)')
+
+
+class NWO_MT_HaloScriptQuickCommands(bpy.types.Menu):
+    bl_label = 'Quick Commands'
+    bl_description = 'Common game testing commands: simulation speed, debugging, camera controls, checkpoints, core saves and map reset'
+
+    def draw(self, context):
+        hs = _haloscript()
+        try:
+            session = hs._selected(context)
+        except (OSError, ValueError):
+            self.layout.label(text='Select a launched tool')
+            return
+        controls = _controls(self.layout, session, hs._busy(session.pid))
+        draw_quick_commands(controls, context, session.protocol.game, session=session)
+
+
 def draw(layout, context, session, busy):
-    controls = _controls(layout, session, busy)
-    _action(controls, _game(session), 'DEBUGGING')
-    draw_simulation(controls, context)
+    box = layout.box()
+    box.label(text='Quick Commands', icon='CONSOLE')
+    draw_quick_commands(_controls(box, session, busy), context, _game(session), session=session)
 
 
 class NWO_OT_HaloScriptBrowseScenario(bpy.types.Operator):
@@ -405,11 +447,35 @@ class NWO_OT_HaloScriptScenarioUseAsset(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class NWO_OT_HaloScriptImportScenario(bpy.types.Operator):
+    bl_idname = 'nwo.haloscript_import_scenario'
+    bl_label = 'Import Scenario'
+    bl_description = 'Open Blender import options for the selected scenario tag, or the loaded scenario when the tag field is empty'
+    bl_options = {'INTERNAL'}
+
+    @classmethod
+    def poll(cls, context):
+        return (context.scene is not None and utils.poll_project(cls)
+                and not getattr(utils.get_scene_props(), 'export_in_progress', False))
+
+    def execute(self, context):
+        try:
+            root = Path(utils.get_tags_path()).resolve()
+            source = panel_scenario(context.window_manager.nwo_haloscript.quick)
+            path = root / remote_quick.scenario_tag(root, source)
+            result = bpy.ops.nwo.import_from_drop('INVOKE_DEFAULT', filepath=str(path), from_file_browser=True)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        return {'CANCELLED'} if 'CANCELLED' in result else {'FINISHED'}
+
+
 def draw_scenario(layout, context, session, busy):
     props = context.window_manager.nwo_haloscript.quick
     game = _game(session)
     box = layout.box()
     box.label(text='Scenario Tag')
+    box = box.column(align=True)
     row = box.row(align=True)
     row.prop(props, 'scenario', text='')
     row.operator('nwo.get_tags_list', text='', icon='VIEWZOOM').list_type = 'haloscript_scenario'
@@ -422,19 +488,28 @@ def draw_scenario(layout, context, session, busy):
         source, source_error = '', str(exc)
     if not props.scenario.strip():
         box.label(text=('Using loaded: ' + source) if source else source_error[:100], icon='INFO')
+    row = box.row()
+    row.enabled = bool(source)
+    row.operator('nwo.haloscript_import_scenario', icon='IMPORT')
     controls = _controls(layout, session, busy)
     box = controls.box()
     box.label(text='Load Scenario')
+    box = box.column(align=True)
     row = box.row(align=True)
     row.prop(props, 'difficulty', text='')
-    row.prop(props, 'coop_players')
+    if game != 'halo1': row.prop(props, 'coop_players')
+    if game in remote_quick.LATER:
+        row = box.row(align=True)
+        row.prop(props, 'insertion_point')
+        _action(row, game, 'INSERTION_POINT', text='Set', panel_settings=True)
     row = box.row()
     row.enabled = bool(source)
     _action(row, game, 'LOAD_SCENARIO',
             text='Reload Current Scenario' if not props.scenario.strip() else None, panel_settings=True)
     box = controls.box()
-    box.label(text='BSP Switching' if game == 'halo2' else 'Zone Set Switching')
-    box.prop(props, 'destination', text='BSP' if game == 'halo2' else 'Zone Set')
+    box.label(text='BSP Switching' if game in {'halo1', 'halo2'} else 'Zone Set Switching')
+    box = box.column(align=True)
+    box.prop(props, 'destination', text='BSP' if game in {'halo1', 'halo2'} else 'Zone Set')
     if props.destination_error:
         box.label(text=props.destination_error[:90], icon='INFO')
     row = box.row(align=True)
@@ -452,11 +527,12 @@ def draw_gameplay(layout, context, session, busy):
     controls = _controls(layout, session, busy)
     box = controls.box()
     box.label(text='Simulation')
+    box = box.column(align=True)
     draw_simulation(box, context)
     row = controls.row(align=True)
     _action(row, game, 'AI', text='Enable AI')
     row.menu(_section_menu_names['AI Actions'])
-    box = controls.box()
+    box = controls.box().column(align=True)
     _action(box, game, 'AI_RENDER')
     squad_items(props, context)
     row = box.row(align=True)
@@ -482,6 +558,7 @@ def draw_display(layout, context, session, busy):
     _sections(controls, game, ('HUD & View', 'Rendering', 'World Physics'))
     box = controls.box()
     box.label(text='Scenario Geometry')
+    box = box.column(align=True)
     _sections(box, game, remote_quick.BSP_DIAGNOSTICS)
 
 
@@ -495,17 +572,32 @@ def draw_cheats(layout, context, session, busy):
         _action(grid, _game(session), action)
 
 
+def draw_focus(layout, session, busy=False):
+    from .game_view import live_session
+    if live_session(session):return
+    from ..game import mouse_capture
+    row = layout.row(align=True)
+    row.enabled = not busy and mouse_capture.focus_supported(session)
+    operator = row.operator('nwo.haloscript_quick_action', text='Focus TagTest', icon='MOUSE_LMB')
+    operator.action = 'CAMERA_OFF'
+    operator.focus_tagtest = True
+
+
 def draw_camera(layout, context, session, busy):
     controls = _controls(layout, session, busy)
     game = _game(session)
     box = controls.box()
     box.label(text='Game Camera')
+    box = box.column(align=True)
     row = box.row(align=True)
     for action in remote_quick.CAMERA_MODE_ACTIONS:
         _action(row, game, action)
+    draw_focus(box, session, busy)
     _action(box, game, 'TELEPORT')
+    if game == 'halo1': return
     box = controls.box()
     box.label(text='Camera Bookmarks')
+    box = box.column(align=True)
     for slot in ('1', '2', '3'):
         row = box.row(align=True)
         row.label(text='Slot ' + slot)
@@ -516,6 +608,7 @@ def draw_camera(layout, context, session, busy):
     props = context.window_manager.nwo_haloscript.quick
     box = layout.box()
     box.label(text='Screenshot')
+    box = box.column(align=True)
     capture = _controls(box, session, busy)
     capture.prop(props, 'import_screenshot')
     capture.operator('nwo.haloscript_quick_action', text='Take Screenshot', icon='RENDER_STILL').action = 'SCREENSHOT'
@@ -532,8 +625,8 @@ def default_scenario():
 
 
 property_classes = (NWO_HaloScriptQuickProperties,)
-operator_classes = (NWO_OT_HaloScriptBrowseScenario, NWO_OT_HaloScriptScenarioUseAsset)
-menu_classes = (NWO_MT_HaloScriptQuickCamera, NWO_MT_HaloScriptQuickGameplay,
+operator_classes = (NWO_OT_HaloScriptBrowseScenario, NWO_OT_HaloScriptScenarioUseAsset, NWO_OT_HaloScriptImportScenario)
+menu_classes = (NWO_MT_HaloScriptQuickCommands, NWO_MT_HaloScriptQuickCamera, NWO_MT_HaloScriptQuickGameplay,
                 NWO_MT_HaloScriptQuickDisplay, NWO_MT_HaloScriptQuickScenario, NWO_MT_HaloScriptQuickCheats) + tuple(
     type(name, (_ActionsMenu, bpy.types.Menu), {'bl_label': title, '__module__': __name__})
     for title, name in _section_menu_names.items())

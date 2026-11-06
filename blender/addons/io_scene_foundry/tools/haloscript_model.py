@@ -113,6 +113,8 @@ class NWO_HaloScriptDamageSection(bpy.types.PropertyGroup):
 
 
 class NWO_HaloScriptModelProperties(bpy.types.PropertyGroup):
+    wake_physics: bpy.props.BoolProperty(name='Wake Physics on Deselect', default=False, options={'SKIP_SAVE'},
+        description='Wake a moved linked object only after its marker is deselected in Blender, then follow game physics')
     animation_expanded: bpy.props.BoolProperty(name='Game Animation', default=False, options={'SKIP_SAVE'})
     debug_only_dropped: bpy.props.BoolProperty(name='Only Last Dropped Object', default=True,
         update=_debug_scope_changed, options={'SKIP_SAVE'},
@@ -123,6 +125,10 @@ class NWO_HaloScriptModelProperties(bpy.types.PropertyGroup):
         description='A relative tag path or an absolute path inside this project tags folder')
     mode: bpy.props.EnumProperty(name='Drop As', options={'SKIP_SAVE'}, items=_modes,
                                  get=_get_mode, set=_set_mode)
+    import_marker: bpy.props.BoolProperty(name='Import Linked Marker', default=False, options={'SKIP_SAVE'},
+        description='Create a Blender marker and sync position, rotation and uniform scale in both directions. Requires a supported TagTest launched through Foundry')
+    import_geometry: bpy.props.BoolProperty(name='Import Geometry', default=True, options={'SKIP_SAVE'},
+        description='Import the render mesh for new linked drops. Disable for faster marker-only editing in Game View')
     variants: bpy.props.CollectionProperty(type=NWO_HaloScriptName, options={'SKIP_SAVE'})
     variant: bpy.props.EnumProperty(name='Variant', items=_variants, options={'SKIP_SAVE'})
     regions: bpy.props.CollectionProperty(type=NWO_HaloScriptRegion, options={'SKIP_SAVE'})
@@ -251,10 +257,12 @@ def start(context, session, action):
     permutations = [(row.name, row.permutation) for row in props.regions if row.use_permutation and row.options]
     if action == 'DROP':
         mode = 'DEFAULT' if props.mode == 'VARIANT' and not info.variants else props.mode
-        return reach_model.drop(session, info, mode=mode, variant=props.variant, permutations=permutations)
+        return reach_model.drop(session, info, mode=mode, variant=props.variant, permutations=permutations,
+                                import_marker=props.import_marker)
     choices = props.damage_sections if info.game in reach_model.SECTION_DAMAGE_GAMES else props.regions
     regions = list(info.damage_names) if props.damage_scope == 'ALL' else [row.name for row in choices if row.damage]
     return reach_model.change(session, info, action, variant=props.variant,
+                                capture_appearance=action in {'VARIANT', 'PERMUTATIONS'},
                                 permutations=permutations, regions=regions,
                                 state_region='' if state_region == 'ALL' else state_region.removeprefix('REGION:'),
                                 state=props.region_state, model_property=props.model_state_property,
@@ -357,7 +365,8 @@ class NWO_OT_HaloScriptBrowseModel(bpy.types.Operator):
             return {'CANCELLED'}
         props = context.window_manager.nwo_haloscript.model
         props.tag_override = relative
-        sync(context, force=True)
+        if _game() != 'halo1':
+            sync(context, force=True)
         return {'FINISHED'}
 
 
@@ -398,6 +407,7 @@ class NWO_OT_HaloScriptModelUseAsset(bpy.types.Operator):
 
 
 def draw(layout, context, session, busy=False):
+    from . import haloscript_dropped
     props = context.window_manager.nwo_haloscript.model
     box = layout.box()
     header = box.row(align=True)
@@ -405,6 +415,7 @@ def draw(layout, context, session, busy=False):
     header.operator_context = 'INVOKE_DEFAULT'
     header.operator('nwo.haloscript_model_use_asset', text='Use Asset Tag', icon='OUTLINER_OB_MESH')
     header.operator('nwo.haloscript_refresh_model', text='', icon='FILE_REFRESH')
+    box = box.column(align=True)
     row = box.row(align=True)
     row.prop(props, 'tag_override', text='')
     row.operator('nwo.get_tags_list', text='', icon='VIEWZOOM').list_type = 'haloscript_object'
@@ -414,6 +425,7 @@ def draw(layout, context, session, busy=False):
     except (OSError, ValueError) as exc:
         for line in textwrap.wrap(str(exc), 42):
             box.label(text=line)
+        haloscript_dropped.draw(box, context, session, busy)
         return
     box.prop(props, 'mode')
     if props.mode == 'VARIANT':
@@ -428,6 +440,7 @@ def draw(layout, context, session, busy=False):
         if not props.regions:
             box.label(text='This object has no model regions')
     ready = session is not None and session.info().state == 'connected' and not busy
+    haloscript_dropped.draw(box, context, session, busy)
     row = box.row()
     row.enabled = ready
     row.operator('nwo.haloscript_model_action', text='Drop Object', icon='IMPORT').action = 'DROP'
@@ -437,9 +450,13 @@ def draw(layout, context, session, busy=False):
         row = box.row()
         row.enabled = ready and matches and (props.mode != 'VARIANT' or bool(info.variants))
         row.operator('nwo.haloscript_model_action', text='Apply to Dropped Object').action = props.mode
+    row = box.row()
+    row.enabled = ready and matches
+    row.operator('nwo.haloscript_model_action', text='Wake Physics').action = 'WAKE'
     if info.game in reach_model.REGION_STATE_GAMES:
         state = layout.box()
         state.label(text='Model State')
+        state = state.column(align=True)
         state.prop(props, 'state_region')
         state.prop(props, 'region_state')
         row = state.row()
@@ -455,6 +472,7 @@ def draw(layout, context, session, busy=False):
         state.label(text='Target: last panel drop in the selected tool' if matches else 'Drop this tag in the selected tool first')
     damage = layout.box()
     damage.label(text='Damage Dropped Object')
+    damage = damage.column(align=True)
     section_damage = info.game in reach_model.SECTION_DAMAGE_GAMES
     damage.prop(props, 'damage_percentage' if section_damage else 'damage_amount')
     damage.prop(props, 'damage_scope')
@@ -492,6 +510,7 @@ def draw_debug(layout, context, session, busy=False):
     props = context.window_manager.nwo_haloscript.model
     box = layout.box()
     box.label(text='Object Debug')
+    box = box.column(align=True)
     project = utils.get_project()
     game = session.protocol.game if session is not None else project.game if project else None
     if game in object_debug.TRACKED_GAMES:

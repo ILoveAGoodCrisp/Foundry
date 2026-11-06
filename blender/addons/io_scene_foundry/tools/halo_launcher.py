@@ -569,7 +569,7 @@ def launch_tag_editor(settings, context, report):
 launch_foundation = launch_tag_editor
 
 
-def launch_game(is_sapien, settings, filepath, scene_nwo, ignore_play=False, report=None):
+def launch_game(is_sapien, settings, filepath, scene_nwo, ignore_play=False, report=None, *, start_hidden=False, return_session=False, close_with_parent=False):
     asset_path = scene_nwo.asset_directory
     asset_name = scene_nwo.asset_name
     project = get_project()
@@ -577,7 +577,7 @@ def launch_game(is_sapien, settings, filepath, scene_nwo, ignore_play=False, rep
     legacy_game = bool(project and project.game in LEGACY_SAPIEN_GAMES)
     legacy_sapien = is_sapien and legacy_game
     use_play = settings.use_play and (not legacy_game or "use_play" in LEGACY_SETTINGS[game])
-    enable_haloscript = bool(project and project.game in {'halo2', 'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'} and settings.enable_haloscript)
+    enable_haloscript = bool(project and (project.game == 'halo1' and not is_sapien or project.game in {'halo2', 'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'}) and settings.enable_haloscript)
     
     prefs = get_prefs()
     
@@ -634,6 +634,8 @@ def launch_game(is_sapien, settings, filepath, scene_nwo, ignore_play=False, rep
             return False
         raise
     args = [executable]
+    if project and project.game == 'halo1' and not is_sapien:
+        args.append('-windowed')
     sapien_plan = None
     if legacy_sapien and filepath:
         try:
@@ -909,6 +911,8 @@ def launch_game(is_sapien, settings, filepath, scene_nwo, ignore_play=False, rep
             if project.game == 'reach' and getattr(settings, 'reach_font_scale', 1.0) != 1.0:
                 launch_options['reach_font_scale'] = getattr(settings, 'reach_font_scale', 1.0)
         if enable_haloscript:
+            if start_hidden:launch_options['start_hidden']=True
+            if close_with_parent:launch_options['close_with_parent']=True
             session = run_ek_cmd(args, True, reach_remote=True, **launch_options)
             bpy.context.window_manager.nwo_haloscript.session = str(session.pid)
             if report:
@@ -942,7 +946,7 @@ def launch_game(is_sapien, settings, filepath, scene_nwo, ignore_play=False, rep
             bpy.context.window_manager.clipboard = full_path
             if report:
                 report({'INFO'}, f"Copied scenario tag path to clipboard: {full_path}")
-    return True
+    return session if return_session and enable_haloscript else True
 
 def open_file_explorer_default(is_tags, tags_dir, data_dir):
     if is_tags:
@@ -1376,7 +1380,7 @@ class NWO_HaloLauncherPropertiesGroup(bpy.types.PropertyGroup):
 
     enable_haloscript: bpy.props.BoolProperty(
         name="HaloScript Connection",
-        description="Connect Blender to a verified Halo 2, Halo 3, ODST, Reach, Halo 4 or 2AMP tool using memory patches at launch. Reach also receives its loop_it fix",
+        description="Connect Blender to verified Halo 1 TagTest or Halo 2, Halo 3, ODST, Reach, Halo 4 and 2AMP tools. Reach also receives its loop_it fix",
         default=True,
     )
 

@@ -86,7 +86,7 @@ class NWO_HaloScriptToggleValue(bpy.types.PropertyGroup):
 def initialize(wm):
     rows = wm.nwo_haloscript.toggles
     keys = ['QUICK:' + action for action, _, _ in remote_quick.ACTION_ITEMS
-            if any(remote_quick.toggle_read(game, action) for game in remote_quick.GAMES)]
+            if any(remote_quick.toggle_read(game, action) for game in remote_quick.SUPPORTED_GAMES)]
     keys += ['OBJECT:' + action for action in object_debug.OPTIONS]
     keys += ['GRAPHICS:' + key for key in remote_graphics.TOGGLES]
     for key in keys:

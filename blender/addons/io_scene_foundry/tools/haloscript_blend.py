@@ -189,6 +189,7 @@ def draw(layout, context, session, busy=False):
     box.prop(props, 'expanded', emboss=False, icon='TRIA_DOWN' if props.expanded else 'TRIA_RIGHT')
     if not props.expanded:
         return
+    box = box.column(align=True)
     try:
         _, target, _, binding = _source(context, session)
         box.label(text='Target: ' + Path(target.tag).name)

@@ -53,6 +53,8 @@ def legacy_init_commands(game, settings, *, is_sapien, zone_set_index=None,
                          multiplayer=False, firefight=False):
     """Return only built-in commands supported by this legacy game."""
     commands = []
+    if game in {"Halo3", "Halo3ODST"}:
+        commands.append("scenario_load_all_tags 1")
     for prop, command in LEGACY_PRUNING_COMMANDS[game].items():
         if prop == "prune_scenario_for_environment_editing_keep_cinematics":
             if not settings.prune_scenario_for_environment_editing:

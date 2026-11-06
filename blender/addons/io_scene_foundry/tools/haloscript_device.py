@@ -106,7 +106,7 @@ def draw(layout, context, session, busy=False):
                      icon='VIEWZOOM' if spec.result == 'real' else 'PLAY').action = props.action
     if session is not None and props.result_session == f'{session.pid}:{session.info().connections}':
         for line in textwrap.wrap(props.result, 48):
-            box.label(text=line)
+            col.label(text=line)
 
 
 property_classes = (NWO_HaloScriptDeviceProperties,)

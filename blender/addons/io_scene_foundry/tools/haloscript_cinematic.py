@@ -37,6 +37,8 @@ class NWO_HaloScriptCinematicProperties(bpy.types.PropertyGroup):
     loop: bpy.props.BoolProperty(name='Loop', default=True, options={'SKIP_SAVE'})
     reset: bpy.props.BoolProperty(name='Reset', default=False, options={'SKIP_SAVE'},
         description='Reset the current map before any Play button; reset once before playback, even when looping')
+    game_camera: bpy.props.BoolProperty(name='Return Camera to Game', default=True, options={'SKIP_SAVE'},
+        description='Let the cinematic control the camera when playing: stop Camera Sync and make Live Game View follow the game')
     prune: bpy.props.BoolProperty(name='Prune Header / Footer Scripts', options={'SKIP_SAVE'},
         description='Skip cinematic header and footer scripts during Halo 4 / 2AMP playback')
     scenes: bpy.props.CollectionProperty(type=NWO_HaloScriptCinematicScene, options={'SKIP_SAVE'})
@@ -164,8 +166,14 @@ def start(context, session, action):
         scene = current_scene(context, info)
         checked = {scene.index: (current_shot(context, scene),) if action == 'CURRENT_SHOT' else ()}
         action = 'CHECKED'
+
+    def release_camera():
+        from .haloscript import _release_camera_control
+        _release_camera_control(context, session.pid)
+
     return remote_cinematic.start(session, action, info, checked=checked,
-        loop=props.loop, prune=props.prune, reset=props.reset)
+        loop=props.loop, prune=props.prune, reset=props.reset,
+        game_camera=props.game_camera, before_play=release_camera)
 
 
 class NWO_OT_HaloScriptCinematicOptions(bpy.types.Operator):
@@ -251,8 +259,10 @@ def draw(layout, context, session, busy=False):
     if not project or project.game not in remote_cinematic.SUPPORTED_GAMES:
         layout.label(text='Cinematic controls require Halo 3 or later', icon='INFO')
         return
+    layout = layout.column(align=True)
     box = layout.box()
     box.label(text='Cinematic Tag')
+    box = box.column(align=True)
     row = box.row(align=True)
     row.prop(props, 'tag_override', text='')
     row.operator('nwo.get_tags_list', text='', icon='VIEWZOOM').list_type = 'haloscript_cinematic'
@@ -269,6 +279,7 @@ def draw(layout, context, session, busy=False):
     row.prop(props, 'loop')
     row.prop(props, 'reset')
     row.operator('nwo.haloscript_cinematic_options', text='Refresh', icon='FILE_REFRESH')
+    layout.prop(props, 'game_camera')
     if project.game in remote_cinematic.NATIVE_GAMES:
         layout.prop(props, 'prune')
     actions = layout.column(align=True)
@@ -324,6 +335,7 @@ def draw(layout, context, session, busy=False):
         row.prop(scene, 'expanded', text='', emboss=False, icon='TRIA_DOWN' if scene.expanded else 'TRIA_RIGHT')
         row.prop(scene, 'checked', text=scene.name)
         if scene.expanded:
+            box = box.column(align=True)
             box.label(text='No shots checked = whole scene')
             for shot in scene.shots:
                 box.prop(shot, 'checked', text=f'Shot {shot.number}')
