@@ -390,8 +390,8 @@ def handler_code(base, memory):
     c.emit(bytes.fromhex('3b 93 c0 01 00 00'))
     c.jump(b'\x0f\x85', 'wrong_parent')
     c.label('set_pose')
-    # Match the paired main-thread physics access scope used by the native
-    # console evaluator (35a16d / 35a374), including paused game sessions.
+    # Match random_seed_allow/disallow in the main-thread console evaluator
+    # (35a16d / 35a374). The setter owns simulation/physics synchronization.
     c.call(base + 0x1b6700)
     c.emit(bytes.fromhex('8b 8b 84 01 00 00 33 d2 4c 8d 43 2c 4c 8d 8b b4 01 00 00'))
     c.emit(bytes.fromhex('83 7b 0c 07'))

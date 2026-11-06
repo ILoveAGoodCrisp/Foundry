@@ -420,8 +420,8 @@ def emit(c, base, memory):
     b('39 48 10'); branch('0f 85', 'miss')
     c.label('loadout_next')
     b('ff 83 a0 02 00 00 83 bb a0 02 00 00 05'); branch('0f 82', 'loadout_validate')
-    # The console evaluator normally owns this physics-write scope. Our private
-    # dispatch must acquire it too before destroying or creating equipment.
+    # Match the console evaluator's random_seed_allow/disallow scope before
+    # destroying or creating equipment. This is RNG permission, not a lock.
     c.call(base+0x1b6700)
     b('8b 8b 84 01 00 00 ba 01 00 00 00 45 33 c0 4c 8d 8b 20 02 00 00')
     c.call(base+0xd66c70)
