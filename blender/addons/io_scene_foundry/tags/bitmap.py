@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from ..constants import NormalType
+from ..bitmap_color_space import DATA, LINEAR_REC709, SRGB, SRGB_IDS, set_bitmap_color_space
 from ..bitmap_usage import CLASSIC_GAMES, bitmap_usage_names, infer_bitmap_usage, resolve_bitmap_usage
 from .backend import TagDocument
 from .blender import BlenderTag
@@ -102,27 +103,23 @@ def _bitmap_color_space_conversion_enabled() -> bool:
     except Exception:
         return True
 
-def _bitmap_info_color_space(info: BitmapInfo) -> str:
-    if info.for_normal:
-        return "Non-Color"
-    if info.curve == 3:
-        return "Linear Rec.709"
-    if info.curve in {0, 1, 2} and not _bitmap_color_space_conversion_enabled():
-        return "xRGB"
-    return "sRGB"
-
 def apply_bitmap_info_color_space(image: bpy.types.Image, info: BitmapInfo):
-    color_space = _bitmap_info_color_space(info)
-    try:
-        image.colorspace_settings.name = color_space
-    except Exception as ex:
-        if color_space != "xRGB":
-            raise
-        utils.print_warning(
-            "Blender's xRGB color space is not available. Install it from Foundry preferences "
-            "and restart Blender, or enable Bitmap Color Space Conversion. Falling back to sRGB."
-        )
-        image.colorspace_settings.name = "sRGB"
+    if info.for_normal:
+        set_bitmap_color_space(image, DATA)
+    elif info.curve == 3:
+        set_bitmap_color_space(image, LINEAR_REC709)
+    elif info.curve in {0, 1, 2} and not _bitmap_color_space_conversion_enabled():
+        # Foundry's optional xRGB configuration uses a private color-space name.
+        try:
+            image.colorspace_settings.name = "xRGB"
+        except TypeError:
+            utils.print_warning(
+                "Blender's xRGB color space is not available. Install it from Foundry preferences "
+                "and restart Blender, or enable Bitmap Color Space Conversion. Falling back to sRGB."
+            )
+            set_bitmap_color_space(image, SRGB)
+    else:
+        set_bitmap_color_space(image, SRGB)
 
     if not info.for_normal:
         image.alpha_mode = 'CHANNEL_PACKED'
@@ -311,7 +308,7 @@ class BitmapTag(BlenderTag, TagDocument):
             field.set(type(field.value)(*point))
             self.tag_has_changes = True
         
-    def new_bitmap(self, bitmap_name, bitmap_type, color_space, *, preserve_size=False, bitmap_shape='auto'):
+    def new_bitmap(self, bitmap_name, bitmap_type, color_space_id, *, preserve_size=False, bitmap_shape='auto'):
         requested = bitmap_type if bitmap_type and bitmap_type != 'default' else infer_bitmap_usage(bitmap_name, self.game)
         bitmap_type = resolve_bitmap_usage(bitmap_name, bitmap_type, self.game)
         if self.game in CLASSIC_GAMES:
@@ -345,7 +342,7 @@ class BitmapTag(BlenderTag, TagDocument):
         if bitmap_type in normal_bitmap_types:
             source_gamma_value = 1.0
         else:
-            source_gamma_value = self._source_gamma_from_color_space(color_space)
+            source_gamma_value = 2.2 if color_space_id in SRGB_IDS else 1.0
         source_gamma.set(source_gamma_value)
         if source_gamma_value > 2.0:
             curve = 'sRGB' if self.game in {'halo3', 'halo3odst'} else 'sRGB (gamma 2.2)'
@@ -1021,13 +1018,6 @@ class BitmapTag(BlenderTag, TagDocument):
                 return 1.0
             case 5:
                 return 2.2
-    
-    def _source_gamma_from_color_space(self, color_space: str):
-        match color_space:
-            case 'sRGB':
-                return 2.2
-        
-        return 1.0 # NOTE keeping this 1.0 as 0.96 seems dangerous and needs further testing. 0.96 produces more accurate colors than 1.0
     
     def get_shader_type(self):
         options = self.longenum_usage.options()

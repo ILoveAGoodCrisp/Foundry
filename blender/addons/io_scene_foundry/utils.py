@@ -6457,7 +6457,8 @@ def material_add_visibility(material, *, arrange_nodes=True):
     standard_name = material.get('foundry_standard_material', material.name).split('.')[0]
     group_names = (('Foundry Node',) if standard_name == 'LightmapRegion'
                    else ('Foundry Visibility', 'Foundry Visibiliity'))
-    outputs = [n for n in tree.nodes if n.type == 'OUTPUT_MATERIAL']
+    outputs = [n for n in tree.nodes if n.type == 'OUTPUT_MATERIAL'
+               and n.target in {'ALL', 'EEVEE'} and not n.get('foundry_cycles_output')]
     output = next((n for n in outputs if n.is_active_output), None)
     if output is None:
         output = outputs[0] if outputs else tree.nodes.new('ShaderNodeOutputMaterial')
@@ -6491,6 +6492,8 @@ def material_add_visibility(material, *, arrange_nodes=True):
     for link in tuple(invisible.links):
         tree.links.remove(link)
     invisible.default_value = True
+    from .rendering.material_lighting import configure_material
+    configure_material(material)
     if arrange_nodes:
         arrange(tree)
     return node
@@ -6532,7 +6535,8 @@ def update_foundry_material(material, game=None, *, arrange_nodes=True, group_ov
                 if source is not None:
                     tree.links.new(source, target)
         tree.nodes.remove(legacy)
-    outputs = [n for n in tree.nodes if n.type == 'OUTPUT_MATERIAL']
+    outputs = [n for n in tree.nodes if n.type == 'OUTPUT_MATERIAL'
+               and n.target in {'ALL', 'EEVEE'} and not n.get('foundry_cycles_output')]
     output = next((n for n in outputs if n.is_active_output), None)
     if output is None:
         output = outputs[0] if outputs else tree.nodes.new('ShaderNodeOutputMaterial')
@@ -6606,6 +6610,8 @@ def update_foundry_material(material, game=None, *, arrange_nodes=True, group_ov
                 for link in tuple(socket.links):
                     tree.links.remove(link)
                 socket.default_value = True
+    from .rendering.material_lighting import configure_material
+    configure_material(material)
     if arrange_nodes:
         arrange(tree)
     return node

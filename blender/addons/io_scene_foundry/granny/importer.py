@@ -15,6 +15,7 @@ from mathutils import Matrix, Quaternion, Vector
 import numpy as np
 
 from .. import import_transform, utils
+from ..bitmap_color_space import SRGB, set_bitmap_color_space
 from ..export import export_info as enums
 from ..granny_import import GrannyReader, UnsupportedGrannyFormat
 from ..granny_import.native import NativeDecompressor, supported_platform
@@ -643,7 +644,7 @@ class GR2Importer:
                     name += f'_{frame["index"]}'
                 image = bpy.data.images.new(name, width=source['width'], height=source['height'], alpha=True)
                 self.created_images.append(image)
-                image.colorspace_settings.name = 'sRGB'
+                set_bitmap_color_space(image, SRGB)
                 image.alpha_mode = 'STRAIGHT'
                 image.file_format = 'PNG'
                 # Granny's first row is the top; Blender image buffers start at

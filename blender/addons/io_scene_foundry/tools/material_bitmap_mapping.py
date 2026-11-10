@@ -6,17 +6,14 @@ Resampling supports static affine 2D UV mappings only;
 unsupported inputs raise instead of leaving a misleading exportable graph.
 """
 from pathlib import Path
-import os
 import re
 
 import bpy
 import numpy as np
 from .bitmap_tiff import rgba_tiff_bytes
 from .. import utils
+from ..bitmap_color_space import DATA, LINEAR_REC709, SRGB, SRGB_IDS, bitmap_color_space_id, set_bitmap_color_space
 from ..bitmap_usage import resolve_bitmap_usage
-
-
-LINEAR_TEXTURE_SPACES = {'Non-Color', 'Raw', 'Linear', 'Linear Rec.709'}
 
 
 def _input(socket):
@@ -31,22 +28,24 @@ def _srgb(rgb):
     return np.where(rgb <= .0031308, rgb * 12.92, 1.055 * np.maximum(rgb, 0) ** (1 / 2.4) - .055)
 
 
-def _to_linear(rgb, space):
-    if space in LINEAR_TEXTURE_SPACES:
+def _to_linear(rgb, image):
+    space = bitmap_color_space_id(image)
+    if space in {DATA, LINEAR_REC709}:
         return rgb
-    if space == 'sRGB':
+    if space in SRGB_IDS:
         return _linear(rgb)
     # Imported TIFFs can be assigned ACEScg or another configured working space.
     # Use Blender's OCIO configuration rather than treating those as sRGB/data.
+    name = image.colorspace_settings.name
     try:
         import PyOpenColorIO as ocio
     except ImportError as exc:
-        raise ValueError(f'Blender OCIO Python support is required to bake {space}') from exc
-    config_path = os.environ.get('OCIO') or str(Path(bpy.utils.resource_path('LOCAL')) /
-                                               'datafiles/colormanagement/config.ocio')
-    config = ocio.Config.CreateFromFile(config_path)
+        raise ValueError(f'Blender OCIO Python support is required to bake {name}') from exc
+    config = ocio.Config.CreateFromFile(bpy.data.colorspace.ocio_config_path)
+    linear_name = next((cs.getName() for cs in config.getColorSpaces()
+                        if cs.getInteropID() == LINEAR_REC709), 'Linear Rec.709')
     result = np.ascontiguousarray(rgb, dtype=np.float32)
-    config.getProcessor(space, 'Linear Rec.709').getDefaultCPUProcessor().applyRGB(result)
+    config.getProcessor(name, linear_name).getDefaultCPUProcessor().applyRGB(result)
     return result
 
 
@@ -156,7 +155,7 @@ class DataTextureBaker:
             # whether the destination is a color map or a packed linear mask.
             # Alpha-only reads never need an RGB color-space transform.
             if convert_rgb:
-                pixels[:, :3] = _to_linear(pixels[:, :3], image.colorspace_settings.name)
+                pixels[:, :3] = _to_linear(pixels[:, :3], image)
             if node not in transforms:
                 return pixels
             width, height = size
@@ -251,7 +250,6 @@ class DataTextureBaker:
         pixels[:, 3:4] = opacity
         pixels = np.clip(pixels, 0, 1)
         name = re.sub(r'[^a-z0-9_]+', '_', name.lower()).strip('_')
-        space = 'sRGB' if color else 'Non-Color'
         # Preserve the source tagset layout, including across intermediate bakes.
         # A packed bitmap can produce several outputs, so keep their names distinct.
         source_path = ''
@@ -284,7 +282,7 @@ class DataTextureBaker:
         if not path.exists():
             path.write_bytes(encoded)
         image = bpy.data.images.load(str(path), check_existing=False)
-        image.colorspace_settings.name = space
+        set_bitmap_color_space(image, SRGB if color else DATA)
         image.alpha_mode = 'CHANNEL_PACKED'
         if hasattr(image, 'nwo'):
             image.nwo.filepath = str(path.relative_to(self.directory))

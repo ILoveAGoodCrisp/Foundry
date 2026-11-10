@@ -1,4 +1,5 @@
 from ..animation_events import set_animation_enum
+from ..bitmap_color_space import DATA, set_bitmap_color_space
 
 
 from collections import defaultdict
@@ -6654,7 +6655,7 @@ class NWOImporter:
                 image.use_fake_user = fake_user
                 image.nwo.filepath = utils.relative_path(path)
                 if is_non_color:
-                    image.colorspace_settings.name = 'Non-Color'
+                    set_bitmap_color_space(image, DATA)
                 else:
                     image.alpha_mode = 'CHANNEL_PACKED'
             else:

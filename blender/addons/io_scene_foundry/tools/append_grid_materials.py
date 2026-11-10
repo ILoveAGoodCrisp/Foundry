@@ -5,6 +5,7 @@ import bpy
 
 from .. import utils
 from ..tags.bitmap import BitmapTag
+from ..bitmap_color_space import SRGB
 from ..tags.grid_materials import remove_incompatible_grid_tag, create_grid_shader, grid_shader_path
 from .bitmap_tiff import write_image_tiff
 
@@ -108,7 +109,7 @@ def prepare_grid_bitmap(image, name, game):
             bitmap.required_field(root, 'encoding format' if game == 'halo1' else 'format').set(0)
             bitmap.tag_has_changes = True
         else:
-            bitmap.new_bitmap(name, 'Diffuse Map', 'sRGB', preserve_size=True)
+            bitmap.new_bitmap(name, 'Diffuse Map', SRGB, preserve_size=True)
     return relative
 
 

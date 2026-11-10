@@ -14,6 +14,7 @@ from .connected_material import Function, AnimatedParameterType, FunctionEditorC
 from .render_method_option import OptionParameter
 
 from ..constants import FORCED_SHADER_PERMUTATION, NormalType
+from ..bitmap_color_space import DATA, bitmap_color_space_id, set_bitmap_color_space
 from .backend import TagDocument, TagReference
 from .blender import BlenderTag
 from .field_view import NativeTagStruct
@@ -1049,13 +1050,11 @@ class ShaderTag(BlenderTag, TagDocument):
                 score['specular'] += 5.0
                 score['alpha'] += 2.0
             
-            if image and image.colorspace_settings:
-                color_space = image.colorspace_settings.name.lower()
-                if 'non' in color_space:
-                    score['diffuse'] -= 1.5
-                    score['normal'] += 1.0
-                    score['specular'] += 1.0
-                    score['alpha'] += 0.5
+            if image and bitmap_color_space_id(image) == DATA:
+                score['diffuse'] -= 1.5
+                score['normal'] += 1.0
+                score['specular'] += 1.0
+                score['alpha'] += 0.5
             
             return score
         
@@ -1868,7 +1867,7 @@ class ShaderTag(BlenderTag, TagDocument):
             image_node.image = result.image
             self._setup_sequence_driver(tree, image_node, result.sequence_length)
             if non_color:
-                image_node.image.colorspace_settings.name = 'Non-Color'
+                set_bitmap_color_space(image_node.image, DATA)
             socket_name = socket_name or name.title()
             tree.links.new(image_node.outputs['Color'], group.inputs[socket_name])
             alpha_input = group.inputs.get(socket_name + ' Alpha')
@@ -2016,7 +2015,8 @@ class ShaderTag(BlenderTag, TagDocument):
                 0.0 if enum_name(illumination, 'animation function') == 'zero' else 1.0)
             if group.inputs.get('Animation Function') is not None:
                 copy_menu(illumination, 'animation function', 'Animation Function')
-                model_input('Animation Period', float(self.value(illumination, 'animation period')) or 1.0)
+                # The animation node group applies the zero-period fallback for preview.
+                copy_value(illumination, 'animation period', 'Animation Period')
                 model_input('No Random Phase', self.required_field(illumination, 'flags').get_flag('no random phase'))
                 model_input('Use Animation Function', True)
                 if group.inputs.get('Animation Time') is not None:
@@ -2106,7 +2106,7 @@ class ShaderTag(BlenderTag, TagDocument):
                     0.0 if enum_name(illumination, layer + ' animation function') == 'zero' else 1.0)
                 if group.inputs.get(layer.title() + ' Animation Function') is not None:
                     copy_menu(illumination, layer + ' animation function', layer.title() + ' Animation Function')
-                    environment_input(layer.title() + ' Animation Period', float(self.value(illumination, layer + ' animation period')) or 1.0)
+                    copy_value(illumination, layer + ' animation period', layer.title() + ' Animation Period')
                     copy_value(illumination, layer + ' animation phase', layer.title() + ' Animation Phase')
             illumination_scale = scale(illumination, 'map scale')
             illumination_node = bitmap(illumination, 'map', 'Self-Illumination Map', non_color=True,
@@ -2421,7 +2421,7 @@ class ShaderTag(BlenderTag, TagDocument):
                 image_node.extension = 'CLIP'
             self._setup_sequence_driver(tree, image_node, result.sequence_length)
             if non_color and image_node.image is not None:
-                image_node.image.colorspace_settings.name = 'Non-Color'
+                set_bitmap_color_space(image_node.image, DATA)
             return image_node
 
         base = bump = emission = detail = multipurpose = environment = None
@@ -2518,7 +2518,7 @@ class ShaderTag(BlenderTag, TagDocument):
                 # 0.5 is the neutral multiplier in this blend. Treat the map
                 # as numeric factors so sRGB decoding does not darken it.
                 base.image = base.image.copy()
-                base.image.colorspace_settings.name = 'Non-Color'
+                set_bitmap_color_space(base.image, DATA)
             if base is not None and self.generated_uvs:
                 coordinates = nodes.new(type='ShaderNodeTexCoord')
                 coordinates.location = (-760, 160)
@@ -3029,7 +3029,7 @@ class ShaderTag(BlenderTag, TagDocument):
                         mask_image = result.image.copy()
                         mask_image.name = mask_name
                     image.image = mask_image
-                    image.image.colorspace_settings.name = 'Non-Color'
+                    set_bitmap_color_space(image.image, DATA)
                     image.image.alpha_mode = 'CHANNEL_PACKED'
                 if image.type == 'TEX_IMAGE':
                     modes = address_modes.get(name)
@@ -3046,7 +3046,7 @@ class ShaderTag(BlenderTag, TagDocument):
                 image.location = (-400, -row * 280)
                 row += 1
                 if name in {'bump_map', 'active_camo_bump_map'}:
-                    image.image.colorspace_settings.name = 'Non-Color'
+                    set_bitmap_color_space(image.image, DATA)
                 for suffix, output_name in (('', 'Color'), ('.rgb', 'Color'),
                                             ('.a', 'Alpha'), ('.alpha', 'Alpha')):
                     target = group.inputs.get(name + suffix)
@@ -3729,7 +3729,7 @@ class ShaderTag(BlenderTag, TagDocument):
                 alpha = pixels[index + 3]
                 pixels[index:index + 4] = array('f', (alpha, alpha, alpha, 1.0))
             alpha_image = bpy.data.images.new(alpha_name, width=image.size[0], height=image.size[1], float_buffer=True)
-            alpha_image.colorspace_settings.name = 'Non-Color'
+            set_bitmap_color_space(alpha_image, DATA)
             alpha_image.pixels.foreach_set(pixels)
             alpha_image.pack()
         alpha_environment = tree.nodes.new('ShaderNodeTexEnvironment')

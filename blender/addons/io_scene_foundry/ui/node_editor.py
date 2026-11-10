@@ -162,6 +162,8 @@ class NWO_OT_HaloMaterialNodes(bpy.types.Operator):
             surface = next((socket for socket in shader.outputs if socket.type == 'SHADER'), None)
             if surface is not None:
                 tree.links.new(surface, foundry.inputs['Shader'])
+            from ..rendering.material_lighting import configure_material
+            configure_material(context.material)
             tree.nodes.active = shader
             utils.arrange(tree)
         else:

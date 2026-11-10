@@ -3,7 +3,7 @@ schema_version = "1.0.0"
 id = "io_scene_foundry"
 version = "2.0.0"
 name = "Foundry"
-tagline = "An import and export pipeline for the Halo: The Masterchief Collection games"
+tagline = "Halo MCC asset import and export pipeline"
 maintainer = "Crisp"
 type = "add-on"
 
@@ -11,7 +11,7 @@ website = "https://c20.reclaimers.net/general/community-tools/foundry/"
 
 tags = ["Import-Export", "Pipeline"]
 
-blender_version_min = "5.2.0"
+blender_version_min = "5.3.0"
 
 license = ["SPDX:GPL-3.0-or-later"]
 

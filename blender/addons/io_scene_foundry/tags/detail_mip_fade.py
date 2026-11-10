@@ -16,6 +16,7 @@ import numpy as np
 from .. import utils
 from .backend import read_only_tags
 from .bitmap import BitmapTag
+from ..bitmap_color_space import DATA, LINEAR_REC709, SRGB_IDS, set_bitmap_color_space
 from .halo3_odst_io import _remember
 from .halo3_shader_io import render_method_family
 
@@ -335,8 +336,9 @@ def _mip_samples(group, source, bitmap, mips, texture, raw=False):
     never crosses into another mip. Uniform levels still use constants.
     """
     samples, tiles = {}, []
+    source_space = texture.get('foundry_source_color_space_id') or texture.get('foundry_source_color_space')
     for level, (width, height, rgba) in enumerate(mips, 1):
-        if (raw and texture.get('foundry_source_color_space') == 'sRGB'
+        if (raw and (source_space in SRGB_IDS or source_space == 'sRGB')
                 and not bitmap.used_as_normal_map() and bitmap.get_gamma_name() == 'xrgb'):
             # Match the original TIFF's extraction encoding before the source
             # shader applies sample2DGamma. Normal/alpha channels stay raw.
@@ -360,7 +362,7 @@ def _mip_samples(group, source, bitmap, mips, texture, raw=False):
             rects[str(level)] = [pad, y+pad, w, h]
             y += h + 2 * pad
         image = bpy.data.images.new(group.name + ' mip atlas', width=width, height=height, float_buffer=True)
-        image.colorspace_settings.name = 'Non-Color' if raw or bitmap.used_as_normal_map() else 'Linear Rec.709'
+        set_bitmap_color_space(image, DATA if raw or bitmap.used_as_normal_map() else LINEAR_REC709)
         image.alpha_mode = 'CHANNEL_PACKED'
         image.nwo.export = False
         image['foundry_preview_mip'] = True
@@ -481,7 +483,8 @@ def setup_detail_samples(shader, tree, root, samples, *, raw=False):
             stat = full_path.stat()
             identity = (REVISION, shader.game, str(full_path), stat.st_mtime_ns, stat.st_size,
                         texture.extension, texture.interpolation, raw,
-                        texture.get('foundry_source_color_space', '') if raw else '')
+                        (texture.get('foundry_source_color_space_id') or
+                         texture.get('foundry_source_color_space', '')) if raw else '')
             key = sha256(repr(identity).encode()).hexdigest()[:16]
             name = f'Halo Detail Fade {key}'
             group = bpy.data.node_groups.get(name)

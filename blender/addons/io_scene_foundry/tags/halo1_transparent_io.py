@@ -8,6 +8,7 @@ import math
 from pathlib import Path
 import bpy
 from blam_tags import RealRgbColor, RealArgbColor
+from ..bitmap_color_space import DATA, bitmap_color_space_id, set_bitmap_color_space
 
 KINDS={f'shader_transparent_{name}' for name in
        ('chicago','chicago_extended','glass','meter','plasma','water')}
@@ -73,10 +74,12 @@ class MaterialGraph:
         return self.mix(label,value,default,equal)
 
 def control_image(image):
-    if image.colorspace_settings.name=='Non-Color' and image.alpha_mode=='CHANNEL_PACKED':return image
+    if bitmap_color_space_id(image) == DATA and image.alpha_mode=='CHANNEL_PACKED':return image
     name=image.name+' [H1 control]';copy=bpy.data.images.get(name)
     if copy is None:
-        copy=image.copy();copy.name=name;copy.colorspace_settings.name='Non-Color';copy.alpha_mode='CHANNEL_PACKED'
+        copy=image.copy();copy.name=name
+        set_bitmap_color_space(copy, DATA)
+        copy.alpha_mode='CHANNEL_PACKED'
     return copy
 
 def texture(g,result,path,role):
@@ -149,7 +152,8 @@ def volume_sample(shader,g,result,path):
         slices=pixels.reshape(d,h,w,4)
         padded=np.pad(slices,((0,0),(1,1),(1,1),(0,0)),mode='wrap')
         atlas=bpy.data.images.new(name,width=w+2,height=(h+2)*d,alpha=True,float_buffer=True)
-        atlas.colorspace_settings.name='Non-Color';atlas.alpha_mode='CHANNEL_PACKED';atlas.pixels.foreach_set(padded.ravel());atlas.pack()
+        set_bitmap_color_space(atlas, DATA)
+        atlas.alpha_mode='CHANNEL_PACKED';atlas.pixels.foreach_set(padded.ravel());atlas.pack()
         # Keep original bitmap provenance for Foundry's adaptive image mapper.
         for key in image.keys():atlas[key]=image[key]
         atlas['h1_volume_source']=relative

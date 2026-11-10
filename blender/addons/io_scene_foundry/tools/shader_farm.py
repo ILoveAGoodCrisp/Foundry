@@ -11,6 +11,7 @@ import bpy
 
 from .. import utils
 from ..bitmap_usage import CLASSIC_GAMES, bitmap_import_command, image_bitmap_type
+from ..bitmap_color_space import bitmap_color_space_id
 from ..tags.backend import TagDocument
 
 from ..icons import get_icon_id
@@ -49,7 +50,8 @@ def bitmap_duplicate_key(image, data_dir, bitmaps_data_dir):
         return None
     return (os.path.normcase(str(source)), os.path.normcase(str(destination)),
             image_bitmap_type(image), image.nwo.bitmap_shape,
-            image.colorspace_settings.name, image.alpha_mode, image.is_float, tuple(image.size))
+            image.colorspace_settings.name, bitmap_color_space_id(image),
+            image.alpha_mode, image.is_float, tuple(image.size))
 
 
 def bitmap_pixel_digest(image, cache):
@@ -444,7 +446,7 @@ class NWO_FarmShaders(bpy.types.Operator):
             path_no_ext = str(Path(image.nwo.filepath).with_suffix(""))
             bitmap_path = path_no_ext + '.bitmap'
             with BitmapTag(path=bitmap_path) as bitmap:
-                bitmap.new_bitmap(Path(path_no_ext).name, image_bitmap_type(image), image.colorspace_settings.name)
+                bitmap.new_bitmap(Path(path_no_ext).name, image_bitmap_type(image), bitmap_color_space_id(image))
                 
             self.exported_bitmaps.append(bitmap_path)
             print(f"{job} {bitmap_path}")

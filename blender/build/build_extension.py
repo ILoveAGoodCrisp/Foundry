@@ -315,7 +315,7 @@ def render_manifest(version: str, wheel_files: list[str]) -> str:
         'id = "io_scene_foundry"\n'
         f'version = "{version}"\n'
         'name = "Foundry"\n'
-        'tagline = "An import and export pipeline for the Halo: The Masterchief Collection games"\n'
+        'tagline = "Halo MCC asset import and export pipeline"\n'
         'maintainer = "Crisp"\n'
         'type = "add-on"\n'
         "\n"
@@ -323,7 +323,7 @@ def render_manifest(version: str, wheel_files: list[str]) -> str:
         "\n"
         'tags = ["Import-Export", "Pipeline"]\n'
         "\n"
-        'blender_version_min = "5.2.0"\n'
+        'blender_version_min = "5.3.0"\n'
         "\n"
         'license = ["SPDX:GPL-3.0-or-later"]\n'
         "\n"

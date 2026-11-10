@@ -3,7 +3,7 @@
 **Foundry** is a Blender extension that facilitates a complete asset import & export pipeline for the Halo: The Masterchief Collection games.
 
 ## Requirements
-- Blender 5.2 or above
+- Blender 5.3 or above
 - Windows (Please note Linux users can run Blender through Wine. Windows Arm is supported provided you run the x64 version of Blender)
 - One or more of the Halo MCC Editing Kits
 
@@ -27,6 +27,7 @@ Foundry only needs to be installed once. Thereafter, you can use Blender to down
 - The standalone zip can be downloaded [here](https://iloveagoodcrisp.github.io/Foundry/api/v1/extensions/io_scene_foundry.zip)
 
 - Locate the file you downloaded named `io_scene_foundry.zip` and then open Blender. Drag and drop the zip file into Blender and press **Ok** on the dialog box that appears
+
 
 ## Credits
 - [Crisp](https://github.com/ILoveAGoodCrisp) - Addon Developer

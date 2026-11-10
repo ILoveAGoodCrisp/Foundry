@@ -5,6 +5,9 @@ def surface_links(tree):
     if tree is None:
         return
     outputs = [node for node in tree.nodes if node.type == 'OUTPUT_MATERIAL']
+    outputs = [node for node in outputs if not node.get('foundry_cycles_output')]
+    game_outputs = [node for node in outputs if node.target in {'ALL', 'EEVEE'}]
+    outputs = game_outputs or outputs
     active = [node for node in outputs if node.is_active_output]
     for node in active or outputs:
         socket = node.inputs.get('Surface')
