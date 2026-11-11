@@ -563,6 +563,15 @@ class VirtualAnimation:
             self.movement = None
             self.space = None
             self.overlay = scene.scene_nwo.animation_overlay
+            if backend_for_scene(scene) is ExportBackend.LEGACY:
+                from ..single_animation import resolve_settings
+                settings = resolve_settings(animation, scene.game, self.name)
+                self.animation_type = settings.animation_type
+                self.movement = settings.animation_movement_data
+                self.space = settings.animation_space
+                self.overlay = settings.animation_type == 'overlay'
+                self.compression = export_animation_compression(
+                    settings.compression, scene.scene_nwo.forced_animation_compression, scene.game)
             self.frame_count: int = utils.game_frame(animation.id_data.frame_end - animation.id_data.frame_start + 1)
             self.frame_range: tuple[int, int] = (animation.id_data.frame_start, animation.id_data.frame_end)
         else:
@@ -580,6 +589,8 @@ class VirtualAnimation:
             self.frame_range: tuple[int, int] = (animation.frame_start, animation.frame_end)
         
         self.pose_overlay = self.overlay and getattr(animation, 'pose_overlay', False)
+        if is_scene_anim and backend_for_scene(scene) is ExportBackend.LEGACY:
+            self.pose_overlay = self.overlay and settings.pose_overlay
         self.anim = animation
         self.morph_target_data = []
         self.is_pca = False

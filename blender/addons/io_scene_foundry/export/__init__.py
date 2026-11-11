@@ -30,6 +30,7 @@ from ..tools.asset_types import AssetType
 from ..tools.camera_track_sync import export_current_action_as_camera_track
 from ..tags.polyart import export_polyart
 
+from .imposter_flags import export_imposter_flags
 from .process import ExportScene
 
 from ..icons import get_icon_id, get_icon_id_in_directory
@@ -639,6 +640,8 @@ class NWO_ExportScene(Operator, ExportHelper):
         render = utils.poll_ui(("model", "sky"))
         model = scene_nwo.asset_type == "model"
         animation = scene_nwo.asset_type == "animation"
+        if scene_nwo.asset_type in {'model', 'sky'} and game in {'reach', 'halo4', 'halo2a'}:
+            col.prop(scene_nwo_export, "generate_imposter")
         scenario_lightmap = (h4 and render) or scenario
         if (render and not halo1) or scenario:
             if scenario:
@@ -968,7 +971,9 @@ def export_asset(context, sidecar_path_full, sidecar_path, asset_name, asset_pat
     if single_animation and export_settings.export_mode in {'FULL', 'TAGS'} and sidecar_path:
         print("\n\nWriting Tags")
         print("-----------------------------------------------------------------------\n")
-        export_scene.tool_import_simple(sidecar_path)
+        with export_imposter_flags(export_scene.tags_dir, export_scene.project_game,
+                                   export_scene.data_dir / sidecar_path):
+            export_scene.tool_import_simple(sidecar_path)
         export_scene.export_single_animation_events(sidecar_path)
         
     if not single_animation and not child_animation and export_settings.export_mode in {'FULL', 'TAGS'}:
@@ -984,14 +989,22 @@ def export_asset(context, sidecar_path_full, sidecar_path, asset_name, asset_pat
             finally:
                 export_scene.restore_scene()
         
-        export_scene.preprocess_tags()
-        if not (export_scene.asset_type == AssetType.CINEMATIC and (export_settings.cinematic_scope == 'CAMERA' or not export_scene.cinematic_actors)):
-            # No need to invoke tool if we're only writing cinematic frame data
-            print("\n\nWriting Tags")
-            print("-----------------------------------------------------------------------\n")
-            export_scene.invoke_tool_import()
+        # Camera-only cinematic exports don't run Tool.
+        run_import = not (export_scene.asset_type == AssetType.CINEMATIC
+                          and (export_settings.cinematic_scope == 'CAMERA' or not export_scene.cinematic_actors))
+        template_path = scene_settings.template_model_animation_graph
+        with export_imposter_flags(
+                export_scene.tags_dir, export_scene.project_game,
+                export_scene.data_dir / export_scene.sidecar_path if run_import else None,
+                template_path=Path(utils.relative_path(template_path)) if template_path else None):
+            export_scene.preprocess_tags()
+            if run_import:
+                print("\n\nWriting Tags")
+                print("-----------------------------------------------------------------------\n")
+                export_scene.invoke_tool_import()
             
         export_scene.postprocess_tags()
+        export_scene.generate_imposter()
         if not for_cache_build:
             export_scene.lightmap()
             

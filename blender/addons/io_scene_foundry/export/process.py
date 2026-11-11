@@ -3553,6 +3553,38 @@ class ExportScene:
                                           self.scene_settings.template_model_animation_graph,
                                           self.scene_settings.template_physics_model)
                 
+    def generate_imposter(self):
+        if (not self.export_settings.generate_imposter
+                or self.asset_type not in {AssetType.MODEL, AssetType.SKY}
+                or self.project_game not in {'reach', 'halo4', 'halo2a'}):
+            return
+
+        from ..game.object_imposter import source_for
+        from ..game.reach_model import object_types
+        from ..tools.object_imposter import ObjectImposterRun
+
+        kinds = ('scenery',) if self.asset_type == AssetType.SKY else (
+            kind for kind in object_types(self.project_game)
+            if getattr(self.scene_settings, 'output_' + kind, False))
+        paths = [Path(self.tags_dir, self.asset_path_relative, self.asset_name).with_suffix('.' + kind)
+                 for kind in kinds]
+        if not paths:
+            raise ExportCancelled('Enable an object output tag type to generate an imposter model')
+
+        print("\n\nGenerating Imposter Model")
+        print("-----------------------------------------------------------------------\n")
+        try:
+            path = next((path for path in paths if path.is_file()), paths[0])
+            source = source_for(self.tags_dir, path, self.project_game)
+            run = ObjectImposterRun(source)
+            try:
+                run.wait()
+            except KeyboardInterrupt:
+                run.cancel()
+                raise
+        except (OSError, ValueError, RuntimeError) as error:
+            raise ExportCancelled(f'Object imposter generation failed: {error}') from error
+
     def lightmap(self):
         if self.export_settings.lightmap_structure and (self.asset_type == AssetType.SCENARIO or (self.corinth and self.is_model)):
             with ScenarioMetadataTag() as scenario:

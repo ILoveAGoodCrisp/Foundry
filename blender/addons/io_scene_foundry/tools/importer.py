@@ -1368,6 +1368,8 @@ def set_asset(tag_ext: str, ob: bpy.types.Object=None, is_sky=False,
             return relative if (tag_directory / relative).exists() else ''
     
         scene_nwo.main_armature = ob
+        if halo1 and is_sky:
+            scene_nwo.template_sky = paths.get('.sky', '')
         if not is_sky and not is_model:
             def enable_output_tag(tag_type: str):
                 relative = existing_tag(tag_type) if tag_paths is None else paths.get(tag_type, '')
@@ -4431,17 +4433,20 @@ class NWOImporter:
     def import_camera_tracks(self, paths, animation_scale):
         cameras = []
         actions = []
+        # Keep the first camera explicitly: a newly linked object may not yet
+        # appear in the view layer while this synchronous batch is importing.
+        camera = utils.get_camera_track_camera(self.context)
         for file in paths:
-            camera, action = self.import_camera_track(file, animation_scale)
+            camera, action = self.import_camera_track(file, animation_scale, camera=camera)
             cameras.append(camera)
             actions.append(action)
         
         return cameras, actions
             
-    def import_camera_track(self, file, animation_scale):
+    def import_camera_track(self, file, animation_scale, *, camera=None):
         with utils.TagImportMover(self.tags_dir, file) as mover:
             with CameraTrackTag(path=mover.tag_path, tag_must_exist=True) as camera_track:
-                camera, action = camera_track.to_blender_animation(self.context, animation_scale)
+                camera, action = camera_track.to_blender_animation(self.context, animation_scale, camera=camera)
             
         return camera, action
     
@@ -4483,7 +4488,8 @@ class NWOImporter:
 
                     if self.setup_as_asset:
                         set_asset(Path(render).suffix, armature, is_sky=True,
-                                  tag_paths=asset_tag_paths(source_tag_root, render, animation),
+                                  tag_paths=asset_tag_paths(source_tag_root, render, animation,
+                                                            str(Path(source_tag_root, sky.tag_path.RelativePathWithExtension))),
                                   tag_root=source_tag_root)
 
         return imported_objects, imported_animations
@@ -6241,6 +6247,14 @@ class NWOImporter:
 
                     if self.setup_as_asset:
                         set_asset(Path(file).suffix)
+                        if scenario.game == 'halo1':
+                            scene_nwo.template_scenario = scenario.tag_path.RelativePathWithExtension
+                            scene_nwo.scenario_type = ('solo', 'multiplayer', 'main menu')[scenario.read_scenario_type()]
+                            scene_nwo.halo1_scenario_sources = json.dumps([
+                                dict(index=index, path=str(Path(path).relative_to(Path(self.tags_dir))),
+                                     region=Path(path).stem, imported=path in bsps)
+                                for index, path in enumerate(all_bsps)])
+                            scene_nwo.player_starts_from_blender = self.tag_scenario_import_markers
                         self.scene_nwo_export.create_debug_zone_set = False
                         # scenario.zone_sets_to_blender(self.tag_zone_set)
         
