@@ -106,7 +106,7 @@ class StandaloneScene(LegacyExportScene):
         self.supports_bsp = self.asset_type.supports_bsp
         self.is_model = not self.supports_bsp
         self.uses_main_armature = True
-        self.type_is_relevant = self.halo_metadata
+        self.validate_mesh_types = self.validate_marker_types = self.halo_metadata
         self.default_region = regions[0].name
         self.default_permutation = permutations[0].name
         self.reg_name = 'BSP' if self.supports_bsp else 'region'

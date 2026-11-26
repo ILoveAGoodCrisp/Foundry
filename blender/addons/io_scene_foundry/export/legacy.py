@@ -5,6 +5,7 @@ animation sampling and restoration. This adapter only converts that result into
 the reusable legacy format models and writes files below the data asset folder.
 """
 from ..exceptions import ExportCancelled
+from ..constants import VALID_MESHES
 from ..coordinate_system import geometry_matrix
 from ..lightmap_regions import lightmap_region_triangles
 from ..game.patches import ToolPatcher
@@ -31,9 +32,17 @@ from .process import ExportScene
 from .cinematic import CinematicScene, set_actor_animation_compression
 from .legacy_materials import material_variant
 from .halo2_water import water_plane_height
-from .cleanup import ANIMATION_EXTENSIONS, prune_intermediates
-from .shader_collections import ShaderCollections, halo1_shader_lookup
-from .sky_lights import Halo1SkyLights
+from .halo2_instances import collect_lightprobe_settings, write_lightprobe_flags
+from .cleanup import ANIMATION_EXTENSIONS, prune_intermediates, prune_animation_variants
+from .shader_collections import HALO1_BSP_FLAGS, ShaderCollections, halo1_shader_lookup
+from .sky_lights import ClassicSkyLights
+from .particle_model import particle_model_template
+from .halo2_decorators import (DecoratorUpdate, child_name as decorator_child_name,
+                               shader_path as decorator_shader_path,
+                               manifest_path as decorator_manifest_path,
+                               is_quad_only as is_quad_only_decorator,
+                               DEFAULT_SHADER as H2_DECORATOR_DEFAULT_SHADER,
+                               ensure_default_shader as ensure_halo2_decorator_shader)
 from .halo3_shader_paths import (Halo3ShaderPaths,
                                 manifest_path as halo3_shader_manifest_path,
                                 shader_import_paths as halo3_shader_import_paths,
@@ -45,9 +54,13 @@ from ..legacy.mirror import mirror_ass, mirror_jms, mirror_transform
 from ..legacy.mesh_geometry import clean_ass_mesh
 from ..legacy.import_info import FRAME_PREFIXES
 from ..legacy.lighting import jms_emissive_unsupported
-from ..legacy.references import ASS_GAMES, ASS_GAME_OBJECT_EXTENSIONS, ass_reference_name, ass_reference_prefix
+from ..legacy.references import ASS_GAMES, ass_game_object_extensions, ass_reference_name, ass_reference_prefix
 from ..legacy.writers import VERSIONS, TextWriter, hierarchy, legacy_bone_order, node_checksum, write_jms, write_ass
 from ..legacy.halo1_skeleton import Halo1Skeleton, node_records, validate_animation_skeleton
+from ..legacy.halo2_lods import share_lods as share_halo2_lods, validate_sources as validate_halo2_lods
+from ..legacy.halo2_animation import skeleton_output as animation_skeleton, validate_existing_sources as validate_animation_sources
+from ..legacy.halo2_jmi import validate_sources as validate_halo2_jmi, validate_output as validate_halo2_jmi_output
+from ..legacy.halo3_particle import validate_output as validate_halo3_particle_output
 from ..tags.backend import TagDocument
 from ..tags.halo2_water import water_settings, write_water_definition
 from ..tags.sky import SkyDocument, SkyLightRecord, MAX_SKY_LIGHTS
@@ -101,7 +114,7 @@ def legacy_instance_name(name: str, props: dict, mesh_type: int,
         '*' if props.get('bungie_mesh_poop_is_render_only') else '',
         '&' if props.get('bungie_mesh_poop_chops_portals') else '',
         '^' if props.get('bungie_mesh_poop_does_not_block_aoe') else '',
-        '<' if props.get('bungie_mesh_poop_excluded_from_lightprobes') else '',
+        '<' if target_game != 'halo2' and props.get('bungie_mesh_poop_excluded_from_lightprobes') else '',
         '|' if props.get('bungie_mesh_poop_decal_spacing') else '',
     ))
     return '%' + pathfinding + lighting + flags + base_name
@@ -114,7 +127,7 @@ def filename(name):
 
 
 def jmi_text(version: int, children: list[str]) -> str:
-    """Serialize the small manifest consumed by H2 bulk asset importers."""
+    """Serialize the manifest consumed by legacy bulk asset importers."""
     if version < 8207:
         raise ExportCancelled(f'JMI is unavailable for JMS version {version}')
     if not children:
@@ -129,40 +142,40 @@ def transform(matrix, scale=1, inverse_rotation=False):
     return jms.Transform((rotation.x, rotation.y, rotation.z, rotation.w), tuple(c * scale for c in matrix.translation))
 
 
-def write_outputs(outputs, *, maya_order=False, auxiliary_outputs=()):
-    """Stage the whole batch, counting only intermediaries in the progress."""
+def write_outputs(outputs, *, maya_order=False, auxiliary_outputs=(), source_root=None):
+    """Stage the whole batch and list the source files as they are written."""
     outputs = list(outputs)
-    intermediary_count = len(outputs)
+    source_count = len(outputs)
     outputs.extend(auxiliary_outputs)
     staged = []
-    process = '--- Writing Intermediary Files'
     try:
-        with utils.Spinner():
-            utils.update_job_count(process, '', 0, intermediary_count)
-            for index, (path, asset) in enumerate(outputs, 1):
-                foundry_output._raise_if_cancel_requested()
-                path.parent.mkdir(parents=True, exist_ok=True)
-                with NamedTemporaryFile(mode='w', encoding='utf-8', newline='\n', dir=path.parent,
-                                        prefix=path.name + '.', suffix='.tmp', delete=False) as stream:
-                    temporary = Path(stream.name)
-                    staged.append((temporary, path))
-                    if isinstance(asset, jms.JMS):
-                        write_jms(asset, stream, maya_order=maya_order)
-                    elif isinstance(asset, ass.ASS):
-                        # Match the Max ASS writer's fixed decimal precision.
-                        # Significant-digit formatting truncates large BSP
-                        # translations and changes portal-plane arithmetic.
-                        write_ass(asset, stream, decimal_places=10)
-                    else:
-                        stream.write(asset)
-                if index < intermediary_count:
-                    utils.update_job_count(process, '', index, intermediary_count)
-            # Honour a request received during the final serialization or
-            # before replacing any existing intermediate files.
+        for path, asset in outputs:
             foundry_output._raise_if_cancel_requested()
-            for temporary, path in staged:
-                temporary.replace(path)
-            utils.update_job_count(process, '', intermediary_count, intermediary_count)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile(mode='w', encoding='utf-8', newline='\n', dir=path.parent,
+                                    prefix=path.name + '.', suffix='.tmp', delete=False) as stream:
+                temporary = Path(stream.name)
+                staged.append((temporary, path))
+                if isinstance(asset, jms.JMS):
+                    write_jms(asset, stream, maya_order=maya_order)
+                elif isinstance(asset, ass.ASS):
+                    # Match the Max ASS writer's fixed decimal precision.
+                    # Significant-digit formatting truncates large BSP
+                    # translations and changes portal-plane arithmetic.
+                    write_ass(asset, stream, decimal_places=10)
+                else:
+                    stream.write(asset)
+        # Honour a request received during the final serialization or
+        # before replacing any existing intermediate files.
+        foundry_output._raise_if_cancel_requested()
+        if source_count:
+            print("\n\nExporting Source Files")
+            print("-----------------------------------------------------------------------\n")
+        for index, (temporary, path) in enumerate(staged):
+            temporary.replace(path)
+            if index < source_count:
+                name = path.relative_to(source_root) if source_root is not None else path.name
+                print(f'--- {name}')
     finally:
         for temporary, _ in staged:
             temporary.unlink(missing_ok=True)
@@ -244,7 +257,19 @@ class LegacyExportScene(ExportScene):
         self.halo1_shader_paths = {}
         self.skipped_legacy_animations = set()
 
-    def export_legacy(self, single_animation=False):
+    def create_virtual_tree(self):
+        if self.target_game in {'halo3', 'halo3odst'}:
+            # Properties are filtered before the virtual meshes are built. H3
+            # model render geometry shares one file; any object instance selects
+            # ASS. Structure and decorators always use ASS. Collision/physics
+            # remain rigid independently of this render-weight policy.
+            use_ass = (self.supports_bsp or self.asset_type.name == 'DECORATOR_SET'
+                       or any(data[0].get('bungie_mesh_type') == 11
+                              for data in self.virtual_scene.object_halo_data.values()))
+            self.virtual_scene.configure_weight_compression('ass' if use_ass else 'jms')
+        super().create_virtual_tree()
+
+    def prepare_legacy_skeleton(self):
         self.bones = []
         self.halo1_skeleton = None
         skeleton = self.virtual_scene.skeleton_model
@@ -268,9 +293,16 @@ class LegacyExportScene(ExportScene):
             for bone in self.bones:
                 parent = skeleton.skeleton.bones[bone.parent_index] if bone.parent_index >= 0 else None
                 self.bone_parents[bone.name] = self.bone_index.get(parent.name, -1) if parent else -1
+
+    def export_legacy(self, single_animation=False):
+        halo3_decorator = self.target_game in {'halo3', 'halo3odst'} and self.asset_type.name == 'DECORATOR_SET'
+        self.prepare_legacy_skeleton()
         if self.target_game == 'halo1' and self.bones and not single_animation and not self.has_blend_animations():
             self.validate_preserved_halo1_animations()
         grouped = defaultdict(list)
+        decorator_names = {}
+        decorator_shaders = {}
+        particle_nodes = []
         markers = []
         for node in self.virtual_scene.nodes.values():
             foundry_output._raise_if_cancel_requested()
@@ -305,6 +337,19 @@ class LegacyExportScene(ExportScene):
                 folder = {'render': 'models', 'collision': 'physics',
                           'physics': 'physics'}.get(folder, folder)
             name = node.region if folder == 'structure' else node.permutation or 'default'
+            if self.target_game in {'halo3', 'halo3odst'} and self.asset_type.name == 'PARTICLE_MODEL':
+                particle_nodes.append(node)
+                continue
+            if halo3_decorator:
+                if node.ob.nwo.decorator_lod != 'high':
+                    raise ExportCancelled(f'{node.name}: Halo 3 decorators use one render model; set its Level of Detail to High')
+                grouped[('render', self.asset_name)].append(node)
+                continue
+            if self.target_game == 'halo2' and self.asset_type.name == 'DECORATOR_SET':
+                name = filename(decorator_child_name(node.ob, decorator_names))
+                decorator_shaders[name] = decorator_shader_path(node.ob)
+                grouped[(folder, name)].append(node)
+                continue
             if folder == 'collision' and self.target_game in {'halo3', 'halo3odst'}:
                 # H3 collision import info can share vertices between several
                 # permutations in one JMS. Splitting files changes Tool's weld
@@ -329,6 +374,18 @@ class LegacyExportScene(ExportScene):
             if node.tag_type == 'design' and self.target_game not in {'halo1', 'halo2'}:
                 name += '_design'
             if node.props.get('bungie_mesh_type') == 11:
+                if self.target_game in {'halo3', 'halo3odst'}:
+                    from .halo3_model_instances import instance_scope
+                    scope = instance_scope(node, self.render_regions_perms, self.permutations,
+                                           self.selected_permutations if self.limit_perms_to_selection else None)
+                    if scope is not None and not scope['permutations']:
+                        continue
+                    variant = copy(node)
+                    variant.props = dict(node.props, foundry_instance_scope=scope)
+                    if scope is not None:
+                        variant.permutation = scope['permutations'][0]
+                    grouped[(folder, 'default')].append(variant)
+                    continue
                 nwo = node.ob.nwo
                 listed = {p.name for p in nwo.marker_permutations}
                 permutations = [p for p in self.permutations if not nwo.marker_uses_regions or not listed or
@@ -341,6 +398,10 @@ class LegacyExportScene(ExportScene):
                     grouped[(folder, filename(permutation))].append(variant)
             else:
                 grouped[(folder, filename(name))].append(node)
+        if particle_nodes:
+            from ..particle_variants import export_groups
+            for name, nodes in export_groups(self.scene_settings, particle_nodes):
+                grouped[('render', filename(name))].extend(nodes)
         if not single_animation and not grouped and (
                 (self.bones and 'skeleton' in self.export_tag_types) or
                 (markers and 'markers' in self.export_tag_types)):
@@ -349,6 +410,8 @@ class LegacyExportScene(ExportScene):
         animations = [animation for animation in self.virtual_scene.animations
                       if hasattr(animation, 'legacy_tracks')]
         geometry_count = 0 if single_animation else len(grouped)
+        if self.asset_type.name == 'MULTI_MODEL' and not any(grouped.values()):
+            raise ExportCancelled(f'{self.asset_name}: no exportable model geometry in this collection')
         if self.target_game == 'halo1' and geometry_count:
             ensure_invalid_shader(self.tags_dir)
             paths = [str(INVALID_SHADER_PATH), *(slot.material.nwo.shader_path
@@ -373,6 +436,7 @@ class LegacyExportScene(ExportScene):
         with utils.Spinner():
             utils.update_job_count(process, '', 0, preparation_count)
             outputs = []
+            skeleton_only_paths = set()
             if not single_animation:
                 structure_names = {key_name for (key_folder, key_name) in grouped
                                    if key_folder == 'structure'}
@@ -383,12 +447,11 @@ class LegacyExportScene(ExportScene):
                             raise ExportCancelled(
                                 f'{marker.name}: assign this tag-reference marker to one of the '
                                 f'exported BSPs ({", ".join(sorted(structure_names))})')
-                uses_jmi = (self.target_game == 'halo2' and self.asset_type.name in {
-                    'PARTICLE_MODEL', 'DECORATOR_SET'})
+                uses_jmi = self.uses_jmi
                 jmi_children = []
                 for index, ((folder, name), nodes) in enumerate(grouped.items()):
                     utils.update_job_count(process, '', index, preparation_count)
-                    use_ass = self.ass_version is not None and (folder == 'structure' or
+                    use_ass = self.ass_version is not None and (halo3_decorator or folder == 'structure' or
                         (folder == 'render' and any(n.props.get('bungie_mesh_type') == 11 for n in nodes)))
                     lights = (() if self.target_game in {'halo1', 'halo2'} else
                               tuple(ob for ob, bsp in self.lights.items()
@@ -410,16 +473,39 @@ class LegacyExportScene(ExportScene):
                         asset_name = (nodes[0].permutation or 'default') if nodes else 'default'
                     elif self.target_game == 'halo2' and folder == 'render' and nodes:
                         asset_name = nodes[0].permutation or 'default'
+                    marker_companion = (use_ass and folder == 'render'
+                                        and self.target_game in {'halo3', 'halo3odst'})
+                    if marker_companion:
+                        # Tool assigns scale 1 to ASS markers regardless of
+                        # their transforms/display geometry. JMS carries scale.
+                        ass_markers = tuple(m for m in markers if m.ob.nwo.marker_type ==
+                                            '_connected_geometry_marker_type_game_instance')
                     asset = (self.ass_asset(
-                        asset_name, nodes, ass_markers, lights, lightmap_regions)
+                        asset_name, nodes, ass_markers, lights, lightmap_regions,
+                        **({'decorator': True} if halo3_decorator else {}))
                         if use_ass else self.jms_asset(asset_name, nodes, markers, folder))
+                    if (folder == 'render' and not use_ass
+                            and self.asset_type.name in {'ANIMATION', 'SINGLE_ANIMATION'}
+                            and not self.granny_animations_mesh):
+                        skeleton_only_paths.add(Path(self.asset_path, folder, name + '.jms'))
+                    if marker_companion:
+                        marker_materials = [jms.Material(m.name, m.variant,
+                            *m.region_permutation()) for m in asset.materials]
+                        companion = self.jms_asset(asset_name, [],
+                            [m for m in markers if m not in ass_markers], 'render',
+                            marker_materials=marker_materials)
+                        if companion.markers:
+                            if self.mirror:
+                                mirror_jms(companion)
+                            outputs.append((Path(self.asset_path, 'render', name + '_markers.jms'), companion))
                     if self.mirror:
                         (mirror_ass if use_ass else mirror_jms)(asset)
                     if uses_jmi:
                         if folder != 'render' or use_ass:
                             raise ExportCancelled(
                                 f'{self.asset_type.name.lower()} JMI children must be render JMS files')
-                        child_name = (self.asset_name if len(grouped) == 1 else name)
+                        child_name = (name if self.asset_type.name == 'DECORATOR_SET' or particle_nodes
+                                      else self.asset_name if len(grouped) == 1 else name)
                         child_name = filename(child_name)
                         jmi_children.append(child_name)
                         output_path = Path(
@@ -439,6 +525,9 @@ class LegacyExportScene(ExportScene):
                         Path(self.asset_path, self.asset_name + '.jmi'),
                         jmi_text(self.jms_version, jmi_children),
                     ))
+                    if self.asset_type.name == 'DECORATOR_SET':
+                        outputs.append((decorator_manifest_path(self.asset_path, self.asset_name),
+                                        json.dumps(dict(version=1, shaders=decorator_shaders), indent=2)))
             for index, animation in enumerate(animations):
                 utils.update_job_count(process, '', geometry_count + index, preparation_count)
                 if hasattr(animation, 'legacy_tracks'):
@@ -464,21 +553,101 @@ class LegacyExportScene(ExportScene):
             if self.skipped_legacy_animations:
                 return False
             raise ExportCancelled('No JMS, ASS or JMA data matched the export selection')
+        if single_animation and self.target_game in {'halo2', 'halo3', 'halo3odst'}:
+            if not self.bones:
+                raise ExportCancelled('Single-animation export requires an animation rig')
+            skeleton = self.jms_asset('foundry_animation_skeleton', [], [], 'render')
+            if self.mirror:
+                mirror_jms(skeleton)
+            output = animation_skeleton(self.asset_path, skeleton, game=self.target_game)
+            if output is not None:
+                outputs.append(output)
         if len({str(path).casefold() for path, _ in outputs}) != len(outputs):
             raise ExportCancelled('Legacy output names collide; rename the affected BSP, permutation or animation')
         auxiliary_outputs = []
+        if self.target_game == 'halo2' and self.asset_type.name in {'MODEL', 'SKY', 'MULTI_MODEL'}:
+            share_halo2_lods(outputs)
         if self.target_game in {'halo3', 'halo3odst'}:
             for path, asset in outputs:
                 if isinstance(asset, (jms.JMS, ass.ASS)):
                     auxiliary_outputs.append((halo3_shader_manifest_path(path),
                                               self.halo3_shader_paths.manifest(asset.materials)))
+                    if isinstance(asset, jms.JMS) and path.parent.name == 'render':
+                        from ..legacy.halo3_animation_bounds import manifest_path, source_manifest
+                        auxiliary_outputs.append((manifest_path(path), source_manifest(
+                            asset, path in skeleton_only_paths or not (asset.vertices or asset.triangles),
+                            maya_order=self.export_settings.legacy_maya_order)))
+                if isinstance(asset, ass.ASS) and hasattr(asset, 'instance_scopes'):
+                    from .halo3_model_instances import manifest_path
+                    auxiliary_outputs.append((manifest_path(path), json.dumps(
+                        dict(version=1, instances=asset.instance_scopes), indent=2) + '\n'))
         if self.shader_collections.dirty:
             auxiliary_outputs.append((self.shader_collections.path, self.shader_collections.text()))
+        if self.target_game in {'halo3', 'halo3odst'} and self.export_settings.export_animations != 'NONE':
+            alias_output = self.animation_alias_output(outputs, single_animation)
+            if alias_output is not None:
+                auxiliary_outputs.append(alias_output)
         write_outputs(outputs, maya_order=self.export_settings.legacy_maya_order,
-                      auxiliary_outputs=auxiliary_outputs)
-        if not single_animation:
+                      auxiliary_outputs=auxiliary_outputs, source_root=self.asset_path)
+        if single_animation:
+            prune_animation_variants(self.asset_path, [path for path, _ in outputs])
+        else:
             self.cleanup_intermediates(outputs)
         return True
+
+    def animation_alias_output(self, outputs, single_animation=False):
+        """Prepare compiler rules alongside the authored animation sources."""
+        from ..legacy.animation_aliases import build_rules, merge_rules
+        from ..tags.animation_names import animation_name_key
+        written = {animation_name_key(path.stem): path.stem for path, _ in outputs
+                   if path.suffix.lower() in ANIMATION_EXTENSIONS}
+        if not written:
+            return None
+        if single_animation:
+            from ..single_animation import resolve_settings
+            name = Path(bpy.data.filepath).stem
+            owner = resolve_settings(self.scene_settings, self.target_game, name)
+            owners = [(name, owner)]
+        else:
+            owners = [(a.name, a) for a in self.scene_settings.animations if a.export_this
+                      and a.name not in self.skipped_legacy_animations]
+        directory = Path(self.asset_path, 'animations')
+        existing = ({animation_name_key(p.stem): p.stem for p in directory.iterdir()
+                     if p.is_file() and p.suffix.lower() in ANIMATION_EXTENSIONS}
+                    if directory.is_dir() else {})
+        active = self.export_settings.export_animations == 'ACTIVE' and not single_animation
+        available = {animation_name_key(name): written.get(animation_name_key(name),
+                     existing.get(animation_name_key(name))) for name, _ in owners}
+        available = {key: name for key, name in available.items() if name is not None
+                     and (active or key in written)}
+        renames = [(available[animation_name_key(name)], alias.name) for name, owner in owners
+                   if animation_name_key(name) in written for alias in owner.animation_renames]
+        copies = [(item.source_name, item.name) for item in self.scene_settings.animation_copies]
+
+        def graph_path(name):
+            parsed = utils.AnimationName(name, game=self.target_game)
+            if parsed.custom:
+                return None
+            if not parsed.valid:
+                raise ValueError(f'Invalid {self.target_game} animation alias/name: {name!r}')
+            path = [parsed.mode, parsed.weapon_class, parsed.weapon_type, parsed.state]
+            if parsed.direction:
+                path.extend((parsed.direction, parsed.region))
+            if parsed.destination_state:
+                path.extend(('2', parsed.destination_mode, parsed.destination_state))
+            if parsed.variant:
+                path.append(parsed.variant)
+            return tuple(part.casefold() for part in path)
+
+        path = directory / 'rename.txt'
+        try:
+            rules, warnings = build_rules(available.values(), renames, copies, graph_path)
+            self.warnings.extend(warnings)
+            text = merge_rules(path.read_text() if path.is_file() else '', rules,
+                               available.values(), written.values(), active=active, graph_path=graph_path)
+        except ValueError as exc:
+            raise ExportCancelled(f'Cannot export animation aliases: {exc}') from exc
+        return path, text
 
     def cleanup_intermediates(self, outputs):
         root = Path(self.asset_path)
@@ -512,8 +681,7 @@ class LegacyExportScene(ExportScene):
                 directories[root / 'structure'] = {'.jms', '.ass'}
                 if self.target_game == 'halo1':
                     directories[root / 'models'] = {'.jms'}
-            if (self.target_game == 'halo2' and 'render' in roles
-                    and self.asset_type.name in {'PARTICLE_MODEL', 'DECORATOR_SET'}):
+            if self.uses_jmi and 'render' in roles:
                 directories[root] = {'.jmi'}
                 # JMI children use one render folder per child, rather than the
                 # asset's own render folder. Never descend into another asset.
@@ -525,6 +693,21 @@ class LegacyExportScene(ExportScene):
             for source in removed:
                 if source.suffix.lower() in {'.jms', '.ass'}:
                     halo3_shader_manifest_path(source).unlink(missing_ok=True)
+                    from ..legacy.halo3_animation_bounds import manifest_path as bounds_manifest_path
+                    bounds_manifest_path(source).unlink(missing_ok=True)
+                    if source.suffix.lower() == '.ass':
+                        from .halo3_model_instances import manifest_path
+                        manifest_path(source).unlink(missing_ok=True)
+
+    @property
+    def halo3_decorator(self):
+        return self.target_game in {'halo3', 'halo3odst'} and self.asset_type.name == 'DECORATOR_SET'
+
+    @property
+    def uses_jmi(self):
+        return (self.target_game in {'halo2', 'halo3', 'halo3odst'}
+                and self.asset_type.name == 'PARTICLE_MODEL'
+                or self.target_game == 'halo2' and self.asset_type.name == 'DECORATOR_SET')
 
     @property
     def halo1_model_type(self):
@@ -602,8 +785,29 @@ class LegacyExportScene(ExportScene):
 
     def write_tags(self, single_animation=False, *, postprocess=False):
         from .halo1_scenario import scenario_preservation
-        with scenario_preservation(self):
-            self._write_tags(single_animation)
+        from .halo2_scenario import scenario_preservation as halo2_scenario_preservation
+        from .halo3_scenario import scenario_preservation as halo3_scenario_preservation
+        preservation = nullcontext()
+        quad_only = False
+        if self.target_game == 'halo2' and self.asset_type.name == 'DECORATOR_SET':
+            destination = Path(self.tags_dir, self.asset_path_relative, self.asset_name).with_suffix('.decorator_set')
+            template = getattr(self.scene_settings, 'template_decorator_set', '').strip()
+            template = utils.relative_path(template) if template else ''
+            # Use the gathered export scope, also available in Tags Only mode.
+            # An invalid or filtered model must still pass normal JMI checks;
+            # only a scene without model objects can preserve quad-only data.
+            objects = getattr(self, 'export_objects', None)
+            if objects is not None and not any(ob.type in VALID_MESHES for ob in objects):
+                source = destination if destination.is_file() else Path(self.tags_dir, template) if template else None
+                quad_only = source is not None and is_quad_only_decorator(source, self.tags_dir)
+            if not quad_only:
+                validate_halo2_jmi(Path(self.asset_path, self.asset_name + '.jmi'))
+            preservation = particle_model_template(destination, template, self.tags_dir)
+        with scenario_preservation(self), halo2_scenario_preservation(self), halo3_scenario_preservation(self), preservation:
+            if quad_only:
+                print(f'--- Preserved quad-only decorator settings: {destination}')
+            else:
+                self._write_tags(single_animation)
             if postprocess:
                 if self.target_game != 'halo1':
                     self.postprocess_tags()
@@ -614,6 +818,7 @@ class LegacyExportScene(ExportScene):
 
     def _write_tags(self, single_animation=False):
         """Compile legacy model sources, then update object tags natively."""
+        self._single_animation_import = single_animation
         if self.asset_type.name == 'CINEMATIC':
             self.write_cinematic_graphs()
             return
@@ -630,6 +835,8 @@ class LegacyExportScene(ExportScene):
         print("-----------------------------------------------------------------------\n")
         animation_only = single_animation or self.asset_type.name in {
             'ANIMATION', 'SINGLE_ANIMATION'}
+        if self.target_game == 'halo2' and self.asset_type.name in {'MODEL', 'SKY', 'MULTI_MODEL'}:
+            validate_halo2_lods(Path(self.asset_path, 'render'))
         halo1_tool_options = {}
         if self.target_game == 'halo1':
             if self.asset_type.name == 'SCENARIO':
@@ -671,6 +878,15 @@ class LegacyExportScene(ExportScene):
                         f'No selected BSP {structure_extension} sources were found in {structure_dir}')
                 raise ExportCancelled(
                     f'No {structure_extension} structure sources were found in {structure_dir}')
+            halo2_preservation = getattr(self, 'halo2_scenario_preservation', None)
+            lightprobe_settings = ({source: collect_lightprobe_settings(self, source.stem)
+                                    for source in structure_sources}
+                                   if self.target_game == 'halo2' else {})
+            if halo2_preservation is not None:
+                halo2_preservation.prepare(structure_sources)
+            halo3_preservation = getattr(self, 'halo3_scenario_preservation', None)
+            if halo3_preservation is not None:
+                halo3_preservation.prepare(structure_sources, design_sources)
             if self.target_game == 'halo1':
                 self.update_halo1_material_emissives()
             def compile_source(source):
@@ -714,6 +930,8 @@ class LegacyExportScene(ExportScene):
                             # only after successfully compiling this BSP.
                             write_water_definition(destination, self.tags_dir,
                                                    self.halo2_water_settings.get(source.stem))
+                            write_lightprobe_flags(destination, self.tags_dir,
+                                                   lightprobe_settings[source])
                         elif self.target_game in {'halo3', 'halo3odst'} and not is_design:
                             destination = Path(self.tags_dir, self.asset_path_relative,
                                                source.stem).with_suffix('.scenario_structure_bsp')
@@ -767,6 +985,10 @@ class LegacyExportScene(ExportScene):
                 compile_source(source)
             self.write_classic_scenario_tag(structure_sources, design_sources)
             return
+        if self.halo3_decorator:
+            from .halo3_decorators import compile_decorators
+            compile_decorators(self)
+            return
         if self.asset_type.name in {'PARTICLE_MODEL', 'DECORATOR_SET'}:
             source = Path(self.asset_path, self.asset_name + '.jmi')
             if not source.is_file():
@@ -775,19 +997,45 @@ class LegacyExportScene(ExportScene):
                     f'{source}')
             command = ('import-particle-model' if self.asset_type.name == 'PARTICLE_MODEL'
                        else 'import-decorator-set')
-            self._run_import_tool(
-                [command, str(Path(self.asset_path_relative,
-                                   self.asset_name + '.jmi'))],
-                event_level=self.export_settings.event_level,
-            )
             destination = Path(
                 self.tags_dir, self.asset_path_relative, self.asset_name
             ).with_suffix(
                 '.particle_model' if self.asset_type.name == 'PARTICLE_MODEL'
                 else '.decorator_set')
-            if not destination.is_file():
-                raise ExportCancelled(
-                    f'{command} did not create the expected tag: {destination}')
+            preservation = nullcontext()
+            shader_paths = nullcontext()
+            if self.target_game == 'halo2':
+                children = validate_halo2_jmi(source)
+                setting = 'template_particle_model' if self.asset_type.name == 'PARTICLE_MODEL' else 'template_decorator_set'
+                template = getattr(self.scene_settings, setting, '').strip()
+                preservation = particle_model_template(
+                    destination, utils.relative_path(template) if template else '', self.tags_dir)
+            elif self.asset_type.name == 'PARTICLE_MODEL':
+                children = validate_halo2_jmi(source, expected_version=VERSIONS[self.target_game][0])
+                render_sources = [model for child in children
+                                  for model in sorted((source.parent / child / 'render').glob('*.jms'))]
+                shader_paths = halo3_shader_import_paths(self.tags_dir, render_sources, self.target_game)
+                # H3 particles contain geometry only. This context supplies
+                # failure recovery without seeding any source tag blocks.
+                preservation = particle_model_template(destination, '', self.tags_dir)
+            with preservation, shader_paths:
+                decorator_update = (DecoratorUpdate(destination, self.tags_dir, children,
+                                      decorator_manifest_path(self.asset_path, self.asset_name))
+                                    if self.target_game == 'halo2' and self.asset_type.name == 'DECORATOR_SET' else None)
+                self._run_import_tool(
+                    [command, str(Path(self.asset_path_relative,
+                                       self.asset_name + '.jmi'))],
+                    event_level=self.export_settings.event_level,
+                )
+                if not destination.is_file():
+                    raise ExportCancelled(
+                        f'{command} did not create the expected tag: {destination}')
+                if self.target_game == 'halo2':
+                    validate_halo2_jmi_output(destination, self.tags_dir, children)
+                elif self.asset_type.name == 'PARTICLE_MODEL':
+                    validate_halo3_particle_output(destination, self.tags_dir, self.target_game, children)
+                if decorator_update is not None:
+                    decorator_update.finish()
             print(f'--- Wrote {destination}')
             return
         if not animation_only:
@@ -830,6 +1078,8 @@ class LegacyExportScene(ExportScene):
                     sources[role] = bool(role_sources)
                     if role == 'render':
                         render_sources = role_sources
+                if self.asset_type.name == 'MULTI_MODEL' and not any(sources.values()):
+                    raise ExportCancelled(f'{self.asset_name}: no model geometry sources found in this collection')
                 destination = Path(self.tags_dir, self.asset_path_relative,
                                    self.asset_name).with_suffix('.render_model')
                 render_sky = (self.asset_type.name == 'SKY'
@@ -839,6 +1089,9 @@ class LegacyExportScene(ExportScene):
                         command = ('bulk-import-model-folder'
                                    if self.target_game == 'halo2' or self.export_settings.lightmap_structure
                                    else 'bulk-import-model-folder-draft')
+                        if self.target_game == 'halo2' and self.asset_type.name == 'MULTI_MODEL':
+                            kind = self.scene_settings.halo2_multi_model_type
+                            command = f'bulk-import-{kind if kind == "scenery" else "crates"}-folder'
                         self._run_import_tool([command, self.asset_path_relative],
                                        event_level=self.export_settings.event_level)
                         repair_halo3_shader_references(
@@ -864,6 +1117,16 @@ class LegacyExportScene(ExportScene):
                                           self.asset_name).with_suffix('.model')
                         with ModelTag(path=model_path) as model:
                             model.set_asset_paths()
+                if self.asset_type.name == 'MULTI_MODEL':
+                    base = Path(self.tags_dir, self.asset_path_relative, self.asset_name)
+                    for role, present in sources.items():
+                        component = base.with_suffix('.' + role + '_model')
+                        if present and not component.is_file():
+                            raise ExportCancelled(
+                                f'Model compilation did not create the expected tag: {component}')
+                if sources['render'] and self.target_game in {'halo3', 'halo3odst'}:
+                    from .halo3_model_instances import apply_instance_scopes
+                    apply_instance_scopes(destination, self.tags_dir, self.target_game, render_sources)
 
         animation_dir = Path(self.asset_path, 'animations')
         has_animation_sources = (animation_dir.is_dir() and any(
@@ -875,7 +1138,25 @@ class LegacyExportScene(ExportScene):
         graph_path = Path(self.tags_dir, self.asset_path_relative,
                           self.asset_name).with_suffix('.' + graph_extension)
         if import_animations:
+            from ..legacy.halo3_animation_ik import TemplateIk
+            from ..legacy.halo3_animation_bounds import TemplateNodeBounds
+            template = getattr(self.scene_settings, 'template_model_animation_graph', '').strip()
+            ik_preservation = TemplateIk.capture(
+                graph_path, utils.relative_path(template) if template else '',
+                self.tags_dir, self.target_game)
+            bounds_preservation = TemplateNodeBounds.capture(
+                graph_path, utils.relative_path(template) if template else '',
+                self.tags_dir, self.target_game, self.asset_path)
             self.write_animation_compression(graph_path, single_animation)
+            if self.target_game in {'halo3', 'halo3odst'} and graph_path.is_file():
+                from ..legacy.halo3_animation_cache import invalidate_replacement_formats
+                try:
+                    with AnimationGraphTag(graph_path) as graph:
+                        changed_formats = invalidate_replacement_formats(graph, animation_dir)
+                except ValueError as exc:
+                    raise ExportCancelled(f'Cannot prepare replacement animation formats: {exc}') from exc
+                if changed_formats:
+                    print(f'--- Rebuilding {len(changed_formats)} replacement animation(s) for source format changes')
             command = 'animations' if self.target_game == 'halo1' else 'model-animations'
             animation_tool_options = dict(halo1_tool_options)
             if self.target_game == 'halo1':
@@ -891,8 +1172,18 @@ class LegacyExportScene(ExportScene):
                 self._run_import_tool([command, self.asset_path_relative],
                                event_level=self.export_settings.event_level,
                                **animation_tool_options)
+            if ik_preservation is not None:
+                changed_ik = ik_preservation.restore()
+                if changed_ik:
+                    print(f'--- Restored IK bindings in {changed_ik} animation graph table(s)')
+            if bounds_preservation is not None:
+                changed_bounds = bounds_preservation.restore()
+                if changed_bounds:
+                    print(f'--- Restored geometry bounds for {changed_bounds} animation graph node(s)')
         elif self.target_game == 'halo1' and graph_path.is_file():
             self.write_animation_compression(graph_path, single_animation)
+        if import_animations and self.target_game in {'halo3', 'halo3odst'}:
+            self.write_classic_animation_settings(graph_path, single_animation)
         if import_animations or (self.scene_settings.blend_screens_from_blender
                                  and graph_path.is_file()):
             self.write_classic_animation_events()
@@ -901,8 +1192,45 @@ class LegacyExportScene(ExportScene):
                 self.write_vehicle_suspension(graph_path)
             if graph_path.is_file():
                 self.validate_halo1_animation_skeleton()
-        if self.asset_type.name in {'MODEL', 'SKY'}:
+        if self.asset_type.name in {'MODEL', 'SKY', 'MULTI_MODEL'}:
             self.write_object_tags()
+
+    def write_classic_animation_settings(self, graph_path: Path, single_animation=False) -> None:
+        """Write selected authored settings without relying on GR2 sampling state."""
+        if self.export_settings.export_animations == 'NONE':
+            return
+        if single_animation:
+            from ..single_animation import PLAYBACK_SETTING_NAMES, resolve_settings
+            name = Path(bpy.data.filepath).stem
+            settings = resolve_settings(self.scene_settings, self.target_game, name)
+            animations = [SimpleNamespace(name=name, export_this=True,
+                **{key: getattr(settings, key) for key in PLAYBACK_SETTING_NAMES})]
+        else:
+            animations = list(self.scene_settings.animations)
+            if self.export_settings.export_animations == 'ACTIVE':
+                index = self.scene_settings.active_animation_index
+                animations = animations[index:index + 1] if index >= 0 else []
+
+        def key(name):
+            return filename(name.replace(':', ' ')).casefold()
+
+        if self.export_settings.export_mode == 'TAGS':
+            # Tags Only has no sampled animations. Match the selected owners to
+            # existing intermediates; unrelated disk clips retain their settings.
+            directory = Path(self.asset_path, 'animations')
+            available = {path.stem.casefold() for path in directory.iterdir()
+                         if path.is_file() and path.suffix.lower() in ANIMATION_EXTENSIONS}
+        else:
+            available = {key(animation.name) for animation in self.virtual_scene.animations
+                         if hasattr(animation, 'legacy_tracks')}
+        skipped = {key(name) for name in self.skipped_legacy_animations}
+        selected = [animation for animation in animations
+                    if animation.export_this and animation.author_type == 'BLENDER'
+                    and key(animation.name) in available and key(animation.name) not in skipped]
+        if selected:
+            with AnimationGraphTag(graph_path) as graph:
+                graph.set_animation_settings(selected)
+            print(f'--- Updated playback settings for {len(selected)} animation(s) in {graph_path}')
 
     def write_animation_compression(self, graph_path: Path, single_animation=False) -> bool:
         if self.target_game != 'halo1' and not graph_path.is_file():
@@ -1009,21 +1337,63 @@ class LegacyExportScene(ExportScene):
             validate_animation_skeleton(graph, node_records(model),
                                         model.value(model.tag.root(), 'node list checksum'))
 
+    def _model_template_components(self):
+        """Match the component source folders consumed by classic Tool imports."""
+        components = set()
+        animation_only = (getattr(self, '_single_animation_import', False)
+                          or self.asset_type.name in {'ANIMATION', 'SINGLE_ANIMATION'})
+        if not animation_only:
+            mesh_types = {data[0].get('bungie_mesh_type')
+                          for data in self.ob_halo_data.values()}
+            for role, mesh_type in (('render', 3), ('collision', 2), ('physics', 12)):
+                folder = ({'render': 'models', 'collision': 'physics', 'physics': 'physics'}[role]
+                          if self.target_game == 'halo1' else role)
+                directory = Path(self.asset_path, folder)
+                extensions = {'.jms'} if self.target_game == 'halo1' else {'.jms', '.ass'}
+                if not directory.is_dir() or not any(
+                        path.is_file() and path.suffix.lower() in extensions
+                        for path in directory.iterdir()):
+                    continue
+                if (self.target_game == 'halo1' and role != 'render'
+                        and (role not in self.export_tag_types or mesh_type not in mesh_types)):
+                    continue
+                components.add(role + '_model')
+        animation_dir = Path(self.asset_path, 'animations')
+        if ((getattr(self, '_single_animation_import', False) or self.has_blend_animations())
+                and animation_dir.is_dir() and any(
+                    path.is_file() and path.suffix.lower().startswith('.jm')
+                    for path in animation_dir.iterdir())):
+            components.add('model_animation_graph')
+        return components
+
     def copy_classic_model_templates(self, animation_only=False):
         """Seed missing H2/H3/ODST model tags before Tool imports them."""
-        if self.asset_type.name not in {'MODEL', 'SKY', 'ANIMATION', 'SINGLE_ANIMATION'}:
+        multi_model = self.asset_type.name == 'MULTI_MODEL'
+        if not multi_model and self.asset_type.name not in {'MODEL', 'SKY', 'ANIMATION', 'SINGLE_ANIMATION'}:
             return
         templates = [('template_model_animation_graph', 'model_animation_graph')]
-        if not animation_only and self.asset_type.name in {'MODEL', 'SKY'}:
+        if not animation_only and (self.asset_type.name in {'MODEL', 'SKY'} or multi_model):
             templates.extend((
                 ('template_model', 'model'),
                 ('template_render_model', 'render_model'),
                 ('template_collision_model', 'collision_model'),
                 ('template_physics_model', 'physics_model'),
             ))
+            if multi_model:
+                # Bulk Tool commands create the object tag themselves. Seed its
+                # explicit template first so those defaults do not hide it.
+                kind = (self.scene_settings.halo2_multi_model_type
+                        if self.target_game == 'halo2' else 'crate')
+                templates.append(('template_' + kind, kind))
         base = Path(self.tags_dir, self.asset_path_relative, self.asset_name)
+        template_components = (self._model_template_components()
+                               if self.asset_type.name == 'MODEL' else None)
         copies = []
         for setting, extension in templates:
+            if (template_components is not None and extension != 'model'
+                    and extension not in template_components
+                    and not self.scene_settings.copy_referenced_tags):
+                continue
             template = getattr(self.scene_settings, setting, '').strip()
             if not template:
                 continue
@@ -1088,7 +1458,19 @@ class LegacyExportScene(ExportScene):
         # Reading first also handles templates that are another output's source.
         copies = []
         base = Path(self.tags_dir, self.asset_path_relative, self.asset_name)
+        template_components = (self._model_template_components()
+                               if self.asset_type.name == 'MODEL' else None)
+        component_types = {
+            self.halo1_model_type: 'render_model',
+            'model_collision_geometry': 'collision_model',
+            'physics': 'physics_model',
+            'model_animations': 'model_animation_graph',
+        }
         for extension, source in templates.items():
+            if (template_components is not None and extension in component_types
+                    and component_types[extension] not in template_components
+                    and not self.scene_settings.copy_referenced_tags):
+                continue
             destination = base.with_suffix('.' + extension)
             if extension == 'scenario' and destination.is_file():
                 # Existing output edits win over the original import template.
@@ -1248,6 +1630,8 @@ class LegacyExportScene(ExportScene):
                  *(slot.material.nwo.shader_path for ob in self.ob_halo_data
                  for slot in getattr(ob, 'material_slots', ()) if slot.material is not None)])
         candidates = defaultdict(set)
+        fallback_name = self.shader_collections.material_name(INVALID_SHADER_PATH).casefold()
+        candidates[fallback_name].add(INVALID_SHADER_PATH)
         for name, path in getattr(self, 'halo1_shader_paths', {}).items():
             candidates[name].add(conversions.get(Path(path), path))
         # Tags Only can compile JMS written before the material was converted.
@@ -1264,15 +1648,15 @@ class LegacyExportScene(ExportScene):
                     target = shader_environment_path(utils.relative_path(path), self.tags_dir) if path else None
                 except (OSError, ValueError):
                     target = None
-                wanted = (target.relative_to(Path(self.tags_dir).resolve())
-                          if target is not None else INVALID_SHADER_PATH)
-                name = self.shader_collections.material_name(path) if target is not None else 'invalid'
+                if target is None:
+                    continue
+                wanted = target.relative_to(Path(self.tags_dir).resolve())
+                name = self.shader_collections.material_name(path)
                 candidates[name.casefold()].add(wanted)
                 # Tags Only may use JMS from before full-path aliases existed.
-                old_name = (target.stem if target is not None else
-                            material.name)
-                old_key = halo1_shader_lookup(old_name, model=shader_type == 'shader_model')
-                candidates[old_key].add(wanted)
+                old_key = halo1_shader_lookup(target.stem, model=shader_type == 'shader_model')
+                if old_key != fallback_name:
+                    candidates[old_key].add(wanted)
         expected = {}
         for source in source_paths:
             asset = jms.JMS.from_file(source)
@@ -1292,24 +1676,15 @@ class LegacyExportScene(ExportScene):
                         'Run a full export to distinguish these shaders in JMS')
                 wanted = next(iter(paths))
                 original_name = name
-                if wanted in conversions.values():
-                    # Persist converted names so the next Tags Only export can
-                    # resolve them after this export's conversion cache is gone.
-                    name = self.shader_collections.material_name(str(wanted)).casefold()
-                    flags = (material.name[len(material.name.rstrip('%#!@*$^-&')):]
+                if wanted == INVALID_SHADER_PATH or wanted in conversions.values():
+                    # Persist the resolved name for later Tags Only exports.
+                    name = self.shader_collections.material_name(wanted).casefold()
+                    flags = (material.name[len(material.name.rstrip(HALO1_BSP_FLAGS)):]
                              if shader_type == 'shader_environment' else '')
                     replacement = name + flags
                     if material.name != replacement:
                         material.name = replacement
                         rewritten = True
-                if wanted == INVALID_SHADER_PATH:
-                    flags = (material.name[len(material.name.rstrip('%#!@*$^-&')):]
-                             if shader_type == 'shader_environment' else '')
-                    replacement = 'invalid' + flags
-                    if material.name != replacement:
-                        material.name = replacement
-                        rewritten = True
-                    name = 'invalid'
                 filename(name + Path(wanted).suffix)
                 previous = expected.get(name)
                 if previous is not None and previous != wanted:
@@ -1355,6 +1730,8 @@ class LegacyExportScene(ExportScene):
                     if reference:
                         inherited[field] = reference.RelativePathWithExtension
         result = {}
+        template_components = (self._model_template_components()
+                               if self.asset_type.name == 'MODEL' else None)
         for field, setting, extension in (
             ('model', 'template_render_model', self.halo1_model_type),
             ('collision model', 'template_collision_model', 'model_collision_geometry'),
@@ -1364,7 +1741,14 @@ class LegacyExportScene(ExportScene):
             template = getattr(self.scene_settings, setting, '').strip()
             template_exists = bool(template and Path(
                 self.tags_dir, utils.relative_path(template)).is_file())
-            if present[field] or template_exists:
+            direct_reference = (template_components is not None
+                                and not self.scene_settings.copy_referenced_tags
+                                and setting.removeprefix('template_') not in template_components)
+            if template_exists and direct_reference:
+                result[field] = utils.relative_path(template)
+            elif (present[field] or template_exists
+                  or (inherited.get(field) and template_components is not None
+                      and self.scene_settings.copy_referenced_tags)):
                 destination = base.with_suffix('.' + extension)
                 if not destination.is_file():
                     raise ExportCancelled(f'Asset component tag does not exist: {destination}')
@@ -1407,12 +1791,27 @@ class LegacyExportScene(ExportScene):
             }
             with ModelTag(path=model_path) as model:
                 model.set_asset_paths(allowed_components=allowed_components)
+                if self.asset_type.name == 'MODEL':
+                    local_components = ({'render_model', 'collision_model', 'physics_model', 'model_animation_graph'}
+                                        if self.scene_settings.copy_referenced_tags
+                                        else self._model_template_components())
+                    model.set_model_overrides(
+                        self.scene_settings.template_render_model,
+                        self.scene_settings.template_collision_model,
+                        self.scene_settings.template_model_animation_graph,
+                        self.scene_settings.template_physics_model,
+                        local_components=local_components)
+                if self.target_game == 'halo2':
+                    model.ensure_halo2_materials()
             print(f'--- Wrote model tag paths to {model_path}')
 
         outputs = {'scenery'} if self.asset_type.name == 'SKY' else {
             tag_type for tag_type in self.supported_object_tag_types
             if getattr(self.scene_settings, 'output_' + tag_type, False)
         }
+        if self.asset_type.name == 'MULTI_MODEL':
+            outputs = {self.scene_settings.halo2_multi_model_type
+                       if self.target_game == 'halo2' else 'crate'}
         model_reference = utils.relative_path(model_path)
         for tag_type in sorted(outputs):
             destination = model_path.with_suffix('.' + tag_type)
@@ -1497,7 +1896,9 @@ class LegacyExportScene(ExportScene):
         with ScenarioDocument(
             destination, tags_root=self.tags_dir, game=self.target_game
         ) as scenario:
-            preservation = getattr(self, 'halo1_scenario_preservation', None)
+            preservation = (getattr(self, 'halo1_scenario_preservation', None)
+                            or getattr(self, 'halo2_scenario_preservation', None)
+                            or getattr(self, 'halo3_scenario_preservation', None))
             bound = preservation is not None and preservation.bind_bsps(scenario, bsp_paths)
             if not bound:
                 scenario.ensure_structure_bsps(bsp_paths)
@@ -1514,8 +1915,10 @@ class LegacyExportScene(ExportScene):
                                            utils.relative_path(seams))
                 else:
                     previous = scenario.reference(scenario.tag.root(), 'structure seams')
-                    if (previous is not None and previous.RelativePathWithExtension.casefold() ==
-                            str(utils.relative_path(seams)).replace('/', '\\').casefold()):
+                    if (previous is not None and (
+                            getattr(self, 'halo3_scenario_preservation', None) is not None
+                            or previous.RelativePathWithExtension.casefold() ==
+                            str(utils.relative_path(seams)).replace('/', '\\').casefold())):
                         scenario.set_reference(scenario.tag.root(), 'structure seams', None)
             if is_new:
                 scenario.create_default_profile()
@@ -1530,7 +1933,7 @@ class LegacyExportScene(ExportScene):
             raise ExportCancelled(
                 f'Sky tags support at most {MAX_SKY_LIGHTS} sun lights; found {len(suns)}')
         light_metadata = None
-        if self.target_game == 'halo1':
+        if self.target_game in {'halo1', 'halo2'}:
             template = self.scene_settings.template_sky
             seeded = bool(template and not destination.is_file())
             if seeded:
@@ -1539,8 +1942,8 @@ class LegacyExportScene(ExportScene):
                     raise ExportCancelled(f'Sky template does not exist: {source}')
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 utils.copy_file(source, destination)
-            light_metadata = Halo1SkyLights(destination, self.asset_path, self.asset_name,
-                                           template, suns, seeded=seeded)
+            light_metadata = ClassicSkyLights(destination, self.asset_path, self.asset_name,
+                                             template, suns, seeded=seeded)
         with SkyDocument(destination, tags_root=self.tags_dir,
                          game=self.target_game) as tag:
             root = tag.tag.root()
@@ -1650,9 +2053,8 @@ class LegacyExportScene(ExportScene):
         if self.target_game == 'halo1':
             if source_name.startswith('+'):
                 return source_name
-            if not path or not path.strip() or path in {'override', 'shaders\\invalid'}:
-                self.halo1_shader_paths['invalid'] = INVALID_SHADER_PATH
-                return 'invalid'
+            if not path or not path.strip() or path == 'override':
+                return self.shader_collections.material_name(INVALID_SHADER_PATH)
         if not path or not path.strip() or path == 'override':
             return source_name
         # VirtualMaterial stores the tag class separately from its path.
@@ -1660,6 +2062,12 @@ class LegacyExportScene(ExportScene):
         shader_type = getattr(mat, 'shader_type', '')
         if shader_type.startswith('shader'):
             path = f'{path}.{shader_type}'
+        if (self.target_game == 'halo2' and self.asset_type.name == 'DECORATOR_SET'
+                and Path(path) == H2_DECORATOR_DEFAULT_SHADER):
+            ensure_halo2_decorator_shader(self.tags_dir)
+            # The decorator model importer looks up a shader basename, not
+            # the structure importer's shader-collection/material pair.
+            return H2_DECORATOR_DEFAULT_SHADER.stem
         if path in self.shader_name_cache:
             return self.shader_name_cache[path]
         try:
@@ -1672,7 +2080,8 @@ class LegacyExportScene(ExportScene):
             if path not in self.warned_shader_paths:
                 self.warnings.append(f'{mat.name}: {exc}. Using ' + ('invalid shader' if self.target_game == 'halo1' else 'material name'))
                 self.warned_shader_paths.add(path)
-            return 'invalid' if self.target_game == 'halo1' else source_name
+            return (self.shader_collections.material_name(INVALID_SHADER_PATH)
+                    if self.target_game == 'halo1' else source_name)
         if self.target_game == 'halo1':
             try:
                 filename(name)
@@ -1680,7 +2089,7 @@ class LegacyExportScene(ExportScene):
                 if path not in self.warned_shader_paths:
                     self.warnings.append(f'{mat.name}: invalid Halo 1 shader path {path}. Using invalid shader')
                     self.warned_shader_paths.add(path)
-                return 'invalid'
+                return self.shader_collections.material_name(INVALID_SHADER_PATH)
         source = Path(self.tags_dir, utils.relative_path(path))
         if self.target_game == 'halo2' and not source.suffix:
             source = source.with_suffix('.shader')
@@ -1692,7 +2101,7 @@ class LegacyExportScene(ExportScene):
             self.warned_shader_paths.add(path)
         if self.target_game == 'halo1':
             if invalid_source:
-                return 'invalid'
+                return self.shader_collections.material_name(INVALID_SHADER_PATH)
             self.halo1_shader_paths[name.casefold()] = source.resolve().relative_to(Path(self.tags_dir).resolve())
         self.shader_name_cache[path] = name
         return name
@@ -1702,8 +2111,11 @@ class LegacyExportScene(ExportScene):
             return self.bone_index[node.mesh.bone_bindings[0]]
         ob = node.ob
         while ob is not None:
-            if ob.parent_type == 'BONE' and ob.parent_bone in self.bone_index:
-                return self.bone_index[ob.parent_bone]
+            if ob.parent_type == 'BONE' and ob.parent is not None and ob.parent.type == 'ARMATURE':
+                from ..legacy.biped_controller import exported_parent
+                parent = exported_parent(ob.parent, ob.parent_bone, self.bone_index)
+                if parent is not None:
+                    return self.bone_index[parent]
             ob = ob.parent
         return 0 if self.bones or implied_root else -1
 
@@ -1821,7 +2233,7 @@ class LegacyExportScene(ExportScene):
         # resolved index and face properties: Tool rejects -1 on triangles.
         return materials
 
-    def vertices(self, node, matrix, weighted=True, implied_root=False, *, ass_uvs=False, unit_scale=None):
+    def vertices(self, node, matrix, weighted=True, implied_root=False, *, ass_uvs=False, unit_scale=None, flip_v=False):
         mesh = node.mesh
         normal_matrix = matrix.to_3x3().inverted().transposed()
         position_rows = tuple(tuple(row) for row in matrix)[:3]
@@ -1840,6 +2252,13 @@ class LegacyExportScene(ExportScene):
             normals = mesh.normals[start:end].tolist() if mesh.normals is not None else [(0, 0, 1)] * len(positions)
             colors = mesh.vertex_colors[0][start:end, :3].tolist() if mesh.vertex_colors else None
             uv_layers = [uv[start:end, :3 if ass_uvs else 2].tolist() for uv in mesh.texcoords]
+            if flip_v:
+                # H2 ASS stores tag-space V directly, unlike JMS. Convert only
+                # at this boundary, in Python float precision, without changing
+                # Blender's editable UVs or the shared virtual mesh arrays.
+                for layer in uv_layers:
+                    for uv in layer:
+                        uv[1] = 1.0 - uv[1]
             indices = mesh.bone_indices[start:end].tolist() if skinned else None
             weights = mesh.bone_weights[start:end].tolist() if skinned else None
             for i, position in enumerate(positions):
@@ -1854,14 +2273,19 @@ class LegacyExportScene(ExportScene):
                                 raise ExportCancelled(f'{node.name}: unknown skin bone {name}')
                             influences.append((bone, weight))
                     total = sum(w for _, w in influences)
-                    influences = tuple((b, w / total) for b, w in influences)
+                    # JMS must keep the prepared float32 values. Normalizing
+                    # their slightly non-unit double sum moves half-step weights
+                    # across Tool's rounding boundary. ASS retains its policy.
+                    if (self.target_game in {'halo3', 'halo3odst'} and not ass_uvs
+                            and abs(total - 1.0) <= 1e-6):
+                        influences = tuple(influences)
+                    else:
+                        influences = tuple((b, w / total) for b, w in influences)
                 normal = normal_matrix @ Vector(normals[i])
                 # Authored unit normals need not be normalized a second time
                 # in float32. Preserve their precision at rigid transforms.
                 if abs(normal.length_squared - 1.0) > 1e-5:
                     normal.normalize()
-                # Native text export keeps V in its authoring convention.
-                # A float32 1-V round trip destroys small UV components.
                 texcoords = tuple(tuple(uv[i]) for uv in uv_layers)
                 # Keep conversion arithmetic in double precision until Tool
                 # reads the text. A float32 scale/unscale pair moves shared
@@ -1912,8 +2336,14 @@ class LegacyExportScene(ExportScene):
                             else permutations & listed)
         return sorted(permutations)
 
-    def jms_asset(self, name, nodes, markers, folder, *, include_physics=False, filter_markers=True):
-        asset = jms.JMS(name=name, version=self.jms_version)
+    def jms_asset(self, name, nodes, markers, folder, *, include_physics=False, filter_markers=True,
+                  marker_materials=()):
+        asset = jms.JMS(name=name, version=self.jms_version,
+                        preserve_normalized_weights=self.target_game in {'halo3', 'halo3odst'})
+        # Tool needs a material to parse a marker-only file, and one for each
+        # scoped region/permutation. Reduce to the required scopes below.
+        asset.materials.extend(marker_materials[:1])
+        marker_scopes = set()
         if (self.target_game in {'halo3', 'halo3odst'}
                 and self.asset_type.name == 'SKY' and folder == 'render'):
             rotation = Matrix.Rotation(self.rotation_correction, 3, 'Z')
@@ -2009,16 +2439,33 @@ class LegacyExportScene(ExportScene):
                     asset.shapes.append(jms.Shape('convex', node.name, parent, material,
                         jms.Transform((0, 0, 0, 1), (0, 0, 0)), vertices=points))
                 continue
+            vertices = self.vertices(node, node.matrix_world, implied_root=True)
+            ordered_corners = self.target_game in {'halo3', 'halo3odst'} and folder == 'render'
             offset = len(asset.vertices)
-            asset.vertices.extend(self.vertices(node, node.matrix_world, implied_root=True))
+            if not ordered_corners:
+                asset.vertices.extend(vertices)
+            triangles = node.mesh.indices.reshape((-1, 3))
+            face_order = getattr(node.mesh, 'legacy_face_order', None) if ordered_corners else None
             first_triangle = len(asset.triangles)
-            for face, triangle in enumerate(node.mesh.indices.reshape((-1, 3))):
+            for face in range(len(triangles)) if face_order is None else face_order:
+                triangle = triangles[face]
                 material, region = materials[face]
                 if region not in asset.regions:
                     asset.regions.append(region)
-                indices = tuple(int(i) + offset for i in triangle)
+                indices = tuple(int(i) for i in triangle)
                 if node.negative_scaling:
                     indices = indices[0], indices[2], indices[1]
+                if ordered_corners:
+                    # Tool's welding depends on both polygon order and separate
+                    # triangle corners. Sharing identical input vertices changes
+                    # which nearby UV values survive. Keep Blender's mesh intact.
+                    offset = len(asset.vertices)
+                    # Mirror operations mutate records: corners must own their
+                    # records even when they reference the same prepared vertex.
+                    asset.vertices.extend(copy(vertices[i]) for i in indices)
+                    indices = (offset, offset + 1, offset + 2)
+                else:
+                    indices = tuple(i + offset for i in indices)
                 asset.triangles.append(jms.Triangle(material, indices, asset.regions.index(region)))
             if self.target_game == 'halo1' and folder == 'structure':
                 portal_groups.append(range(first_triangle, len(asset.triangles)))
@@ -2038,7 +2485,18 @@ class LegacyExportScene(ExportScene):
                         f'{node.name}: physics constraint endpoints must name '
                         'bones in the exported skeleton')
                 parent_matrix = self.bones[parent].matrix_world.inverted() @ node.matrix_world
-                child_matrix = self.bones[child].matrix_world.inverted() @ node.matrix_world
+                child_world = node.matrix_world
+                frame = node.ob.nwo.physics_constraint_child_frame
+                if self.target_game in {'halo3', 'halo3odst'} and frame is not None:
+                    if frame not in self.context.scene.objects.values():
+                        raise ExportCancelled(f'{node.name}: child joint frame is not in the exported scene')
+                    evaluated = frame.evaluated_get(self.virtual_scene.depsgraph)
+                    if self.is_model and self.main_armature is not None:
+                        from ..legacy.biped_controller import model_matrix
+                        child_world = self.virtual_scene.rotation_matrix @ model_matrix(frame, self.main_armature)
+                    else:
+                        child_world = self.virtual_scene.rotation_matrix @ evaluated.matrix_world
+                child_matrix = self.bones[child].matrix_world.inverted() @ child_world
                 use_limits = bool(node.props.get(
                     'bungie_physics_constraint_use_limits', 0))
                 if marker_type.endswith('hinge_constraint'):
@@ -2053,7 +2511,7 @@ class LegacyExportScene(ExportScene):
                     limits = (
                         float(node.props.get('bungie_physics_constraint_twist_start', 0.0)),
                         float(node.props.get('bungie_physics_constraint_twist_end', 0.0)),
-                        0.0,
+                        float(node.props.get('bungie_physics_constraint_cone_min', 0.0)),
                         float(node.props.get('bungie_physics_constraint_cone_angle', 0.0)),
                         float(node.props.get('bungie_physics_constraint_plane_min', 0.0)),
                         float(node.props.get('bungie_physics_constraint_plane_max', 0.0)),
@@ -2072,7 +2530,7 @@ class LegacyExportScene(ExportScene):
             xref_indices = {}
             merged_render = folder == 'render' and self.target_game in {'halo3', 'halo3odst'}
             region_permutations = defaultdict(set)
-            for material in asset.materials:
+            for material in (*asset.materials, *marker_materials):
                 region_permutations[material.region].add(material.permutation)
             for node in markers:
                 if structure_markers and node.region != asset.name:
@@ -2114,10 +2572,30 @@ class LegacyExportScene(ExportScene):
                 if not structure_markers and region not in asset.regions:
                     asset.regions.append(region)
                 group_name = self.marker_group_name(node)
+                radius = node.props.get('bungie_mesh_primitive_sphere_radius', 1)
+                if (self.target_game in {'halo3', 'halo3odst'} and not structure_markers
+                        and nwo.marker_type in {
+                            '_connected_geometry_marker_type_model',
+                            '_connected_geometry_marker_type_effects',
+                            '_connected_geometry_marker_type_garbage',
+                            '_connected_geometry_marker_type_hint',
+                            '_connected_geometry_marker_type_target'}):
+                    # Render-marker scale is dimensionless, unlike collision
+                    # pathfinding spheres. Tool converts JMS radius / 100.
+                    radius = nwo.marker_scale * max(abs(v) for v in matrix.to_scale()) * 100
                 for permutation in scoped_permutations:
                     marker_name = f'({permutation} {region}){group_name}' if uses_regions and self.jms_version >= 8205 else group_name
+                    if uses_regions:
+                        marker_scopes.add((region, permutation))
                     asset.markers.append(jms.Marker(marker_name, asset.regions.index(region) if uses_regions else -1,
-                        parent, transform(matrix, self.to_halo_scale), node.props.get('bungie_mesh_primitive_sphere_radius', 1)))
+                        parent, transform(matrix, self.to_halo_scale), radius))
+        if marker_materials and marker_scopes:
+            scoped_materials = {}
+            for material in marker_materials:
+                key = material.region, material.permutation
+                if key in marker_scopes:
+                    scoped_materials.setdefault(key, material)
+            asset.materials = list(scoped_materials.values()) or asset.materials
         if self.target_game == 'halo1' and folder == 'physics' and asset.markers and not asset.materials:
             # Tool also requires a material to build its intermediate model,
             # even though mass points do not reference any faces or shaders.
@@ -2130,7 +2608,7 @@ class LegacyExportScene(ExportScene):
                               if bone >= 0 and weight > 0.0]
                 if len(influences) != 1:
                     raise ExportCancelled(
-                        f'H2 {asset_label} geometry must be rigid; each vertex '
+                        f'{asset_label} geometry must be rigid; each vertex '
                         'must have exactly one bone influence')
                 vertex_bones.append(influences[0])
             section_bones = defaultdict(set)
@@ -2139,7 +2617,7 @@ class LegacyExportScene(ExportScene):
                     vertex_bones[index] for index in triangle.vertices)
             if any(len(bones) != 1 for bones in section_bones.values()):
                 raise ExportCancelled(
-                    f'H2 {asset_label} geometry must be rigid; each material '
+                    f'{asset_label} geometry must be rigid; each material '
                     'section must use one bone')
         if self.target_game == 'halo1' and folder == 'structure':
             from ..legacy.portal_geometry import planarize_halo1_portals
@@ -2153,20 +2631,32 @@ class LegacyExportScene(ExportScene):
         return asset
 
     def ass_asset(self, name, nodes, markers=(), lights=(), lightmap_regions=(), *, filter_region=True,
-                  filter_markers=True):
+                  filter_markers=True, decorator=False):
         if self.target_game in ASS_GAMES:
             for marker in markers:
                 if marker.ob.nwo.marker_type == '_connected_geometry_marker_type_game_instance':
                     path = marker.ob.nwo.marker_game_instance_tag_name
-                    if Path(path).suffix.casefold() not in ASS_GAME_OBJECT_EXTENSIONS:
-                        raise ExportCancelled(f'{marker.name}: ASS game objects support only scenery and device_machine tags; got {path!r}')
+                    supported = ass_game_object_extensions(self.target_game)
+                    if Path(path).suffix.casefold() not in supported:
+                        kinds = ', '.join(extension[1:] for extension in supported)
+                        raise ExportCancelled(f'{marker.name}: ASS game objects support only {kinds} tags; got {path!r}')
+        environment_ids = {}
+        if self.target_game in {'halo3', 'halo3odst'} and self.supports_bsp:
+            from ..environment_object_ids import allocate
+            environment_ids = allocate(marker.ob.ob for marker in markers
+                if marker.ob.nwo.marker_type == '_connected_geometry_marker_type_game_instance'
+                and (not filter_region or marker.region == name))
         asset = ass.ASS(name=name, version=self.ass_version)
         cache, geometries = {}, {}
         node_instances = {}
+        precision_instances = []
         from ..legacy.ass_hierarchy import AssHierarchy
         hierarchy = AssHierarchy(asset, self.virtual_scene.depsgraph, self.to_halo_scale, self.rotation_correction) if self.supports_bsp else None
         hierarchy_nodes = {}
         asset.instances.append(ass.Instance(-1, 'frame', -1, -1, 0, ass.Transform(), ass.Transform()))
+        if decorator:
+            asset.instances[0].name = 'Scene Root'
+            asset.instances.append(ass.Instance(-1, 'b_node', 1, 0, 0, ass.Transform(), ass.Transform()))
         for bone in self.bones:
             parent = self.bone_parents[bone.name]
             matrix = bone.matrix_world
@@ -2212,7 +2702,8 @@ class LegacyExportScene(ExportScene):
             if geometry_index is None:
                 geometry = ass.Geometry('MESH')
                 geometry.vertices = self.vertices(node, Matrix.Identity(4) if uniform else matrix, bool(self.bones),
-                                                  ass_uvs=self.ass_version >= 5, unit_scale=mesh_units)
+                                                  ass_uvs=self.ass_version >= 5, unit_scale=mesh_units,
+                                                  flip_v=self.target_game == 'halo2')
                 palette = sorted({b for vertex in geometry.vertices for b, _ in vertex.influences})
                 palette_map = {b: i for i, b in enumerate(palette)}
                 for vertex in geometry.vertices:
@@ -2246,11 +2737,21 @@ class LegacyExportScene(ExportScene):
                 geometry_bones = next(i.bones for i in asset.instances if i.geometry == geometry_index)
             mesh_type = node.props.get('bungie_mesh_type')
             instance_name = legacy_instance_name(node.name, node.props, mesh_type, self.target_game)
+            if decorator:
+                instance_name = '%' + node.name.lstrip('%')
+            elif mesh_type == 11 and self.target_game in {'halo3', 'halo3odst'}:
+                scope = node.props.get('foundry_instance_scope')
+                bare_name = '%' + re.sub(r'^\([^)]*\)', '', instance_name.lstrip('%'))
+                if not hasattr(asset, 'instance_scopes'):
+                    asset.instance_scopes = {}
+                asset.instance_scopes[bare_name] = scope
+                instance_name = (f"%({scope['permutations'][0]} {scope['region']}){bare_name[1:]}"
+                                 if scope is not None else bare_name)
             if node.props.get('foundry_weather_polyhedron'):
                 if not instance_name.casefold().startswith('+weather'):
                     suffix = instance_name.rpartition(':')[2].lstrip('+')
                     instance_name = '+weather_' + (suffix or str(len(asset.instances)))
-            parent = node_instances.get(id(node.proxy_parent), 0)
+            parent = node_instances.get(id(node.proxy_parent), 1 if decorator else 0)
             if placement is not None:
                 parent = hierarchy_parent
             if node.proxy_parent is not None:
@@ -2259,6 +2760,9 @@ class LegacyExportScene(ExportScene):
             instance_index = len(asset.instances)
             asset.instances.append(ass.Instance(geometry_index, instance_name, instance_index,
                 parent, 0, local, pivot, geometry_bones))
+            if (self.supports_bsp and mesh_type in {3, 13} and node.proxy_parent is None
+                    and not node.props.get('foundry_weather_polyhedron')):
+                precision_instances.append(asset.instances[-1])
             node_instances[id(node)] = instance_index
         if 'markers' in self.export_tag_types or self.supports_bsp:
             xref_geometries = {}
@@ -2292,6 +2796,7 @@ class LegacyExportScene(ExportScene):
                         asset.geometries.append(ass.Geometry('MESH', xref_path=path, xref_name=xref_name))
                     value = transform(node.matrix_world, self.to_halo_scale)
                     instance_name = ass_reference_prefix(nwo.marker_game_instance_tag_name) + ass_reference_name(node.name)
+                    identifier = environment_ids.get(node.ob.ob, identifier)
                     asset.instances.append(ass.Instance(
                         geometry_index, instance_name, identifier, 0, 0,
                         ass.Transform(value.rotation, value.translation), ass.Transform(),
@@ -2370,6 +2875,9 @@ class LegacyExportScene(ExportScene):
                     len(asset.geometries), '&' + region.name.lower(), len(asset.instances), 0, 0,
                     ass.Transform(), ass.Transform()))
                 asset.geometries.append(geometry)
+        if self.target_game in {'halo3', 'halo3odst'} and self.supports_bsp:
+            from ..legacy.bsp_coordinates import normalize_bsp_coordinates
+            normalize_bsp_coordinates(asset, precision_instances, self.target_game)
         if self.target_game in ASS_GAMES and self.supports_bsp:
             # Tool selects the first authored frame beneath the scene wrapper.
             # Keep geometry, references and lights within that same export frame:
@@ -2381,6 +2889,9 @@ class LegacyExportScene(ExportScene):
             asset.instances[0].name = 'Scene Root'
             asset.instances.insert(1, ass.Instance(-1, 'frame ' + name, 0, 0, 0,
                                                   ass.Transform(), ass.Transform()))
+        elif self.target_game in {'halo3', 'halo3odst'} and self.bones:
+            from ..legacy.ass_model import model_hierarchy
+            model_hierarchy(asset, len(self.bones))
         return asset
 
     @staticmethod
@@ -2389,6 +2900,10 @@ class LegacyExportScene(ExportScene):
             return '.jmo'
         if animation.animation_type == 'replacement':
             return '.jmrx' if getattr(animation, 'space', 'object') == 'local' else '.jmr'
+        if animation.movement == 'xy' and getattr(animation, 'legacy_controller_frames', None):
+            from ..legacy.biped_controller import curved_xy
+            if curved_xy(animation.legacy_controller_frames):
+                return '.jmt'
         return {'none': '.jmm', 'xy': '.jma', 'xyyaw': '.jmt', 'xyzyaw': '.jmz', 'full': '.jmv'}[animation.movement]
 
     def legacy_node_checksum(self, nodes):
@@ -2401,30 +2916,47 @@ class LegacyExportScene(ExportScene):
             nodes, halo1=self.target_game == 'halo1',
             maya_order=self.export_settings.legacy_maya_order)
 
-    def export_cinematic_shots(self, write_intermediates):
-        """Keep camera data in memory; Tool consumes one JMM folder per actor."""
+    def export_cinematic_shots(self, write_intermediates, pending_sources=None):
+        """Write an animation source folder for each actor and classic camera."""
+        from .classic_cinematic import actor_end_hold
+
         self.cinematic_scene.shots = self.virtual_scene.shots
         outputs = []
         inventories = defaultdict(set)
         skeletons = set()
+        halo1 = self.target_game == 'halo1'
+        graph_ext = '.model_animations' if halo1 else '.model_animation_graph'
+        skeleton_dir = 'models' if halo1 else 'render'
+        actor_skeletons = {}
+        if self.target_game in {'halo1', 'halo2'} and self.export_settings.cinematic_scope != 'OBJECT':
+            from .classic_cinematic import camera_sources
+            camera_sources(self, write_intermediates, outputs, inventories)
         for shot in self.virtual_scene.shots:
             for shot_actor, animation in shot.actor_animation.items():
                 actor = shot_actor.actor
-                if actor.scenario_only:
+                if actor.scenario_only or self.target_game in {'halo1', 'halo2'} and actor.ob.nwo.effect_object:
                     continue
+                if self.target_game in {'halo1', 'halo2'}:
+                    animation.name = f'shot_{shot.index + 1:02d}'
                 self.cinematic_scene.actor_animations[actor].append(animation)
                 source_dir = Path(self.asset_path, 'objects', self.cinematic_scene.name, filename(actor.name))
-                actor.graph = str(source_dir.relative_to(self.data_dir) / f'{actor.name}.model_animation_graph')
+                actor.graph = str(source_dir.relative_to(self.data_dir) / (actor.name + graph_ext))
                 source = source_dir / 'animations' / (filename(animation.name) + '.jmm')
                 inventories[source_dir].add(source)
                 if not shot.in_scope or not shot_actor.in_scope:
                     continue
+                end_hold = actor_end_hold(self.target_game, actor.original_tag)
+                if end_hold and shot.frame_count > 32767 - end_hold:
+                    raise ExportCancelled(f'{actor.name}: Halo 1 unit shots can contain at most {32767 - end_hold} frames')
                 self.cinematic_graph_actors[actor.graph] = actor
                 if not write_intermediates:
                     if not source.is_file():
                         raise ExportCancelled(f'No cinematic animation source was found: {source}. Run Full Export first')
-                    if not (source_dir / 'render' / f'{actor.name}.jms').is_file():
+                    if not (source_dir / skeleton_dir / f'{actor.name}.jms').is_file():
                         raise ExportCancelled(f'No cinematic skeleton source was found for {actor.name}. Run Full Export first')
+                    if self.target_game in {'halo1', 'halo2'}:
+                        from .classic_cinematic import check_source_frames
+                        check_source_frames(source, shot.frame_count, end_hold=end_hold)
                     continue
                 bones = list(shot_actor.bones or ())
                 if not actor.node_order or {bone.name for bone in bones} != set(actor.node_order):
@@ -2433,23 +2965,45 @@ class LegacyExportScene(ExportScene):
                 indices = {bone.name: index for index, bone in enumerate(bones)}
                 parents = {bone.name: indices.get(bone.parent.name, -1) if bone.parent else -1 for bone in bones}
                 if source_dir not in skeletons:
-                    outputs.append((source_dir / 'render' / f'{actor.name}.jms', self.cinematic_skeleton(actor)))
+                    outputs.append((source_dir / skeleton_dir / f'{actor.name}.jms', self.cinematic_skeleton(actor)))
                     skeletons.add(source_dir)
-                # Tool removes the terminal held sample from base/JMM sources.
-                # Include it so graph and camera shot lengths remain identical.
-                held_tracks = [(name, [*positions, *positions[-3:]],
-                                [*rotations, *rotations[-4:]], [*scales, *scales[-9:]])
-                               for name, positions, rotations, scales in animation.legacy_tracks]
-                held = SimpleNamespace(name=animation.name, frame_count=animation.frame_count + 1,
-                                       legacy_tracks=held_tracks)
-                outputs.append((source, self.jma_text(held, bones=bones, bone_parents=parents)))
+                    if self.target_game == 'halo1' and actor.render_model:
+                        with RenderModelMetadataTag(path=actor.render_model) as model:
+                            actor_skeletons[actor] = Halo1Skeleton.from_document(model)
+                if halo1:
+                    from .classic_cinematic import anchor_pose, transform_animation_roots
+                    transform_animation_roots(animation, parents, anchor_pose(self, self.cinematic_scene))
+                outputs.append((source, self.cinematic_jma_text(animation, bones, parents, actor_skeletons.get(actor),
+                                                               end_hold=end_hold)))
+        if self.target_game in {'halo1', 'halo2'}:
+            from .classic_cinematic import finish_scene_playback
+            finish_scene_playback(self)
         if not write_intermediates:
             return
-        write_outputs(outputs, maya_order=self.export_settings.legacy_maya_order)
+        if pending_sources is not None:
+            pending_sources.append((outputs, inventories))
+        else:
+            self.write_cinematic_sources(outputs, inventories)
+
+    def write_cinematic_sources(self, outputs, inventories):
+        write_outputs(outputs, maya_order=self.export_settings.legacy_maya_order, source_root=self.asset_path)
         if not self.current_shot_only and not self.selected_cinematic_objects_only:
             for source_dir, expected in inventories.items():
-                if self.export_settings.cinematic_scope != 'CAMERA':
+                if self.export_settings.cinematic_scope != 'CAMERA' or source_dir in self.cinematic_camera_graphs:
                     prune_intermediates(source_dir, expected, {source_dir / 'animations': ANIMATION_EXTENSIONS})
+        elif self.target_game == 'halo1':
+            prune_animation_variants(self.asset_path, (path for path, _ in outputs))
+
+    def cinematic_jma_text(self, animation, bones, parents, source_skeleton=None, *, end_hold=0):
+        # Tool removes one terminal sample from base animation sources.
+        samples = 1 + end_hold
+        held_tracks = [
+            (name, positions + positions[-3:] * samples, rotations + rotations[-4:] * samples,
+             scales + scales[-9:] * samples)
+            for name, positions, rotations, scales in animation.legacy_tracks
+        ]
+        held = SimpleNamespace(frame_count=animation.frame_count + samples, legacy_tracks=held_tracks)
+        return self.jma_text(held, bones=bones, bone_parents=parents, source_skeleton=source_skeleton)
 
     def cinematic_skeleton(self, actor):
         """Tool requires a render JMS even when only compiling an actor graph."""
@@ -2463,7 +3017,9 @@ class LegacyExportScene(ExportScene):
                 for bone in bones]
             skeleton.checksum = self.legacy_node_checksum(skeleton.nodes)
             return skeleton
-        with RenderModelMetadataTag(path=Path(actor.render_model).with_suffix('.render_model')) as model:
+        path = (actor.render_model if self.target_game == 'halo1'
+                else Path(actor.render_model).with_suffix('.render_model'))
+        with RenderModelMetadataTag(path=path) as model:
             nodes = model.nodes()
         world = {}
 
@@ -2471,8 +3027,10 @@ class LegacyExportScene(ExportScene):
             if index not in world:
                 node = nodes[index]
                 x, y, z, w = node.rotation
-                local = Matrix.LocRotScale(Vector(node.translation) * 100,
-                    Quaternion((w, x, y, z)), Vector((1, 1, 1)))
+                rotation = Quaternion((w, x, y, z))
+                if self.target_game == 'halo1':
+                    rotation.invert()
+                local = Matrix.LocRotScale(Vector(node.translation) * 100, rotation, Vector((1, 1, 1)))
                 world[index] = world_matrix(node.parent_index) @ local if node.parent_index != -1 else local
             return world[index]
 
@@ -2512,14 +3070,20 @@ class LegacyExportScene(ExportScene):
                 with AnimationGraphTag(path=graph_path) as graph:
                     set_actor_animation_compression(graph, actor)
 
-    def jma_text(self, animation, *, bones=None, bone_parents=None):
+    def jma_text(self, animation, *, bones=None, bone_parents=None, source_skeleton=None):
         bones = self.bones if bones is None else bones
         bone_parents = self.bone_parents if bone_parents is None else bone_parents
         tracks = {name: (positions, rotations, scales) for name, positions, rotations, scales in animation.legacy_tracks}
+        replacement_frames = None
+        if self.target_game in {'halo2', 'halo3', 'halo3odst'} and getattr(animation, 'animation_type', None) == 'replacement':
+            from ..legacy.halo2_replacement import export_tracks, world_frames
+            tracks = export_tracks(tracks, getattr(animation, 'source_authoring_data', ''),
+                                   animation.frame_count, self.to_halo_scale)
+            replacement_frames = world_frames(tracks, [b.name for b in bones], bone_parents, animation.frame_count)
         stream = io.StringIO()
         w = TextWriter(stream, decimal_places=6 if self.target_game == 'halo1' else None)
         nodes = hierarchy([jms.Node(b.name, bone_parents[b.name], jms.Transform((0, 0, 0, 1), (0, 0, 0))) for b in bones], halo1=self.target_game == 'halo1', maya_order=self.export_settings.legacy_maya_order)
-        source = getattr(self, 'halo1_skeleton', None)
+        source = source_skeleton or getattr(self, 'halo1_skeleton', None)
         if source is not None:
             nodes = source.apply(nodes)
         w.line(self.jma_version)
@@ -2528,7 +3092,7 @@ class LegacyExportScene(ExportScene):
         for value in (animation.frame_count, round(1 / self.virtual_scene.time_step), 1, self.asset_name, len(bones)):
             w.line(value)
         if self.jma_version < 16394:
-            w.line(self.legacy_node_checksum(nodes))
+            w.line(source_skeleton.checksum if source_skeleton else self.legacy_node_checksum(nodes))
         for node in nodes:
             w.line(node.name)
             if self.jma_version >= 16394:
@@ -2552,23 +3116,35 @@ class LegacyExportScene(ExportScene):
                 return world[bone.name]
 
             for bone in bones:
-                matrix = world_matrix(bone)
-                value = transform(matrix, self.to_halo_scale, self.jma_version <= 16394)
+                if replacement_frames is not None:
+                    position, rotation, output_scale = replacement_frames[frame][bone.name]
+                    if self.jma_version <= 16394:
+                        rotation = (-rotation[0], -rotation[1], -rotation[2], rotation[3])
+                    value = jms.Transform(rotation, tuple(x*self.to_halo_scale for x in position))
+                else:
+                    matrix = world_matrix(bone)
+                    value = transform(matrix, self.to_halo_scale, self.jma_version <= 16394)
+                    output_scale = matrix.to_scale()[0]
                 if self.mirror:
                     mirror_transform(value)
                 w.vector(value.translation)
                 w.vector(value.rotation)
-                output_scale = matrix.to_scale()[0]
                 if self.target_game == 'halo1':
                     output_scale = round(output_scale, 2)
                 w.vector((output_scale,))
         if self.jma_version >= 16395:
-            w.line(0)  # No separate biped-controller track.
+            controller = getattr(animation, 'legacy_controller_frames', ())
+            w.line(int(bool(controller)))
+            for matrix in controller:
+                value = transform(matrix, self.to_halo_scale, False)
+                w.vector(value.translation)
+                w.vector(value.rotation)
+                w.line(1)
         return stream.getvalue()
 
 
 def export_legacy_cinematic(export, collection_view_layer=None):
-    """H3/ODST cinematics write native tags and compile actor graphs explicitly."""
+    """Sample cinematic scenes for the JMS/ASS exporters."""
     context = export.context
     scene_settings = export.scene_settings
     settings = export.export_settings
@@ -2576,12 +3152,17 @@ def export_legacy_cinematic(export, collection_view_layer=None):
     scenes = []
     seen = set()
     export.cinematic_graph_actors = {}
+    export.cinematic_camera_graphs = {}
+    export.cinematic_camera_openings = {}
+    pending_sources = None
     try:
         for index, item in enumerate(scene_settings.cinematic_scenes):
             if not item.name.strip() or item.scene is None or item.scene not in set(bpy.data.scenes):
                 utils.print_warning(f'Cinematic Scene Index {index} has no valid scene ID or Blender scene, skipping')
                 continue
             filename(f'{export.asset_name}_{item.name}')
+            if export.target_game in {'halo1', 'halo2'}:
+                filename(item.name)
             if item.scene not in seen:
                 scenes.append(item)
                 seen.add(item.scene)
@@ -2591,6 +3172,11 @@ def export_legacy_cinematic(export, collection_view_layer=None):
         names = [f'{export.asset_name}_{item.name}'.casefold() for item in scenes]
         if len(names) != len(set(names)):
             raise ExportCancelled('Cinematic scene IDs must be unique')
+        if export.target_game in {'halo1', 'halo2'}:
+            from .classic_cinematic import prepare_playback
+            prepare_playback(export, selected, scenes)
+            if export.target_game == 'halo1' and export.classic_playback is not None:
+                pending_sources = []
         for item in selected:
             if context.scene != item.scene:
                 context.window.scene = item.scene
@@ -2602,7 +3188,7 @@ def export_legacy_cinematic(export, collection_view_layer=None):
                 export.set_template_node_order()
                 export.create_virtual_tree()
                 export.sample_shots()
-                export.export_cinematic_shots(settings.export_mode in {'FULL', 'GRANNY'})
+                export.export_cinematic_shots(settings.export_mode in {'FULL', 'GRANNY'}, pending_sources)
                 export.report_warnings()
             finally:
                 export.restore_scene()
@@ -2612,8 +3198,12 @@ def export_legacy_cinematic(export, collection_view_layer=None):
             export.asset_path_relative, f'{export.asset_name}_{item.name}',
             item.scene, item, scene_settings) for item in scenes]
         if settings.export_mode in {'FULL', 'TAGS'}:
-            export.write_cinematic_graphs()
-            export.postprocess_tags()
+            if export.target_game in {'halo1', 'halo2'}:
+                from .classic_cinematic import write_tags
+                write_tags(export, pending_sources or ())
+            else:
+                export.write_cinematic_graphs()
+                export.postprocess_tags()
     finally:
         if context.scene != start_scene:
             from . import _schedule_scene_restore
@@ -2647,7 +3237,7 @@ def export_legacy_asset(context, asset_name, asset_path, scene_settings, export_
                         validate_legacy_animation(animation, project.game, animation.name)
         except ValueError as exc:
             raise ExportCancelled(str(exc)) from exc
-    cinematic = scene_settings.asset_type == 'cinematic' and project.game in {'halo3', 'halo3odst'}
+    cinematic = scene_settings.asset_type == 'cinematic'
     if not cinematic and scene_settings.asset_type not in {'model', 'sky', 'scenario', 'prefab', 'particle_model', 'decorator_set', 'animation', 'single_animation', 'multi_model', 'multi_prefab'}:
         raise ExportCancelled(f'JMS/ASS export does not support {scene_settings.asset_type} assets')
     single_name = Path(bpy.data.filepath).stem if single_animation else ''
@@ -2670,6 +3260,11 @@ def export_legacy_asset(context, asset_name, asset_path, scene_settings, export_
                                export_settings, scene_settings, context.scene)
     if cinematic:
         return export_legacy_cinematic(export, collection_view_layer)
+    halo2_model = project.game == 'halo2' and scene_settings.asset_type in {'model', 'sky', 'multi_model'}
+    if halo2_model and write_tags and not write_intermediates:
+        validate_halo2_lods(path / 'render')
+    if project.game in {'halo2', 'halo3', 'halo3odst'} and single_animation and write_tags and not write_intermediates:
+        validate_animation_sources(path, game=project.game)
     export.new_scene('default')
     try:
         export.ready_scene(collection_view_layer)
@@ -2696,11 +3291,17 @@ def export_legacy_asset(context, asset_name, asset_path, scene_settings, export_
 
     if write_tags:
         try:
+            if halo2_model:
+                # Partial exports retain other permutations on disk. Check the
+                # complete batch before animation/template preprocessing too.
+                validate_halo2_lods(path / 'render')
             warnings_before_tags = len(export.warnings)
             # Classic scenario compilation creates the scenario tag later in
             # write_tags, so it cannot be opened during preprocessing.
+            from .halo3_scenario import template_path as halo3_scenario_template
             classic_scenario = (scene_settings.asset_type == 'scenario'
-                                and project.game in {'halo1', 'halo2'})
+                                and (project.game in {'halo1', 'halo2'}
+                                     or halo3_scenario_template(export) is not None))
             if project.game != 'halo1' and not classic_scenario:
                 export.preprocess_tags()
             export.write_tags(single_animation, postprocess=True)

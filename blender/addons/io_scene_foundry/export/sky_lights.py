@@ -1,4 +1,4 @@
-"""Keep Halo 1 sky light metadata associated with persistent Blender lights."""
+"""Keep classic sky light metadata associated with persistent Blender lights."""
 import json
 from pathlib import Path
 from uuid import uuid4
@@ -7,7 +7,7 @@ from ..exceptions import ExportCancelled
 from ..tags.sky import SkyDocument
 
 
-class Halo1SkyLights:
+class ClassicSkyLights:
     """The data-side manifest maps tag rows after removals or reordering.
 
     Source indices alone cannot identify rows after the first deletion. Keep
@@ -70,9 +70,12 @@ class Halo1SkyLights:
                 if 0 <= old_index < len(block):
                     result.append(block.snapshot(old_index))
                     continue
-            if source and index >= 0:
+            # Clearing an H2 sky template on a fresh asset requests defaults,
+            # including light metadata. Previously exported rows still belong
+            # to their Blender lights and retain edits made in the output tag.
+            if source and index >= 0 and (tag.game == 'halo1' or self.template):
                 if source not in sources:
-                    with SkyDocument(source, tags_root=tag.tags_root, game='halo1', must_exist=True) as original:
+                    with SkyDocument(source, tags_root=tag.tags_root, game=tag.game, must_exist=True) as original:
                         original_block = original.block(original.tag.root(), 'lights')
                         sources[source] = [original_block.snapshot(i) for i in range(len(original_block))]
                 if index >= len(sources[source]):
@@ -89,3 +92,7 @@ class Halo1SkyLights:
             temporary.write_text(json.dumps(dict(version=1, tag=self.destination.name,
                                                  lights=self.ids), indent=2) + '\n', encoding='utf-8')
             temporary.replace(self.path)
+
+
+# Retain the name used by earlier standalone sky verification scripts.
+Halo1SkyLights = ClassicSkyLights

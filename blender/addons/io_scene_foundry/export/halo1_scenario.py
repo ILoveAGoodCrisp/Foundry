@@ -21,12 +21,12 @@ def key(path):
     return str(path).replace('\\', '/').casefold()
 
 
-def imported_bsps(settings):
+def imported_bsps(settings, attribute='halo1_scenario_sources'):
     # Clearing the template opts out of preservation, including saved identities
     # used by partial-import marker writes. Keep them stored for re-enabling it.
     if not getattr(settings, 'template_scenario', '').strip():
         return []
-    raw = getattr(settings, 'halo1_scenario_sources', '')
+    raw = getattr(settings, attribute, '')
     if not raw:
         return []
     try:

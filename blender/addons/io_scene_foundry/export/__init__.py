@@ -8,6 +8,7 @@ bl_info = {
     "description": "Asset Exporter and Toolset for Halo Reach, Halo 4, and Halo 2 Anniversary Multiplayer",
 }
 
+from contextlib import suppress
 from pathlib import Path
 import bpy
 from bpy.props import StringProperty
@@ -38,7 +39,6 @@ from ..ui.bar import NWO_MT_ProjectChooserMenuDisallowNew, draw_halo1_lightmap_s
 
 from ..utils import (
     clean_text,
-    find_layer_collection,
     get_asset_path_full,
     get_data_path,
     get_asset_info,
@@ -65,6 +65,14 @@ sidecar_path = ""
 
 def menu_func_export(self, context):
     self.layout.operator(NWO_ExportScene.bl_idname, text="Halo Foundry Export")
+
+
+def _prefab_has_active_collection(layer: bpy.types.LayerCollection, active_collections: set[bpy.types.Collection]) -> bool:
+    if layer.exclude or not layer.is_visible or layer.collection.nwo.type == 'exclude':
+        return False
+    return layer.collection in active_collections or any(
+        _prefab_has_active_collection(child, active_collections) for child in layer.children
+    )
 
 
 def _is_child_animation_export(scene_nwo) -> bool:
@@ -324,13 +332,20 @@ class NWO_ExportScene(Operator, ExportHelper):
             warning_count = bool(self._armature_transform_warning) + sum(len(getattr(item, 'warnings', ())) +
                                 len(getattr(getattr(item, 'virtual_scene', None), 'warnings', ()))
                                 for item in self._process_results if item is not None)
-            if 'FINISHED' in result:
+            completed = 'FINISHED' in result
+            if completed:
                 status = 'COMPLETED_WITH_WARNINGS' if warning_count else 'COMPLETED'
                 message = f'{warning_count} export warnings. Open Foundry Output to inspect them.' if warning_count else 'Export completed. Inspect the tags or test the asset.'
             else:
                 status = 'FAILED' if self.failed else 'CANCELLED'
                 message = self.fail_explanation or 'Export did not complete. Review the export messages and run Check Asset.'
             record_export(nwo, status, message, time.perf_counter() - started)
+            if (completed and not self.for_cache_build and not bpy.app.background
+                    and get_prefs().export_completion_sound):
+                with suppress(ImportError, RuntimeError):
+                    import winsound
+                    flags = winsound.SND_ALIAS | winsound.SND_ASYNC | winsound.SND_NODEFAULT
+                    winsound.PlaySound('SystemAsterisk', flags)
 
     def _execute_export(self, context):
         scene_nwo_export = utils.get_export_props()
@@ -459,29 +474,59 @@ class NWO_ExportScene(Operator, ExportHelper):
                 process_results = None
                 
                 if scene_nwo.asset_type in {'multi_model', 'multi_prefab'}:
-                    count = 0
                     active_collections = None
                     if scene_nwo_export.active_collections_only:
                         active_collections = {c for ob in context.selected_objects for c in ob.users_collection}
                         print("Export Active Collection Only")
                         
-                    for coll in context.scene.collection.children:
-                        
+                    # Decide the batch before temporarily isolating any child.
+                    # Later exports must not depend on intermediate visibility.
+                    collections = []
+                    for coll_layer in context.view_layer.layer_collection.children:
+                        coll = coll_layer.collection
+                        if coll_layer.exclude or coll.nwo.type != 'none':
+                            continue
+                        if not legacy and not coll.all_objects:
+                            continue
                         if active_collections is not None:
-                            if coll not in active_collections:
+                            active = (_prefab_has_active_collection(coll_layer, active_collections)
+                                      if scene_nwo.asset_type == 'multi_prefab' else coll in active_collections)
+                            if not active:
                                 continue
-                        
-                        if coll.nwo.type != 'none':
-                            continue
-                        
-                        coll_layer = find_layer_collection(context.view_layer.layer_collection, coll)
-                        if coll_layer is None or coll_layer.exclude:
-                            continue
-                        
+                        collections.append((coll, coll_layer, clean_text(coll.name)))
+
+                    # All children share one output folder. Sanitizing names can
+                    # collapse distinct collections onto the same Windows path.
+                    destinations = {}
+                    for coll, _, coll_asset_name in collections:
+                        destination_key = coll_asset_name.casefold()
+                        previous = destinations.get(destination_key)
+                        if previous is not None:
+                            raise ExportCancelled(
+                                f'Collections "{previous.name}" and "{coll.name}" resolve to the same '
+                                f'export destination: {Path(asset_path, coll_asset_name)}. '
+                                'Rename one of these collections before exporting.')
+                        destinations[destination_key] = coll
+
+                    if legacy and collections:
+                        from .legacy import ensure_asset_marker
+                        # The batch owns the persistent scene path. Children
+                        # still need their own markers while they export.
+                        parent_marker = ensure_asset_marker(
+                            Path(asset_path), Path(get_data_path()), scene_nwo)
+                        parent_sidecar = str(parent_marker.relative_to(get_data_path()))
+                    elif collections:
+                        # Native batches need the same parent identity marker
+                        # that New Asset creates; only child sidecars reach Tool.
+                        from .build_sidecar import Sidecar
+                        if not Path(sidecar_path_full).exists():
+                            Path(asset_path).mkdir(parents=True, exist_ok=True)
+                            Sidecar(sidecar_path_full, sidecar_path, asset_path, asset_name,
+                                    None, scene_nwo, is_corinth(context), context).build()
+                        parent_sidecar = sidecar_path
+
+                    for coll, coll_layer, coll_asset_name in collections:
                         print_section(f"Exporting Collection - {coll.name}")
-                        count += 1
-                        
-                        coll_asset_name = clean_text(coll.name)
                         
                         coll_asset_path = Path(asset_path, coll_asset_name)
                         
@@ -491,11 +536,17 @@ class NWO_ExportScene(Operator, ExportHelper):
                             coll_sidecar_path_full = str(Path(coll_asset_path, coll_asset_name).with_suffix(".sidecar.xml"))
                             coll_sidecar_path = str(Path(coll_sidecar_path_full).relative_to(get_data_path()))
                         
-                        process_results = export_asset(context, coll_sidecar_path_full, coll_sidecar_path, coll_asset_name, str(coll_asset_path), scene_nwo, scene_nwo_export, is_corinth(context), False, False, coll_layer)
+                        try:
+                            process_results = export_asset(context, coll_sidecar_path_full, coll_sidecar_path, coll_asset_name, str(coll_asset_path), scene_nwo, scene_nwo_export, is_corinth(context), False, False, coll_layer)
+                        finally:
+                            scene_nwo.sidecar_path = parent_sidecar
+                            if legacy:
+                                scene_nwo_export.legacy_asset_path = asset_path
                         self._process_results.append(process_results)
                     
-                    if count == 0:
-                        self.fail_explanation = "No Collections to export"
+                    if not collections:
+                        self.fail_explanation = ("No collections to export" if legacy else
+                                                 "No non-empty collections to export in the current scope")
                     
                 else:
                     process_results = export_asset(context, sidecar_path_full, sidecar_path, asset_name, asset_path, scene_nwo, scene_nwo_export, is_corinth(context), single_animation, self.for_cache_build)
@@ -517,8 +568,10 @@ class NWO_ExportScene(Operator, ExportHelper):
                 self.failed = True
                 foundry_failed = True
 
-            # validate that a sidecar file exists
-            if not legacy and not Path(sidecar_path_full).exists():
+            # A batch may cancel before its marker is created. Retain its
+            # selected destination so correcting the scope can retry there.
+            if (not legacy and scene_nwo.asset_type not in {'multi_model', 'multi_prefab'}
+                    and not Path(sidecar_path_full).exists()):
                 utils.get_scene_props().sidecar_path = ""
 
             end = time.perf_counter()
@@ -558,7 +611,7 @@ class NWO_ExportScene(Operator, ExportHelper):
                 if get_prefs().debug_menu_on_export:
                     if scene_nwo.asset_type == 'model':
                         update_debug_menu(asset_path, asset_name)
-                    elif scene_nwo.asset_type == 'cinematic':
+                    elif scene_nwo.asset_type == 'cinematic' and utils.get_game() not in {'halo1', 'halo2'}:
                         asset_path = utils.get_asset_path()
                         asset_name = Path(asset_path).name
                         scene_id = "000"
@@ -939,7 +992,8 @@ def export_asset(context, sidecar_path_full, sidecar_path, asset_name, asset_pat
     if not scenes:
         raise ExportCancelled("No valid scenes to export")
         
-    if export_settings.export_mode in {'FULL', 'GRANNY'}:
+    cinematic_tags_only = asset_type == 'cinematic' and export_settings.export_mode == 'TAGS'
+    if export_settings.export_mode in {'FULL', 'GRANNY'} or cinematic_tags_only:
         for bscene, scene_id, cinematic_scene_settings in scenes:
             print(f"\n\nProcessing {bscene.name}")
             print("-----------------------------------------------------------------------\n")
@@ -951,21 +1005,25 @@ def export_asset(context, sidecar_path_full, sidecar_path, asset_name, asset_pat
                 export_scene.get_initial_export_objects()
                 export_scene.map_halo_properties()
                 if not current_scene_only or bscene == start_scene:
-                    export_scene.set_template_node_order()
-                    export_scene.create_virtual_tree()
-                    if export_scene.asset_type == AssetType.CINEMATIC:
-                        export_scene.sample_shots()
+                    if cinematic_tags_only:
+                        export_scene.sample_shots(reuse_animations=True)
                     else:
-                        export_scene.sample_animations(single_animation)
+                        export_scene.set_template_node_order()
+                        export_scene.create_virtual_tree()
+                        if export_scene.asset_type == AssetType.CINEMATIC:
+                            export_scene.sample_shots()
+                        else:
+                            export_scene.sample_animations(single_animation)
                     export_scene.report_warnings()
-                    export_scene.export_files(single_animation)
+                    if not cinematic_tags_only:
+                        export_scene.export_files(single_animation)
             finally:
                 export_scene.restore_scene()
                 if context.scene != start_scene:
                     schedule_start_scene_restore()
         if context.scene != start_scene:
             schedule_start_scene_restore()
-        if not single_animation and not child_animation:
+        if not cinematic_tags_only and not single_animation and not child_animation:
             export_scene.write_sidecar()
             
     if single_animation and export_settings.export_mode in {'FULL', 'TAGS'} and sidecar_path:
@@ -977,7 +1035,7 @@ def export_asset(context, sidecar_path_full, sidecar_path, asset_name, asset_pat
         export_scene.export_single_animation_events(sidecar_path)
         
     if not single_animation and not child_animation and export_settings.export_mode in {'FULL', 'TAGS'}:
-        if export_settings.export_mode == 'TAGS':
+        if export_settings.export_mode == 'TAGS' and not cinematic_tags_only:
             # Need to figure out what perms/bsps are selected in this case
             print("\n\nQuick Scene Process")
             print("-----------------------------------------------------------------------\n")
@@ -990,20 +1048,27 @@ def export_asset(context, sidecar_path_full, sidecar_path, asset_name, asset_pat
                 export_scene.restore_scene()
         
         # Camera-only cinematic exports don't run Tool.
+        if export_scene.asset_type == AssetType.CINEMATIC:
+            export_scene.validate_cinematic_tags()
         run_import = not (export_scene.asset_type == AssetType.CINEMATIC
-                          and (export_settings.cinematic_scope == 'CAMERA' or not export_scene.cinematic_actors))
+                          and (export_settings.cinematic_scope == 'CAMERA' or not export_scene.cinematic_actors_all))
         template_path = scene_settings.template_model_animation_graph
-        with export_imposter_flags(
-                export_scene.tags_dir, export_scene.project_game,
-                export_scene.data_dir / export_scene.sidecar_path if run_import else None,
-                template_path=Path(utils.relative_path(template_path)) if template_path else None):
-            export_scene.preprocess_tags()
-            if run_import:
-                print("\n\nWriting Tags")
-                print("-----------------------------------------------------------------------\n")
-                export_scene.invoke_tool_import()
-            
-        export_scene.postprocess_tags()
+        from .reach_scenario import scenario_preservation
+        with scenario_preservation(export_scene):
+            with export_imposter_flags(
+                    export_scene.tags_dir, export_scene.project_game,
+                    export_scene.data_dir / export_scene.sidecar_path if run_import else None,
+                    template_path=Path(utils.relative_path(template_path)) if template_path else None):
+                export_scene.preprocess_tags()
+                if run_import:
+                    print("\n\nWriting Tags")
+                    print("-----------------------------------------------------------------------\n")
+                    export_scene.invoke_tool_import()
+
+            preservation = export_scene.reach_scenario_preservation
+            if preservation is not None:
+                preservation.finish()
+            export_scene.postprocess_tags()
         export_scene.generate_imposter()
         if not for_cache_build:
             export_scene.lightmap()

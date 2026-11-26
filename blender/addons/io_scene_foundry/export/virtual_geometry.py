@@ -8,6 +8,7 @@ from ctypes import Array, Structure, c_char_p, c_float, c_int, POINTER, c_ubyte,
 import logging
 from math import asin, atan2, degrees, inf, nextafter, pi, radians
 from pathlib import Path
+from uuid import NAMESPACE_OID, uuid5
 import bmesh
 import bpy
 from mathutils import Color, Euler, Matrix, Quaternion, Vector
@@ -15,7 +16,10 @@ import numpy as np
 
 from ..props.scene import NWO_ScenePropertiesGroup
 
+from ..animation_events import EVENT_TYPE_WRINKLE_MAP, REACH_OBJECT_FUNCTION_NAMES, object_function_identifier
 from ..tags.bitmap import BitmapTag
+from ..tags.animation_names import REACH_PLUS_GAMES
+from ..tags.halo1_shader_paths import INVALID_SHADER_PATH
 from ..tags.shader import MaterialMetadataTag, ShaderMetadataTag
 
 from ..granny.formats import GrannyAnimation, GrannyBone, GrannyCurveDataDaKeyframes32f, GrannyDataTypeDefinition, GrannyMaterial, GrannyMaterialMap, GrannyMemberType, GrannyMorphTarget, GrannyTrackGroup, GrannyTransform, GrannyTransformTrack, GrannyTriAnnotationSet, GrannyTriMaterialGroup, GrannyTriTopology, GrannyVectorTrack, GrannyVertexData
@@ -26,7 +30,7 @@ from ..granny_export.adapter import sampled_animation, vertex_data as independen
 from ..granny_export.model import MorphTarget, Texture, TextureImage
 
 from .export_info import AdditionalCompression, ExportInfo, FaceDrawDistance, FaceMode, FaceType, LightmapType, MeshTessellationDensity, MeshType, ObjectType
-from .pca_mesh import pca_sample_mesh
+from .pca_mesh import cinematic_pca_vertex_ids, pca_sample_mesh
 from .pca_tension import TensionBasis
 from .vertex_weights import quantize_weights as quantize_tool_weights, uses_compressed_weights
 
@@ -38,12 +42,15 @@ from ..tags.animation_compression import export_animation_compression
 from ..tools.asset_types import AssetType
 
 from .cinematic import Actor, Frame, cinematic_extra_camera_tracks
+from .cinematic_clipping import CinematicCameraClips
 
 from ..constants import IDENTITY_MATRIX, IK_INFLUENCE_ROUNDING_TOLERANCE, VALID_MESHES, WATER_SURFACE_FACE_PROPS, WU_SCALAR, face_prop_game_supported
+from ..constants import PREFAB_NORMAL_SOURCE
 NORMAL_FIX_MATRIX = Matrix(((1, 0, 0), (0, -1, 0), (0, 0, -1)))
 logging.basicConfig(level=logging.DEBUG)
 
-HAVOK_MAYA_COORDINATE_MATRIX_INV = Matrix(((0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (1.0, 0.0, 0.0)))
+MAYA_TO_HALO_AXES = Matrix(((0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (1.0, 0.0, 0.0)))
+HALO4_PARTICLE_EXPORT_TRANSFORM = Matrix.Scale(0.1, 4) @ MAYA_TO_HALO_AXES.to_4x4()
 from ..marker_axis import LEGACY_CONSTRAINT_MARKER_TYPES, is_joint_frame, local_axes
 
 face_prop_defaults = {
@@ -129,6 +136,70 @@ def add_triangle_mod(scene, ob: bpy.types.Object) -> bpy.types.Modifier:
     tri_mod.quad_method = scene.quad_method
     tri_mod.ngon_method = scene.ngon_method
     tri_mod.keep_custom_normals = True
+
+
+def single_smooth_fan_vertices(mesh: bpy.types.Mesh) -> np.ndarray:
+    """Identify vertices whose incident corners can share one custom normal."""
+    from ..tags.pca_mapping import CORNER_ID, POINT_ID, SOURCE_TAG
+
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh)
+        imported_flat = mesh.get(SOURCE_TAG) and not any(face.smooth for face in bm.faces)
+        point_source = bm.verts.layers.int.get(POINT_ID) if imported_flat else None
+        corner_source = bm.loops.layers.int.get(CORNER_ID) if imported_flat else None
+
+        def can_share(vertex):
+            if not vertex.is_manifold or any(not edge.smooth for edge in vertex.link_edges):
+                return False
+            if all(face.smooth for face in vertex.link_faces):
+                return True
+            # Tag import sets custom vertex normals on faces created as flat.
+            # The source IDs prove that these corners had one shared normal.
+            if point_source is None or corner_source is None:
+                return False
+            source = vertex[point_source]
+            return source > 0 and all(loop[corner_source] == source for loop in vertex.link_loops)
+
+        return np.fromiter(map(can_share, bm.verts), dtype=np.bool_, count=len(mesh.vertices))
+    finally:
+        bm.free()
+
+
+def stabilize_prefab_normals(mesh: bpy.types.Mesh, source, loop_vertices: np.ndarray, normals: np.ndarray):
+    """Share near-identical custom normals within each imported corner group."""
+    source_ids = np.empty(len(loop_vertices), dtype=np.int32)
+    source.data.foreach_get('value', source_ids)
+    eligible = source_ids > 0
+    sharp_edges = mesh.attributes.get('sharp_edge')
+    if sharp_edges is not None:
+        sharp = np.empty(len(mesh.edges), dtype=np.bool_)
+        edges = np.empty((len(mesh.edges), 2), dtype=np.int32)
+        sharp_edges.data.foreach_get('value', sharp)
+        mesh.edges.foreach_get('vertices', edges.ravel())
+        sharp_vertices = np.zeros(len(mesh.vertices), dtype=np.bool_)
+        sharp_vertices[edges[sharp].ravel()] = True
+        eligible &= ~sharp_vertices[loop_vertices]
+    if not eligible.any():
+        return
+
+    loops = np.flatnonzero(eligible)
+    # Several native vertices can contribute different normals to a single
+    # editable vertex after the BSP importer reconnects exact positions.
+    keys = np.column_stack((loop_vertices[loops], source_ids[loops]))
+    unique, groups = np.unique(keys, axis=0, return_inverse=True)
+    means = np.zeros((len(unique), 3), dtype=np.single)
+    np.add.at(means, groups, normals[loops])
+    lengths = np.linalg.norm(means, axis=1)
+    nonzero = lengths > 0
+    means[nonzero] /= lengths[nonzero, None]
+    difference = np.linalg.norm(normals[loops] - means[groups], axis=1)
+    spread = np.zeros(len(unique), dtype=np.single)
+    np.maximum.at(spread, groups, difference)
+    # Limit the adjustment to custom-normal encoding noise (about 0.03°).
+    shared = np.bincount(groups, minlength=len(unique)) > 1
+    consistent = (shared & nonzero & (spread <= 5.0e-4))[groups]
+    normals[loops[consistent]] = means[groups[consistent]]
     
 def add_decimate_mod(ob: bpy.types.Object) -> bpy.types.Modifier:
     mods = ob.modifiers
@@ -261,20 +332,47 @@ def frame_id_from_index(index: int) -> tuple[int, int]:
     return index + 1, 0
 
 class VirtualShotAnimation:
-    def __init__(self, animation_name, granny_track_group, granny_animation, index: int, is_pca):
+    def __init__(self, animation_name, granny_track_group, granny_animation, index: int):
         self.name = animation_name
+        self.anim = None
         self.granny_track_group = granny_track_group
-        # self.granny_event_track_groups = None
         self.granny_animation = granny_animation
         self.export_animation = None
-        self.is_pca = is_pca
+        self.is_pca = False
+        self.pca_nodes = []
+        self.export_morph_targets = {}
+        self.granny_morph_targets = {}
+        self.granny_morph_targets_counts = {}
         self.gr2_path = None
         self.shot_index = index
         
-        self.vector_tracks = [] # TODO Support exporting wrinkle map events for cinematics
+        self.vector_tracks = []
+        self.event_models = {}
         
         # Always empty for cinematic animation
         self.animation_nodes = []
+
+    def set_pca_samples(self, scene, samples, hold_terminal):
+        native = backend_for_scene(scene).uses_native
+        for node, morphs in samples.items():
+            mesh = node.mesh
+            neutral = mesh.pca_reference_positions[mesh.pca_loop_vertex_indices]
+            # An empty or muted shot can still have shape keys on the actor.
+            if all(np.allclose(morph.positions, neutral, rtol=0, atol=1e-6) for morph in morphs):
+                continue
+            if hold_terminal:
+                # Granny transforms the vertex arrays in place when writing.
+                terminal = VirtualMorphTargetData(node.ob, scene, node) if native else morphs[-1]
+                morphs.append(terminal)
+            self.pca_nodes.append(node)
+            if native:
+                targets = [morph.granny_morph_target for morph in morphs]
+                scene.morph_vertex_data[self].extend(target.vertex_data for target in targets)
+                self.granny_morph_targets_counts[node] = len(targets)
+                self.granny_morph_targets[node] = (GrannyMorphTarget * len(targets))(*targets)
+            else:
+                self.export_morph_targets[node] = tuple(MorphTarget(None, morph.export_vertices) for morph in morphs)
+        self.is_pca = bool(self.pca_nodes)
         
 class VirtualShotActor:
     def __init__(self, actor: Actor, scene: 'VirtualScene'):
@@ -283,6 +381,8 @@ class VirtualShotActor:
         self.ob = actor.ob
         self.actor = actor
         self.bones = None
+        self.spawn_matrix = None
+        self.pca_samples = {}
         self.in_scope = scene.cinematic_scope != 'CAMERA' and (not scene.selected_cinematic_objects_only or actor.ob in scene.selected_actors)
         if getattr(actor, 'scenario_only', False):
             self.in_scope = False
@@ -291,19 +391,25 @@ class VirtualShotActor:
             skeleton = model.skeleton
             if skeleton is not None:
                 self.bones = skeleton.animated_bones
+                if scene.corinth and self.in_scope:
+                    self.pca_samples = {bone.node: [] for bone in skeleton.bones
+                                        if bone.node is not None and bone.node.for_pca and bone.node.mesh is not None
+                                        and not bone.node.invalid}
                 
         self.positions = defaultdict(list)
         self.orientations = defaultdict(list)
         self.scales = defaultdict(list)
+        self.vector_events = []
 
 class VirtualShot:
-    def __init__(self,  frame_start: int, frame_end: int, actors: list[Actor], camera: bpy.types.Object, index, scene: 'VirtualScene', shape_key_objects=[], in_scope=True):
+    def __init__(self,  frame_start: int, frame_end: int, actors: list[Actor], camera: bpy.types.Object, index, scene: 'VirtualScene', in_scope=True):
         self.shot_actors = [VirtualShotActor(actor, scene) for actor in actors]
         self.camera = camera
         self.frame_start = frame_start
         self.frame_end = frame_end
         self.frame_count = frame_end - frame_start + 1
         self.frames: list[Frame] = []
+        self.camera_clips = None
         self.extra_camera_tracks = (cinematic_extra_camera_tracks(scene.context.scene)
                                     if scene.cinematic_scope != 'OBJECT' else [])
         self.extra_camera_frames = {track.name: [] for track in self.extra_camera_tracks}
@@ -317,10 +423,20 @@ class VirtualShot:
     
     def perform(self, scene: 'VirtualScene', film_aperture: float):
         legacy_export = backend_for_scene(scene) is ExportBackend.LEGACY
-        if self.in_scope and (scene.cinematic_scope != 'OBJECT' or not backend_for_scene(scene).uses_native):
+        reuse_animations = getattr(scene, 'reuse_cinematic_animations', False)
+        if self.in_scope:
+            if (scene.game not in {'halo1', 'halo2'} and scene.cinematic_scope != 'OBJECT'
+                    and self.camera.nwo.cinematic_auto_clip):
+                self.camera_clips = CinematicCameraClips(scene.context.view_layer.objects,
+                                                         [entry.actor for entry in self.shot_actors])
+            if not reuse_animations and scene.game in REACH_PLUS_GAMES:
+                for actor in self.shot_actors:
+                    if actor.in_scope:
+                        actor.vector_events = cinematic_vector_events(actor.ob, self.index + 1)
+            sample_evaluated_objects = any(actor.vector_events or actor.pca_samples for actor in self.shot_actors)
             render = scene.context.scene.render
-            if scene.game in {'halo3', 'halo3odst'} and abs(render.fps / render.fps_base - 30) > 0.00001:
-                raise ExportCancelled('Halo 3 cinematics require 30 FPS; retime the camera and actor animation to 30 FPS before exporting')
+            if legacy_export and abs(render.fps / render.fps_base - 30) > 0.00001:
+                raise ExportCancelled('This game’s cinematics require 30 FPS. Retime the camera and actor animation before exporting')
             if scene.game in {'halo3', 'halo3odst'} and scene.cinematic_scope != 'OBJECT':
                 aspect = (render.resolution_x * render.pixel_aspect_x) / (render.resolution_y * render.pixel_aspect_y)
                 if abs(aspect - 16 / 9) > 0.0001:
@@ -331,12 +447,19 @@ class VirtualShot:
                 # Converting through seconds can land just before a frame and
                 # select the previous value of a stepped camera/actor curve.
                 scene.context.scene.frame_set(self.frame_start + i, subframe=0.0)
-                if scene.cinematic_scope != 'OBJECT':
+                if scene.cinematic_scope != 'OBJECT' or sample_evaluated_objects:
                     depsgraph = scene.context.evaluated_depsgraph_get()
+                if scene.cinematic_scope != 'OBJECT':
                     if self.camera.name not in scene.context.view_layer.objects:
                         raise ExportCancelled(f'Cinematic camera {self.camera.name} is excluded from the active view layer')
                     evaluated = self.camera.evaluated_get(depsgraph)
-                    self.frames.append(Frame(evaluated, scene.corinth, film_aperture, scene.halo_transform_scale, scene.halo_rotation, game=scene.game, scene=scene.context.scene))
+                    frame = Frame(evaluated, scene.corinth, film_aperture, scene.halo_transform_scale,
+                                  scene.halo_rotation, game=scene.game, scene=scene.context.scene, depsgraph=depsgraph)
+                    self.frames.append(frame)
+                    if self.camera_clips is not None:
+                        self.camera_clips.sample(evaluated, frame, i, scene.halo_transform_scale,
+                                                 scene.context.scene, depsgraph,
+                                                 anchor=getattr(scene, 'cinematic_clip_anchor', None))
                     for track in self.extra_camera_tracks:
                         if track.camera.name not in scene.context.view_layer.objects:
                             raise ExportCancelled(f'Extra camera {track.name} is excluded from the active view layer')
@@ -344,20 +467,32 @@ class VirtualShot:
                         self.extra_camera_frames[track.name].append(Frame(
                             evaluated, scene.corinth, film_aperture, scene.halo_transform_scale,
                             scene.halo_rotation, game=scene.game, scene=scene.context.scene,
-                            extra_camera_aspect=scene.context.scene.nwo.texture_camera_aspect_ratio))
+                            extra_camera_aspect=scene.context.scene.nwo.texture_camera_aspect_ratio,
+                            depsgraph=depsgraph))
                 for shot_actor in self.shot_actors:
-                    if not shot_actor.in_scope:
+                    if not shot_actor.in_scope or reuse_animations:
                         continue
+
+                    if i == 0 and scene.game in {'halo1', 'halo2'}:
+                        shot_actor.spawn_matrix = shot_actor.ob.matrix_world.copy()
+
+                    if shot_actor.vector_events:
+                        actor_props = shot_actor.ob.evaluated_get(depsgraph).nwo
+                        for vector in shot_actor.vector_events:
+                            vector.effect_data.append(actor_props[vector.event.name])
+
+                    for node, morphs in shot_actor.pca_samples.items():
+                        morphs.append(VirtualMorphTargetData(node.ob, scene, node))
 
                     bone_inverse_matrices = {}
 
                     for bone in shot_actor.bones:
                         if bone.parent:
-                            matrix_world = scene.rotation_matrix @ bone.ob.matrix_world @ bone.pbone.matrix
+                            matrix_world = scene.rotation_matrix @ getattr(bone.ob, 'ob', bone.ob).matrix_world @ bone.pbone.matrix
                             bone_inverse_matrices[bone.pbone] = matrix_world.inverted_safe()
                             matrix = bone_inverse_matrices[bone.parent] @ matrix_world
                         else:
-                            matrix = scene.rotation_matrix @ bone.ob.matrix_world @ bone.pbone.matrix
+                            matrix = scene.rotation_matrix @ getattr(bone.ob, 'ob', bone.ob).matrix_world @ bone.pbone.matrix
                             bone_inverse_matrices[bone.pbone] = matrix.inverted_safe()
 
                         loc, rot, sca = matrix.decompose()
@@ -377,32 +512,46 @@ class VirtualShot:
                         shot_actor.orientations[bone].extend(orientation)
                         shot_actor.scales[bone].extend(scale_shear)
 
-        frame_total = self.frame_count - 1
+        # These Tools consume an exclusive GR2 endpoint. Give actor curves
+        # one held sample beyond the authored shot.
+        sample_count = self.frame_count + int(scene.game in {'reach', 'halo4', 'halo2a'} and not legacy_export)
+        frame_total = sample_count - 1
                 
         for shot_actor in self.shot_actors:
+            if reuse_animations:
+                continue
+            animation_name = f"{shot_actor.name}_{self.index + 1}"
+            animation = VirtualShotAnimation(animation_name, None, None, self.index)
+            self.actor_animation[shot_actor] = animation
             if shot_actor.in_scope and self.in_scope:
                 if backend_for_scene(scene) is ExportBackend.LEGACY:
-                    animation = VirtualShotAnimation(f"{shot_actor.name}_{self.index + 1}", None, None, self.index, False)
                     animation.frame_count = self.frame_count
                     animation.legacy_tracks = [
                         (bone.name, shot_actor.positions[bone], shot_actor.orientations[bone], shot_actor.scales[bone])
                         for bone in shot_actor.bones
                     ]
-                    self.actor_animation[shot_actor] = animation
                     continue
+                if sample_count != self.frame_count:
+                    for bone in shot_actor.bones:
+                        shot_actor.positions[bone].extend(shot_actor.positions[bone][-3:])
+                        shot_actor.orientations[bone].extend(shot_actor.orientations[bone][-4:])
+                        shot_actor.scales[bone].extend(shot_actor.scales[bone][-9:])
+                event_models, vector_events = cinematic_event_models(
+                    scene.game, self.frame_count, sample_count, shot_actor.vector_events)
+                animation.event_models = event_models
+                animation.set_pca_samples(scene, shot_actor.pca_samples, sample_count != self.frame_count)
+                shot_actor.pca_samples.clear()
                 if backend_for_scene(scene) in (ExportBackend.PYTHON, ExportBackend.RUST):
-                    animation = VirtualShotAnimation(f"{shot_actor.name}_{self.index + 1}", None, None, self.index, False)
                     animation.frame_count = self.frame_count
-                    animation.export_animation = sampled_animation(animation.name, scene.time_step, self.frame_count,
+                    animation.export_animation = sampled_animation(animation.name, scene.time_step, sample_count,
                         [(bone.pbone.name, shot_actor.positions[bone], shot_actor.orientations[bone], shot_actor.scales[bone])
-                         for bone in shot_actor.bones])
-                    self.actor_animation[shot_actor] = animation
+                         for bone in shot_actor.bones], vector_events)
                     continue
                 tracks = []
                 for bone in shot_actor.bones:
-                    tracks.append((c_float * (self.frame_count * 3))(*shot_actor.positions[bone]))
-                    tracks.append((c_float * (self.frame_count * 4))(*shot_actor.orientations[bone]))
-                    tracks.append((c_float * (self.frame_count * 9))(*shot_actor.scales[bone]))
+                    tracks.append((c_float * (sample_count * 3))(*shot_actor.positions[bone]))
+                    tracks.append((c_float * (sample_count * 4))(*shot_actor.orientations[bone]))
+                    tracks.append((c_float * (sample_count * 9))(*shot_actor.scales[bone]))
                     
                 if scene.mirror:
                     mirror_tracks(tracks)
@@ -412,15 +561,15 @@ class VirtualShot:
                     granny_track = GrannyTransformTrack()
                     granny_track.name = shot_actor.bones[bone_idx].pbone.name.encode()
                     
-                    builder = scene.granny.begin_curve(scene.granny.keyframe_type, 0, 3, self.frame_count)
+                    builder = scene.granny.begin_curve(scene.granny.keyframe_type, 0, 3, sample_count)
                     scene.granny.push_control_array(builder, tracks[i])
                     position_curve = scene.granny.end_curve(builder)
                     
-                    builder = scene.granny.begin_curve(scene.granny.keyframe_type, 0, 4, self.frame_count)
+                    builder = scene.granny.begin_curve(scene.granny.keyframe_type, 0, 4, sample_count)
                     scene.granny.push_control_array(builder, tracks[i + 1])
                     orientation_curve = scene.granny.end_curve(builder)
                     
-                    builder = scene.granny.begin_curve(scene.granny.keyframe_type, 0, 9, self.frame_count)
+                    builder = scene.granny.begin_curve(scene.granny.keyframe_type, 0, 9, sample_count)
                     scene.granny.push_control_array(builder, tracks[i + 2])
                     scale_curve = scene.granny.end_curve(builder)
                     
@@ -441,7 +590,7 @@ class VirtualShot:
                 positions = []
                 orientations = []
                 scales = []
-                for frame in range(self.frame_count):
+                for frame in range(sample_count):
                     position = (c_float * 3)(0, 0, 0)
                     orientation = (c_float * 4)(0, 0, 0, 1)
                     scale_shear = (c_float * 9)(1, 0.0, 0.0, 0.0, 1, 0.0, 0.0, 0.0, 1)
@@ -449,19 +598,19 @@ class VirtualShot:
                     orientations.extend(orientation)
                     scales.extend(scale_shear)
 
-                arm_tracks.append((c_float * (self.frame_count * 3))(*positions))
-                arm_tracks.append((c_float * (self.frame_count * 4))(*orientations))
-                arm_tracks.append((c_float * (self.frame_count * 9))(*scales))
+                arm_tracks.append((c_float * (sample_count * 3))(*positions))
+                arm_tracks.append((c_float * (sample_count * 4))(*orientations))
+                arm_tracks.append((c_float * (sample_count * 9))(*scales))
 
-                builder = scene.granny.begin_curve(scene.granny.keyframe_type, 0, 3, self.frame_count)
+                builder = scene.granny.begin_curve(scene.granny.keyframe_type, 0, 3, sample_count)
                 scene.granny.push_control_array(builder, arm_tracks[0])
                 position_curve = scene.granny.end_curve(builder)
                 
-                builder = scene.granny.begin_curve(scene.granny.keyframe_type, 0, 4, self.frame_count)
+                builder = scene.granny.begin_curve(scene.granny.keyframe_type, 0, 4, sample_count)
                 scene.granny.push_control_array(builder, arm_tracks[1])
                 orientation_curve = scene.granny.end_curve(builder)
                 
-                builder = scene.granny.begin_curve(scene.granny.keyframe_type, 0, 9, self.frame_count)
+                builder = scene.granny.begin_curve(scene.granny.keyframe_type, 0, 9, sample_count)
                 scene.granny.push_control_array(builder, arm_tracks[2])
                 scale_curve = scene.granny.end_curve(builder)
 
@@ -482,19 +631,15 @@ class VirtualShot:
                 ptr_granny_track_group = pointer(granny_track_group)
                 
                 granny_animation = GrannyAnimation()
-                animation_name = f"{shot_actor.name}_{self.index + 1}"
                 granny_animation.name = animation_name.encode()
                 granny_animation.duration = scene.time_step * frame_total + 0.00001
                 granny_animation.time_step = scene.time_step
                 granny_animation.oversampling = 1
                 granny_animation.track_group_count = 1
                 granny_animation.track_groups = pointer(ptr_granny_track_group)
-                animation = VirtualShotAnimation(animation_name, ptr_granny_track_group, pointer(granny_animation), self.index, False)
-                self.actor_animation[shot_actor] = animation
-            else:
-                animation_name = f"{shot_actor.name}_{self.index + 1}"
-                animation = VirtualShotAnimation(animation_name, None, None, self.index, False)
-                self.actor_animation[shot_actor] = animation
+                animation.granny_track_group = ptr_granny_track_group
+                animation.granny_animation = pointer(granny_animation)
+                animation.vector_tracks = create_vector_tracks(scene, vector_events)
                 
 vector_event_types = {
     '_connected_geometry_animation_event_type_ik_active',
@@ -550,6 +695,72 @@ class VectorTrack:
         self.granny_vector_track = granny_vector_track
         self.bone_name = bone_name
         self.granny_track_group = granny_track_group
+
+
+def cinematic_vector_events(actor, shot):
+    vectors = []
+    for event in actor.nwo.cinematic_animation_events:
+        if event.shot != shot:
+            continue
+        kind = 'wrinkle_map' if event.event_type == EVENT_TYPE_WRINKLE_MAP else 'object_function'
+        identifier = uuid5(NAMESPACE_OID, f'{actor.name}/{event.name}').hex[:16]
+        name = f'event_export_node_{kind}_{identifier}'
+        vectors.append(VectorEvent(name, event, f'bungie_animation_event_{kind}_effect', True))
+    return vectors
+
+
+def cinematic_event_models(game, frame_count, sample_count, events):
+    models = {}
+    tracks = []
+    for event_id, vector in enumerate(events, 1):
+        event = vector.event
+        start = event.frame_start if event.use_frame_range else 0
+        end = min(event.frame_end, frame_count - 1) if event.use_frame_range else frame_count - 1
+        if end < start:
+            continue
+        props = {
+            'bungie_object_type': ObjectType.animation_event.value,
+            'bungie_animation_event_id': event_id,
+            'bungie_animation_event_type': event.event_type,
+            'bungie_animation_event_start': start,
+            'bungie_animation_event_end': end,
+            vector.effect_name: vector.effect_data[start],
+        }
+        if event.event_type == EVENT_TYPE_WRINKLE_MAP:
+            props['bungie_animation_event_wrinkle_map_face_region'] = event.wrinkle_map_face_region
+        else:
+            name = object_function_identifier(event).strip()
+            if not name:
+                raise ExportCancelled('Enter a function name before exporting cinematic animation events')
+            if game == 'reach' and name not in REACH_OBJECT_FUNCTION_NAMES:
+                raise ExportCancelled(f'Reach supports animation event functions A through D. Replace {name!r} before exporting')
+            props['bungie_animation_event_object_function_name'] = name
+        models[vector.name] = props
+        if end > start:
+            # Match the held terminal sample used by the actor's transform tracks.
+            vector.effect_data.extend([vector.effect_data[-1]] * (sample_count - frame_count))
+            tracks.append(vector)
+    return models, tracks
+
+
+def create_vector_tracks(scene, vector_events):
+    tracks = []
+    for event in vector_events:
+        granny_vector_track = GrannyVectorTrack()
+        granny_vector_track.name = event.effect_name.encode()
+        granny_vector_track.track_key = 0
+        granny_vector_track.dimension = 1
+
+        curve_data = GrannyCurveDataDaKeyframes32f()
+        curve_data.dimension = 1
+        curve_data.control_count = len(event.effect_data)
+        curve_data.controls = (c_float * len(event.effect_data))(*event.effect_data)
+        granny_vector_track.value_curve.curve_data.type = scene.granny.keyframe_type
+        granny_vector_track.value_curve.curve_data.object = cast(pointer(curve_data), c_void_p)
+
+        track_group = event.name.encode() if event.on_event_model else None
+        tracks.append(VectorTrack(granny_vector_track, event.name.encode(), track_group))
+    return tracks
             
 class VirtualAnimation:
     def __init__(self, animation, scene: 'VirtualScene', sample: bool, animation_controls=[], shape_key_objects=[], vector_events=[]):
@@ -589,8 +800,10 @@ class VirtualAnimation:
             self.frame_range: tuple[int, int] = (animation.frame_start, animation.frame_end)
         
         self.pose_overlay = self.overlay and getattr(animation, 'pose_overlay', False)
+        self.source_authoring_data = getattr(animation, 'source_authoring_data', '')
         if is_scene_anim and backend_for_scene(scene) is ExportBackend.LEGACY:
             self.pose_overlay = self.overlay and settings.pose_overlay
+            self.source_authoring_data = settings.source_authoring_data
         self.anim = animation
         self.morph_target_data = []
         self.is_pca = False
@@ -644,27 +857,6 @@ class VirtualAnimation:
             if backend_for_scene(scene).uses_native:
                 self.to_granny_animation(scene)
             
-    def create_vector_track_groups(self, scene: 'VirtualScene', vector_events: list[VectorEvent]):
-        for event in vector_events:
-            granny_vector_track = GrannyVectorTrack()
-            granny_vector_track.name = event.effect_name.encode()
-            granny_vector_track.track_key = 0
-            granny_vector_track.dimension = 1
-
-            curve_data = GrannyCurveDataDaKeyframes32f()
-            curve_data.dimension = 1
-            curve_data.control_count = len(event.effect_data)
-            curve_data.controls = (c_float * len(event.effect_data))(*event.effect_data)
-            granny_vector_track.value_curve.curve_data.type = scene.granny.keyframe_type
-            granny_vector_track.value_curve.curve_data.object = cast(pointer(curve_data), c_void_p)
-            
-            if event.on_event_model:
-                granny_track_group = event.name.encode()
-            else:
-                granny_track_group = None
-            
-            self.vector_tracks.append(VectorTrack(granny_vector_track, event.name.encode(), granny_track_group))
-        
     def validate_pose_overlay(self, scene: 'VirtualScene', pose_overlay_frame_data):
         if not self.pose_overlay or scene.game in {'halo1', 'halo2', 'halo3', 'halo3odst'}:
             return
@@ -699,6 +891,7 @@ class VirtualAnimation:
         legacy_export = backend_for_scene(scene) is ExportBackend.LEGACY
         positions = defaultdict(list)
         orientations = defaultdict(list)
+        previous_rotations = {}
         scales = defaultdict(list)
         tracks = []
         pose_overlay_frame_data = defaultdict(list)
@@ -707,6 +900,10 @@ class VirtualAnimation:
         root_track_bone = self._composite_root_bone(bones, scene)
         root_translations = []
         root_rotations = []
+        legacy_controller = legacy_export and scene.game in {'halo2', 'halo3', 'halo3odst'}
+        controller_frames = []
+        object_reference = None
+        controller_armature = next((getattr(bone.ob, 'ob', bone.ob) for bone in bones if not bone.is_object), None)
 
         for ob in shape_key_objects:
             node = scene.nodes.get(ob)
@@ -752,6 +949,14 @@ class VirtualAnimation:
                 subframe = 0.0
 
             scene.context.scene.frame_set(frame, subframe=subframe)
+            if legacy_export and controller_armature is not None:
+                if object_reference is None:
+                    object_reference = controller_armature.matrix_world.copy()
+                if legacy_controller:
+                    from ..legacy.biped_controller import sampled_controller, controller_channels
+                    controller_frames.append(controller_channels(sampled_controller(
+                        controller_armature, controller_armature.matrix_world,
+                        object_reference, scene.rotation_matrix), self.movement))
 
             real_frame_count += 1
 
@@ -782,11 +987,17 @@ class VirtualAnimation:
                     matrix_world = scene.rotation_matrix @ bone.pbone.matrix_world
                     matrix = matrix_world
                 elif bone.parent:
-                    matrix_world = scene.rotation_matrix @ bone.ob.matrix_world @ bone.pbone.matrix
+                    object_matrix = getattr(bone.ob, 'ob', bone.ob).matrix_world if legacy_export else bone.ob.matrix_world
+                    if legacy_export and object_reference is not None:
+                        object_matrix = object_reference.inverted_safe() @ object_matrix
+                    matrix_world = scene.rotation_matrix @ object_matrix @ bone.pbone.matrix
                     bone_inverse_matrices[bone.pbone] = matrix_world.inverted_safe()
                     matrix = bone_inverse_matrices[bone.parent] @ matrix_world
                 else:
-                    matrix = scene.rotation_matrix @ bone.ob.matrix_world @ bone.pbone.matrix
+                    object_matrix = getattr(bone.ob, 'ob', bone.ob).matrix_world if legacy_export else bone.ob.matrix_world
+                    if legacy_export and object_reference is not None:
+                        object_matrix = object_reference.inverted_safe() @ object_matrix
+                    matrix = scene.rotation_matrix @ object_matrix @ bone.pbone.matrix
                     matrix_world = matrix
                     bone_inverse_matrices[bone.pbone] = matrix.inverted_safe()
                     
@@ -805,6 +1016,11 @@ class VirtualAnimation:
                     orientation = (rot.x, rot.y, rot.z, rot.w)
                     scale_shear = (sca.x, 0.0, 0.0, 0.0, sca.y, 0.0, 0.0, 0.0, sca.z)
                 else:
+                    # Equivalent quaternion signs can look like motion to Tool.
+                    previous = previous_rotations.get(bone)
+                    if previous is not None and rot.dot(previous) < 0.0:
+                        rot.negate()
+                    previous_rotations[bone] = rot
                     position = (c_float * 3)(loc.x, loc.y, loc.z)
                     orientation = (c_float * 4)(rot.x, rot.y, rot.z, rot.w)
                     scale_shear = (c_float * 9)(sca.x, 0.0, 0.0, 0.0, sca.y, 0.0, 0.0, 0.0, sca.z)
@@ -832,6 +1048,12 @@ class VirtualAnimation:
             if shape_key_data or vector_events:
                 raise ExportCancelled('JMA export does not support PCA or vector animation events')
             self.legacy_tracks = [(bone.name, positions[bone], orientations[bone], scales[bone]) for bone in bones]
+            if legacy_controller and self.animation_type == 'base' and self.movement in {'xy', 'xyyaw', 'xyzyaw', 'full'}:
+                from ..legacy.biped_controller import controller_bone
+                if (controller_bone(controller_armature) is not None
+                        or any(max(abs(matrix[r][c] - (r == c)) for r in range(4) for c in range(4)) > 1e-6
+                               for matrix in controller_frames)):
+                    self.legacy_controller_frames = controller_frames
             return
         if backend_for_scene(scene) in (ExportBackend.PYTHON, ExportBackend.RUST):
             self.export_animation = sampled_animation(self.name, scene.time_step, self.frame_count,
@@ -839,7 +1061,7 @@ class VirtualAnimation:
             self.export_morph_targets = {node: tuple(MorphTarget(None, morph.export_vertices)
                 for morph in morphs if not morph.invalid) for node, morphs in morph_target_datas.items()}
             return
-        self.create_vector_track_groups(scene, vector_events)
+        self.vector_tracks = create_vector_tracks(scene, vector_events)
         
         for bone in bones:
             tracks.append((c_float * (self.frame_count * 3))(*positions[bone]))
@@ -1327,6 +1549,7 @@ class VirtualMesh:
         self.export_pca_vertices = None
         self.pca_enabled = bool(getattr(ob, "for_pca", False))
         self.bone_parent = ""
+        self.reverse_seam_winding = negative_scaling
         self._setup(ob, scene, render_mesh, props, bones)
             
         if not self.invalid and backend_for_scene(scene).uses_native:
@@ -1516,6 +1739,7 @@ class VirtualMesh:
         eval_ob = ob.eval_ob
         
         true_mesh = ob.type == 'MESH'
+        stabilize_render_normals = scene.game == 'halo2a' and render_mesh and not self.pca_enabled
             
         evaluated = eval_ob is not None
             
@@ -1536,10 +1760,19 @@ class VirtualMesh:
                     self.pca_tension_basis = TensionBasis.from_mesh(rest_mesh)
                 finally:
                     eval_ob.to_mesh_clear()
-            if true_mesh and not legacy_triangles:
+            mesh = None
+            if true_mesh and stabilize_render_normals:
+                mesh = eval_ob.to_mesh(preserve_all_data_layers=True, depsgraph=scene.depsgraph)
+                # The modifier can re-encode custom normals even when it has no
+                # faces to triangulate. Inspect the evaluated topology first.
+                if len(mesh.loops) != 3 * len(mesh.polygons):
+                    eval_ob.to_mesh_clear()
+                    mesh = None
+            if mesh is None and true_mesh and not legacy_triangles:
                 add_triangle_mod(scene, eval_ob)
 
-            mesh = eval_ob.to_mesh(preserve_all_data_layers=True, depsgraph=scene.depsgraph)
+            if mesh is None:
+                mesh = eval_ob.to_mesh(preserve_all_data_layers=True, depsgraph=scene.depsgraph)
             # Geometry nodes can add or replace material slots. Use the evaluated
             # object's slots to match its faces and retain object-linked overrides.
             # Resolve evaluated material copies back to their stable IDs so linked
@@ -1777,7 +2010,11 @@ class VirtualMesh:
             self.normals = np.empty((num_loops, 3), dtype=np.single)
             mesh.corner_normals.foreach_get("vector", self.normals.ravel())
 
-            if mesh.has_custom_normals and not legacy:
+            prefab_source = mesh.attributes.get(PREFAB_NORMAL_SOURCE) if stabilize_render_normals else None
+            if (mesh.has_custom_normals and prefab_source is not None
+                    and prefab_source.domain == 'CORNER' and prefab_source.data_type == 'INT'):
+                stabilize_prefab_normals(mesh, prefab_source, loop_vertex_indices, self.normals)
+            elif mesh.has_custom_normals and not legacy:
                 # Build per-vertex normals from split normals so custom data that is effectively
                 # vertex-based doesn't force unnecessary loop splits at export.
                 vertex_normals = np.zeros((num_vertices, 3), dtype=np.single)
@@ -1791,15 +2028,15 @@ class VirtualMesh:
                 valid_lengths = lengths > 0.0
                 vertex_normals[valid_lengths] /= lengths[valid_lengths, None]
 
-                # if ob.data.nwo.from_vert_normals:
-                #     # For meshes imported as custom vertex normals, always export vertex-style normals.
-                #     self.normals = vertex_normals[loop_vertex_indices]
-                # else:
-                # Otherwise, only collapse vertices whose loop normals are already consistent.
                 diff = np.linalg.norm(self.normals - vertex_normals[loop_vertex_indices], axis=1)
                 max_diff_per_vertex = np.zeros(num_vertices, dtype=np.single)
                 np.maximum.at(max_diff_per_vertex, loop_vertex_indices, diff)
                 consistent_vertices = max_diff_per_vertex <= 1.0e-4
+                if stabilize_render_normals:
+                    # Blender can decode a single custom normal with slightly
+                    # different rounding on each corner of a smooth fan.
+                    consistent_vertices = ((max_diff_per_vertex <= 2.0e-4)
+                                           & single_smooth_fan_vertices(mesh))
                 if consistent_vertices.any():
                     consistent_loops = consistent_vertices[loop_vertex_indices]
                     self.normals[consistent_loops] = vertex_normals[loop_vertex_indices[consistent_loops]]
@@ -1865,6 +2102,9 @@ class VirtualMesh:
             self.pca_loop_vertex_indices = loop_vertex_indices.copy()
             self.pca_new_indices = np.arange(num_loops, dtype=np.int32)
             self.pca_indices = self.pca_new_indices.copy()
+            regular_vertex_ids = self.vertex_ids
+            if ob.pca_source_keys is not None:
+                self.vertex_ids = cinematic_pca_vertex_ids(mesh, ob.pca_source_keys)
             if backend_for_scene(scene).uses_native:
                 pca_names_array, pca_type_info_array, pca_vertex_array, pca_len_vertex_array, pca_num_types = self._make_vertex_array(scene)
                 self._pca_vertex_component_names_array = pca_names_array
@@ -1876,6 +2116,7 @@ class VirtualMesh:
                 self.pca_vertex_array = pca_vertex_array
             elif backend_for_scene(scene).is_gr2:
                 self.export_pca_vertices = independent_vertex_data(self, corinth=scene.corinth)
+            self.vertex_ids = regular_vertex_ids
             self.pca_num_vertices = num_loops
 
         # Remove duplicate vertex data.
@@ -1899,6 +2140,9 @@ class VirtualMesh:
         # variant of a shared position, opening the structure collision shell.
         if legacy and self.bone_weights is not None:
             weld_components.extend((self.bone_indices, self.bone_weights))
+        elif stabilize_render_normals and self.bone_weights is not None:
+            active_bones = np.where(self.bone_weights > 0, self.bone_indices, 0)
+            weld_components.extend((active_bones, self.bone_weights))
         new_indices, face_indices = self._stable_unique_rows_with_epsilon(
             weld_components, None if legacy else 1.0e-4)
 
@@ -1935,9 +2179,14 @@ class VirtualMesh:
             
         if self.vertex_ids is not None:
             self.vertex_ids = self.vertex_ids[new_indices, :]
-            
+
         self.num_indices = len(self.indices)
         self.num_vertices = len(self.positions)
+
+        if scene.game == 'reach' and mesh_type_value == MeshType.seam.value:
+            from .triangle_corners import stable_seam_corners
+            self.indices = stable_seam_corners(
+                self.positions, self.indices, reverse_winding=self.reverse_seam_winding)
         
         # check if this mesh should be structure
         # if not scene.corinth and props.get("bungie_mesh_type") == MeshType.poop.value and not props.get("bungie_face_mode") in (FaceMode.render_only, FaceMode.lightmap_only, FaceMode.shadow_only):
@@ -1981,7 +2230,7 @@ class VirtualMesh:
             self.materials[virtual_mat] = None
             self.groups.append((virtual_mat, 0, (0, num_polygons)))
         else:
-            virtual_mat = scene.materials["invalid"]
+            virtual_mat = scene.fallback_material
             self.materials[virtual_mat] = None
             self.groups.append((virtual_mat, 0, (0, num_polygons))) # default material
             
@@ -2001,8 +2250,13 @@ class VirtualMesh:
             and attr.name.lower() != "bungie_mesh_poop_collision_type"
         ]
         
-        if (bungie_attributes or force_render_only or ob.data.nwo.face_props or (scene.game == 'halo2' and prop_mats_dict) or (valid_materials_count > 1 and (special_mats_dict or prop_mats_dict))) and mesh_type_value in FACE_PROP_TYPES:
+        portal_precision = (scene.game in {'halo3', 'halo3odst'}
+                            and mesh_type_value == MeshType.portal.value)
+        if (bungie_attributes or force_render_only or ob.data.nwo.face_props or (scene.game == 'halo2' and prop_mats_dict) or (valid_materials_count > 1 and (special_mats_dict or prop_mats_dict))) and (mesh_type_value in FACE_PROP_TYPES or portal_precision):
             self.face_properties = gather_face_props(ob.data.nwo, mesh, num_polygons, scene, sorted_order, special_mats_dict, prop_mats_dict, props, force_render_only, bungie_attributes)
+            if portal_precision:
+                self.face_properties = {key: value for key, value in self.face_properties.items()
+                                        if key == 'bungie_precise_position'}
             # if changed_materials:
             #     self.bpy_materials = list(self.bpy_materials)
             #     self.bpy_materials.append(mesh.materials[-1])
@@ -2020,9 +2274,9 @@ class VirtualMesh:
                         face_set.array = new_array
         
         if legacy:
-            # ASS stores a material index on each triangle and need not retain
-            # Granny's material grouping. Restore editable face order when
-            # serializing: Tool's collision splitter is sensitive to ordering.
+            # Legacy formats store a material index on each triangle. Keep the
+            # editable face order available to serializers whose Tool importers
+            # depend on it for collision splitting or render-vertex welding.
             self.legacy_face_order = None if sorted_order is None else np.argsort(sorted_order)
 
         if evaluated:
@@ -2076,7 +2330,14 @@ class VirtualNode:
                         self.matrix_world = local_axes(scene.rotation_matrix @ id.matrix_world, scene.halo_rotation)
                     else:
                         self.matrix_world = scene.rotation_matrix @ id.matrix_world
-                        
+
+                    if scene.asset_type == AssetType.PARTICLE_MODEL and scene.game == 'halo4':
+                        # Halo 4 Tool stores particle vertices in its Maya basis.
+                        # The writers reflect Y after applying this placement.
+                        basis = HALO4_PARTICLE_EXPORT_TRANSFORM
+                        if scene.mirror:
+                            basis = mirror_matrix(basis)
+                        self.matrix_world = basis @ self.matrix_world
                     self.matrix_local = parent_matrix @ self.matrix_world
             else:
                 self.matrix_world = template_node.matrix_world.copy()
@@ -2122,26 +2383,7 @@ class VirtualNode:
                 if not backend_for_scene(scene).uses_native:
                     return  # Independent backends consume arrays and pending placement directly.
                     
-                self.granny_vertex_data = GrannyVertexData()
-                self.granny_vertex_data.vertex_component_names = self.mesh.vertex_component_names
-                self.granny_vertex_data.vertex_component_name_count = self.mesh.vertex_component_name_count
-                self.granny_vertex_data.vertex_type = self.mesh.vertex_type
-                
-                if self.matrix_world == IDENTITY_MATRIX:
-                    vertex_array = self.mesh.vertex_array
-                else:
-                    vertex_array = (c_ubyte * self.mesh.len_vertex_array)()
-                    memmove(vertex_array, self.mesh.vertex_array, self.mesh.len_vertex_array)
-                    affine3, linear3x3, inverse_linear3x3 = calc_transforms(self.matrix_world, scene.mirror)
-                    scene.granny.transform_vertices(self.mesh.num_vertices,
-                                                    self.granny_vertex_data.vertex_type,
-                                                    vertex_array,
-                                                    affine3,
-                                                    linear3x3,
-                                                    inverse_linear3x3,
-                                                    True,
-                                                    False,
-                                                    )
+                self._set_granny_vertex_data(scene)
                 
                 if self.for_pca:
                     pca_vertex_component_names = self.mesh.vertex_component_names
@@ -2190,9 +2432,44 @@ class VirtualNode:
                         self.granny_vertex_data_copy_buffers[animation] = (granny_vertex_data_copy, vertex_array_copy)
                         self.granny_vertex_data_copies[animation] = pointer(granny_vertex_data_copy)
                 
-                self.granny_vertex_data.vertices = cast(vertex_array, POINTER(c_ubyte))
-                self.granny_vertex_data.vertex_count = self.mesh.num_vertices
-                self.granny_vertex_data = pointer(self.granny_vertex_data)   
+    def _set_granny_vertex_data(self, scene: 'VirtualScene'):
+        self.granny_vertex_data = self.make_granny_vertex_data(scene)
+
+    def make_granny_vertex_data(self, scene: 'VirtualScene', *, pca=False):
+        mesh = self.mesh
+        vertex_data = GrannyVertexData()
+        if pca:
+            vertex_data.vertex_component_names = mesh.pca_vertex_component_names
+            vertex_data.vertex_component_name_count = mesh.pca_vertex_component_name_count
+            vertex_data.vertex_type = mesh.pca_vertex_type
+            vertex_data.vertex_count = mesh.pca_num_vertices
+            vertex_array = mesh.pca_vertex_array
+            byte_count = mesh.pca_len_vertex_array
+        else:
+            vertex_data.vertex_component_names = mesh.vertex_component_names
+            vertex_data.vertex_component_name_count = mesh.vertex_component_name_count
+            vertex_data.vertex_type = mesh.vertex_type
+            vertex_data.vertex_count = mesh.num_vertices
+            vertex_array = mesh.vertex_array
+            byte_count = mesh.len_vertex_array
+
+        if pca or self.matrix_world != IDENTITY_MATRIX:
+            source = vertex_array
+            vertex_array = (c_ubyte * byte_count)()
+            memmove(vertex_array, source, byte_count)
+        if self.matrix_world != IDENTITY_MATRIX:
+            affine, linear, inverse = calc_transforms(self.matrix_world, scene.mirror)
+            scene.granny.transform_vertices(vertex_data.vertex_count, vertex_data.vertex_type,
+                                            vertex_array, affine, linear, inverse, True, False)
+        vertex_data.vertices = cast(vertex_array, POINTER(c_ubyte))
+        return pointer(vertex_data)
+
+    def rebuild_granny_mesh(self, scene: 'VirtualScene'):
+        if backend_for_scene(scene).uses_native:
+            self.mesh.to_granny_data(scene)
+            if self.negative_scaling:
+                scene.granny.invert_tri_topology_winding(self.mesh.granny_tri_topology)
+            self._set_granny_vertex_data(scene)
 
     def set_pca_vertex_data_copy(self, animation, scene: 'VirtualScene', morph_target: VirtualMorphTargetData):
         if self.mesh is None or morph_target.invalid:
@@ -2371,7 +2648,7 @@ class VirtualBone:
         return inverse_transform
     
 class AnimatedBone:
-    def __init__(self, ob: utils.ExportObject, pbone, parent_override=None, is_aim_bone=False):
+    def __init__(self, ob: utils.ExportObject, pbone, parent_override=..., is_aim_bone=False):
         self.name = pbone.name
         self.ob = ob
         self.parent_matrix_rest_inverted = ob.matrix_world.inverted_safe()
@@ -2382,7 +2659,7 @@ class AnimatedBone:
         if isinstance(pbone, bpy.types.Object):
             self.is_object = True
         else:
-            if parent_override is None:
+            if parent_override is ...:
                 self.parent = pbone.parent
             else:
                 self.parent = parent_override
@@ -2397,7 +2674,8 @@ class FakeBone:
         self.direct_parent: 'FakeBone | None' = None
         self._pending_parent: 'FakeBone | None' = None
         self.bone = bone
-        self.export = ob.data.bones[bone.name].use_deform or self.name in special_bone_names
+        self.export = ((ob.data.bones[bone.name].use_deform or self.name in special_bone_names)
+                       and self.name != ob.nwo.biped_controller_bone)
         self.matrix = bone.matrix
         # if parent_ob is None:
         #     self.matrix = bone.matrix
@@ -2464,7 +2742,8 @@ class VirtualSkeleton:
             if is_main_armature:
                 export_bones = [
                     b for b in main_arm.data.bones
-                    if b.use_deform or b.name in special_bone_names
+                    if (b.use_deform or b.name in special_bone_names)
+                    and b.name != main_arm.nwo.biped_controller_bone
                 ]
 
                 export_bone_names = {b.name for b in export_bones}
@@ -2576,6 +2855,9 @@ class VirtualSkeleton:
             root_bone_found = False
             bone_inverse_matrices = {}
             rotation_matrix = scene.rotation_matrix
+            # H2A Tool derives clip defaults from this skeleton. Keep its bind
+            # pose independent of the active frame used to export the shot.
+            h2a_cinematic = scene.is_cinematic and scene.game == 'halo2a'
             actor_node_order = None
             template_node_order = None
 
@@ -2617,6 +2899,7 @@ class VirtualSkeleton:
             
             for idx, fb in enumerate(valid_bones):
                 b = VirtualBone(fb.bone, fb.name)
+                matrix = fb.bone.bone.matrix_local if h2a_cinematic else fb.matrix
 
                 preferred = requested_indices[idx]
                 frame_ids_index = allocate_index(preferred)
@@ -2629,7 +2912,7 @@ class VirtualSkeleton:
                 if fb.parent:
                     # Add one to this since the root is the armature
                     b.parent_index = dict_bones[fb.parent.name] + 1
-                    b.matrix_world = rotation_matrix @ fb.matrix
+                    b.matrix_world = rotation_matrix @ matrix
                     bone_inverse_matrices[fb.bone] = b.matrix_world.inverted_safe()
                     b.matrix_local = bone_inverse_matrices[fb.parent.bone] @ b.matrix_world
                 else:
@@ -2638,7 +2921,7 @@ class VirtualSkeleton:
                     root_bone_found = True
                     root_bone = fb.bone
                     b.parent_index = 0
-                    b.matrix_world = rotation_matrix @ fb.matrix
+                    b.matrix_world = rotation_matrix @ matrix
                     b.matrix_local = b.matrix_world
                     bone_inverse_matrices[fb.bone] = b.matrix_world.inverted_safe()
                     scene.root_bone = root_bone
@@ -2654,9 +2937,12 @@ class VirtualSkeleton:
                 parent_matrix = IDENTITY_MATRIX
                 parent_index = 0
                 if bone_parented:
-                    bone_index = dict_bones.get(child.parent_bone)
+                    from ..legacy.biped_controller import exported_parent
+                    attachment = exported_parent(ob, child.parent_bone, dict_bones)
+                    bone_index = dict_bones.get(attachment)
                     if bone_index is None:
-                        scene.warnings.append(f"{child.name} is parented to non-existent or non-deform bone: {child.parent_bone}. Parenting to {list_bones[0]}")
+                        if child.parent_bone not in ob.data.bones:
+                            scene.warnings.append(f"{child.name} is parented to missing bone {child.parent_bone}; parenting to {list_bones[0]}")
                         bone_index = 0
                     parent_bone = valid_bones[bone_index]
                     parent_index = bone_index + 1
@@ -2779,10 +3065,7 @@ class VirtualScene:
         # self.time_step = 1.0010000467300415 / 30
         self.corinth = corinth
         self.game = project.game if project else ('corinth' if corinth else 'reach')
-        prefs = utils.get_prefs()
-        self.compress_vertex_weights = uses_compressed_weights(
-            self.game, allow_tool_patches=prefs.allow_tool_patches,
-            uncompressed_vertex_weights=prefs.patch_tool_uncompressed_vertex_weights)
+        self.configure_weight_compression()
         self.export_info: ExportInfo = None
         self.valid_bones = []
         self.structure = set()
@@ -2836,14 +3119,15 @@ class VirtualScene:
         
         self.morph_vertex_data = defaultdict(list)
         
-        self.default_shader_path = "shaders\\invalid"
-        self.default_shader_type = ("shader_transparent_generic" if self.game == 'halo1'
-                                    else "material" if corinth else "shader")
+        if self.game == 'halo1':
+            self.default_shader_path = str(INVALID_SHADER_PATH.with_suffix(''))
+            self.default_shader_type = INVALID_SHADER_PATH.suffix[1:]
+        else:
+            self.default_shader_path = "shaders\\invalid"
+            self.default_shader_type = "material" if corinth else "shader"
         
-        # Create default material
-        fallback_material = VirtualMaterial("invalid", self, f"{self.default_shader_path}.{self.default_shader_type}")
-            
-        self.materials["invalid"] = fallback_material
+        self.fallback_material = VirtualMaterial(
+            "invalid", self, f"{self.default_shader_path}.{self.default_shader_type}")
 
         self.template_node_order = {}
         
@@ -2852,6 +3136,13 @@ class VirtualScene:
         
         self.disable_automatic_suspension_computation = export_settings.disable_automatic_suspension_computation
         
+    def configure_weight_compression(self, source_format=None):
+        prefs = utils.get_prefs()
+        self.compress_vertex_weights = uses_compressed_weights(
+            self.game, allow_tool_patches=prefs.allow_tool_patches,
+            uncompressed_vertex_weights=prefs.patch_tool_uncompressed_vertex_weights,
+            source_format=source_format)
+
     def _create_material_extended_data_type(self):
         material_extended_data_type = (GrannyDataTypeDefinition * 3)(
             GrannyDataTypeDefinition(member_type=GrannyMemberType.granny_string_member, name=b"bungie_shader_path"),
@@ -2932,7 +3223,7 @@ class VirtualScene:
         if self.mirror:
             matrix = mirror_matrix(matrix)
         translation = matrix.to_translation() * self._physics_distance_scale()
-        havok_rotation = matrix.to_3x3().normalized() @ HAVOK_MAYA_COORDINATE_MATRIX_INV
+        havok_rotation = matrix.to_3x3().normalized() @ MAYA_TO_HALO_AXES
 
         y_rotation = asin(min(1.0, max(-1.0, -havok_rotation[0][1])))
         if abs(abs(havok_rotation[0][1]) - 1.0) < 1e-6:
@@ -3254,7 +3545,7 @@ class VirtualScene:
         
     def _get_material(self, material: bpy.types.Material, scene: 'VirtualScene'):
         if material is None:
-            return scene.materials['invalid']
+            return scene.fallback_material
         virtual_mat = self.materials.get(material.name)
         if virtual_mat: return virtual_mat
         mat_name = material.name

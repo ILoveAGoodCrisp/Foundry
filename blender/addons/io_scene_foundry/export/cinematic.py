@@ -1,15 +1,19 @@
 from ..exceptions import ExportCancelled
 from collections import defaultdict
 from enum import Enum
+import json
 from math import atan, degrees, isfinite, radians
 from pathlib import Path
 from types import SimpleNamespace
 import bpy
-from ..coordinate_system import axis_rotation
+from ..coordinate_system import METERS_PER_WORLD_UNIT, axis_rotation
 from ..game.camera_fov import MIN_CINEMATIC_HFOV, MAX_CINEMATIC_HFOV, tag_focal_from_final_hfov
 
 from ..tags.cinematic_lighting import CinematicLightingTag
+from ..tags.cinematic_lighting_profile import active_assignment
 from ..tags.cinematic_script import script_from_text
+from ..tags.cinematic_cues import attachment_moves
+from ..tags.cinematic_weapon import cinematic_player_weapon_clone_script, moved_weapon_markers, player_weapon_clone_markers
 
 from ..tags.object_blender import ObjectTag
 from ..tags.model_blender import ModelTag
@@ -17,6 +21,7 @@ from ..tags.animation_graph import AnimationGraphTag
 from ..tags.animation_compression import export_animation_compression
 from ..tags.cinematic_scene import CinematicCustomScript, CinematicDialogue, CinematicEffect, CinematicMusic, CinematicObjectFunctionKeyframe, NativeCinematicSceneTag
 from ..tags.cinematic import CinematicSceneDataTag
+from ..tags.backend import read_only_tags
 
 from .. import utils
 from ..tags.camera_track import camera_correction_matrix
@@ -92,14 +97,26 @@ def _cinematic_distance(distance: float, transform_scale: float = None) -> float
         return max(utils.halo_scale(distance) * 100, 0)
     return max(distance * transform_scale * 100, 0)
 
-def _mm_to_scene_units(value: float) -> float:
+def _mm_to_meters(value: float) -> float:
     return value / 1000
 
-def _focus_distance(camera: bpy.types.Object, data: bpy.types.Camera) -> float:
-    if data.dof.focus_object:
-        focus_object = data.dof.focus_object
-        return (camera.matrix_world.translation - focus_object.matrix_world.translation).length
-    return data.dof.focus_distance
+def _focus_distance(camera: bpy.types.Object, data: bpy.types.Camera, depsgraph=None) -> float:
+    focus_object = data.dof.focus_object
+    if focus_object is None:
+        return data.dof.focus_distance
+    if depsgraph is not None and not focus_object.is_evaluated:
+        focus_object = focus_object.evaluated_get(depsgraph)
+
+    target = focus_object.matrix_world.translation
+    if focus_object.pose is not None and data.dof.focus_subtarget:
+        bone = focus_object.pose.bones.get(data.dof.focus_subtarget)
+        if bone is not None:
+            target = focus_object.matrix_world @ bone.head
+
+    # Blender focuses a plane perpendicular to the optical axis at the
+    # target's depth, including when the target is off centre.
+    camera_axis = camera.matrix_world.to_3x3().col[2].normalized()
+    return abs((target - camera.matrix_world.translation).dot(camera_axis))
 
 
 def _circle_of_confusion(focal_length: float, focus_distance: float, aperture: float, object_distance: float) -> float:
@@ -130,15 +147,15 @@ def _distance_at_coc(focal_length: float, focus_distance: float, aperture: float
 
 
 def _game_blur_amount(coc: float) -> float:
-    cap = _mm_to_scene_units(CINEMATIC_BLUR_CAP_COC_MM)
+    cap = _mm_to_meters(CINEMATIC_BLUR_CAP_COC_MM)
     if cap <= 0:
         return 0
     return max(min(coc / cap, 1), 0)
 
 
 def calculate_focal_depths(focus_distance, aperture, coc=0.03, focal_length=50):
-    focal_length = _mm_to_scene_units(focal_length)
-    coc = _mm_to_scene_units(coc)
+    focal_length = _mm_to_meters(focal_length)
+    coc = _mm_to_meters(coc)
     focus_distance = max(focus_distance, focal_length * 1.001)
     near_depth = _distance_at_coc(focal_length, focus_distance, aperture, coc, True)
     far_depth = _distance_at_coc(focal_length, focus_distance, aperture, coc, False)
@@ -146,7 +163,7 @@ def calculate_focal_depths(focus_distance, aperture, coc=0.03, focal_length=50):
 
 
 def calculate_blur_amount(focal_length, focus_distance, aperture, object_distance, sensor_width):
-    focal_length = _mm_to_scene_units(focal_length)
+    focal_length = _mm_to_meters(focal_length)
     return _game_blur_amount(_circle_of_confusion(focal_length, focus_distance, aperture, object_distance))
 
 
@@ -158,20 +175,21 @@ def calculate_focal_distances(camera):
     if not cam_data.dof.use_dof:
         return 0, 0, 0
 
-    lens = _mm_to_scene_units(cam_data.lens)
+    lens = _mm_to_meters(cam_data.lens)
     aperture = cam_data.dof.aperture_fstop
     focus_distance = max(_focus_distance(camera, cam_data), lens * 1.001)
-    coc = _mm_to_scene_units(CINEMATIC_SHARP_COC_MM)
+    coc = _mm_to_meters(CINEMATIC_SHARP_COC_MM)
     near_focus = _distance_at_coc(lens, focus_distance, aperture, coc, True)
     far_focus = _distance_at_coc(lens, focus_distance, aperture, coc, False)
 
     return near_focus, far_focus, focus_distance
 
 
-def calculate_cinematic_dof(camera: bpy.types.Object, transform_scale: float = None) -> CinematicDof:
+def calculate_cinematic_dof(camera: bpy.types.Object, transform_scale: float = None, *,
+                            blender_only=False, depsgraph=None, focus_distance=None) -> CinematicDof:
     dof = CinematicDof()
     settings = getattr(camera, 'nwo', None)
-    if getattr(settings, 'cinematic_dof_source', 'BLENDER') == 'HALO':
+    if not blender_only and getattr(settings, 'cinematic_dof_source', 'BLENDER') == 'HALO':
         for name in vars(dof):
             setattr(dof, name, getattr(settings, 'cinematic_dof_' + name))
         return dof
@@ -181,16 +199,20 @@ def calculate_cinematic_dof(camera: bpy.types.Object, transform_scale: float = N
         return dof
 
     aperture = data.dof.aperture_fstop
-    lens = _mm_to_scene_units(data.lens)
-    focus_distance = _focus_distance(camera, data)
-    if aperture <= 0 or lens <= 0 or focus_distance <= 0:
+    lens = _mm_to_meters(data.lens)
+    if focus_distance is None:
+        focus_distance = _focus_distance(camera, data, depsgraph)
+    if aperture <= 0 or lens <= 0 or not isfinite(focus_distance) or focus_distance <= 0:
         return dof
 
-    focus_distance = max(focus_distance, lens * 1.001)
-    clip_start = max(data.clip_start, 0.000001)
-    clip_end = max(data.clip_end, focus_distance + 0.000001)
-    sharp_coc = _mm_to_scene_units(CINEMATIC_SHARP_COC_MM)
-    blur_cap_coc = _mm_to_scene_units(CINEMATIC_BLUR_CAP_COC_MM)
+    world_scale = utils.halo_scale(1.0) if transform_scale is None else transform_scale
+    meters_per_unit = world_scale * METERS_PER_WORLD_UNIT
+    halo_units_per_meter = 100 / METERS_PER_WORLD_UNIT
+    focus_distance = max(focus_distance * meters_per_unit, lens * 1.001)
+    clip_start = max(data.clip_start * meters_per_unit, 0.000001)
+    clip_end = max(data.clip_end * meters_per_unit, focus_distance + 0.000001)
+    sharp_coc = _mm_to_meters(CINEMATIC_SHARP_COC_MM)
+    blur_cap_coc = _mm_to_meters(CINEMATIC_BLUR_CAP_COC_MM)
 
     near_focus = _distance_at_coc(lens, focus_distance, aperture, sharp_coc, True)
     far_focus = _distance_at_coc(lens, focus_distance, aperture, sharp_coc, False)
@@ -202,15 +224,15 @@ def calculate_cinematic_dof(camera: bpy.types.Object, transform_scale: float = N
     far_focus = min(max(far_focus, near_focus), clip_end)
 
     dof.enabled = True
-    dof.near_focal_plane_distance = _cinematic_distance(near_focus, transform_scale)
-    dof.far_focal_plane_distance = _cinematic_distance(far_focus, transform_scale)
+    dof.near_focal_plane_distance = near_focus * halo_units_per_meter
+    dof.far_focal_plane_distance = far_focus * halo_units_per_meter
 
     near_max_coc = _circle_of_confusion(lens, focus_distance, aperture, clip_start)
     if near_focus > clip_start and near_max_coc > sharp_coc:
         near_target_coc = min(near_max_coc, blur_cap_coc)
         near_full_blur = _distance_at_coc(lens, focus_distance, aperture, near_target_coc, True)
         near_full_blur = min(max(near_full_blur, clip_start), near_focus)
-        dof.near_focal_depth = max(_cinematic_distance(near_focus - near_full_blur, transform_scale), MIN_CINEMATIC_FOCAL_DEPTH)
+        dof.near_focal_depth = max((near_focus - near_full_blur) * halo_units_per_meter, MIN_CINEMATIC_FOCAL_DEPTH)
         dof.near_blur_amount = _game_blur_amount(near_target_coc)
     else:
         dof.near_focal_depth = MIN_CINEMATIC_FOCAL_DEPTH
@@ -225,7 +247,7 @@ def calculate_cinematic_dof(camera: bpy.types.Object, transform_scale: float = N
         if not isfinite(far_full_blur):
             far_full_blur = clip_end
         far_full_blur = min(max(far_full_blur, far_focus), clip_end)
-        dof.far_focal_depth = max(_cinematic_distance(far_full_blur - far_focus, transform_scale), MIN_CINEMATIC_FOCAL_DEPTH)
+        dof.far_focal_depth = max((far_full_blur - far_focus) * halo_units_per_meter, MIN_CINEMATIC_FOCAL_DEPTH)
         dof.far_blur_amount = _game_blur_amount(far_target_coc)
     else:
         dof.far_focal_depth = MIN_CINEMATIC_FOCAL_DEPTH
@@ -246,6 +268,7 @@ class ActorLighting(Enum):
     PERSIST = 1
     PER_SHOT = 2
     TEMPLATE = 3
+    AUTHORED = 4
 
 def set_actor_animation_compression(graph: AnimationGraphTag, actor) -> bool:
     graph.set_compression(
@@ -254,10 +277,12 @@ def set_actor_animation_compression(graph: AnimationGraphTag, actor) -> bool:
     return graph.tag_has_changes
 
 class Actor:
-    def __init__(self, ob: bpy.types.Object, scene_name: str, asset_path: str, child_asset_name="", export_name=""):
+    def __init__(self, ob: bpy.types.Object, scene_name: str, asset_path: str, child_asset_name="", export_name="", *,
+                 object_path=None):
         self.ob = ob
         self.name = utils.clean_text(export_name or ob.name, replace_spaces=True)
-        self.original_tag = utils.relative_path(ob.nwo.cinematic_object) if ob.nwo.cinematic_object.strip() else ''
+        object_path = ob.nwo.cinematic_object if object_path is None else object_path
+        self.original_tag = utils.relative_path(object_path) if object_path.strip() else ''
         self.weapon_tag = None
         path_tag = Path(self.original_tag)
         objectless = not self.original_tag and (ob.nwo.object_source != 'CREATE' or ob.nwo.cinematic_objectless)
@@ -369,7 +394,7 @@ def cinematic_extra_camera_tracks(scene):
         if not item.camera_type.strip():
             raise ExportCancelled(f'Extra camera {name}: missing camera type')
         names.add(name)
-        tracks.append(SimpleNamespace(name=name, camera=camera, camera_type=item.camera_type))
+        tracks.append(SimpleNamespace(name=name, camera=camera, camera_type=item.camera_type, settings=item))
     if sum(t.camera_type == 'texture' for t in tracks) > 1:
         raise ExportCancelled('Halo has one texture-camera feed; register one Texture Camera per scene')
     return tracks
@@ -385,14 +410,22 @@ def texture_camera_film_width(data, aspect):
 
 
 class Frame:
-    def __init__(self, ob: bpy.types.Object, corinth: bool, film_aperture: float, transform_scale: float = None, rotation: float = None, *, game: str = None, scene: bpy.types.Scene = None, extra_camera_aspect: float = None):
+    def __init__(self, ob: bpy.types.Object, corinth: bool, film_aperture: float, transform_scale: float = None,
+                 rotation: float = None, *, game: str = None, scene: bpy.types.Scene = None,
+                 extra_camera_aspect: float = None, depsgraph=None):
         assert(ob.type == 'CAMERA')
         data = ob.data
         data: bpy.types.Camera
         blender_matrix = ob.matrix_world
         matrix = utils.halo_transforms_matrix(blender_matrix, transform_scale, rotation)
-        dof = calculate_cinematic_dof(ob, transform_scale)
-            
+        if game is None:
+            project = utils.get_project()
+            game = project.game if project is not None else ('halo4' if corinth else 'reach')
+        focus_distance = _focus_distance(ob, data, depsgraph) if game == 'halo2' else None
+        dof = (CinematicDof() if game == 'halo1' else
+               calculate_cinematic_dof(ob, transform_scale, blender_only=game == 'halo2',
+                                       depsgraph=depsgraph, focus_distance=focus_distance))
+
         self.position = matrix.translation.to_tuple()
         matrix_3x3 = matrix.to_3x3() @ camera_correction_matrix.inverted_safe()
         up = matrix_3x3.col[2]
@@ -404,9 +437,6 @@ class Frame:
             raise ExportCancelled(f'Cinematic camera {ob.name} has a degenerate, mirrored or sheared transform')
         self.up = up.normalized().to_tuple()
         self.forward = forward.normalized().to_tuple()
-        if game is None:
-            project = utils.get_project()
-            game = project.game if project is not None else ('halo4' if corinth else 'reach')
         if extra_camera_aspect is not None:
             if data.type != 'PERSP' or data.shift_x or data.shift_y:
                 raise ExportCancelled('Extra cameras must use perspective projection without lens shift')
@@ -419,6 +449,16 @@ class Frame:
             self.focal_length = film_aperture * data.lens * extra_camera_aspect / width
             self.film_aperture = film_aperture * extra_camera_aspect
             self.horizontal_fov = degrees(2 * atan(self.film_aperture / (2 * self.focal_length)))
+        elif game in {'halo1', 'halo2'}:
+            self.classic_lens = data.lens
+            self.horizontal_fov, self.film_aperture = cinematic_camera_projection(data, scene or bpy.context.scene)
+            self.focal_length = data.lens
+            if game == 'halo2':
+                self.classic_focus = (_cinematic_distance(focus_distance, transform_scale) / 100,
+                                      data.dof.aperture_fstop, data.dof.use_dof)
+                # Tags use Halo units. The Halo 2 command takes world units.
+                self.classic_dof = (dof.near_focal_plane_distance / 100, dof.far_focal_plane_distance / 100,
+                                    dof.near_blur_amount, dof.far_blur_amount)
         elif game in {'halo3', 'halo3odst'}:
             scene = scene or bpy.context.scene
             blender_hfov, _ = cinematic_camera_projection(data, scene)
@@ -473,7 +513,7 @@ class QUA:
     audio_data_version = 3
     custom_script_version = 1
     effect_data_version = 4
-    def __init__(self, asset_path, scene_name: str, shots: list, actors: list[Actor], corinth: bool, blender_scene: bpy.types.Scene, is_segment = False, preserve_unexported_shots=False):
+    def __init__(self, asset_path, scene_name: str, shots: list, actors: list[Actor], corinth: bool, blender_scene: bpy.types.Scene, is_segment = False, preserve_unexported_shots=False, *, camera_only=False):
         self.has_camera_data = not is_segment
         self.version = 4 if corinth else 2
         self.scene_type = "segment" if is_segment else "main"
@@ -481,7 +521,7 @@ class QUA:
         self.objects = actors
         self.shots = shots
         self.extra_cameras = [SimpleNamespace(
-            name=track.name, camera_type=track.camera_type,
+            name=track.name, camera_type=track.camera_type, settings=track.settings,
             shots=[getattr(shot, 'extra_camera_frames', {}).get(track.name, []) for shot in shots])
             for track in cinematic_extra_camera_tracks(blender_scene)] if blender_scene is not None else []
         self.corinth = corinth
@@ -489,6 +529,7 @@ class QUA:
         self.shot_counts = [shot.frame_count for shot in shots]
         self.blender_scene = blender_scene
         self.preserve_unexported_shots = preserve_unexported_shots
+        self.camera_only = camera_only
 
     def get_shot_index_and_frame(self, frame_index: int) -> tuple[int | None, int]:
         frame_base = int(self.corinth)
@@ -501,6 +542,62 @@ class QUA:
             shot_start = shot_end
         
         return None, 0
+
+    def _shot_scope(self):
+        return ({index for index, shot in enumerate(self.shots) if shot.in_scope}
+                if self.preserve_unexported_shots else None)
+
+    def _retain_actor_table(self, document):
+        # A camera-only import may intentionally omit all of the actor rigs.
+        return self.camera_only and document.game == 'reach' and not self.objects
+
+    def _unselected_effect_rebindings(self, data, shot_scope):
+        data.unselected_actor_rebindings(self.objects, shot_scope, 'dialogue', 'lipsync actor', 'dialogue')
+        return data.unselected_actor_rebindings(self.objects, shot_scope, 'effects', 'marker parent', 'an effect')
+
+    def validate_prepared(self, *, write_cameras=True):
+        """Check sampled inputs before Tool or cinematic/scenario links change."""
+        if not self.shots or not any(shot.in_scope for shot in self.shots):
+            raise ExportCancelled(f'{self.scene_name}: no cinematic shots prepared')
+        for shot in self.shots:
+            if shot.frame_count <= 0:
+                raise ExportCancelled(f'{self.scene_name}: cinematic shots must contain frames')
+            if shot.in_scope and write_cameras and len(shot.frames) != shot.frame_count:
+                raise ExportCancelled(f'{self.scene_name}: sampled camera frame count differs from the shot')
+        if write_cameras:
+            for actor in self.objects:
+                if actor.lighting == ActorLighting.TEMPLATE:
+                    for assignment in actor.ob.nwo.cinematic_lighting_templates:
+                        if not 1 <= assignment.shot <= len(self.shots):
+                            raise ExportCancelled(f'{actor.name}: lighting template refers to missing shot {assignment.shot}')
+        scene_path = Path(utils.get_tags_path(), self.tag_path.with_suffix('.cinematic_scene'))
+        camera_path = scene_path.with_suffix('.cinematic_scene_data') if self.corinth else scene_path
+        if self.preserve_unexported_shots and not (scene_path.is_file() and camera_path.is_file()):
+            raise ExportCancelled('Export all shots before exporting only the current shot')
+        if camera_path.is_file() and write_cameras:
+            camera_tag = CinematicSceneDataTag if self.corinth else NativeCinematicSceneTag
+            with read_only_tags(), camera_tag(path=camera_path) as document:
+                if self.preserve_unexported_shots:
+                    counts = document.shot_frame_counts()
+                    if len(counts) != len(self.shots):
+                        raise ExportCancelled('Export all shots after changing the cinematic shot count')
+                    if self.corinth and counts != [shot.frame_count for shot in self.shots]:
+                        raise ExportCancelled('Export all shots after changing the cinematic shot boundaries')
+                    if self.corinth:
+                        with NativeCinematicSceneTag(path=scene_path) as scene:
+                            if len(scene.block(scene.tag.root(), 'shots')) != len(counts):
+                                raise ExportCancelled('Export all shots to restore matching cinematic scene and camera data')
+                            shot_scope = self._shot_scope()
+                            scene.unselected_actor_rebindings(self.objects, shot_scope, 'object functions', 'object', 'a function')
+                            scene.unselected_clip_rebindings(self.objects, shot_scope)
+                            self._unselected_effect_rebindings(document, shot_scope)
+                    elif not self._retain_actor_table(document):
+                        shot_scope = self._shot_scope()
+                        document.unselected_actor_rebindings(
+                            self.objects, shot_scope, 'object functions', 'object', 'a function')
+                        self._unselected_effect_rebindings(document, shot_scope)
+                document.validate_extra_camera_frames(self.extra_cameras, self.shots,
+                                                     rebuild=not self.preserve_unexported_shots)
             
         
     # def write_to_file(self, path: Path):
@@ -726,13 +823,28 @@ class QUA:
     #             f"{camera.type}\n\n"
     #         )
             
+    def _player_weapon_clones(self, blender_scene):
+        clones = {}
+        actors = [(actor, markers) for actor in self.objects
+                  if (markers := player_weapon_clone_markers(actor)) is not None]
+        if not actors:
+            return clones
+        moves = attachment_moves(blender_scene.nwo, {actor.ob: actor.name for actor, _ in actors})
+        for actor, markers in actors:
+            moved = moved_weapon_markers(actor, markers[0], moves.get(actor.name, ()))
+            script = script_from_text(self.corinth, cinematic_player_weapon_clone_script(actor.name, markers, moved))
+            for shot_index in actor.shots_active:
+                clones.setdefault(shot_index, []).append(script)
+        return clones
+
     def write_to_tag(self, cin_scene_settings, blender_scene: bpy.types.Scene = None):
         # scene specific
 
         scene_path = self.tag_path.with_suffix(".cinematic_scene")
-        if self.preserve_unexported_shots and not Path(utils.get_tags_path(), scene_path).is_file():
-            raise ExportCancelled('Export all shots before exporting only the current shot')
         data_path = self.tag_path.with_suffix(".cinematic_scene_data") if self.corinth else None
+        if self.preserve_unexported_shots and any(
+                not Path(utils.get_tags_path(), path).is_file() for path in (scene_path, data_path) if path is not None):
+            raise ExportCancelled('Export all shots before exporting only the current shot')
         header = script_from_text(self.corinth, cin_scene_settings.header,
                                   cin_scene_settings.header_text,
                                   cin_scene_settings.header_use_text)
@@ -748,46 +860,86 @@ class QUA:
                                   cin_scene_settings.footer_use_text)
         music, function_keyframes, scripts, dialogue, effects, lighting = \
             self._collect_scene_events(blender_scene)
+        clones = self._player_weapon_clones(blender_scene)
         if self.corinth:
             with NativeCinematicSceneTag(path=scene_path, tag_must_exist=False) as native_scene, \
                  CinematicSceneDataTag(path=data_path, tag_must_exist=False) as native_data:
+                shot_scope = self._shot_scope()
+                function_rebindings = native_scene.unselected_actor_rebindings(
+                    self.objects, shot_scope, 'object functions', 'object', 'a function')
+                clip_rebindings = native_scene.unselected_clip_rebindings(self.objects, shot_scope)
+                effect_rebindings = self._unselected_effect_rebindings(native_data, shot_scope)
                 native_data.validate_extra_camera_frames(self.extra_cameras, self.shots, rebuild=not self.preserve_unexported_shots)
                 native_scene.write_export_header(
                     self.scene_name, cin_scene_settings.reset_object_lighting,
                     header, footer, data_path)
-                native_scene.write_shot_settings(
-                    self.shots, True, script_from_text, rebuild=not self.preserve_unexported_shots)
+                shot_matches = native_scene.write_shot_settings(
+                    self.shots, True, script_from_text, rebuild=not self.preserve_unexported_shots,
+                    blender_scene=blender_scene)
+                previous_scales = native_data.destination_effect_scales(shot_matches, shot_scope)
                 native_scene.write_export_objects(
-                    self.objects, script_from_text, native_data)
-                native_scene.write_camera_events(self.shots, True, utils.game_frame)
+                    self.objects, script_from_text, native_data, shots=self.shots, shot_matches=shot_matches)
+                native_scene.rebind_unselected_actors(function_rebindings, 'object functions', 'object')
+                native_scene.rebind_unselected_clips(clip_rebindings)
+                native_data.rebind_unselected_actors(effect_rebindings, 'effects', 'marker parent')
+                native_scene.write_camera_events(self.shots, True, utils.game_frame, actors=self.objects)
                 native_scene.write_timeline_events(
-                    music, function_keyframes, self.get_shot_index_and_frame)
+                    music, function_keyframes, self.get_shot_index_and_frame, shot_indices=shot_scope)
                 native_scene.write_lighting_events(lighting)
                 native_data.write_camera_frames(self.shots, True, rebuild=not self.preserve_unexported_shots)
                 native_data.write_extra_camera_frames(self.extra_cameras, self.shots, True, rebuild=not self.preserve_unexported_shots)
                 native_data.write_script_events(
-                    scripts, self.get_shot_index_and_frame, True, script_from_text)
+                    scripts, self.get_shot_index_and_frame, True, script_from_text, shot_indices=shot_scope)
+                native_data.write_player_weapon_clones(clones, True, shot_scope)
                 native_data.write_content_events(
-                    dialogue, effects, self.get_shot_index_and_frame)
+                    dialogue, effects, self.get_shot_index_and_frame, shot_indices=shot_scope,
+                    previous_scales=previous_scales)
         else:
             with NativeCinematicSceneTag(path=scene_path, tag_must_exist=False) as native_scene:
+                shot_scope = self._shot_scope()
+                foley_context = script_context = effect_context = dialogue_context = None
+                function_context = None
+                retain_actors = self._retain_actor_table(native_scene)
+                if native_scene.game == 'reach':
+                    foley_context = blender_scene.nwo, native_scene.snapshot_timeline_cues('music')
+                    script_context = blender_scene.nwo, native_scene.snapshot_timeline_cues(
+                        'custom script', skip_player_weapon_clones=not retain_actors)
+                    effect_context = blender_scene.nwo, native_scene.snapshot_timeline_cues('effects')
+                    dialogue_context = blender_scene.nwo, native_scene.snapshot_timeline_cues('dialogue')
+                    function_context = blender_scene.nwo, native_scene.snapshot_function_keys()
+                function_rebindings = effect_rebindings = clip_rebindings = ()
+                if not retain_actors:
+                    clip_rebindings = native_scene.unselected_clip_rebindings(self.objects, shot_scope)
+                    function_rebindings = native_scene.unselected_actor_rebindings(
+                        self.objects, shot_scope, 'object functions', 'object', 'a function')
+                    effect_rebindings = self._unselected_effect_rebindings(native_scene, shot_scope)
                 native_scene.validate_extra_camera_frames(self.extra_cameras, self.shots, rebuild=not self.preserve_unexported_shots)
                 native_scene.write_export_header(
                     self.scene_name, cin_scene_settings.reset_object_lighting,
-                    header, footer)
-                attachment_visibility = native_scene.write_export_objects(self.objects, script_from_text)
+                    header, footer, scene_settings=cin_scene_settings)
                 native_scene.write_camera_shots(
-                    self.shots, False, script_from_text, rebuild=not self.preserve_unexported_shots)
+                    self.shots, False, script_from_text, rebuild=not self.preserve_unexported_shots,
+                    blender_scene=blender_scene)
+                attachment_visibility = ({} if retain_actors
+                                         else native_scene.write_export_objects(self.objects, script_from_text))
+                native_scene.rebind_unselected_clips(clip_rebindings)
+                native_scene.rebind_unselected_actors(function_rebindings, 'object functions', 'object')
+                native_scene.rebind_unselected_actors(effect_rebindings, 'effects', 'marker parent')
                 native_scene.write_extra_camera_frames(self.extra_cameras, self.shots, False, rebuild=not self.preserve_unexported_shots)
-                native_scene.write_camera_events(self.shots, False, utils.game_frame)
+                native_scene.write_camera_events(self.shots, False, utils.game_frame, actors=self.objects)
                 native_scene.write_timeline_events(
-                    music, function_keyframes, self.get_shot_index_and_frame)
+                    music, function_keyframes, self.get_shot_index_and_frame,
+                    shot_indices=shot_scope, foley_context=foley_context, function_context=function_context)
                 native_scene.write_lighting_events(lighting)
                 native_scene.write_script_events(
-                    scripts, self.get_shot_index_and_frame, False, script_from_text)
+                    scripts, self.get_shot_index_and_frame, False, script_from_text,
+                    shot_indices=shot_scope, script_context=script_context)
+                if not retain_actors:
+                    native_scene.write_player_weapon_clones(clones, False, shot_scope)
                 native_scene.write_attachment_visibility_header(attachment_visibility)
                 native_scene.write_content_events(
-                    dialogue, effects, self.get_shot_index_and_frame)
+                    dialogue, effects, self.get_shot_index_and_frame, shot_indices=shot_scope,
+                    effect_context=effect_context, dialogue_context=dialogue_context)
 
     def _collect_scene_events(self, blender_scene):
         game = utils.get_project().game
@@ -842,6 +994,33 @@ class QUA:
                                              actor.lighting_marker if marker is None else marker, persist))
 
             match actor.lighting:
+                case ActorLighting.AUTHORED:
+                    assignments = [row for row in actor_nwo.cinematic_authored_lighting if row.scene == blender_scene]
+                    profiles = {}
+                    for ordinal, assignment in enumerate(assignments):
+                        if not 1 <= assignment.shot <= len(self.shots):
+                            raise ExportCancelled(f'{actor.name}: lighting refers to missing shot {assignment.shot}')
+                        if not assignment.source_data:
+                            continue
+                        path = Path(self.tag_path.parent, 'lights',
+                                    f'{self.scene_name}_sh{assignment.shot}_{actor.name}_authored_{ordinal + 1}')
+                        with CinematicLightingTag(path=path) as lighting:
+                            lighting.write_authored_profile(json.loads(assignment.settings), assignment.source_data)
+                            reference = lighting.tag_path
+                        lighting_assignments.append((assignment.shot - 1, actor_index, reference,
+                                                     assignment.marker, assignment.persist))
+                    for shot_index in actor.shots_active:
+                        assignment = active_assignment(actor.ob, blender_scene, shot_index + 1)
+                        if assignment is None or assignment.source_data:
+                            continue
+                        if assignment.shot not in profiles:
+                            path = Path(self.tag_path.parent, 'lights',
+                                        f'{self.scene_name}_sh{assignment.shot}_{actor.name}_authored')
+                            with CinematicLightingTag(path=path) as lighting:
+                                lighting.write_authored_profile(json.loads(assignment.settings))
+                                profiles[assignment.shot] = lighting.tag_path
+                        lighting_assignments.append((shot_index, actor_index, profiles[assignment.shot],
+                                                     assignment.marker, False))
                 case ActorLighting.PERSIST:
                     if not self.shots:
                         raise ExportCancelled(f"{actor.name}: persistent lighting requires a shot")
@@ -874,17 +1053,19 @@ class QUA:
             match event.type:
                 case 'DIALOGUE':
                     item = CinematicDialogue()
-                    item.from_event(event, actor_objects)
-                    if item.dialogue is not None:
+                    item.from_event(event, actor_objects, game=game)
+                    has_sound = item.dialogue is not None or item.female_dialogue is not None
+                    has_subtitles = bool(item.subtitle.strip() or item.female_subtitle.strip())
+                    if has_sound or (game in {'reach', 'halo2a'} and not event.dialogue_use_fallback and has_subtitles):
                         if event.sound_strip:
                             strip = sound_sequences.get(event.sound_strip)
                             if strip is not None:
-                                frame = game_frame(int(strip.frame_start))
+                                frame = game_frame(int(strip.frame_final_start))
                         dialogue[item] = frame - frame_start + int(self.corinth)
                 case 'EFFECT':
                     item = CinematicEffect()
                     item.from_event(event, actor_objects)
-                    if item.effect is not None:
+                    if item.effect is not None or (game == 'reach' and item.last_effect):
                         effects[item] = frame - frame_start + int(self.corinth)
                 case 'SCRIPT':
                     item = CinematicCustomScript()
@@ -898,15 +1079,17 @@ class QUA:
                                 and not event.script_bool and item.weapon_name):
                             release = CinematicCustomScript()
                             release.set_weapon_trigger_script(item.weapon_name, False, item.weapon_barrel, game=game)
+                            release.blender_event = event
+                            release.generated_release = True
                             custom_scripts[release] = frame_index + 1
                 case 'MUSIC':
                     item = CinematicMusic()
                     item.from_event(event)
-                    if item.music is not None:
+                    if item.music is not None or (game == 'reach' and item.last_music):
                         music[item] = frame - frame_start + int(self.corinth)
                 case 'FUNCTION':
                     item = CinematicObjectFunctionKeyframe()
-                    item.from_event(event, actor_objects)
+                    item.from_event(event, actor_objects, game=game)
                     if item.function_name:
                         object_function_keyframes[item] = (
                             frame - frame_start + int(self.corinth))
