@@ -1760,16 +1760,20 @@ def _active_actor_attachment(nwo):
 def _actor_attachment_marker_items_from_tag_path(tag_path):
     try:
         with ObjectTag(path=tag_path) as object_tag:
-            model_tag = object_tag.get_model_tag_path()
-        if not model_tag or not Path(utils.get_tags_path(), model_tag).exists():
+            halo1 = object_tag.game == 'halo1'
+            model_tag = object_tag.get_model_tag_path_full() if halo1 else object_tag.get_model_tag_path()
+        if not model_tag or not Path(utils.get_tags_path(), model_tag).is_file():
             return [("", "None", "")]
-        with ModelTag(path=model_tag) as model:
-            render_tag = model.get_render_model()
-        if not render_tag or not Path(utils.get_tags_path(), render_tag).exists():
+        if halo1:
+            render_tag = model_tag
+        else:
+            with ModelTag(path=model_tag) as model:
+                render_tag = model.get_render_model()
+        if not render_tag or not Path(utils.get_tags_path(), render_tag).is_file():
             return [("", "None", "")]
         with RenderModelMetadataTag(path=render_tag) as render:
-            markers = render.get_markers()
-    except (AttributeError, TypeError, ValueError, RuntimeError, FileNotFoundError):
+            markers = [group.name for group in render.marker_groups()] if halo1 else render.get_markers()
+    except (AttributeError, TypeError, ValueError, RuntimeError, OSError):
         return [("", "None", "")]
 
     if not markers:

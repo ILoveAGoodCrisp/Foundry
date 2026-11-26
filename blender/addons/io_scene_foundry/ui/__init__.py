@@ -1,6 +1,6 @@
 import bpy
 from . import bar, node_editor, outliner, viewport, panel, timeline, properties, shader_socket_visibility, workflow, window
-from .panel import animation, asset, help, material, object, scene, sets, setting, tools, cinematic, light, render_culling
+from .panel import animation, asset, halo_transform, help, material, object, scene, sets, setting, tools, cinematic, cinematic_lighting, light, render_culling
 from ..tools.animation import animation_name
 
 _TOOLBAR_WATCHDOG_INTERVAL = 5.0
@@ -205,6 +205,7 @@ classes = [
     asset.NWO_OT_ClearAsset,
     # asset.NWO_OT_RegisterIcons,
     asset.NWO_OT_CopyScenario,
+    asset.NWO_OT_SelectCinematicBSP,
     asset.NWO_OT_ImportCinematicScenario,
     asset.NWO_OT_SceneSwitch,
     asset.NWO_OT_CinematicSceneNew,
@@ -298,9 +299,13 @@ classes = [
     object.NWO_OT_RemapChildDriversToArmature,
     object.NWO_OT_ShowWaterDirection,
     object.NWO_OT_HaloAttach,
+    halo_transform.NWO_HaloTransformProperties,
+    halo_transform.NWO_PT_HaloTransform,
     panel.NWO_FoundryPanelProps,
     panel.NWO_PT_FoundryPoseControls,
-    panel.NWO_PT_FoundryBoneCollections,
+    panel.NWO_OT_PosePanelSet,
+    panel.NWO_OT_PosePanelPin,
+    panel.NWO_OT_PosePanelExpand,
     panel.NWO_FoundryPanelPopover,
     panel.NWO_ShaderEditorMaterialPanel,
     panel.NWO_HotkeyDescription,
@@ -335,7 +340,18 @@ classes = [
     cinematic.NWO_OT_SelectCameraLights,
     cinematic.NWO_OT_CameraLightsClear,
     cinematic.NWO_UL_CinematicEvents,
+    cinematic.NWO_UL_CinematicAnimationEvents,
+    cinematic.NWO_OT_EditCinematicAnimationEvents,
+    cinematic.NWO_OT_ImportClassicCinematic,
     cinematic.NWO_OT_CinematicEventAdd,
+    cinematic.NWO_UL_CinematicScreenEffects,
+    cinematic.NWO_OT_CinematicScreenEffectEdit,
+    cinematic.NWO_UL_CinematicInputConstraints,
+    cinematic.NWO_OT_CinematicInputConstraintEdit,
+    cinematic.NWO_UL_CinematicTextureMovies,
+    cinematic.NWO_OT_CinematicTextureMovieEdit,
+    cinematic.NWO_UL_CinematicClipPlanes,
+    cinematic.NWO_OT_CinematicClipPlaneEdit,
     cinematic.NWO_UL_CinematicExtraCameras,
     cinematic.NWO_OT_CinematicExtraCameraAdd,
     cinematic.NWO_OT_CinematicExtraCameraRemove,
@@ -344,6 +360,8 @@ classes = [
     cinematic.NWO_OT_CinematicEventSetFrame,
     cinematic.NWO_OT_UpdateActor,
     cinematic.NWO_OT_OpenCinematicLightingTag,
+    cinematic_lighting.NWO_OT_ActorCinematicLighting,
+    cinematic_lighting.NWO_OT_ActorCinematicLightBrowse,
     cinematic.NWO_OT_TransformCinematicEventFrames,
     cinematic.NWO_OT_GetSoundEffects,
     cinematic.NWO_OT_GetSoundClasses,
@@ -357,6 +375,7 @@ classes = [
     cinematic.NWO_OT_ClearVisibilityKeyframes,
     cinematic.NWO_GetScenarioCustsceneTitles,
     cinematic.NWO_OT_UserInputBoundsFromCamera,
+    cinematic.NWO_OT_MatchHalo1CinematicFOV,
     cinematic.NWO_OT_GetCinematicFunctions,
     light.NWO_OT_HaloLightToggle,
 ]
@@ -366,6 +385,9 @@ classes.extend(workflow.classes)
 def register():
     shader_socket_visibility.register()
     for cls in classes: bpy.utils.register_class(cls)
+    bpy.types.Object.nwo_halo_transform = bpy.props.PointerProperty(
+        type=halo_transform.NWO_HaloTransformProperties, options={'SKIP_SAVE'},
+    )
     bpy.types.VIEW3D_MT_object_context_menu.append(viewport.object_context_apply_types)
     bpy.types.VIEW3D_MT_object_context_menu.append(viewport.object_context_sets)
     bpy.types.OUTLINER_MT_collection.append(viewport.collection_context)
@@ -415,7 +437,9 @@ def unregister():
     bpy.types.NODE_PT_active_node_properties.remove(node_editor.draw_texture_source)
     bpy.types.UI_MT_button_context_menu.remove(animation.animation_tag_property_context_menu)
     animation._animation_filter_settings.clear()
+    cinematic_lighting.free_sphere_preview()
     bpy.types.OUTLINER_MT_collection.remove(viewport.collection_context)
     bpy.types.VIEW3D_MT_object_context_menu.remove(viewport.object_context_sets)
     bpy.types.VIEW3D_MT_object_context_menu.remove(viewport.object_context_apply_types)
+    del bpy.types.Object.nwo_halo_transform
     for cls in reversed(classes): bpy.utils.unregister_class(cls)

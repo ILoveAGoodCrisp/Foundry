@@ -47,7 +47,7 @@ class NWO_OT_MaterialPreviewToggle(bpy.types.Operator):
 class NWO_OT_EmissiveAreaLights(bpy.types.Operator):
     bl_idname = 'nwo.emissive_area_lights'
     bl_label = 'Emission to Area Lights'
-    bl_description = ('Replace Foundry emission lighting with a few fitted area lights. '
+    bl_description = ('Convert Foundry emissive face and material properties or constant Blender emission to fitted area lights. '
                       'Keep the visible glow and preserve original materials for restoration. Run again to rebuild')
     bl_options = {'REGISTER', 'UNDO'}
 
@@ -86,6 +86,7 @@ class NWO_OT_EmissiveAreaLights(bpy.types.Operator):
         from ...rendering.material_preview import suspend_previews, resume_previews
         objects = list(context.selected_objects if self.selected_only else scene_objects_with_instances(context.scene))
         previews = suspend_previews(objects)
+        level = 'INFO'
         try:
             if self.restore:
                 count = restore_area_lights(objects)
@@ -94,12 +95,16 @@ class NWO_OT_EmissiveAreaLights(bpy.types.Operator):
                 lights, count, skipped = convert_to_area_lights(context, objects, coverage=self.coverage,
                     merge_gap=self.merge_gap, plane_distance=self.plane_distance, angle=self.angle,
                     offset=self.offset, both_sides=self.both_sides, power_scale=self.power_scale)
-                message = f'Created {lights} area lights for {count} emissive objects'
+                if lights:
+                    message = f'Created {lights} area lights for {count} emissive objects'
+                else:
+                    level = 'WARNING'
+                    message = 'No area lights created. Check emissive face assignments and material power'
                 if skipped:
-                    message += f'; skipped {skipped} objects that could not be converted'
+                    message += f'. Skipped {skipped} objects that could not be converted'
         finally:
             resume_previews(previews)
-        self.report({'INFO'}, message)
+        self.report({level}, message)
         return {'FINISHED'}
 
 

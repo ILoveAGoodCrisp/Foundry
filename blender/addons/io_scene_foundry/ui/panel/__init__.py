@@ -3,6 +3,8 @@ from pathlib import Path
 import webbrowser
 
 from ...icons import get_icon_id
+from ...animation_events import CUSTOM_OBJECT_FUNCTION, EVENT_TYPE_WRINKLE_MAP, object_function_identifier
+from ...tags.animation_names import REACH_PLUS_GAMES
 
 from ... import constants
 from ... import utils
@@ -17,6 +19,7 @@ import bpy
 from ...props.object import IgnoreReason
 from ...tools.object_visibility import visibility_items
 from ...tools.asset_types import draw_asset_type_menu
+from ...tools.animation.current_preview import draw_current_preview
 from ...tools.physics_preview import PREVIEW_SOURCE
 
 FOUNDRY_DOCS = r"https://halomods.com/Tools/Foundry"
@@ -65,7 +68,7 @@ def _draw_event_data_recovery(layout, data, game):
             row.prop(data, prop, text='Unsupported ' + prop.removeprefix('flag_').replace('_', ' ').title() + ' (clear)')
 
 BONE_COLLECTION_UI_GROUPS = (
-    ("Controls", ("FK", "IK", "Other")),
+    ("Controls", ("FK", "Face Controls", "IK", "Other")),
     ("Deform", ("Free Deform Bones", "Controlled Deform Bones", "Helper Deform Bones", "Face Deform Bones")),
     ("Game Data", ("Pedestal Bones", "Aim Bones")),
     ("Utility", ("Settings Control",)),
@@ -80,21 +83,6 @@ BONE_COLLECTION_UI_LABELS = {
     "Aim Bones": "Aim",
     "Settings Control": "Settings",
 }
-
-POSE_CONTROL_UI_GROUPS = (
-    ("Look", "VIEWZOOM"),
-    ("Gun", "CONSTRAINT_BONE"),
-    ("IK Blend", "CON_KINEMATIC"),
-    ("Limb Twist", "CON_ROTLIKE"),
-    ("Hand Posing", "VIEW_PAN"),
-    ("Finger IK", "CON_KINEMATIC"),
-    ("Finger Curl", "CON_ROTLIKE"),
-    ("Finger IK Follow", "CON_CHILDOF"),
-    ("IK Pole Follow", "CONSTRAINT_BONE"),
-    ("IK Root Follow", "CON_CHILDOF"),
-    ("Root Follow", "CON_CHILDOF"),
-    ("Other", "PROPERTIES"),
-)
 
 FINGER_IK_POSE_CONTROL_TOKENS = ("thumb", "index", "middle", "ring", "pinky", "finger")
 
@@ -128,7 +116,7 @@ def _event_influence_property_name(item) -> str:
         return f"{region_name} Influence" if region_name else "Wrinkle Map Influence"
 
     if event_type == "_connected_geometry_animation_event_type_object_function":
-        function_name = getattr(item, "object_function_name", "").strip()
+        function_name = object_function_identifier(item)
         return f"{function_name} Influence" if function_name else "Function Influence"
 
     return ""
@@ -203,7 +191,7 @@ def _event_influence_is_keyed_for_event_ui(action: bpy.types.Action, slot_identi
     if fcurves is None:
         return False
 
-    fcurve = fcurves.find(pose_bone.path_from_id(f'["{property_name}"]'))
+    fcurve = fcurves.find(pose_bone.path_from_id(f'["{bpy.utils.escape_identifier(property_name)}"]'))
     return fcurve is not None and bool(fcurve.keyframe_points)
 
 
@@ -309,8 +297,6 @@ def pose_control_group_name(prop_name: str) -> str:
             return "IK Root Follow"
         return "IK Blend"
     if any(token in lower_name for token in ("head", "eye", "look")):
-        if follows_root:
-            return "Root Follow"
         return "Look"
     if follows_root:
         return "Root Follow"
@@ -369,6 +355,36 @@ def has_snap_bake_pose_control(prop_name: str) -> bool:
 
 def pose_control_label(prop_name: str) -> str:
     return utils.formalise_string(prop_name)
+
+def pose_control_sections(arm):
+    """Include only sidebar sections supported by the active armature."""
+    sections = {}
+    settings = arm.pose.bones.get('CTRL_settings')
+    if settings is not None and arm.mode in {'OBJECT', 'POSE'}:
+        groups = {}
+        for key in sorted(settings.keys()):
+            if not key.startswith(('_', 'Hand space')):
+                groups.setdefault(pose_control_group_name(key), []).append(key)
+        for name, group_names in (
+            ('ik', ('IK Blend',)),
+            ('look', ('Look', 'Gun')),
+            ('follow', ('Limb Twist', 'IK Pole Follow', 'IK Root Follow', 'Root Follow')),
+            ('other', ('Other',)),
+        ):
+            keys = [key for group in group_names for key in groups.get(group, ())]
+            if keys:
+                sections[name] = keys
+        if any(pb.bone.get('foundry_foot_roll') == 'control' for pb in arm.pose.bones):
+            sections['feet'] = []
+        hand_keys = [key for group in ('Hand Posing', 'Finger IK', 'Finger Curl', 'Finger IK Follow')
+                     for key in groups.get(group, ())]
+        if hand_keys or any(arm.pose.bones.get(name + side)
+                            for name in ('IK_hand.', 'IK_wriste.') for side in ('L', 'R')):
+            sections['hands'] = hand_keys
+    if getattr(arm.data, 'collections_all', arm.data.collections):
+        sections['collections'] = []
+    return sections
+
 
 def _cinematic_event_script_attachment(event):
     attachment_key = event.script_attachment
@@ -597,12 +613,20 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
             col.operator("nwo.open_parent_asset", icon='BLENDER')
             col.prop(nwo, "parent_sidecar")
             if nwo.asset_type == 'single_animation':
-                col.prop(nwo, "animation_overlay")
+                if utils.uses_legacy_export(nwo.scene_project):
+                    from ...single_animation import draw_settings
+                    draw_settings(col, nwo)
+                else:
+                    col.prop(nwo, "animation_overlay")
                 self.draw_rig_ui(self.context, nwo)
                 self.draw_single_animation_events(nwo, box)
                 self.draw_single_animation_nodes(nwo, box)
         elif nwo.asset_type == 'single_animation':
-            col.prop(nwo, "animation_overlay")
+            if utils.uses_legacy_export(nwo.scene_project):
+                from ...single_animation import draw_settings
+                draw_settings(col, nwo)
+            else:
+                col.prop(nwo, "animation_overlay")
             self.draw_rig_ui(self.context, nwo)
             self.draw_single_animation_events(nwo, box)
             self.draw_single_animation_nodes(nwo, box)
@@ -611,11 +635,21 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                 self.draw_rig_ui(self.context, nwo)
                 self.draw_expandable_box(self.box.box(), nwo, 'output_tags')
                 self.draw_expandable_box(self.box.box(), nwo, 'model', 'Model Tags')
+            elif nwo.asset_type == 'multi_model' and project and project.game == 'halo2':
+                col.prop(nwo, 'halo2_multi_model_type', expand=True)
+                col.label(text='One asset per scene child collection')
+                self.draw_output_tag(col, nwo, nwo.halo2_multi_model_type)
                 
             elif nwo.asset_type == 'sky' and project and project.game not in {'halo1', 'halo2'}:
                 box = self.box.box()
                 col = box.column()
                 col.use_property_split = True
+                if project.game == 'halo4':
+                    draw_tag_path(col, nwo, 'template_model', text='Model Template',
+                                  asset_tag_path=utils.get_asset_tag('model'))
+                if project.game in {'halo3', 'halo3odst', 'halo4'}:
+                    draw_tag_path(col, nwo, 'template_scenery', text='Scenery Template',
+                                  asset_tag_path=utils.get_asset_tag('scenery'))
                 if project.game == 'reach':
                     col.prop(nwo, "sun_size")
                     col.prop(nwo, "sun_as_vmf_light")
@@ -647,57 +681,75 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                 
             elif nwo.asset_type == 'particle_model':
                 col.prop(nwo, 'particle_uses_custom_points')
+                if utils.get_game(nwo.scene_project, use_external=False) == 'halo2':
+                    draw_tag_path(col, nwo, 'template_particle_model')
+            elif nwo.asset_type == 'decorator_set' and utils.get_game(nwo.scene_project, use_external=False) in {'halo2', 'halo3', 'halo3odst', 'halo4', 'halo2a'}:
+                draw_tag_path(self.box.box(), nwo, 'template_decorator_set')
                 
             elif nwo.asset_type == 'cinematic':
                 box = self.box.box()
                 box.label(text="Cinematic")
-                box.operator("nwo.refresh_cinematic_controls", icon='FILE_REFRESH')
+                classic = utils.get_game(nwo.scene_project, use_external=False) in {'halo1', 'halo2'}
+                if classic:
+                    playback = box.row(align=True)
+                    playback.operator('nwo.haloscript_cinematic_action', text='Play Cinematic', icon='PLAY').action = 'PLAY'
+                    playback.operator('nwo.haloscript_cinematic_action', text='Stop', icon='SNAP_FACE').action = 'STOP'
+                else:
+                    box.operator("nwo.refresh_cinematic_controls", icon='FILE_REFRESH')
                 draw_tag_path(box, nwo, "cinematic_scenario")
                 scenario_path = Path(utils.get_tags_path(), utils.relative_path(nwo.cinematic_scenario))
-                scenario_exists = scenario_path.exists() and scenario_path.is_absolute() and scenario_path.is_file()
+                scenario_exists = scenario_path.is_absolute() and scenario_path.is_file()
+                if classic:
+                    bsp = box.row(align=True)
+                    bsp.enabled = scenario_exists
+                    bsp.label(text='BSP')
+                    bsp_name = Path(nwo.cinematic_bsp.replace('\\', '/')).stem
+                    bsp.operator_menu_enum('nwo.select_cinematic_bsp', 'bsp', text=bsp_name or 'Keep Current BSP')
                 col = box.column()
                 col.operator("nwo.copy_scenario", icon='COPY_ID')
                 row_import = col.row()
                 row_import.enabled = scenario_exists
                 row_import.operator("nwo.import_cinematic_scenario", icon='IMPORT')
                 col.separator()
-                row = col.row(align=True)
-                row.enabled = scenario_exists
-                row.prop(nwo, 'cinematic_zone_set')
-                row.operator_menu_enum("nwo.get_zone_sets", "zone_set", icon="DOWNARROW_HLT", text="")
+                if not classic:
+                    row = col.row(align=True)
+                    row.enabled = scenario_exists
+                    row.prop(nwo, 'cinematic_zone_set')
+                    row.operator_menu_enum("nwo.get_zone_sets", "zone_set", icon="DOWNARROW_HLT", text="")
                 
                 box_cin_set = box.box()
                 box_cin_set.label(text="Cinematic Settings")
                 col = box_cin_set.column()
                 col.use_property_split = True
                 project = utils.get_project(nwo.scene_project)
-                if project and project.game in {'halo3', 'halo3odst', 'halo4'}:
+                if classic or (project and project.game in {'halo3', 'halo3odst', 'halo4'}):
                     col.prop(nwo, "cinematic_disable_letterbox")
                 self.draw_script_field(col, nwo, "cinematic_header", "cinematic_header_text", "cinematic_header_use_text", "Header Script")
                 self.draw_script_field(col, nwo, "cinematic_footer", "cinematic_footer_text", "cinematic_footer_use_text", "Footer Script")
-                self.draw_script_field(col, nwo, "cinematic_skip_footer", "cinematic_skip_footer_text", "cinematic_skip_footer_use_text", "Skip Script")
-                col.separator()
-                col.prop(nwo, "cinematic_channel_type")
-                col.prop(nwo, "cinematic_easing_in_time")
-                col.prop(nwo, "cinematic_easing_out_time")
-                if project and project.game in {'halo3', 'halo3odst'}:
-                    col.prop(nwo, "cinematic_fade_in_color")
-                    col.prop(nwo, "cinematic_fade_in_time")
-                    col.prop(nwo, "cinematic_fade_out_color")
-                    col.prop(nwo, "cinematic_fade_out_time")
-                else:
-                    draw_tag_path(col, nwo, "cinematic_transition_settings")
-                col.separator()
-                col.prop(nwo, "cinematic_bink_movie")
-                if self.h4:
-                    col.prop(nwo, "cinematic_bink_movie_on_disc")
-                col.separator()
-                col.prop(nwo, "cinematic_outro")
-                if self.h4:
-                    col.prop(nwo, "cinematic_extra_memory_bink")
-                    col.prop(nwo, "cinematic_opaque_bink")
-                    col.prop(nwo, "cinematic_dont_stretch_bink")
-                    col.prop(nwo, "cinematic_dont_force_hologram_render")
+                if not classic:
+                    self.draw_script_field(col, nwo, "cinematic_skip_footer", "cinematic_skip_footer_text", "cinematic_skip_footer_use_text", "Skip Script")
+                    col.separator()
+                    col.prop(nwo, "cinematic_channel_type")
+                    col.prop(nwo, "cinematic_easing_in_time")
+                    col.prop(nwo, "cinematic_easing_out_time")
+                    if project and project.game in {'halo3', 'halo3odst'}:
+                        col.prop(nwo, "cinematic_fade_in_color")
+                        col.prop(nwo, "cinematic_fade_in_time")
+                        col.prop(nwo, "cinematic_fade_out_color")
+                        col.prop(nwo, "cinematic_fade_out_time")
+                    else:
+                        draw_tag_path(col, nwo, "cinematic_transition_settings")
+                    col.separator()
+                    col.prop(nwo, "cinematic_bink_movie")
+                    if self.h4:
+                        col.prop(nwo, "cinematic_bink_movie_on_disc")
+                    col.separator()
+                    col.prop(nwo, "cinematic_outro")
+                    if self.h4:
+                        col.prop(nwo, "cinematic_extra_memory_bink")
+                        col.prop(nwo, "cinematic_opaque_bink")
+                        col.prop(nwo, "cinematic_dont_stretch_bink")
+                        col.prop(nwo, "cinematic_dont_force_hologram_render")
                 
                 box_cin_scene = box.box()
                 box_cin_scene.label(text="Cinematic Scenes")
@@ -733,10 +785,12 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                     col_end.use_property_split = True
                     col_end.prop(cin_scene, "name")
                     col_end.prop(cin_scene, "scene")
-                    col_end.prop(cin_scene, "reset_object_lighting")
-                    self.draw_script_field(col_end, cin_scene, "header", "header_text", "header_use_text", "Script")
-                    self.draw_script_field(col_end, cin_scene, "footer", "footer_text", "footer_use_text", "Script")
-                self.draw_cinematic_extra_cameras(box, self.context.scene.nwo)
+                    if not classic:
+                        col_end.prop(cin_scene, "reset_object_lighting")
+                    self.draw_script_field(col_end, cin_scene, "header", "header_text", "header_use_text", "Header Script")
+                    self.draw_script_field(col_end, cin_scene, "footer", "footer_text", "footer_use_text", "Footer Script")
+                if not classic:
+                    self.draw_cinematic_extra_cameras(box, self.context.scene.nwo)
 
             
             # if nwo.asset_type in {'model', 'sky', 'scenario', 'animation', 'cinematic'}:
@@ -936,6 +990,8 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                 == "_connected_geometry_animation_event_type_object_function"
             ):
                 col.prop(item, "object_function_name")
+                if item.object_function_name == CUSTOM_OBJECT_FUNCTION:
+                    col.prop(item, "object_function_custom_name")
                 _draw_event_influence_property(col, item, nwo, self.context, single_animation=True, text="Function Value")
                 # col.prop(item, "name", text="Event Name")
             elif (
@@ -1000,6 +1056,9 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                     ('decals', "Decals"),
                     ('decorators', "Decorators"),
                 ]
+                game = utils.get_game(nwo.scene_project, use_external=False)
+                if capabilities.supports(game, 'structure_metadata'):
+                    sections.append(('structure_metadata', "Structure Metadata"))
                 if self.h4:
                     sections.append(('prefabs', "Prefabs"))
             case 'lighting':
@@ -1069,13 +1128,17 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         box.prop(nwo, "decorators_export_on_save", text="Export on Save")
 
     def draw_scenario_metadata(self, box: bpy.types.UILayout, nwo):
-        from ...props.scenario_authoring import METADATA_PROPERTIES, scenario_metadata_enabled
+        from ...props.scenario_authoring import metadata_properties, scenario_metadata_enabled
         box.label(text="Authored in Blender")
-        for prop in METADATA_PROPERTIES:
+        for prop in metadata_properties(nwo):
             box.prop(nwo, prop, text=prop.removesuffix('_from_blender').replace('_', ' ').title())
         if scenario_metadata_enabled(nwo):
             box.operator('nwo.export_scenario_metadata', icon='EXPORT')
             box.prop(nwo, 'scenario_metadata_export_on_save', text="Export on Save")
+
+    def draw_structure_metadata(self, box: bpy.types.UILayout, nwo):
+        box.operator('nwo.export_structure_metadata', icon='EXPORT')
+        box.prop(nwo, 'structure_metadata_export_on_save', text="Export on Save")
 
     def draw_airprobes(self, box: bpy.types.UILayout, nwo):
         box.prop(nwo, "airprobes_from_blender", text="Author in Blender")
@@ -1119,6 +1182,9 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
             draw_lightmap_settings(box_lightmapping, scene_nwo_export)
                     
         box_lightmapping.operator('nwo.lightmap', text=lighting_name, icon='LIGHT_SUN')
+        if self.asset_type == "scenario":
+            from ...tools.scenario.lightmap_charts import draw_panel
+            draw_panel(box_lightmapping, bpy.context)
     
     def draw_prefabs(self, box: bpy.types.UILayout, nwo):
         box.operator("nwo.export_prefabs", icon='EXPORT')
@@ -1372,6 +1438,7 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         self.draw_collision_model(box, nwo)
         self.draw_animation_graph(box, nwo, compact=True)
         self.draw_physics_model(box, nwo)
+        box.prop(nwo, "copy_referenced_tags")
     
     def draw_render_model(self, box: bpy.types.UILayout, nwo):
         col = box.column()
@@ -1885,6 +1952,9 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                 self.draw_expandable_box(box.box(), nwo, 'animation_copies')
             project = utils.get_project(nwo.scene_project)
             if project and project.game in {'halo1', 'halo2', 'halo3', 'halo3odst'}:
+                if nwo.main_armature:
+                    box.prop_search(nwo.main_armature.nwo, 'biped_controller_bone',
+                                    nwo.main_armature.data, 'bones')
                 self.draw_expandable_box(box.box(), nwo, 'blend_screens')
             elif nwo.main_armature:
                 self.draw_expandable_box(box.box(), nwo, 'rig_usages', 'Node Usages')
@@ -1965,6 +2035,8 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         sub = row.row(align=True)
         sub.operator("nwo.region_select", text="Select").select = True
         sub.operator("nwo.region_select", text="Deselect").select = False  
+        if self.asset_type == 'polyart':
+            draw_tag_path(box, region, 'template_polyart_asset')
     
     def draw_permutations_table(self, box, nwo):
         row = box.row()
@@ -2055,14 +2127,17 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
             col.operator("nwo.swap_material", icon='UV_SYNC_SELECT')
             
     def draw_custom_properties(self, box: bpy.types.UILayout, ob: bpy.types.Object):
+        from ...tags.function_driver import OBJECT_FUNCTIONS_PROPERTY
+
         custom_props = [k for k, v in ob.items() if not k.startswith("_") and not isinstance(v, str)]
+        authored = set(ob.get(OBJECT_FUNCTIONS_PROPERTY, '').split(','))
 
         change_colors_props = [k for k in custom_props if k in all_change_color_prop_names]
         weapon_props = [k for k in custom_props if k in ("Ammo", "Tether Distance")]
         shader_props = [k for k in custom_props if k == FORCED_SHADER_PERMUTATION]
-        function_props = [k for k in custom_props if k in game_functions]
+        function_props = [k for k in custom_props if k in game_functions and k not in authored]
         built_in_props = set(change_colors_props + weapon_props + shader_props + function_props)
-        tag_props = [k for k in custom_props if k.lower() == k and k and k not in built_in_props]
+        tag_props = [k for k in custom_props if k and (k.lower() == k or k in authored) and k not in built_in_props]
         if ob.animation_data is not None:
             # Imported function outputs are calculated by drivers, not edited here.
             driven_paths = {curve.data_path for curve in ob.animation_data.drivers}
@@ -2148,7 +2223,8 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         item = nwo.attachments[nwo.active_attachment_index]
         col = attachment_box.column()
         col.use_property_split = True
-        col.prop(item, "invisible")
+        if utils.get_game() != 'halo1':
+            col.prop(item, "invisible")
         row = col.row(align=True)
         row.prop(item, "marker_name")
         if bpy.ops.nwo.get_actor_attachment_marker.poll():
@@ -2164,6 +2240,20 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         nwo = arm.nwo
         col = box.column()
         col.use_property_split = True
+        game = utils.get_game(self.scene_nwo.scene_project)
+        if game != 'halo1':
+            from .cinematic_lighting import draw_actor_lighting
+            draw_actor_lighting(col, arm, self.scene)
+        if game in {'halo1', 'halo2'}:
+            col.prop(nwo, "effect_object")
+            if game == 'halo2':
+                col.prop(nwo, "no_lightmap_shadow", text="Disable Actor Shadows")
+            col.label(text="Skip Actor If Game Is:")
+            col.prop(nwo, "override_1_player", invert_checkbox=True)
+            col.prop(nwo, "override_2_player", invert_checkbox=True)
+            self.draw_script_field(col, nwo, "override_script", "override_script_text",
+                                   "override_script_use_text", "Actor Condition")
+            return
         col.prop(nwo, "cinematic_lighting")
         if nwo.cinematic_lighting == 'TEMPLATE':
             for index, assignment in enumerate(nwo.cinematic_lighting_templates):
@@ -2176,13 +2266,13 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                     icon_value=utils.get_tag_editor_icon_id()).assignment_index = index
         elif nwo.cinematic_lighting in {'PERSIST', 'PER_SHOT'}:
             col.prop(nwo, "cinematic_lighting_template")
-        row = col.row(align=True)
-        row.prop(nwo, "cinematic_lighting_marker")
-        if bpy.ops.nwo.get_model_markers.poll():
-            row.operator_menu_enum("nwo.get_model_markers", "marker", icon="DOWNARROW_HLT", text="")
-        row = col.row(align=True)
-        row.enabled = nwo.cinematic_lighting in {'PERSIST', 'PER_SHOT'}
-        row.operator("nwo.open_cinematic_lighting_tag", icon_value=utils.get_tag_editor_icon_id(), text=f"Open Cinematic Lighting Tag for Shot {self.scene.nwo.current_shot}")
+        if nwo.cinematic_lighting in {'PERSIST', 'PER_SHOT'}:
+            row = col.row(align=True)
+            row.prop(nwo, "cinematic_lighting_marker")
+            if bpy.ops.nwo.get_model_markers.poll():
+                row.operator_menu_enum("nwo.get_model_markers", "marker", icon="DOWNARROW_HLT", text="")
+            col.operator("nwo.open_cinematic_lighting_tag", icon_value=utils.get_tag_editor_icon_id(),
+                         text=f"Open Cinematic Lighting Tag for Shot {self.scene.nwo.current_shot}")
         col.separator()
         col.prop(nwo, "object_source")
         col.label(text="Flags")
@@ -2273,61 +2363,95 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                 details.prop(collection, "is_visible", text="", icon=icon, emboss=False)
 
     def draw_armature_pose_controls(self, box: bpy.types.UILayout, arm: bpy.types.Object):
-        settings_bone = arm.pose.bones.get("CTRL_settings")
-        if settings_bone is None:
-            box.label(text="No CTRL_settings bone")
-            return
-
         from ...tools.rigging.animator import (
-            draw_animator_tools, draw_pose_section, draw_foot_controls,
-            draw_hand_attachment,
+            draw_animator_tools, draw_foot_controls, draw_hand_attachment, draw_pose_section, hand_properties,
         )
-        draw_animator_tools(box, arm)
-        custom_props = sorted(key for key in settings_bone.keys() if not key.startswith(("_", "Hand space")))
-        grouped_props = {group_name: [] for group_name, _ in POSE_CONTROL_UI_GROUPS}
-        for key in custom_props:
-            grouped_props.setdefault(pose_control_group_name(key), []).append(key)
+        context = self.context
+        state = context.scene.nwo
+        sections = pose_control_sections(arm)
+        items = [item for item in constants.POSE_CONTROL_PANEL_ITEMS if item[0] in sections]
+        if not items:
+            draw_animator_tools(box, arm)
+            return
+        show_names = not utils.get_prefs().sidebar_icons_only
+        name_factor = sidebar.name_split_factor(context, (item[1] for item in items)) if show_names else 0.0
+        if context.region is not None and name_factor > 0.35:
+            show_names = False
+        row = (box.split(factor=name_factor, align=True)
+               if show_names else box.row(align=True))
+        navigation = row.column(align=True)
+        content = row.column(align=True)
+        rail = navigation.box()
+        active = set(state.rig_pose_active_panels).intersection(sections)
+        pinned = state.rig_pose_pinned_panels
+        if not active and state.rig_pose_active_panels:
+            active = {items[0][0]}
+        for name, label, _, icon, _ in items:
+            if name == 'collections':
+                rail = navigation.box()
+            tab = rail.row(align=True)
+            tab.scale_x = 1.0 if show_names else 1.2
+            tab.scale_y = 1.2
+            tab.operator('nwo.pose_panel_set', text=label if show_names else '',
+                         icon=icon, emboss=name in active, depress=name in pinned).panel = name
+
+        settings = arm.pose.bones.get('CTRL_settings')
+        if settings is not None and arm.mode in {'OBJECT', 'POSE'}:
+            draw_animator_tools(content, arm)
 
         def draw_properties(layout, keys):
             col = layout.column(align=True)
             col.use_property_split = True
             for key in keys:
-                row = col.row(align=True)
-                row.prop(settings_bone, f'["{key}"]', text=key)
+                prop_row = col.row(align=True)
+                path = f'["{bpy.utils.escape_identifier(key)}"]'
+                prop_row.prop(settings, path, text=key)
                 if has_snap_bake_pose_control(key):
-                    op = row.operator("nwo.bake_ik_control", text="", icon='FILE_REFRESH')
+                    op = prop_row.operator('nwo.bake_ik_control', text='', icon='FILE_REFRESH')
                     op.prop_name = key
                     op.direction = 'TOGGLE'
 
-        def draw_groups(name, label, groups):
-            keys = [key for group in groups for key in grouped_props.get(group, ())]
-            if keys:
-                body = draw_pose_section(box, name, label)
-                if body is not None:
-                    draw_properties(body, keys)
-
-        draw_groups('ik', 'IK / FK', ('IK Blend',))
-        if any(pb.bone.get('foundry_foot_roll') == 'control' for pb in arm.pose.bones):
-            box.operator('nwo.plant_foot', text='Plant Foot…')
-            draw_foot_controls(box, arm)
-
-        hand_keys = [key for group in ('Hand Posing', 'Finger IK', 'Finger Curl')
-                     for key in grouped_props.get(group, ())]
-        if hand_keys or any(arm.pose.bones.get(name) for name in ('IK_hand.L', 'IK_hand.R', 'IK_wriste.L', 'IK_wriste.R')):
-            for side, label in (('L', 'Left Hand'), ('R', 'Right Hand')):
-                keys = [key for key in hand_keys if key.lower().endswith(('_'+side.lower(), '.'+side.lower()))]
-                if not keys and not any(arm.pose.bones.get(name) for name in ('IK_hand.'+side, 'IK_wriste.'+side)):
-                    continue
-                hand = draw_pose_section(box, 'hand_'+side.lower(), label)
-                if hand is not None:
-                    draw_hand_attachment(hand, arm, side)
-                    hand.operator('nwo.grip_pose', text='Apply / Save Hand Pose…').side = side
-                    draw_properties(hand, keys)
-            draw_properties(box, [key for key in hand_keys if not key.lower().endswith(('_l', '_r', '.l', '.r'))])
-
-        draw_groups('look', 'Look & Weapon', ('Look', 'Gun'))
-        draw_groups('follow', 'Follow & Twist', ('Limb Twist', 'IK Pole Follow', 'IK Root Follow', 'Root Follow', 'Finger IK Follow'))
-        draw_groups('other', 'Other Controls', ('Other',))
+        for name, label, _, _, _ in items:
+            if name not in active:
+                continue
+            body = content.box()
+            header = body.row(align=True)
+            collapsed = name in state.rig_pose_collapsed_panels
+            header.operator('nwo.pose_panel_expand', text=label,
+                            icon='TRIA_RIGHT' if collapsed else 'TRIA_DOWN', emboss=False).panel = name
+            header.operator('nwo.pose_panel_pin', text='',
+                            icon='PINNED' if name in pinned else 'UNPINNED', emboss=False).panel = name
+            if collapsed:
+                continue
+            if name == 'collections':
+                self.draw_bone_collections(body, arm)
+                continue
+            body.operator_context = 'INVOKE_DEFAULT'
+            if name == 'feet':
+                body.operator('nwo.plant_foot', text='Plant Foot…')
+                draw_foot_controls(body, arm)
+            elif name == 'hands':
+                keys_by_side = {'L': [], 'R': [], '': []}
+                for key in sections[name]:
+                    # Follow properties can put the side before the rest of the name.
+                    side = next((part[-1].upper() for part in key.lower().split()
+                                 if part.endswith(('_l', '_r', '.l', '.r'))), '')
+                    keys_by_side[side].append(key)
+                for side, hand_label in (('L', 'Left Hand'), ('R', 'Right Hand')):
+                    keys = keys_by_side[side]
+                    if not keys and not any(arm.pose.bones.get(bone + side) for bone in ('IK_hand.', 'IK_wriste.')):
+                        continue
+                    hand = draw_pose_section(body, 'hand_' + side.lower(), hand_label)
+                    if hand is not None:
+                        draw_hand_attachment(hand, arm, side)
+                        if hand_properties(arm, side):
+                            hand.operator('nwo.grip_pose', text='Apply / Save Hand Pose…').side = side
+                        draw_properties(hand, keys)
+                if keys_by_side['']:
+                    body.label(text='Shared Hand Controls')
+                    draw_properties(body, keys_by_side[''])
+            else:
+                draw_properties(body, sections[name])
 
     def draw_cinematic_extra_cameras(self, box, settings):
         box = box.box()
@@ -2367,6 +2491,35 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         col.use_property_split = True
         self.draw_script_field(col, nwo, "header", "header_text", "header_use_text", "Header Script")
         self.draw_script_field(col, nwo, "footer", "footer_text", "footer_use_text", "Footer Script")
+        game = utils.get_game(self.scene_nwo.scene_project)
+        if game in {'halo1', 'halo2'}:
+            col.prop(nwo, "cinematic_override_near_clip")
+            if nwo.cinematic_override_near_clip:
+                col.prop(camera.data, "clip_start", text="Near Clip")
+        if game == 'halo2':
+            col.prop(nwo, "cinematic_override_far_clip")
+            if nwo.cinematic_override_far_clip:
+                col.prop(camera.data, "clip_end", text="Far Clip")
+            col.separator()
+            col.prop(nwo, "cinematic_crossfade_duration")
+            if nwo.cinematic_crossfade_duration > 0:
+                col.prop(nwo, "cinematic_crossfade_exponent")
+            col.separator()
+            col.prop(camera.data.dof, "use_dof", text="Depth of Field")
+            if camera.data.dof.use_dof:
+                col.prop(camera.data.dof, "focus_object")
+                if camera.data.dof.focus_object is None:
+                    col.prop(camera.data.dof, "focus_distance")
+                col.prop(camera.data.dof, "aperture_fstop")
+            return
+        if game == 'halo1':
+            row = col.row()
+            row.prop(nwo, "cinematic_halo1_camera_mode", expand=True)
+            if nwo.cinematic_halo1_camera_mode == 'POINTS':
+                col.prop(nwo, "cinematic_camera_point_reduction", slider=True)
+            else:
+                col.operator('nwo.match_halo1_cinematic_fov', icon='CAMERA_DATA')
+            return
         col.separator()
         col.prop(nwo, "generate_looping_script")
         col.separator()
@@ -2410,6 +2563,28 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
     def draw_camera_screen_effect(self, box: bpy.types.UILayout, camera: bpy.types.Object):
         nwo = camera.nwo
         col = box.column()
+        project = utils.get_project(self.scene_nwo.scene_project)
+        if project is not None and project.game in {'reach', 'halo2a'}:
+            if nwo.screen_effects_initialized or nwo.screen_effects:
+                row = col.row()
+                row.template_list("NWO_UL_CinematicScreenEffects", "", nwo, "screen_effects",
+                                  nwo, "active_screen_effect_index", rows=3)
+                controls = row.column(align=True)
+                controls.operator("nwo.cinematic_screen_effect_edit", text="", icon='ADD').action = 'ADD'
+                remove = controls.row(align=True)
+                remove.enabled = bool(nwo.screen_effects)
+                remove.operator("nwo.cinematic_screen_effect_edit", text="", icon='REMOVE').action = 'REMOVE'
+                index = nwo.active_screen_effect_index
+                if index < len(nwo.screen_effects):
+                    effect = nwo.screen_effects[index]
+                    draw_tag_path(col, effect, "screen_effect", override_name="cinematic_screen_effect")
+                    timing = col.row(align=True)
+                    timing.prop(effect, "delay")
+                    if not effect.persist:
+                        timing.prop(effect, "duration")
+                    col.prop(effect, "persist")
+                return
+            col.operator("nwo.cinematic_screen_effect_edit", text="Add Screen Effect", icon='ADD').action = 'ADD'
         draw_tag_path(col, nwo, "screen_effect")
         row = col.row(align=True)
         row.prop(nwo, "screen_effect_delay")
@@ -2418,6 +2593,24 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
     def draw_camera_user_input(self, box: bpy.types.UILayout, camera: bpy.types.Object):
         nwo = camera.nwo
         col = box.column(align=True)
+        project = utils.get_project(self.scene_nwo.scene_project)
+        if project is not None and project.game in {'reach', 'halo2a'}:
+            if nwo.input_constraints_initialized or nwo.input_constraints:
+                row = col.row()
+                row.template_list("NWO_UL_CinematicInputConstraints", "", nwo, "input_constraints",
+                                  nwo, "active_input_constraint_index", rows=3)
+                controls = row.column(align=True)
+                controls.operator("nwo.cinematic_input_constraint_edit", text="", icon='ADD').action = 'ADD'
+                remove = controls.row(align=True)
+                remove.enabled = bool(nwo.input_constraints)
+                remove.operator("nwo.cinematic_input_constraint_edit", text="", icon='REMOVE').action = 'REMOVE'
+                index = nwo.active_input_constraint_index
+                if index >= len(nwo.input_constraints):
+                    return
+                nwo = nwo.input_constraints[index]
+                col.separator()
+            else:
+                col.operator("nwo.cinematic_input_constraint_edit", text="Add Input Constraint", icon='ADD').action = 'ADD'
         col.label(text="Input Bounds")
 
         grid = col.grid_flow(
@@ -2449,13 +2642,99 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
 
         row = col.row(align=True)
         row.prop(nwo, "user_input_bounds_delay", text="Delay")
-        row.prop(nwo, "user_input_bounds_time", text="End After")
+        row.prop(nwo, "user_input_bounds_time")
+
+    def draw_camera_texture_movies(self, box: bpy.types.UILayout, camera: bpy.types.Object):
+        settings = camera.nwo
+        row = box.row()
+        row.template_list("NWO_UL_CinematicTextureMovies", "", settings, "texture_movies",
+                          settings, "active_texture_movie_index", rows=3)
+        controls = row.column(align=True)
+        controls.operator("nwo.cinematic_texture_movie_edit", text="", icon='ADD').action = 'ADD'
+        remove = controls.row(align=True)
+        remove.enabled = bool(settings.texture_movies)
+        remove.operator("nwo.cinematic_texture_movie_edit", text="", icon='REMOVE').action = 'REMOVE'
+        index = settings.active_texture_movie_index
+        if index < len(settings.texture_movies):
+            cue = settings.texture_movies[index]
+            draw_tag_path(box, cue, "bink_movie", override_name="cinematic_texture_movie")
+            row = box.row(align=True)
+            row.prop(cue, "frame_offset")
+            row.prop(cue, "action")
+
+    def draw_halo1_screen_treatment(self, box: bpy.types.UILayout, camera: bpy.types.Object):
+        settings = camera.nwo.halo1_screen_treatment
+        col = box.column()
+        col.use_property_split = True
+        col.prop(settings, 'filter')
+        if settings.filter:
+            col.prop(settings, 'script_screen_light', index=0, text="Light Enhancement From")
+            col.prop(settings, 'script_screen_light', index=1, text="Light Enhancement To")
+            col.prop(settings, 'script_screen_desaturation', index=0, text="Desaturation From")
+            col.prop(settings, 'script_screen_desaturation', index=1, text="Desaturation To")
+            col.prop(settings, 'script_bool')
+            col.prop(settings, 'filter_time')
+        col.prop(settings, 'tint')
+        if settings.tint:
+            col.prop(settings, 'script_color')
+        col.prop(settings, 'convolution')
+        if settings.convolution:
+            col.prop(settings, 'script_screen_modes', index=0, text="Mode 1")
+            col.prop(settings, 'script_screen_modes', index=1, text="Mode 2")
+            col.prop(settings, 'script_screen_amount', index=0, text="Strength From")
+            col.prop(settings, 'script_screen_amount', index=1, text="Strength To")
+            col.prop(settings, 'convolution_time')
+        col.prop(settings, 'video')
+        if settings.video:
+            col.prop(settings, 'script_screen_noise')
+            col.prop(settings, 'script_screen_overbright')
+        col.prop(settings, 'script_value')
+        if settings.script_value:
+            col.prop(settings, 'value_index')
+            col.prop(settings, 'value')
+
+    def draw_camera_clip_planes(self, box: bpy.types.UILayout, camera: bpy.types.Object):
+        settings = camera.nwo
+        col = box.column()
+        col.use_property_split = True
+        col.prop(settings, 'cinematic_auto_clip')
+        if settings.cinematic_auto_clip:
+            col.prop(camera.data, 'clip_start', text="Near Clip")
+            col.prop(camera.data, 'clip_end', text="Far Clip")
+        row = box.row()
+        row.template_list("NWO_UL_CinematicClipPlanes", "", settings, "clip_planes",
+                          settings, "active_clip_plane_index", rows=3)
+        controls = row.column(align=True)
+        controls.operator("nwo.cinematic_clip_plane_edit", text="", icon='ADD').action = 'ADD'
+        remove = controls.row(align=True)
+        remove.enabled = bool(settings.clip_planes)
+        remove.operator("nwo.cinematic_clip_plane_edit", text="", icon='REMOVE').action = 'REMOVE'
+        index = settings.active_clip_plane_index
+        if index >= len(settings.clip_planes):
+            return
+        plane = settings.clip_planes[index]
+        box.prop(plane, "center")
+        box.prop(plane, "direction")
+        row = box.row(align=True)
+        row.prop(plane, "frame_start")
+        row.prop(plane, "frame_end")
+        box.operator("nwo.cinematic_clip_plane_edit", text="Add Actor", icon='ADD').action = 'ADD_SUBJECT'
+        for index, subject in enumerate(plane.subjects):
+            row = box.row(align=True)
+            row.prop(subject, "actor", text=subject.actor_name if subject.actor is None else "")
+            op = row.operator("nwo.cinematic_clip_plane_edit", text="", icon='REMOVE')
+            op.action = 'REMOVE_SUBJECT'
+            op.subject_index = index
 
     def draw_camera_actors(self, box: bpy.types.UILayout, camera: bpy.types.Object):
         nwo = camera.nwo
         box.use_property_split = False
-        box.prop(nwo, "use_lightmap", icon='SHADING_RENDERED')
-        if self.h4:
+        game = utils.get_game(self.scene_nwo.scene_project)
+        if game not in {'halo1', 'halo2'}:
+            box.prop(nwo, "use_lightmap", icon='SHADING_RENDERED')
+        if game == 'halo2':
+            box.prop(nwo, "use_high_res", text="Actors Use Highest LOD", icon='MESH_MONKEY')
+        elif self.h4:
             box.prop(nwo, "use_high_res", icon='MESH_MONKEY')
         row = box.row()
         row.prop(nwo, "actors_type", text=" ", expand=True)
@@ -2473,9 +2752,12 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         col.operator("nwo.camera_actor_remove", text="", icon='REMOVE')
         col.separator()
         col.operator("nwo.camera_actor_clear", text="", icon='CANCEL')
-        if nwo.actors and nwo.active_actor_index > -1:
+        if 0 <= nwo.active_actor_index < len(nwo.actors):
+            entry = nwo.actors[nwo.active_actor_index]
             row = box.row(align=True)
-            row.prop(nwo.actors[nwo.active_actor_index], "actor", icon='OUTLINER_OB_ARMATURE')
+            row.prop(entry, "actor", icon='OUTLINER_OB_ARMATURE')
+            if game == 'halo2' and nwo.actors_type == 'include':
+                box.prop(entry, "high_res", text="Highest LOD")
         row = box.row(align=True)
         row.operator("nwo.camera_actors_select", icon='RESTRICT_SELECT_OFF')
 
@@ -2516,8 +2798,6 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         if ob is None:
             row.label(text="Select an object to edit its Halo properties")
             return
-        if ob.type == 'MESH' and ob.data.users > 1:
-            box.label(text=f"Shared mesh: {ob.data.users} users")
 
         is_cinematic = self.asset_type == 'cinematic'
         nwo = ob.nwo
@@ -2525,8 +2805,16 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         col1.template_ID(context.view_layer.objects, "active", filter="AVAILABLE")
         if ob.type == 'CAMERA' and is_cinematic:
             self.draw_expandable_box(box.box(), self.scene_nwo, "camera_shot_properties", ob=ob)
-            self.draw_expandable_box(box.box(), self.scene_nwo, "camera_screen_effect", ob=ob)
-            self.draw_expandable_box(box.box(), self.scene_nwo, "camera_user_input", ob=ob)
+            if game not in {'halo1', 'halo2'}:
+                self.draw_expandable_box(box.box(), self.scene_nwo, "camera_screen_effect", ob=ob)
+            if game in {'halo3odst', 'reach', 'halo4', 'halo2a', 'corinth'}:
+                self.draw_expandable_box(box.box(), self.scene_nwo, "camera_user_input", ob=ob)
+            if game == 'halo1':
+                self.draw_expandable_box(box.box(), self.scene_nwo, "halo1_screen_treatment", "Screen Treatment", ob=ob)
+            if game == 'halo2a':
+                self.draw_expandable_box(box.box(), self.scene_nwo, "camera_texture_movies", "Texture Movies", ob=ob)
+            if game not in {'halo1', 'halo2'}:
+                self.draw_expandable_box(box.box(), self.scene_nwo, "camera_clip_planes", "Clipping Planes", ob=ob)
             box.operator("nwo.bake_visibility_to_keyframes", icon='DECORATE_KEYFRAME')
             box.operator("nwo.clear_visibility_keyframes", icon='X')
             markers = utils.get_timeline_markers(self.scene)
@@ -2615,25 +2903,43 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
             box.label(text='Frame' if self.asset_type != 'cinematic' else "Cinematic Actor")
             armature_col = box.column()
             armature_col.operator("nwo.select_child_objects", icon='CON_CHILDOF')
+            preview_row = armature_col.row()
+            preview_row.operator_context = 'INVOKE_DEFAULT'
+            preview_row.operator("nwo.preview_animation", icon='ACTION')
             if is_cinematic:
                 armature_col.separator()
                 box_cinematic = armature_col.box()
                 box_cinematic.label(text="Actor Properties")
                 col = box_cinematic.column()
                 col.use_property_split = True
+                source = nwo.classic_actor_source if game in {'halo1', 'halo2'} else 'CREATE'
+                if game in {'halo1', 'halo2'}:
+                    col.prop(nwo, "classic_actor_source")
+                    if source in {'USE', 'CREATE_ANEW'}:
+                        col.prop(nwo, "classic_actor_scenario_name")
                 draw_tag_path(col, nwo, "cinematic_object")
-                row = col.row(align=True)
-                row.prop(nwo, "cinematic_variant")
-                if bpy.ops.nwo.get_cinematic_model_variants.poll():
-                    row.operator_menu_enum("nwo.get_cinematic_model_variants", "variant", icon="DOWNARROW_HLT", text="")
+                if source == 'CREATE':
+                    row = col.row(align=True)
+                    row.prop(nwo, "cinematic_permutation" if game == 'halo1' else "cinematic_variant")
+                    if bpy.ops.nwo.get_cinematic_model_variants.poll():
+                        row.operator_menu_enum("nwo.get_cinematic_model_variants", "variant", icon="DOWNARROW_HLT", text="")
 
-                col.prop(nwo, "cinematic_animation_compression")
+                if game not in {'halo1', 'halo2'}:
+                    col.prop(nwo, "cinematic_animation_compression")
                 col.operator("nwo.update_actor", icon='FILE_REFRESH')
+                if game != 'halo1' and source in {'CREATE', 'CREATE_ANEW'} and Path(nwo.cinematic_object).suffix.lower() == '.biped':
+                    col.prop(nwo, "cinematic_clone_player_weapon")
+                    if nwo.cinematic_clone_player_weapon:
+                        col.prop(nwo, "cinematic_player_weapon_marker")
+                        col.prop(nwo, "cinematic_player_weapon_child_marker")
                 if not nwo.attachments:
                     armature_col.operator("nwo.actor_attachment_add", text="New Attachment", icon='ADD')
                 else:
                     self.draw_expandable_box(armature_col.box(), self.scene_nwo, "attachments", ob=ob)
                 self.draw_expandable_box(armature_col.box(), self.scene_nwo, "cinematic_lighting", ob=ob, panel_display_name="Actor Settings")
+                if game in REACH_PLUS_GAMES:
+                    self.draw_expandable_box(armature_col.box(), self.scene_nwo, "cinematic_animation_events",
+                                             ob=ob, panel_display_name="Animation Events")
                     
             elif utils.poll_ui(("model", "sky", "animation")):
                 armature_col.separator()
@@ -2916,6 +3222,8 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                 return
             elif self.asset_type == 'particle_model':
                 col.label(text="Particle Model")
+                if utils.get_game(use_external=False) in {'halo3', 'halo3odst'}:
+                    col.label(text="Each mesh is a separate particle variant")
                 return
             
             if self.asset_type in {'model', 'sky', 'scenario', 'prefab', 'polyart', 'resource'}:
@@ -2951,10 +3259,18 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
 
             if nwo.mesh_type == "_connected_geometry_mesh_type_physics":
                 col.operator('nwo.preview_physics', icon='PHYSICS')
+                if utils.get_game() == 'reach':
+                    col.prop(nwo, "physics_material_name")
                 row = col.row(align=True)
-                row.prop(nwo, "global_material", text="Physics Material")
+                row.prop(nwo, "global_material", text="Global Material" if utils.get_game() == 'reach' else "Physics Material")
                 row.menu("NWO_MT_AddGlobalMaterial", text="", icon='DOWNARROW_HLT')
+                if utils.get_game() == 'reach' and nwo.physics_material_name:
+                    col.prop(nwo, "physics_material_override_global")
                 col.prop(nwo, "mesh_primitive_type", text="Primitive Type")
+                if utils.get_game() in {'halo3', 'halo3odst'}:
+                    col.prop(nwo, "physics_constraint_child_frame", text="Child Frame")
+                    if nwo.physics_constraint_child_frame:
+                        col.label(text="Edit the child frame object's transform")
                 use_havok = nwo.rigid_body_type == 'HAVOK' and self.h4
                 if self.h4:
                     row = col.row()
@@ -3235,13 +3551,21 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
             
             #col.prop(nwo, "frame_override")
 
+            if (project and project.game in {'halo3', 'halo3odst'}
+                    and utils.poll_ui(("model", "sky", "multi_model"))
+                    and nwo.marker_type in {
+                        '_connected_geometry_marker_type_model', '_connected_geometry_marker_type_effects',
+                        '_connected_geometry_marker_type_garbage', '_connected_geometry_marker_type_hint',
+                        '_connected_geometry_marker_type_target'}):
+                col.prop(nwo, "marker_scale")
+
             if utils.poll_ui(("scenario",)):
                 col.use_property_split = True
                 self.draw_table_menus(col, nwo, ob)
 
             if nwo.marker_type in {'_connected_geometry_marker_type_scenario_object', '_connected_geometry_marker_type_decal',
                                   '_connected_geometry_marker_type_decorator', '_connected_geometry_marker_type_player_start',
-                                  '_connected_geometry_marker_type_cutscene_flag'}:
+                                  '_connected_geometry_marker_type_cutscene_flag', '_connected_geometry_marker_type_cubemap'}:
                 from ...tools.scenario.objects import draw_child_scenario
                 draw_child_scenario(col, nwo, project.game if project else 'reach')
 
@@ -3342,10 +3666,14 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                     if len(enum_options(game, 'player starting locations', 'flags')) > 1:
                         col.prop(nwo, 'player_start_survival_elite')
             elif nwo.marker_type == '_connected_geometry_marker_type_cutscene_flag':
+                col.prop(nwo, 'cutscene_flag_name')
                 if utils.get_project() and utils.get_project().game not in {'halo1', 'halo2'}:
                     col.prop(nwo, 'scenario_editor_folder')
                 if h4:
                     col.prop(nwo, 'cutscene_flag_source_bsp')
+            elif nwo.marker_type == '_connected_geometry_marker_type_cubemap':
+                from ...tools.scenario.cubemaps import draw_properties
+                draw_properties(col, nwo, project.game if project else 'reach')
             elif nwo.marker_type == "_connected_geometry_marker_type_game_instance":
                 from ...tools.haloscript_dropped_placements import draw as draw_kept_drop
                 draw_kept_drop(col, context)
@@ -3353,11 +3681,12 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                 tag_name = Path(nwo.marker_game_instance_tag_name).suffix.lower()
                 project = utils.get_project()
                 if project and project.game in {'halo2', 'halo3', 'halo3odst'}:
-                    from ...legacy.references import ASS_GAME_OBJECT_EXTENSIONS
-                    if tag_name and tag_name not in ASS_GAME_OBJECT_EXTENSIONS:
+                    from ...legacy.references import ass_game_object_extensions
+                    if tag_name and tag_name not in ass_game_object_extensions(project.game):
                         row = col.row()
                         row.alert = True
-                        row.label(text="ASS game objects require Scenery or Device Machine", icon='ERROR')
+                        kinds = 'Scenery, Device Machine or Crate' if project.game in {'halo3', 'halo3odst'} else 'Scenery or Device Machine'
+                        row.label(text=f"ASS game objects require {kinds}", icon='ERROR')
                 if tag_name not in (".prefab", ".cheap_light", ".light", ".leaf"):
                     row = col.row(align=True)
                     row.prop(
@@ -3555,7 +3884,9 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                                 text="Twist End",
                             )
                             col.separator()
-                            col.prop(nwo, "cone_angle", text="Cone Angle")
+                            if legacy:
+                                col.prop(nwo, "cone_angle_minimum", text="Cone Minimum")
+                            col.prop(nwo, "cone_angle", text="Cone Maximum" if legacy else "Cone Angle")
                             col.separator()
                             col.prop(
                                 nwo,
@@ -3601,6 +3932,9 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
             col = box.column()
             col.label(text='Frame', icon_value=get_icon_id('frame'))
             col.operator("nwo.select_child_objects", icon='CON_CHILDOF')
+            preview_row = col.row()
+            preview_row.operator_context = 'INVOKE_DEFAULT'
+            preview_row.operator("nwo.preview_animation", icon='ACTION')
             return
                 
 
@@ -3619,6 +3953,8 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         self.draw_expandable_box(self.box.box(), self.scene_nwo, "instance_proxies", ob=ob)
         
     def draw_mesh_properties(self, box, ob):
+        if ob.type == 'MESH' and ob.data.users > 1:
+            box.label(text=f"Shared mesh: {ob.data.users} users")
         if ob.data.nwo.mesh_type == '_connected_geometry_mesh_type_water_surface':
             box.label(text="Applies to water surfaces only", icon='INFO')
         if ob.type == 'MESH' and utils.is_corinth(self.context) and ob.data.shape_keys:
@@ -3995,6 +4331,11 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                         else:
                             col_props.prop(nwo, nwo.shader_type_property(), text="Shader Type")
 
+            if mat.node_tree:
+                box.operator('nwo.convert_material_game', text='Convert Nodes to Project Game', icon='NODETREE').material_name = mat.name
+                if mat.get('foundry_material_conversion_report'):
+                    box.operator('nwo.material_conversion_report', text='Conversion Report', icon='TEXT').material_name = mat.name
+
             # TEXTURE PROPS
             # First validate if Material has images
             if mat.node_tree:
@@ -4072,11 +4413,62 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                 col_props.prop(bitmap, "bitmap_shape")
             col_props.prop(bitmap, "reexport_tiff", text="Update source TIFF")
             
+    def draw_cinematic_animation_events(self, box, actor):
+        nwo = actor.nwo
+        events = nwo.cinematic_animation_events
+        if not events:
+            box.operator('nwo.edit_cinematic_animation_events', text='New Event', icon='ADD').operation = 'ADD'
+            return
+
+        row = box.row()
+        row.template_list('NWO_UL_CinematicAnimationEvents', '', nwo, 'cinematic_animation_events',
+                          nwo, 'active_cinematic_animation_event_index', rows=4)
+        buttons = row.column(align=True)
+        buttons.operator('nwo.edit_cinematic_animation_events', text='', icon='ADD').operation = 'ADD'
+        buttons.operator('nwo.edit_cinematic_animation_events', text='', icon='REMOVE').operation = 'REMOVE'
+        buttons.operator('nwo.edit_cinematic_animation_events', text='', icon='DUPLICATE').operation = 'DUPLICATE'
+        buttons.separator()
+        buttons.operator('nwo.edit_cinematic_animation_events', text='', icon='TRIA_UP').operation = 'UP'
+        buttons.operator('nwo.edit_cinematic_animation_events', text='', icon='TRIA_DOWN').operation = 'DOWN'
+
+        index = nwo.active_cinematic_animation_event_index
+        if not 0 <= index < len(events):
+            return
+        event = events[index]
+        col = box.column()
+        col.use_property_split = True
+        col.prop(event, 'shot')
+        col.prop(event, 'event_type')
+        if event.event_type == EVENT_TYPE_WRINKLE_MAP:
+            col.prop(event, 'wrinkle_map_face_region')
+            label = 'Wrinkle Map Factor'
+        else:
+            col.prop(event, 'object_function_name')
+            if event.object_function_name == CUSTOM_OBJECT_FUNCTION:
+                col.prop(event, 'object_function_custom_name')
+            label = 'Function Value'
+        col.use_property_decorate = True
+        col.prop(nwo, f'["{event.name}"]', text=label)
+        col.use_property_decorate = False
+        col.prop(event, 'use_frame_range')
+        if event.use_frame_range:
+            col.prop(event, 'frame_start')
+            col.prop(event, 'frame_end')
+
     def draw_cinematic_events(self, nwo, ob, box):
         workflow.draw_text(box, f"Shot {self.context.scene.nwo.current_shot} · Scene frame {self.context.scene.frame_current} · Shot frame {self.context.scene.nwo.shot_frame}", self.context, 'CAMERA_DATA')
         camera = self.context.scene.camera
         workflow.draw_text(box, f"Current camera: {camera.name if camera else 'None'}", self.context)
-        box.operator('object.select_camera', text='Select Current Camera', icon='OUTLINER_OB_CAMERA')
+        event = None
+        event_index = nwo.active_cinematic_event_index
+        if 0 <= event_index < len(nwo.cinematic_events):
+            event = nwo.cinematic_events[event_index]
+
+        row = box.row(align=True)
+        row.operator('object.select_camera', text='Select Current Camera', icon='OUTLINER_OB_CAMERA')
+        if event is not None:
+            row.operator('nwo.workflow_jump_event', text='Jump to Event Frame', icon='TIME').frame = event.frame
+
         row = box.row()
         row.template_list(
             "NWO_UL_CinematicEvents",
@@ -4098,13 +4490,13 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
             op = col.operator("nwo.transform_cinematic_event_frames", icon="FULLSCREEN_ENTER", text="")
             op.operation = 'SCALE'
         
-        if not (nwo.cinematic_events and nwo.active_cinematic_event_index > -1):
+        if event is None:
             return
         
+        game = utils.get_game()
+        classic = game in {'halo1', 'halo2'}
         col = box.column()
         col.use_property_split = True
-        event = nwo.cinematic_events[nwo.active_cinematic_event_index]
-        col.operator('nwo.workflow_jump_event', text='Jump to Event Frame', icon='TIME').frame = event.frame
         row = col.row()
         row.use_property_split = False
         row.prop(event, "type", expand=True)
@@ -4114,15 +4506,23 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         match event.type:
             case 'DIALOGUE':
                 draw_tag_path(col, event, "sound_tag")
-                draw_tag_path(col, event, "female_sound_tag")
+                if not classic:
+                    draw_tag_path(col, event, "female_sound_tag")
+                    if game in {'reach', 'halo2a'}:
+                        col.prop(event, "dialogue_use_fallback")
                 col.prop(event, "sound_scale")
                 col.prop(event, "actor")
-                row = col.row(align=True)
-                row.prop(event, "default_sound_effect")
-                row.operator_menu_enum("nwo.get_sound_effects", "fx", icon="DOWNARROW_HLT", text="")
-                col.prop(event, "subtitle")
-                col.prop(event, "female_subtitle")
-                col.prop(event, "subtitle_character")
+                if game == 'halo2':
+                    col.prop(event, "default_sound_effect")
+                elif not classic:
+                    row = col.row(align=True)
+                    row.prop(event, "default_sound_effect")
+                    row.operator_menu_enum("nwo.get_sound_effects", "fx", icon="DOWNARROW_HLT", text="")
+                if game != 'halo1':
+                    col.prop(event, "subtitle")
+                if not classic:
+                    col.prop(event, "female_subtitle")
+                    col.prop(event, "subtitle_character")
                 if self.scene.sequence_editor:
                     col.prop_search(
                         event,
@@ -4141,11 +4541,20 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                     row.operator_menu_enum("nwo.get_model_markers_event", "marker", icon="DOWNARROW_HLT", text="")
                 if self.h4:
                     col.prop(event, "effect_state")
+                    col.prop(event, "effect_size_scale")
                     col.prop(event, "function_a")
                     col.prop(event, "function_b")
                     col.prop(event, "looping")
             case 'SCRIPT':
                 col.prop(event, "script_type")
+                from ...tags.cinematic_cues import cue_available
+                supported = cue_available(game, event.script_type)
+                if classic:
+                    from ...export.classic_cinematic import script_event_supported
+                    supported = script_event_supported(game, event.script_type)
+                if not supported:
+                    col.label(text="This script type is unavailable in this game", icon='INFO')
+                    return
                 get_item_available = False
                 tag_path = _cinematic_event_script_target_tag_path(event)
                 if tag_path:
@@ -4159,6 +4568,7 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                         
                 match event.script_type:
                     case 'CUSTOM':
+                        col.prop(event, "actor")
                         self.draw_script_field(col, event, "script", "text", "script_use_text", "Script")
                     case 'WEAPON_TRIGGER_START' | 'WEAPON_TRIGGER_STOP':
                         draw_script_target("Actor")
@@ -4197,6 +4607,9 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                         draw_script_target()
                     case 'DAMAGE_OBJECT':
                         draw_script_target()
+                        if classic:
+                            draw_tag_path(col, event, "script_damage_tag")
+                            return
                         row = col.row()
                         row.prop(event, "script_region", text="Region")
                         if get_item_available:
@@ -4217,13 +4630,15 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                     case 'SOUND_CLASS_GAIN':
                         row = col.row()
                         row.prop(event, "script_text", text="Sound Class(es)")
-                        row.operator_menu_enum("nwo.get_sound_classes", "sound_class", icon="DOWNARROW_HLT", text="")
+                        if not classic:
+                            row.operator_menu_enum("nwo.get_sound_classes", "sound_class", icon="DOWNARROW_HLT", text="")
                         col.prop(event, "script_float", text="Gain (dB)")
                         col.prop(event, "script_seconds", text="Transition Time")
                     case 'SOUND_ENABLE_DUCKER' | 'SOUND_DISABLE_DUCKER':
                         row = col.row()
                         row.prop(event, "script_text", text="Sound Class(es)")
-                        row.operator_menu_enum("nwo.get_sound_classes", "sound_class", icon="DOWNARROW_HLT", text="")
+                        if not classic:
+                            row.operator_menu_enum("nwo.get_sound_classes", "sound_class", icon="DOWNARROW_HLT", text="")
                     case 'START_GLOBAL_EFFECT':
                         row = col.row()
                         row.prop(event, "default_sound_effect", text="Sound Effect")
@@ -4236,11 +4651,56 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                         row.operator_menu_enum("nwo.get_sound_effects", "fx", icon="DOWNARROW_HLT", text="")
                     case 'SET_GRAVITY':
                         col.prop(event, "script_float", text="Gravity Scale")
+                    case 'MOVE_ATTACHMENTS':
+                        col.prop(event, "actor")
+                        col.prop(event, "script_move_from")
+                        col.prop(event, "script_move_to")
+                        col.prop(event, "script_move_child")
+                    case 'SCREEN_FILTER':
+                        col.prop(event, "script_screen_light", index=0, text="Light Enhancement From")
+                        col.prop(event, "script_screen_light", index=1, text="Light Enhancement To")
+                        col.prop(event, "script_screen_desaturation", index=0, text="Desaturation From")
+                        col.prop(event, "script_screen_desaturation", index=1, text="Desaturation To")
+                        col.prop(event, "script_bool", text="Additive")
+                        col.prop(event, "script_seconds", text="Duration")
+                    case 'SCREEN_TINT':
+                        col.prop(event, "script_color", text="Desaturation Tint")
+                    case 'SCREEN_CONVOLUTION':
+                        col.prop(event, "script_screen_modes", index=0, text="Mode 1")
+                        col.prop(event, "script_screen_modes", index=1, text="Mode 2")
+                        col.prop(event, "script_screen_amount", index=0, text="Strength From")
+                        col.prop(event, "script_screen_amount", index=1, text="Strength To")
+                        col.prop(event, "script_seconds", text="Duration")
+                    case 'SCREEN_VIDEO':
+                        col.prop(event, "script_screen_noise")
+                        col.prop(event, "script_screen_overbright")
+                    case 'ENV_ATTENUATION':
+                        col.prop(event, "script_env_attenuation", index=0, text="Attenuation From")
+                        col.prop(event, "script_env_attenuation", index=1, text="Attenuation To")
+                        col.prop(event, "script_seconds", text="Duration")
+                    case 'ENV_BITMAP':
+                        draw_tag_path(col, event, "script_env_bitmap")
+                    case 'ENV_TINT':
+                        col.prop(event, "script_color", text="Perpendicular Tint")
+                        col.prop(event, "script_env_brightness", index=0, text="Perpendicular Brightness")
+                        col.prop(event, "script_env_parallel")
+                        col.prop(event, "script_env_brightness", index=1, text="Parallel Brightness")
+                    case 'ENV_DYNAMIC':
+                        col.prop(event, "script_bool", text="Enable Dynamic Reflections")
+                        row = col.row()
+                        row.enabled = event.script_bool
+                        row.prop(event, "script_env_filtering")
+                    case 'CAMERA_PREDICT':
+                        col.prop(event, "script_predict_shot")
+                        col.prop(event, "script_predict_frame")
                         
             case 'MUSIC':
                 draw_tag_path(col, event, "music")
                 col.prop(event, "stop", text="Stop Music / Foley")
             case 'FUNCTION':
+                if game == 'halo1':
+                    col.label(text="Function cues are unavailable in Halo 1", icon='INFO')
+                    return
                 col.prop(event, "actor")
                 row = col.row(align=True)
                 row.prop(event, "function_name")
@@ -4264,6 +4724,9 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
 
         if self.asset_type == 'cinematic':
             return self.draw_cinematic_events(self.context.scene.nwo, ob, box) # cinematic events are scene specific
+
+        if draw_current_preview(context, box):
+            return
 
         row = box.row()
         if not scene_nwo.animations:
@@ -4312,6 +4775,12 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                 workflow.draw_text(box, str(exc), context, 'ERROR')
 
         col = box.column()
+        companions = col.column(align=True)
+        companions.operator_context = 'INVOKE_DEFAULT'
+        if utils.get_game(use_external=False) in REACH_PLUS_GAMES:
+            companions.operator('nwo.load_animation_sync_participant', icon='OUTLINER_OB_ARMATURE')
+        companions.operator('nwo.preview_current_animation', icon='PLAY')
+        companions.operator('nwo.load_animation_weapon', icon='CON_CHILDOF')
         row = col.row()
         row.use_property_split = True
         row.prop(animation, "animation_type")
@@ -4322,7 +4791,9 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
             row.use_property_split = True
             row.prop_search(animation, "blend_screen", scene_nwo, "blend_screens")
             if not animation.external:
-                col.operator('nwo.generate_blend_screen_poses', icon='ANIM')
+                row = col.row(align=True)
+                row.operator('nwo.generate_blend_screen_poses', text='Regenerate Aim Keys', icon='ANIM')
+                row.operator('nwo.generate_blend_screen_poses', text='New Authored Screen', icon='ADD').create_screen = True
 
         is_composite = animation.animation_type == 'composite'
 
@@ -4655,6 +5126,8 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                 == "_connected_geometry_animation_event_type_object_function"
             ):
                 col.prop(item, "object_function_name")
+                if item.object_function_name == CUSTOM_OBJECT_FUNCTION:
+                    col.prop(item, "object_function_custom_name")
                 _draw_event_influence_property(col, item, animation, self.context, text="Function Value")
                 # col.prop(item, "name", text="Event Name")
             elif (
@@ -4882,6 +5355,9 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         col.operator("nwo.shader_farm", text=f"Batch Build {shader_type}s", icon_value=get_icon_id("material_exporter"))
         col.separator()
         col.operator("nwo.shader_to_nodes_bulk", text=f"Convert {shader_type}s to Blender Materials", icon='NODE_MATERIAL')
+        col.operator('nwo.convert_material_game', text='Convert Existing Nodes to Project Game', icon='NODETREE').scope = 'SELECTED'
+        if self.context.scene.get('foundry_material_conversion_batch_report'):
+            col.operator('nwo.material_conversion_report', text='Last Conversion Report', icon='TEXT')
         col.operator("nwo.rebuild_foundry_mesh_previews", icon='FILE_REFRESH')
         if h4:
             col.operator("nwo.shader_to_material", text="Convert Shaders to Material Tags", icon_value=get_icon_id("material_exporter"))
@@ -5077,6 +5553,73 @@ class NWO_OT_ToggleBoneCollectionSelection(bpy.types.Operator):
         context.view_layer.update()
         return {'FINISHED'}
             
+class NWO_OT_PosePanelSet(bpy.types.Operator):
+    bl_idname = 'nwo.pose_panel_set'
+    bl_label = 'Switch Pose Controls Panel'
+    bl_options = {'INTERNAL'}
+
+    panel: bpy.props.EnumProperty(items=constants.POSE_CONTROL_PANEL_ITEMS, options={'SKIP_SAVE'})
+    multi: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    pin: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    @classmethod
+    def description(cls, context, properties):
+        description = next(item[2] for item in constants.POSE_CONTROL_PANEL_ITEMS if item[0] == properties.panel)
+        return description + '\n\nShift+Click to select multiple\nCtrl+Click to pin'
+
+    def execute(self, context):
+        state = context.scene.nwo
+        active, pinned = set(state.rig_pose_active_panels), set(state.rig_pose_pinned_panels)
+        if self.pin:
+            if self.panel in pinned:
+                pinned.remove(self.panel)
+                active.discard(self.panel)
+            else:
+                pinned.add(self.panel)
+                active.add(self.panel)
+        elif self.multi and self.panel in active:
+            active.remove(self.panel)
+        else:
+            active.add(self.panel)
+        if not self.multi and not self.pin:
+            active.intersection_update(pinned | {self.panel})
+        state.rig_pose_active_panels, state.rig_pose_pinned_panels = active, pinned
+        return {'FINISHED'}
+
+    def invoke(self, context, event):
+        self.multi, self.pin = event.shift, event.ctrl
+        return self.execute(context)
+
+
+class NWO_OT_PosePanelPin(bpy.types.Operator):
+    bl_idname = 'nwo.pose_panel_pin'
+    bl_label = 'Pin/Unpin Pose Controls Panel'
+    bl_description = 'Keep this panel visible when selecting another panel'
+    bl_options = {'INTERNAL'}
+
+    panel: bpy.props.EnumProperty(items=constants.POSE_CONTROL_PANEL_ITEMS, options={'SKIP_SAVE'})
+
+    def execute(self, context):
+        state = context.scene.nwo
+        state.rig_pose_pinned_panels = set(state.rig_pose_pinned_panels) ^ {self.panel}
+        # The visible section may be the fallback for a different rig or mode.
+        state.rig_pose_active_panels = set(state.rig_pose_active_panels) | {self.panel}
+        return {'FINISHED'}
+
+
+class NWO_OT_PosePanelExpand(bpy.types.Operator):
+    bl_idname = 'nwo.pose_panel_expand'
+    bl_label = 'Expand/Collapse Pose Controls Panel'
+    bl_options = {'INTERNAL'}
+
+    panel: bpy.props.EnumProperty(items=constants.POSE_CONTROL_PANEL_ITEMS, options={'SKIP_SAVE'})
+
+    def execute(self, context):
+        state = context.scene.nwo
+        state.rig_pose_collapsed_panels = set(state.rig_pose_collapsed_panels) ^ {self.panel}
+        return {'FINISHED'}
+
+
 class NWO_PT_FoundryPoseControls(bpy.types.Panel):
     bl_label = "Pose Controls"
     bl_space_type = "VIEW_3D"
@@ -5084,30 +5627,6 @@ class NWO_PT_FoundryPoseControls(bpy.types.Panel):
     bl_category = "Foundry Pose Controls"
 
     draw_armature_pose_controls = NWO_FoundryPanelProps.draw_armature_pose_controls
-
-    @classmethod
-    def poll(cls, context):
-        arm = context.object
-        return bool(
-            context.scene is not None and hasattr(context.scene, 'nwo')
-            and arm is not None and arm.type == 'ARMATURE'
-            and context.mode in {'OBJECT', 'POSE'}
-            and arm.pose.bones.get('CTRL_settings') is not None
-        )
-
-    def draw(self, context):
-        self.layout.label(text=context.object.name, icon='ARMATURE_DATA')
-        self.draw_armature_pose_controls(self.layout, context.object)
-
-
-class NWO_PT_FoundryBoneCollections(bpy.types.Panel):
-    bl_label = "Bone Collections"
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_category = "Foundry Pose Controls"
-    bl_order = 1
-    bl_options = {'DEFAULT_CLOSED'}
-
     draw_bone_collections = NWO_FoundryPanelProps.draw_bone_collections
 
     @classmethod
@@ -5116,11 +5635,17 @@ class NWO_PT_FoundryBoneCollections(bpy.types.Panel):
         return bool(
             context.scene is not None and hasattr(context.scene, 'nwo')
             and arm is not None and arm.type == 'ARMATURE'
-            and getattr(arm.data, 'collections_all', arm.data.collections)
+            and (getattr(arm.data, 'collections_all', arm.data.collections)
+                 or (context.mode in {'OBJECT', 'POSE'} and arm.pose.bones.get('CTRL_settings') is not None))
         )
 
+    def draw_header_preset(self, context):
+        self.layout.operator('nwo.open_foundry_window', text='', icon='WINDOW', emboss=False).panel = 'POSE_CONTROLS'
+
     def draw(self, context):
-        self.draw_bone_collections(self.layout, context.object)
+        self.context = context
+        self.layout.label(text=context.object.name, icon='ARMATURE_DATA')
+        self.draw_armature_pose_controls(self.layout, context.object)
 
 
 class NWO_ShaderEditorMaterialPanel(bpy.types.Panel):

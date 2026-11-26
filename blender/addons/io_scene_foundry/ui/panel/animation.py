@@ -11,11 +11,13 @@ import bpy
 from mathutils import Matrix
 
 from ...tags.animation_graph import AnimationGraphTag
+from ...animation_events import CUSTOM_OBJECT_FUNCTION, object_function_identifier
 
 from ...props.scene import NWO_AnimationBlendAxisItems, NWO_AnimationGroupItems, NWO_AnimationLeavesItems, NWO_AnimationPhaseSetsItems, NWO_AnimationPropertiesGroup
 from ...props.scene import _animation_type_items, _animation_space_items, _movement_items
 from ... import constants
 from ... import utils
+from ...single_animation import copy_settings as copy_single_animation_settings
 from ...icons import get_icon_id
 from ...tools.animation import animation_name
 
@@ -231,7 +233,7 @@ def _event_influence_property_name(event) -> str:
         return f"{region_name} Influence" if region_name else "Wrinkle Map Influence"
 
     if event_type == '_connected_geometry_animation_event_type_object_function':
-        function_name = getattr(event, "object_function_name", "").strip()
+        function_name = object_function_identifier(event)
         return f"{function_name} Influence" if function_name else "Function Influence"
 
     return ""
@@ -316,7 +318,7 @@ def _event_influence_action(animation, armature: bpy.types.Object, single_animat
 
 
 def _event_influence_data_path(pose_bone: bpy.types.PoseBone, property_name: str) -> str:
-    return pose_bone.path_from_id(f'["{property_name}"]')
+    return pose_bone.path_from_id(f'["{bpy.utils.escape_identifier(property_name)}"]')
 
 
 def _event_influence_fcurve(action: bpy.types.Action, slot_identifier: str, pose_bone: bpy.types.PoseBone, property_name: str, create: bool = False):
@@ -566,12 +568,12 @@ def _configure_single_animation_scene(scene: bpy.types.Scene, animation, parent_
     scene_nwo.is_child_asset = True
     scene_nwo.parent_asset = parent_blend
     scene_nwo.parent_sidecar = parent_sidecar
-    scene_nwo.animation_overlay = animation.animation_type == 'overlay'
-    scene_nwo.animations.clear()
+    copy_single_animation_settings(scene_nwo, animation)
     _copy_property_collection(animation.animation_events, scene_nwo.animation_events)
     _copy_property_collection(animation.animation_nodes, scene_nwo.animation_nodes)
     scene_nwo.active_animation_event_index = min(animation.active_animation_event_index, len(scene_nwo.animation_events) - 1) if scene_nwo.animation_events else 0
     scene_nwo.active_animation_node_index = min(animation.active_animation_node_index, len(scene_nwo.animation_nodes) - 1) if scene_nwo.animation_nodes else 0
+    scene_nwo.animations.clear()
 
 
 def _configure_child_animation_scene(scene: bpy.types.Scene, animations, parent_blend: str, parent_sidecar: str):
@@ -599,9 +601,11 @@ def _configure_child_animation_scene(scene: bpy.types.Scene, animations, parent_
 
 def _write_animation_asset_blend(context: bpy.types.Context, blend_path: Path, animations, asset_type: str, parent_blend: str, parent_sidecar: str):
     blend_path.parent.mkdir(parents=True, exist_ok=True)
-    temp_scene = context.scene.copy()
-    temp_scene.name = f"{context.scene.name} {blend_path.with_suffix("").name}"
-    owners = _scene_animation_owners(context.scene)
+    # Animation records and their rig belong to the main asset scene.
+    source_scene = next((scene for scene in bpy.data.scenes if scene.nwo.is_main_scene), context.scene)
+    temp_scene = source_scene.copy()
+    temp_scene.name = f"{source_scene.name} {blend_path.with_suffix("").name}"
+    owners = _scene_animation_owners(source_scene)
     snapshots = [_snapshot_animation_owner(owner) for owner in owners]
     try:
         if asset_type == 'single_animation':
@@ -903,7 +907,9 @@ class NWO_UL_AnimProps_Events(bpy.types.UIList):
                     event_label = bpy.types.UILayout.enum_item_name(item, "frame_name", item.frame_name)
                     layout.label(text=f"{item.frame_frame} - {event_label}", icon_value=get_icon_id("animation_event"))
             case '_connected_geometry_animation_event_type_object_function':
-                layout.label(text=f"Event Function {item.object_function_name.rpartition('_')[2].upper()}", icon='GRAPH')
+                name = object_function_identifier(item)
+                label = name if item.object_function_name == CUSTOM_OBJECT_FUNCTION else name.rpartition('_')[2].upper()
+                layout.label(text=f"Event Function {label}", icon='GRAPH')
             case '_connected_geometry_animation_event_type_import':
                 layout.label(text=f"{item.frame_frame} - {item.import_name}", icon_value=get_icon_id("anim_overlay"))
             case '_connected_geometry_animation_event_type_wrinkle_map':
@@ -1028,6 +1034,9 @@ class NWO_OT_DeleteAnimation(bpy.types.Operator):
         current_animation_index = scene_nwo.active_animation_index
         animation = scene_nwo.animations[current_animation_index]
         if animation:
+            from ...props.scene import clear_animation_companions
+
+            clear_animation_companions(scene_nwo.id_data, context)
             if self.delete_actions:
                 self.action_map(scene_nwo.animations)
             utils.clear_animation(animation)
@@ -1518,7 +1527,6 @@ class NWO_OT_AnimationMoveToOwnBlend(bpy.types.Operator):
         asset_path = utils.get_asset_path_full()
         blend_path = Path(utils.get_asset_path_full(), "animations", animation.name).with_suffix(".blend")
         gr2_path = Path(asset_path, "export", "animations", animation.name).with_suffix(".gr2")
-        is_overlay = animation.animation_type == 'overlay'
         animation.external = True
         animation.gr2_path = utils.relative_path(gr2_path)
         animation.blend_path = utils.relative_path(blend_path)
@@ -1536,6 +1544,7 @@ class NWO_OT_AnimationMoveToOwnBlend(bpy.types.Operator):
         
         scene = bpy.context.scene
         scene.frame_start, scene.frame_end = frame_start, frame_end
+        copy_single_animation_settings(scene_nwo, animation)
         _copy_property_collection(animation.animation_events, scene_nwo.animation_events)
         _copy_property_collection(animation.animation_nodes, scene_nwo.animation_nodes)
         scene_nwo.active_animation_event_index = min(animation.active_animation_event_index, len(scene_nwo.animation_events) - 1) if scene_nwo.animation_events else 0
@@ -1547,7 +1556,6 @@ class NWO_OT_AnimationMoveToOwnBlend(bpy.types.Operator):
             scene_nwo.is_child_asset = True
             scene_nwo.parent_asset = rel_path
             scene_nwo.parent_sidecar = sidecar_path
-            scene_nwo.animation_overlay = is_overlay
         
         bpy.ops.wm.save_mainfile(compress=context.preferences.filepaths.use_file_compression)
         self.report({'INFO'}, f"Loaded new blend: {blend_path}")

@@ -573,7 +573,7 @@ class NWO_OT_ApplyTypeMarker(bpy.types.Operator):
         if asset_type in {'scenario', 'resource'}:
             for kind, label, icon in (('decal', 'Decal', 'marker'), ('decorator', 'Decorator', 'decorator'),
                                       ('player_start', 'Player Starting Location', 'marker'), ('cutscene_flag', 'Cutscene Flag', 'marker'),
-                                      ('scenario_object', 'Scenario Object', 'scenario')):
+                                      ('scenario_object', 'Scenario Object', 'scenario'), ('cubemap', 'Cubemap Point', 'cubemap')):
                 index += 1
                 items.append(utils.nwo_enum(kind, label, '', icon, index))
         return [item for item in items if marker_type_supported(item[0], utils.get_game(), asset_type)]
@@ -620,6 +620,9 @@ class NWO_OT_ApplyTypeMarker(bpy.types.Operator):
             case "airprobe":
                 marker_type = "_connected_geometry_marker_type_airprobe"
                 display = 'SPHERE'
+            case 'cubemap':
+                marker_type = '_connected_geometry_marker_type_cubemap'
+                display = 'CUBE'
             case "envfx":
                 marker_type = "_connected_geometry_marker_type_envfx"
             case "lightcone":
@@ -647,6 +650,8 @@ class NWO_OT_ApplyTypeMarker(bpy.types.Operator):
             ob.select_set(True)
             nwo = ob.nwo
             nwo.marker_type = marker_type
+            if self.m_type == 'cubemap' and ob.type == 'EMPTY' and utils.get_prefs().apply_empty_display:
+                ob.empty_display_type = display_type
             apply_prefix(ob, self.m_type, prefix_setting)
             ob.select_set(False)
 

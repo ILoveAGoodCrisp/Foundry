@@ -5,7 +5,7 @@ import bpy
 from ..constants import VALID_MESHES
 
 from ..tools.halo_export import export_quick, export
-from ..tools.game_launcher_options import LEGACY_PRUNING_COMMANDS, LEGACY_SETTINGS
+from ..tools.game_launcher_options import EVENT_FILTER_GAMES, LEGACY_PRUNING_COMMANDS, LEGACY_SETTINGS
 
 from ..tags.lightmapper_globals import LightmapperGlobalsTag
 
@@ -220,24 +220,39 @@ class NWO_HaloLauncherGameSettings(bpy.types.Panel):
         col = flow.column()
         row = col.row()
         row.prop(scene_nwo_halo_launcher, "game_default", expand=True)
-        draw_game_launcher_settings(scene_nwo_halo_launcher, col)
         from .. import features
         if features.LIVE_VIEW:
+            col.prop(scene_nwo_halo_launcher, 'live_view', toggle=True,
+                     text='Live View' if features.REACH_SAPIEN_LIVE_VIEW else 'TagTest Live View')
+        draw_game_launcher_settings(scene_nwo_halo_launcher, col)
+        if features.LIVE_VIEW and scene_nwo_halo_launcher.live_view:
             from ..tools.game_view_launch import draw_launch_settings
             col.separator()
-            col.label(text="Live View")
-            draw_launch_settings(col,context)
+            draw_launch_settings(col, context, show_game_settings=False,show_host=False,show_camera=False)
 
-def draw_game_launcher_settings(scene_nwo_halo_launcher, col):
+def draw_game_launcher_settings(scene_nwo_halo_launcher, col, *, is_sapien=False):
     game = utils.project_game_for_mcc(bpy.context)
+    if not is_sapien:
+        prefs = utils.get_prefs()
+        col.prop(prefs, 'mcc_profile_on_launch')
+        if not prefs.mcc_profile_on_launch:
+            from ..tools.tagtest_profiles import draw as draw_tagtest_profiles
+            draw_tagtest_profiles(col, scene_nwo_halo_launcher)
     col.prop(scene_nwo_halo_launcher, 'run_in_background')
     col.prop(scene_nwo_halo_launcher, 'start_mouse_unlocked')
+    if not is_sapien:
+        col.prop(scene_nwo_halo_launcher, 'difficulty')
+        row = col.row()
+        row.enabled = scene_nwo_halo_launcher.game_default != 'main_menu'
+        row.prop(scene_nwo_halo_launcher, 'coop_players')
     if game == 'HaloReach':
         col.prop(scene_nwo_halo_launcher, 'reach_font_scale')
     if game in LEGACY_SETTINGS:
         # Use the selected project, rather than the Reach/H4 engine split.
         if game == 'Halo1':
             col.prop(scene_nwo_halo_launcher, 'h1_tag_reload')
+            if not is_sapien:
+                col.prop(scene_nwo_halo_launcher, 'h1_fresh_save')
         if game in {'Halo1', 'Halo2', 'Halo3', 'Halo3ODST'}:
             col.prop(scene_nwo_halo_launcher, 'enable_haloscript')
         for prop in ("use_play", "insertion_point_index", "initial_zone_set",
@@ -258,6 +273,8 @@ def draw_game_launcher_settings(scene_nwo_halo_launcher, col):
     
     col.separator()
     col.prop(scene_nwo_halo_launcher, "show_debugging")
+    if game in EVENT_FILTER_GAMES:
+        col.prop(scene_nwo_halo_launcher, "filter_debug_events")
     col.separator()
 
     col.prop(scene_nwo_halo_launcher, "run_game_scripts")
@@ -559,6 +576,8 @@ class NWO_HaloExportSettings(bpy.types.Panel):
         if scenario and project and project.game == 'halo2':
             col.prop(scene_nwo_export, "import_wrl")
         render = utils.poll_ui(("model", "sky"))
+        if asset_type in {'model', 'sky'} and project and project.game in {'reach', 'halo4', 'halo2a'}:
+            col.prop(scene_nwo_export, "generate_imposter")
         scenario_lightmap = (h4 and render) or scenario
         if (render and not halo1) or scenario:
             if scenario:
@@ -1117,6 +1136,13 @@ class NWO_HaloExportPropertiesGroup(bpy.types.PropertyGroup):
         options=set(),
     )
 
+    generate_imposter: bpy.props.BoolProperty(
+        name="Generate Imposter Model",
+        description="Run the object imposter tool on this asset after tag post-processing (Full or Tags export)",
+        default=False,
+        options=set(),
+    )
+
     lightmap_quality_h1: bpy.props.EnumProperty(
         name="Radiosity Quality",
         description="Halo 1 Tool radiosity mode",
@@ -1651,35 +1677,47 @@ def foundry_toolbar(layout, context, *, standalone=False):
 
         sub0 = row.row(align=True)
         
-        single_animation = utils.nwo_asset_type() == 'single_animation'
-        child_animation = nwo.is_child_asset and nwo.asset_type == 'animation'
+        from ..tools.scenario import scenario_save, workspaces
+        if not scenario_save.draw_toolbar(sub0, context, icons_only):
+            single_animation = utils.nwo_asset_type() == 'single_animation'
+            child_animation = nwo.is_child_asset and nwo.asset_type == 'animation'
         
-        if nwo.is_child_asset:
-            sub0.operator("nwo.open_parent_asset", text="" if icons_only else "Open Parent Blend", icon='BLENDER')
-            if single_animation or child_animation:
-                sub0 = row.row(align=True)
+            if nwo.is_child_asset:
+                sub0.operator("nwo.open_parent_asset", text="" if icons_only else "Open Parent Blend", icon='BLENDER')
+                if single_animation or child_animation:
+                    sub0 = row.row(align=True)
         
-        if single_animation or child_animation or not nwo.is_child_asset:
-            if single_animation or child_animation or (nwo.is_valid_asset and nwo.asset_type != 'resource'):
-                sub0.operator(
-                    "nwo.export_quick",
-                    text="" if icons_only else "Export",
-                    icon_value=get_icon_id("quick_export"),
-                )
-                _draw_toolbar_popover(sub0, "NWO_PT_HaloExportSettings")
-            elif nwo.sidecar_path:
-                sub0.operator(
-                    "nwo.new_asset",
-                    text="" if icons_only else f"Copy {nwo.asset_name}",
-                    icon_value=get_icon_id("halo_asset"),
-                ) 
-            else:
-                sub0.operator(
-                    "nwo.new_asset",
-                    text="" if icons_only else "New Asset",
-                    icon_value=get_icon_id("halo_asset"),
-                ) 
+            if single_animation or child_animation or not nwo.is_child_asset:
+                if single_animation or child_animation or (nwo.is_valid_asset and nwo.asset_type != 'resource'):
+                    sub0.operator(
+                        "nwo.export_quick",
+                        text="" if icons_only else "Export",
+                        icon_value=get_icon_id("quick_export"),
+                    )
+                    _draw_toolbar_popover(sub0, "NWO_PT_HaloExportSettings")
+                elif nwo.sidecar_path:
+                    sub0.operator(
+                        "nwo.new_asset",
+                        text="" if icons_only else f"Copy {nwo.asset_name}",
+                        icon_value=get_icon_id("halo_asset"),
+                    )
+                else:
+                    sub0.operator(
+                        "nwo.new_asset",
+                        text="" if icons_only else "New Asset",
+                        icon_value=get_icon_id("halo_asset"),
+                    )
+        from .. import features
+        launcher = utils.get_launcher_props() if features.LIVE_VIEW else None
+        if (launcher is not None and launcher.live_view
+                and utils.get_game() == 'reach' and hasattr(context.window_manager, 'nwo_objective_browser')):
+            workspace = row.row(align=True)
+            if workspaces.mode(context.workspace) and workspaces.return_workspace(context.window) is not None:
+                workspace.operator('nwo.scenario_workspace_back', text='', icon='LOOP_BACK')
+            workspace.menu('NWO_MT_ScenarioWorkspaces', text='' if icons_only else 'Workspaces', icon='WORKSPACE')
         sub1 = row.row(align=True)
+        if launcher is not None:
+            sub1.prop(launcher, 'live_view', text='', icon='VIEW3D', toggle=True)
         sub1.operator(
             "nwo.launch_sapien",
             text="" if icons_only else "Sapien",
@@ -1690,13 +1728,6 @@ def foundry_toolbar(layout, context, *, standalone=False):
             text="" if icons_only else "Tag Test",
             icon_value=get_icon_id("tag_test"),
         )
-        from .. import features
-        if features.LIVE_VIEW:
-            sub1.operator(
-                "nwo.game_view_launch",
-                text="" if icons_only else "Live View",
-                icon='RESTRICT_VIEW_OFF',
-            ).from_bar=True
         _draw_toolbar_popover(sub1, "NWO_PT_HaloLauncherGameSettings")
         sub2 = row.row(align=True)
         sub2.operator(
@@ -1730,6 +1761,8 @@ def foundry_toolbar(layout, context, *, standalone=False):
         
 def menu_func_import(self, context):
     self.layout.operator("nwo.foundry_import", text="Halo File Import")
+    if utils.get_game() in {'halo1', 'halo2'}:
+        self.layout.operator('nwo.import_classic_cinematic')
 
 def menu_func_animation_search(self, context):
     # Expose these tools to F3 without adding buttons to the regular menus.
