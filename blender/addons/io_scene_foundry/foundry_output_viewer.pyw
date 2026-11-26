@@ -430,11 +430,13 @@ class OutputSources:
         primary_source = TailSource(primary_path, "Foundry")
         self.sources = [primary_source]
         self.source_by_path = {primary_path: primary_source}
-        self.watch_path = Path(watch_path)
+        self.watch_path = Path(watch_path) if watch_path else None
         self.watch_position = 0
         self.watch_remainder = ""
 
     def _load_watched_sources(self):
+        if self.watch_path is None:
+            return
         try:
             size = self.watch_path.stat().st_size
             if size < self.watch_position:
@@ -1071,6 +1073,8 @@ class FoundryOutputWindow:
             0, "BUTTON", "Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
             204, 536, 100, 28, hwnd, BUTTON_CANCEL, None, None,
         )
+        if self.arguments.build_log:
+            user32.ShowWindow(self.cancel_button, 0)
         self.status_border = user32.CreateWindowExW(
             0, "STATIC", "", WS_CHILD | WS_VISIBLE,
             312, 536, 570, 28, hwnd, None, None, None,
@@ -1115,7 +1119,7 @@ class FoundryOutputWindow:
         user32.MoveWindow(self.clear_button, margin, control_top, 90, button_height, True)
         user32.MoveWindow(self.copy_button, margin + 98, control_top, 90, button_height, True)
         user32.MoveWindow(self.cancel_button, margin + 196, control_top, 100, button_height, True)
-        status_left = margin + 304
+        status_left = margin + (196 if self.arguments.build_log else 304)
         status_width = max(80, width - status_left - margin)
         user32.MoveWindow(self.status_border, status_left, control_top, status_width, button_height, True)
         user32.MoveWindow(self.status_label, status_left + 2, control_top + 2, max(76, status_width - 4), button_height - 4, True)
@@ -1318,6 +1322,8 @@ class FoundryOutputWindow:
                 user32.SendMessageW(self.edit, WM_COPY, 0, 0)
                 return 0
             if command == BUTTON_CANCEL:
+                if self.arguments.build_log:
+                    return 0
                 self._update_output()
                 process_count = cancel_active_tool_processes(self.arguments.parent_pid)
                 blender_phase_active = self.export_status.state == "active"
@@ -1452,8 +1458,9 @@ class FoundryOutputWindow:
 def parse_arguments():
     parser = argparse.ArgumentParser()
     parser.add_argument("--log", required=True)
-    parser.add_argument("--watch", required=True)
+    parser.add_argument("--watch")
     parser.add_argument("--cancel", default="")
+    parser.add_argument("--build-log", action="store_true")
     parser.add_argument("--parent-pid", required=True, type=int)
     parser.add_argument("--title", required=True)
     return parser.parse_args()

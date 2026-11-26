@@ -12,6 +12,8 @@ import time
 
 import bpy
 
+from . import scenario_build_logs
+
 
 _CREATE_NO_WINDOW = 0x08000000
 _SW_RESTORE = 9
@@ -26,7 +28,7 @@ _TOOL_JOB_NAME = f"Foundry.ToolProcesses.{os.getpid()}"
 _log_stream = None
 _stdout_proxy = None
 _stderr_proxy = None
-_viewer_process = None
+_viewer_processes = {}
 _write_lock = threading.RLock()
 _watched_paths = set()
 _mute_depth = 0
@@ -279,6 +281,51 @@ class NWO_OT_ShowFoundryOutput(bpy.types.Operator):
         return {"FINISHED"}
 
 
+def _project_tags():
+    from . import utils
+
+    path = utils.get_tags_path()
+    return Path(path).resolve() if path else None
+
+
+class NWO_OT_ShowScenarioBuildLog(bpy.types.Operator):
+    bl_idname = "nwo.show_scenario_build_log"
+    bl_label = "Open Scenario Build Log"
+    bl_description = "Open the command output and engine reports for this build"
+
+    identifier: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    def execute(self, context):
+        log = scenario_build_logs.find(self.identifier, _project_tags())
+        if not log:
+            self.report({'WARNING'}, "This build log is no longer in the active project's history.")
+            return {'CANCELLED'}
+        title = f"{log.label} · {Path(log.scenario).stem} · {log.started} ({log.path.stem[:8]}) - {_WINDOW_TITLE}"
+        if not show(log.path, title=title):
+            self.report({'WARNING'}, "Foundry Output could not open the build log.")
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+class NWO_MT_ScenarioBuildLogs(bpy.types.Menu):
+    bl_idname = "NWO_MT_scenario_build_logs"
+    bl_label = "Build Logs"
+
+    def draw(self, context):
+        layout = self.layout
+        logs = scenario_build_logs.recent(_project_tags())
+        if not logs:
+            layout.label(text="No scenario builds in this project")
+        for log in logs:
+            text = f"{log.started}  {Path(log.scenario).stem} · {log.label} ({log.status})"
+            layout.operator("nwo.show_scenario_build_log", text=text, icon='TEXT').identifier = log.path.stem
+        layout.separator()
+        layout.operator("nwo.show_foundry_output", icon='CONSOLE')
+
+
+_classes = (NWO_OT_ShowFoundryOutput, NWO_OT_ShowScenarioBuildLog, NWO_MT_ScenarioBuildLogs)
+
+
 def _write_bytes(data):
     if not data:
         return
@@ -319,11 +366,11 @@ def _find_python_executable():
     return None
 
 
-def _bring_viewer_to_front():
+def _bring_viewer_to_front(title):
     try:
         user32 = ctypes.windll.user32
         user32.FindWindowW.restype = ctypes.c_void_p
-        window = user32.FindWindowW(None, _WINDOW_TITLE)
+        window = user32.FindWindowW(None, title)
         if window:
             user32.ShowWindow(window, _SW_RESTORE)
             user32.SetForegroundWindow(window)
@@ -333,11 +380,11 @@ def _bring_viewer_to_front():
     return False
 
 
-def _close_viewer():
+def _close_viewer(title):
     try:
         user32 = ctypes.windll.user32
         user32.FindWindowW.restype = ctypes.c_void_p
-        window = user32.FindWindowW(None, _WINDOW_TITLE)
+        window = user32.FindWindowW(None, title)
         if window:
             user32.PostMessageW(window, 0x0010, 0, 0)
     except (AttributeError, OSError):
@@ -351,6 +398,7 @@ def register():
     _WATCH_PATH.write_text("", encoding="utf-8")
     _CANCEL_PATH.write_text("", encoding="utf-8")
     _log_stream = open(_LOG_PATH, "wb", buffering=0)
+    scenario_build_logs.configure(_SESSION_DIRECTORY / "scenario_builds")
     _ensure_tool_job()
 
     original_stdout = _unwrap_proxy(sys.stdout)
@@ -359,19 +407,23 @@ def register():
     _stderr_proxy = _OutputProxy(original_stderr)
     sys.stdout = _stdout_proxy
     sys.stderr = _stderr_proxy
-    bpy.utils.register_class(NWO_OT_ShowFoundryOutput)
+    for cls in _classes:
+        bpy.utils.register_class(cls)
 
 
 def unregister():
-    global _log_stream, _stdout_proxy, _stderr_proxy, _viewer_process, _mute_depth, _tool_job_handle
+    global _log_stream, _stdout_proxy, _stderr_proxy, _mute_depth, _tool_job_handle
     if _cancel_monitor is not None:
         _cancel_monitor.close()
-    try:
-        bpy.utils.unregister_class(NWO_OT_ShowFoundryOutput)
-    except RuntimeError:
-        pass
-
-    _close_viewer()
+    for cls in reversed(_classes):
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass
+    for title in _viewer_processes:
+        _close_viewer(title)
+    _viewer_processes.clear()
+    scenario_build_logs.configure(None)
     if sys.stdout is _stdout_proxy:
         sys.stdout = _stdout_proxy.original
     if sys.stderr is _stderr_proxy:
@@ -387,7 +439,6 @@ def unregister():
 
     _stdout_proxy = None
     _stderr_proxy = None
-    _viewer_process = None
     _mute_depth = 0
     _watched_paths.clear()
     if _tool_job_handle:
@@ -395,12 +446,14 @@ def unregister():
         _tool_job_handle = None
 
 
-def show():
-    global _viewer_process
-    if _bring_viewer_to_front():
+def show(log_path=None, *, title=_WINDOW_TITLE):
+    if _bring_viewer_to_front(title):
         return True
 
-    if _viewer_process is not None and _viewer_process.poll() is None:
+    for key, process in tuple(_viewer_processes.items()):
+        if process.poll() is not None:
+            del _viewer_processes[key]
+    if title in _viewer_processes:
         return True
 
     python_executable = _find_python_executable()
@@ -412,18 +465,18 @@ def show():
         str(python_executable),
         str(_VIEWER_PATH),
         "--log",
-        str(_LOG_PATH),
-        "--watch",
-        str(_WATCH_PATH),
-        "--cancel",
-        str(_CANCEL_PATH),
+        str(log_path or _LOG_PATH),
         "--parent-pid",
         str(os.getpid()),
         "--title",
-        _WINDOW_TITLE,
+        title,
     ]
+    if log_path is None:
+        command.extend(("--watch", str(_WATCH_PATH), "--cancel", str(_CANCEL_PATH)))
+    else:
+        command.append("--build-log")
     try:
-        _viewer_process = subprocess.Popen(
+        _viewer_processes[title] = subprocess.Popen(
             command,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
