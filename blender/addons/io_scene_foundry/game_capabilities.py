@@ -11,10 +11,12 @@ LIGHTING_GAMES = GAMES - {'halo1', 'halo2'}
 FEATURE_GAMES = {
     'shader_templates': RENDER_METHOD_GAMES,
     'cubemap_farm': LIGHTING_GAMES,
+    'cubemap_points': LIGHTING_GAMES,
     'imposter_farm': GAMES - LEGACY_GAMES,
     'wetness': frozenset({'reach'}),
     'megalo': GAMES - LEGACY_GAMES,
     'airprobes': LIGHTING_GAMES,
+    'structure_metadata': frozenset({'halo4'}),
     'lighting_info': LIGHTING_GAMES,
     'lightmap_region': LIGHTING_GAMES,
     'lightmap_tag_regions': frozenset({'halo3', 'halo3odst', 'reach'}),
@@ -60,9 +62,11 @@ def mesh_type_supported(kind, game, asset_type='model'):
     return True
 
 def marker_type_supported(kind, game, asset_type='model'):
+    kind = kind.removeprefix('_connected_geometry_marker_type_')
+    if kind == 'cubemap':
+        return asset_type in {'scenario', 'resource'} and supports(game, 'cubemap_points')
     if asset_type == 'resource':
         return True
-    kind = kind.removeprefix('_connected_geometry_marker_type_')
     if kind == 'airprobe':
         return supports(game, 'airprobes')
     if kind in {'physics_constraint', 'game_instance'}:
