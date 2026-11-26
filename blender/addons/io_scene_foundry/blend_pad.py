@@ -1,14 +1,18 @@
-"""Shared Mantini/HaloScript blend graph geometry, snapping and drawing."""
+"""Shared Mantini/HaloScript blend graph geometry and drawing."""
 
 
 def point(rect, x, y):
-    """Bonobo axes: top=-1, bottom=+1, hundredths with a 0.03 snap to tenths."""
+    """Continuous Bonobo axes: top=-1, bottom=+1, clamped to the graph."""
     left, bottom, size = rect
-    def snap(v):
-        v = round(max(-1.0, min(1.0, v)), 2)
-        tenth = round(v, 1)
-        return tenth if abs(v-tenth) < .030000001 else v
-    return snap((x-left)/size*2-1), snap(1-(y-bottom)/size*2)
+    return (max(-1.0, min(1.0, (x-left)/size*2-1)),
+            max(-1.0, min(1.0, 1-(y-bottom)/size*2)))
+
+
+def drag_point(rect, current, dx, dy, *, fine=False):
+    """Move from the current value; Shift reduces sensitivity to one tenth."""
+    scale = (0.2 if fine else 2.0) / rect[2]
+    return (max(-1.0, min(1.0, current[0] + dx*scale)),
+            max(-1.0, min(1.0, current[1] - dy*scale)))
 
 
 def visible_bounds(area, region):
@@ -53,7 +57,7 @@ def in_header(rect, x, y):
     return left <= x <= left+width and bottom <= y <= bottom+height
 
 
-def draw(shader, rect, point, channel, *, title='Blend Screen Graph', closing=False, movable=False):
+def draw(shader, rect, point, channel, *, title='Blend Screen Graph', closing=False, movable=False, fine_drag=False):
     import blf
     import gpu
     from gpu_extras.batch import batch_for_shader
@@ -85,7 +89,9 @@ def draw(shader, rect, point, channel, *, title='Blend Screen Graph', closing=Fa
         label(x,y+size+57,title)
         label(x,y+size+34,channel[:42])
         label(x,y+size+9,'Top: -1')
-        label(x,y-20,f'X {point[0]:+.2f}   Y {point[1]:+.2f}   Bottom: +1')
-        label(x,y-43,'Finishing…' if closing else 'Drag title to move • Enter / Esc closes' if movable else 'Drag • Enter / Esc closes')
+        label(x,y-20,f'X {point[0]:+.4f}   Y {point[1]:+.4f}   Bottom: +1')
+        hint = ('Shift: fine • Enter / Esc closes' if fine_drag else
+                'Drag title to move • Enter / Esc closes' if movable else 'Drag • Enter / Esc closes')
+        label(x,y-43,'Finishing…' if closing else hint)
     finally:
         gpu.state.blend_set('NONE')
