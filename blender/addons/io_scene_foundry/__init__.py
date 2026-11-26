@@ -28,6 +28,7 @@ def register():
     bpy.app.handlers.save_post.append(startup.save_object_positions_to_tags)
     for module in modules:
         module.register()
+    bpy.app.handlers.blend_import_post.append(startup.unlink_imported_instance_proxies)
     addon = bpy.context.preferences.addons.get(__package__)
     if addon is not None:
         preference_store.restore(addon.preferences)
@@ -43,6 +44,7 @@ def unregister():
         preference_store.save(addon.preferences)
     from .tags import detail_mip_lod
     detail_mip_lod.unregister()
+    bpy.app.handlers.blend_import_post.remove(startup.unlink_imported_instance_proxies)
     bpy.app.handlers.save_post.remove(startup.save_object_positions_to_tags)
     bpy.app.handlers.load_post.remove(startup.load_set_output_state)
     bpy.app.handlers.load_post.remove(startup.load_handler)
