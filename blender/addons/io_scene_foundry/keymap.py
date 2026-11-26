@@ -6,6 +6,7 @@ keys = []
 SHORTCUTS = (
     ('3D View', 'Show Foundry Panel', 'nwo.show_foundry_panel'),
     ('3D View', 'Toggle Play Game', 'nwo.game_view_play_toggle'),
+    ('3D View', 'Place Sapien Player at Camera', 'nwo.game_view_sapien_player'),
     ('3D View', 'Apply Mesh Type', 'nwo.apply_types_mesh_pie'),
     ('3D View', 'Apply Marker Type', 'nwo.apply_types_marker_pie'),
     ('3D View', 'Halo Join', 'nwo.join_halo'),
@@ -26,7 +27,8 @@ def draw_shortcuts(layout, context):
     layout.label(text='Click a shortcut to change its keys.')
     previous_map = None
     for map_name, label, operator in SHORTCUTS:
-        if operator=='nwo.game_view_play_toggle' and not features.LIVE_VIEW:continue
+        if operator in {'nwo.game_view_play_toggle','nwo.game_view_sapien_player'} and not features.LIVE_VIEW:continue
+        if operator == 'nwo.game_view_sapien_player' and not features.REACH_SAPIEN_LIVE_VIEW:continue
         if map_name != previous_map:
             col = layout.column(align=True)
             col.label(text=map_name)
@@ -66,6 +68,9 @@ def register():
     from . import features
     if features.LIVE_VIEW:
         kmi = km.keymap_items.new('nwo.game_view_play_toggle','F5','PRESS',head=True)
+        keys.append((km,kmi))
+    if features.LIVE_VIEW and features.REACH_SAPIEN_LIVE_VIEW:
+        kmi = km.keymap_items.new('nwo.game_view_sapien_player','Q','PRESS',ctrl=True,head=True)
         keys.append((km,kmi))
 
     kmi = km.keymap_items.new(
