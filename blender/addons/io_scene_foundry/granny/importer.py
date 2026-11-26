@@ -923,6 +923,9 @@ class GR2Importer:
         positions = positions @ inverse[:3, :3].T + inverse[:3, 3]
         mesh = bpy.data.meshes.new(source['name'])
         ob = self.object(source['name'], mesh)
+        if getattr(self.owner, 'game', None) == 'reach':
+            from ..tags.instance_activity import GR2_NAME
+            ob[GR2_NAME] = source['name']
         mesh.from_pydata(positions.tolist(), [], triangles[selected].tolist())
         ob.matrix_world = import_transform.object_matrix(world, self.scene_nwo)
         mesh.transform(Matrix.Scale(import_transform.scale_factor(self.scene_nwo), 4))
@@ -1168,6 +1171,9 @@ class GR2Importer:
             self.armature = max(self.armatures, key=lambda arm: len(arm.data.bones), default=self.tag_armature)
             if not self.objects and self.armature is None and not any(self.images.values()):
                 raise ValueError('GR2 has no supported geometry, skeleton or markers')
+            from ..tools.rigging import ensure_imported_control_shapes
+            for armature in self.armatures:
+                ensure_imported_control_shapes(armature)
             return self.objects
         except Exception:
             for ob in self.objects:
@@ -1421,6 +1427,8 @@ def animation_action(owner, data, armature, name, frame_start=1):
     root_track, root_rest = next((item for item in roots if canonical_name(item[0]['name']) == object_root), roots[0] if roots else (None, None))
     if not mapped and root_track is None:
         raise ValueError('GR2 animation has no tracks matching the armature')
+    from ..tools.rigging import ensure_imported_control_shapes
+    ensure_imported_control_shapes(armature)
     old_action = armature.animation_data.action if armature.animation_data else None
     old_slot = armature.animation_data.action_slot if armature.animation_data else None
     old_basis = {bone.name: bone.matrix_basis.copy() for bone in armature.pose.bones}

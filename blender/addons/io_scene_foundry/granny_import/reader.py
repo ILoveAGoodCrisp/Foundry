@@ -30,6 +30,23 @@ class GrannyReader:
     def read_bytes(self, data, animations=True, *, source_game=None, convert_scale=True):
         return self._read(Container(data, decompress=self.decompress), animations, source_game, convert_scale)
 
+    def read_skeletons(self, path):
+        """Read bone identity and flags without decoding geometry or animation."""
+        container = Container.read(path, decompress=self.decompress)
+        records = Records(container)
+        root = records.record(container.root_type, container.root_address)
+        if not {'Models', 'Meshes', 'Skeletons'} <= {m.name for m in records.layout(root.dtype)[0]}:
+            raise ValueError('GR2 root is not a file info record')
+        skeletons = {r.id: r for r in references(root, 'Skeletons')}
+        for model in references(root, 'Models'):
+            skeleton = model.get('Skeleton')
+            if skeleton:
+                skeletons[skeleton.id] = skeleton
+        return [dict(name=s.get('Name', ''), bones=[
+            dict(name=b.get('Name', ''), parent=b.get('ParentIndex'),
+                 props=records.detach(b.get('ExtendedData')))
+            for b in references(s, 'Bones')]) for s in skeletons.values()]
+
     def _read(self, container, animations, source_game, convert_scale):
         records = Records(container)
         root = records.record(container.root_type, container.root_address)
