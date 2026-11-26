@@ -13,7 +13,7 @@ from .coordinates import axis_rotation
 from .references import ASS_GAMES, ass_reference_type, ass_reference_name, embedded_game_object_tag
 from .jms_format import JMS, Material, Node, Transform, Shape
 from .jms_importer import JMSImporter, TagBoneMappingError, is_frame_name, canonical_bone_name
-from .import_info import BSP_TAG_KINDS, MODEL_TAG_KINDS, main_frame_scope
+from .import_info import BSP_TAG_KINDS, MODEL_TAG_KINDS, main_frame_scope, ass_instance_scope
 from .light_import import ass_light_type, configure_ass_light
 from .. import utils, marker_axis
 from ..constants import face_prop_game_supported
@@ -23,12 +23,16 @@ from ..uv_channels import store_uv_w
 class ASSImporter(JMSImporter):
     def __init__(self, owner, path, legacy_type, *, parent_collection=None,
                  tag_armature=None, geometry_only=False, allowed_region_permutations=(), shader_paths=None,
-                 import_info_kind='', render_only=False, game_object_paths=()):
+                 import_info_kind='', render_only=False, game_object_paths=(), model_instance_scopes=None, allowed_instance_names=None):
         self.owner, self.path = owner, Path(path)
         self.ass = ASS.from_file(path)
         self.import_info_kind = import_info_kind
         self.render_only = render_only
         self.source_node_scope = None
+        self.model_node_scope = None
+        self.model_instance_scopes = model_instance_scopes or {}
+        self.allowed_instance_names = (None if allowed_instance_names is None
+                                       else {name.casefold() for name in allowed_instance_names})
         self.used_material_indices = None
         self.scale = owner.scale_factor
         self.rotation = axis_rotation(owner.from_x_rot)
@@ -97,6 +101,12 @@ class ASSImporter(JMSImporter):
             self.world[index] = self.world[i.parent] @ matrix if i.parent != -1 else matrix
         if import_info_kind and not self.is_model:
             self.source_node_scope = main_frame_scope(
+                [i.name for i in self.ass.instances], [i.parent for i in self.ass.instances],
+                self.order, [i.unique_id for i in self.ass.instances])
+        elif import_info_kind and self.owner.game in {'halo3', 'halo3odst'}:
+            # ASS scope indexes scene instances. The shared JMS mesh builder
+            # sees mesh-local skin palettes, so its node filter must stay unset.
+            self.model_node_scope = main_frame_scope(
                 [i.name for i in self.ass.instances], [i.parent for i in self.ass.instances],
                 self.order, [i.unique_id for i in self.ass.instances])
         if import_info_kind:
@@ -268,6 +278,15 @@ class ASSImporter(JMSImporter):
                 utils.add_face_prop(ob.data, 'face_mode').face_mode = 'collision_only'
         for index, faces in faces_by_material.items():
             game = getattr(self.owner, 'game', None)
+            if (self.is_model and game in {'halo3', 'halo3odst'} and self.active_kind in {'', 'io'}
+                    and index in self.props and not self.props[index].precise and faces):
+                # An absent ASS Precise flag is an explicit source choice.
+                # Keep it editable instead of inheriting the model export's
+                # Auto Precise default. True values are applied by the base.
+                mask = [False] * len(ob.data.polygons)
+                for face in faces:
+                    mask[face] = True
+                utils.add_face_prop(ob.data, 'precise_position', mask).precise_position = False
             if (index in self.props and self.props[index].ignore_default_resolution and faces
                     and (not game or face_prop_game_supported('lightmap_ignore_default_resolution_scale', game))):
                 mask = [False] * len(ob.data.polygons)
@@ -350,6 +369,11 @@ class ASSImporter(JMSImporter):
             return result
         self.active_kind, self.active_geometry = kind, geometry
         old_rotation, old_arm, old_scale = self.rotation, self.armature, self.scale
+        old_allowed = self.allowed_region_permutations
+        if self.is_model and kind == 'io':
+            # Instance visibility is checked by includes_instance, independently
+            # of the region/permutation encoded in its surface materials.
+            self.allowed_region_permutations = set()
         self.rotation, self.armature = Matrix.Identity(4), None
         self.scale = self.geometry_scale
         before = len(self.objects)
@@ -369,6 +393,7 @@ class ASSImporter(JMSImporter):
                 self.jms.shapes = []
         finally:
             self.rotation, self.armature, self.scale = old_rotation, old_arm, old_scale
+            self.allowed_region_permutations = old_allowed
         result = self.objects[before:]
         self.templates[cache_key] = result
         return result
@@ -511,6 +536,9 @@ class ASSImporter(JMSImporter):
                     tag, fallback = self.owner._resolve_xref_tag_path(XREF(instance.name, path, xref_name))
                 ob.nwo.marker_type = '_connected_geometry_marker_type_game_instance'
                 ob.nwo.marker_game_instance_tag_name = tag or fallback or ''
+                if self.owner.game in {'halo3', 'halo3odst'}:
+                    from ..environment_object_ids import remember
+                    remember(ob, instance.unique_id)
                 objects = [ob]
             elif instance.name.startswith('#') or geometry is None:
                 name = instance.name.lstrip('#')
@@ -519,6 +547,13 @@ class ASSImporter(JMSImporter):
                 ob.empty_display_type = 'ARROWS'
                 ob.empty_display_size = self.scale * (geometry.dimensions[0] if geometry and geometry.kind == 'SPHERE' else 1)
                 ob.nwo.is_frame = not instance.name.startswith('#')
+                if self.is_model and instance.name.startswith('#') and self.owner.game in {'halo3', 'halo3odst'}:
+                    # Native ASS compilation gives render markers scale 1;
+                    # display geometry and instance/pivot scales do not encode
+                    # this field. Retain the pose without baking display scale
+                    # into a subsequent JMS marker export.
+                    ob.nwo.marker_scale = 1.0
+                    matrix = Matrix.LocRotScale(matrix.translation, matrix.to_quaternion(), Vector((1, 1, 1)))
                 if self.is_model and match:
                     self.owner.set_region(ob, match[2])
                     self.owner.set_permutation(ob, match[1])
@@ -543,10 +578,17 @@ class ASSImporter(JMSImporter):
                     if instance.name.startswith('%'):
                         self.owner.set_poop_policies(ob)
                         if self.is_model:
-                            ob.nwo.marker_uses_regions = ob.nwo.region_name != 'default'
+                            name, scope = self.instance_scope(instance.name)
+                            ob.name = name
+                            ob.nwo.marker_uses_regions = scope is not None
                             ob.nwo.marker_permutation_type = 'include'
                             ob.nwo.marker_permutations.clear()
-                            ob.nwo.marker_permutations.add().name = ob.nwo.permutation_name
+                            if scope is not None:
+                                self.owner.set_region(ob, scope['region'])
+                                self.owner.set_permutation(ob, scope['permutations'][0])
+                                for permutation in scope['permutations']:
+                                    self.owner._ensure_permutation_entry(permutation)
+                                    ob.nwo.marker_permutations.add().name = permutation
                     self.bind_skin(ob, instance, geometry)
             for ob in objects:
                 # Skinning already applies the bones' motion. Inheriting that
@@ -576,10 +618,18 @@ class ASSImporter(JMSImporter):
     def embedded_game_object_tag(self, geometry, *, known_only=False):
         return embedded_game_object_tag(geometry.xref_path, geometry.xref_name,
                                         utils.get_tags_path(), utils.get_data_path(), self.game_object_paths,
-                                        known_only=known_only)
+                                        known_only=known_only, game=self.owner.game)
+
+    def instance_scope(self, name):
+        name, scope = ass_instance_scope(name)
+        return name, self.model_instance_scopes.get(name.casefold(), scope)
 
     def includes_instance(self, index):
         instance = self.ass.instances[index]
+        if self.is_model and instance.name.startswith('%') and self.allowed_instance_names is not None:
+            name, _ = self.instance_scope(instance.name)
+            if name.casefold() not in self.allowed_instance_names:
+                return False
         geometry = self.ass.geometries[instance.geometry] if instance.geometry != -1 else None
         reference = ass_reference_type(instance.name) or (
             not self.is_model and geometry is not None and self.embedded_game_object_tag(geometry))
@@ -589,8 +639,15 @@ class ASSImporter(JMSImporter):
                         and self.role(instance, geometry) in {'collision', 'physics'})
                     or (not self.is_model and instance.name.startswith('#'))):
                 return False
+        if self.is_model and instance.name.startswith('%') and self.allowed_region_permutations:
+            _, scope = self.instance_scope(instance.name)
+            if scope is not None and not any((scope['region'], p) in self.allowed_region_permutations
+                                             for p in scope['permutations']):
+                return False
         if not self.import_info_kind:
             return True
+        if self.is_model and self.model_node_scope is not None and index not in self.model_node_scope:
+            return False
         if self.source_node_scope is not None and index not in self.source_node_scope:
             return False
         if not self.is_model and is_frame_name(instance.name):
@@ -722,9 +779,10 @@ class ASSImporter(JMSImporter):
 
 def import_ass(owner, path, legacy_type, *, parent_collection=None, tag_armature=None,
                geometry_only=False, allowed_region_permutations=(), shader_paths=None, import_info_kind='',
-               render_only=False, game_object_paths=()):
+               render_only=False, game_object_paths=(), model_instance_scopes=None, allowed_instance_names=None):
     return ASSImporter(owner, path, legacy_type, parent_collection=parent_collection,
                        tag_armature=tag_armature, geometry_only=geometry_only,
                        allowed_region_permutations=allowed_region_permutations, shader_paths=shader_paths,
                        import_info_kind=import_info_kind, render_only=render_only,
-                       game_object_paths=game_object_paths).build()
+                       game_object_paths=game_object_paths, model_instance_scopes=model_instance_scopes,
+                       allowed_instance_names=allowed_instance_names).build()

@@ -141,6 +141,14 @@ class JMSImporter:
             if created_collection:
                 self.store_metadata()
             self.build_contents()
+            project = utils.get_project()
+            if self.is_model and self.armature is not None:
+                if project and project.game in {'halo1', 'halo2', 'halo3', 'halo3odst'}:
+                    from .biped_controller import ensure_controller
+                    ensure_controller(self.armature)
+                else:
+                    from ..tools.rigging import ensure_imported_control_shapes
+                    ensure_imported_control_shapes(self.armature)
             if self.import_info_kind:
                 self.remove_import_info_frames()
                 for mesh in {ob.data for ob in self.objects if ob.type == 'MESH'}:
@@ -242,7 +250,8 @@ class JMSImporter:
     def remove_import_info_frames(self):
         """Flatten authoring frames after source culling, preserving world geometry."""
         bpy.context.view_layer.update()
-        frames = {ob for ob in self.objects if ob.type == 'EMPTY' and ob.nwo.is_frame}
+        joint_frames = {ob.nwo.physics_constraint_child_frame for ob in self.objects if ob.type == 'EMPTY'}
+        frames = {ob for ob in self.objects if ob.type == 'EMPTY' and ob.nwo.is_frame and ob not in joint_frames}
         matrices = {ob: ob.matrix_world.copy() for ob in self.objects if ob not in frames}
         changed = []
         for ob, matrix in matrices.items():
@@ -363,7 +372,7 @@ class JMSImporter:
                     options[index] = [bone.name for bone in bones if bone.name not in used
                         and (name := shortened_names[bone.name])
                         and len(name) < len(base) and base.startswith(name)
-                        and (bone.parent.name if bone.parent else None) == expected_parent
+                        and (bone.parent.name if bone.parent and bone.parent.name != self.tag_armature.nwo.biped_controller_bone else None) == expected_parent
                         and (bone.name not in duplicate_names or same_rest_transform(index, bone.name))]
                 counts = defaultdict(int)
                 for candidates in options.values():
@@ -546,6 +555,8 @@ class JMSImporter:
     def apply_materials(self, ob, faces_by_material):
         collision = self.uses_collision_material(ob)
         physics = ob.data.nwo.mesh_type == '_connected_geometry_mesh_type_physics'
+        jms_render = (self.path.suffix.lower() == '.jms'
+                      and ob.data.nwo.mesh_type == '_connected_geometry_mesh_type_default')
         slots = {}
         for index, faces in faces_by_material.items():
             material = self.materials.get(index)
@@ -563,6 +574,12 @@ class JMSImporter:
                     indices = np.zeros(len(ob.data.polygons), dtype=np.bool_)
                     indices[faces] = True
                 self.owner._apply_jms_material_props(ob.data, ob.nwo, props, indices)
+                if (self.is_model and (collision or jms_render) and self.owner.game in {'halo3', 'halo3odst'}
+                        and not props.precise and faces):
+                    # An absent JMS model render/collision flag explicitly
+                    # chooses non-Precise compilation. Keep that editable
+                    # source choice over the model's Auto Precise default.
+                    utils.add_face_prop(ob.data, 'precise_position', indices).precise_position = False
             if (collision or physics) and self.supports_collision_material_properties():
                 mask = np.zeros(len(ob.data.polygons), dtype=np.bool_)
                 mask[faces] = True
@@ -603,6 +620,34 @@ class JMSImporter:
 
     def uses_collision_material(self, ob):
         return ob.data.nwo.mesh_type == '_connected_geometry_mesh_type_collision'
+
+    def mesh_vertex_data(self, vertices, kind, default_node, rotation):
+        positions = [rotation @ Vector(tuple(c * self.scale for c in v.position)) for v in vertices]
+        normals = [(rotation @ Vector(v.normal)).normalized() for v in vertices]
+        if (kind != 'collision' or not self.is_model or self.owner.game not in {'halo3', 'halo3odst'}
+                or self.armature is None or self.armature in self.objects):
+            return positions, normals
+        # Collision is compiled in bone-local space. Embedded JMS and the
+        # reused render rig can have different rest transforms, so retain the
+        # local shape when binding rigid vertices to the target rest skeleton.
+        # Use rest matrices: the armature modifier applies any current pose.
+        corrections = {}
+        for i, vertex in enumerate(vertices):
+            nodes = {default_node if node == -1 else node
+                     for node, weight in vertex.influences if weight > 0}
+            if len(nodes) != 1 or -1 in nodes:
+                continue
+            node = next(iter(nodes))
+            if node not in corrections:
+                name = self.tag_bone_names.get(node, self.jms.nodes[node].name)
+                source = self.scene_matrix(self.node_world[node])
+                target = self.armature.matrix_world @ self.armature.data.bones[name].matrix_local
+                correction = target @ source.inverted()
+                corrections[node] = correction, correction.to_3x3().inverted().transposed()
+            correction, normal_correction = corrections[node]
+            positions[i] = correction @ positions[i]
+            normals[i] = (normal_correction @ normals[i]).normalized()
+        return positions, normals
 
     def build_meshes(self):
         j = self.jms
@@ -698,14 +743,14 @@ class JMSImporter:
                 ob = self.object(name, mesh)
                 if object_rotation:
                     ob.matrix_world = self.rotation
-                mesh.from_pydata([rotation @ Vector(tuple(c * self.scale for c in v.position))
-                                  for v in vertices], [], local_faces)
+                positions, normals = self.mesh_vertex_data(vertices, kind, default_node, rotation)
+                mesh.from_pydata(positions, [], local_faces)
                 mesh.update()
                 # Zero-area faces cannot define a Blender normal space. Smooth
                 # fans through them corrupt custom normals on adjacent visible
                 # faces. Keep the faces, but isolate their shading fans.
                 mesh.polygons.foreach_set('use_smooth', [face.area > 0 for face in mesh.polygons])
-                mesh.normals_split_custom_set_from_vertices([(rotation @ Vector(v.normal)).normalized() for v in vertices])
+                mesh.normals_split_custom_set_from_vertices(normals)
                 loop_vertices = [loop.vertex_index for loop in mesh.loops]
                 for uv_index in range(max((len(v.uvs) for v in vertices), default=0)):
                     uv = mesh.uv_layers.new(name='UVMap' if uv_index == 0 else f'UVMap.{uv_index:03}')
@@ -722,6 +767,10 @@ class JMSImporter:
                 if self.armature:
                     # Mesh coordinates are world-space; preserve them on transformed rigs.
                     ob.parent = self.armature
+                    if kind == 'collision' and self.owner.game in {'halo3', 'halo3odst'}:
+                        # Keep the complete inverse, including shear from a
+                        # rotated, non-uniformly scaled target rig.
+                        ob.matrix_parent_inverse = self.armature.matrix_world.inverted()
                     ob.matrix_world = Matrix.Identity(4)
                     weights = defaultdict(list)
                     for i, vertex in enumerate(vertices):
@@ -787,6 +836,10 @@ class JMSImporter:
             ob.empty_display_type = 'ARROWS'
             radius = marker.radius if marker.radius >= 0 else 1.0
             ob.empty_display_size = max(radius * self.scale, 0.001)
+            if self.owner.game in {'halo3', 'halo3odst'}:
+                # H3 JMS stores the render-marker scale in hundredths. Keep
+                # it separate from display size, which cannot represent zero.
+                ob.nwo.marker_scale = radius / 100
             transform = marker.transform
             if self.jms.version <= 8200:
                 # CE marker rotations are not inverted like CE node rotations.
@@ -822,9 +875,10 @@ class JMSImporter:
                         for v in bm.verts:
                             if v.co.z > 0:
                                 v.co.z += height
-                            # JMS places the capsule at its bottom tip; Havok
-                            # endpoints are the sphere centres, one radius up.
-                            v.co.z += radius
+                            # H3 JMS places the capsule at its lower tip;
+                            # H2 JMS uses the lower sphere centre.
+                            if self.jms.version >= 8213:
+                                v.co.z += radius
                 elif shape.kind == 'box':
                     bmesh.ops.create_cube(bm, size=1)
                     for v in bm.verts:
@@ -861,6 +915,10 @@ class JMSImporter:
                     setattr(ob.nwo, 'physics_constraint_' + side, self.armature)
                     setattr(ob.nwo, 'physics_constraint_' + side + '_bone',
                             self.tag_bone_names.get(index, self.jms.nodes[index].name))
+            if self.owner.game in {'halo3', 'halo3odst'}:
+                from ..constraint_frames import configure_child_frame
+                frame = configure_child_frame(ob, self.object(ob.name + ':child frame'))
+                self.place(frame, constraint.child_transform, constraint.child)
             limits = constraint.limits
             if constraint.kind == 'hinge':
                 ob.nwo.physics_constraint_uses_limits = bool(limits[0])
@@ -868,7 +926,7 @@ class JMSImporter:
                 ob.nwo.hinge_constraint_maximum = radians(limits[3])
             else:
                 ob.nwo.physics_constraint_uses_limits = True
-                for prop, value in zip(('twist_constraint_start', 'twist_constraint_end', 'cone_angle', 'plane_constraint_minimum', 'plane_constraint_maximum'), (limits[0], limits[1], limits[3], limits[4], limits[5])):
+                for prop, value in zip(('twist_constraint_start', 'twist_constraint_end', 'cone_angle_minimum', 'cone_angle', 'plane_constraint_minimum', 'plane_constraint_maximum'), limits[:6]):
                     setattr(ob.nwo, prop, radians(value))
 
     def build_extras(self):

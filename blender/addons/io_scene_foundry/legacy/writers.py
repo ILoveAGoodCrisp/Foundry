@@ -145,7 +145,8 @@ def write_jms(asset, stream, *, maya_order=False):
     v = asset.version
     if v not in range(8197, 8214):
         raise ExportCancelled(f'Unsupported JMS output version {v}')
-    nodes = hierarchy(asset.nodes, halo1=v < 8205, maya_order=maya_order)
+    nodes = (asset.nodes if v < 8205 and asset.preserve_node_hierarchy else
+             hierarchy(asset.nodes, halo1=v < 8205, maya_order=maya_order))
     w = TextWriter(stream)
     w.line(v)
     if v < 8205:
@@ -195,7 +196,11 @@ def write_jms(asset, stream, *, maya_order=False):
     for vertex in asset.vertices:
         weights = [(i, weight) for i, weight in vertex.influences if i >= 0 and weight > 0]
         total = sum(weight for _, weight in weights)
-        weights = [(i, weight / total) for i, weight in weights]
+        # Only prepared H3/ODST JMS records opt in. Filtering influences or
+        # receiving a genuinely non-unit sum still requires normalization.
+        if not (v == 8213 and asset.preserve_normalized_weights
+                and len(weights) == len(vertex.influences) and abs(total - 1.0) <= 1e-6):
+            weights = [(i, weight / total) for i, weight in weights]
         if v >= 8205:
             w.vector(vertex.position)
             w.vector(vertex.normal)

@@ -245,7 +245,7 @@ class HaloSceneConverter:
         source = ob.data.ass_jms if ob.type == 'MESH' else None
         reference_type = ass_reference_type(ob.name) if not self.is_model else None
         tag = (embedded_game_object_tag(source.XREF_path, source.XREF_name,
-                                       utils.get_tags_path(), utils.get_data_path())
+                                       utils.get_tags_path(), utils.get_data_path(), game=self.owner.game)
                if source and source.XREF_path and not self.is_model else '')
         empty_xref = source and source.XREF_path and not ob.data.vertices
         if not (reference_type or tag or empty_xref):

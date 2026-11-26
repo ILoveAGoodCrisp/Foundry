@@ -8,7 +8,11 @@ ASS_GAMES = frozenset({'halo2', 'halo3', 'halo3odst'})
 ASS_GAME_OBJECT_EXTENSIONS = ('.scenery', '.device_machine')
 
 
-def embedded_game_object_tag(xref_path, xref_name, tags_path, data_path, known_tag_paths=frozenset(), *, known_only=False):
+def ass_game_object_extensions(game):
+    return ASS_GAME_OBJECT_EXTENSIONS + (('.crate',) if game in {'halo3', 'halo3odst'} else ())
+
+
+def embedded_game_object_tag(xref_path, xref_name, tags_path, data_path, known_tag_paths=frozenset(), *, known_only=False, game=None):
     """Resolve an exact source asset directory, never a basename guess."""
     if not xref_path:
         return ''
@@ -28,7 +32,7 @@ def embedded_game_object_tag(xref_path, xref_name, tags_path, data_path, known_t
             and not any(c in source_name for c in '<>:"/\\|?*')):
         asset_dirs.insert(0, Path(*parts, source_name))
     candidates = [asset_dir / (asset_dir.name + extension)
-                  for asset_dir in asset_dirs for extension in ASS_GAME_OBJECT_EXTENSIONS]
+                  for asset_dir in asset_dirs for extension in ass_game_object_extensions(game)]
     # The compiled BSP is authoritative when an embedded reference's target is
     # missing (for example, H2 scenery later replaced by crate tags).
     for path in candidates:
@@ -46,11 +50,13 @@ def ass_reference_type(name):
     name = name.strip().casefold()
     if name.startswith('?machine?'):
         return '.device_machine'
+    if name.startswith('?crate?'):
+        return '.crate'
     return '.scenery' if name.startswith('?') else None
 
 
 def ass_reference_name(name):
-    return re.sub(r'^\?(?:machine\?|scenery\?)?', '', name.strip(), flags=re.I).strip()
+    return re.sub(r'^\?(?:machine\?|scenery\?|crate\?)?', '', name.strip(), flags=re.I).strip()
 
 
 def ass_reference_prefix(tag_path):
@@ -59,4 +65,6 @@ def ass_reference_prefix(tag_path):
         return '?machine?'
     if suffix == 'scenery':
         return '?'
-    raise ValueError('ASS game objects support only scenery and device_machine tags')
+    if suffix == 'crate':
+        return '?crate?'
+    raise ValueError('Unsupported ASS game-object tag type')

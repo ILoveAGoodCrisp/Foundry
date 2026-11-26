@@ -181,6 +181,9 @@ class JMS:
     skylights: list = field(default_factory=list)
     invalid_uv_components: int = 0
     first_invalid_uv_line: int = 0
+    preserve_node_hierarchy: bool = False
+    # Export-only state: VirtualMesh has already normalized these float32 values.
+    preserve_normalized_weights: bool = False
 
     @classmethod
     def from_file(cls, filepath):

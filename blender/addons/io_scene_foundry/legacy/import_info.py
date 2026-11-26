@@ -1,11 +1,43 @@
 """Select the export hierarchy retained in embedded authoring sources."""
 from hashlib import sha1
 from pathlib import PureWindowsPath
+import re
 
 BSP_TAG_KINDS = frozenset({'scenario_structure_bsp', 'structure_design', 'prefab'})
 MODEL_TAG_KINDS = frozenset({'render_model', 'collision_model', 'physics_model',
                            'model', 'gbxmodel', 'sky', 'particle_model', 'decorator_set'})
 FRAME_PREFIXES = ('frame_', 'frame ', 'bip_', 'bip ', 'b_', 'b ')
+
+
+def ass_instance_scope(name):
+    """Return the compiled instance name and its explicit ASS membership."""
+    match = re.match(r'^%\((\S+)\s+(\S+)\)(.*)$', name)
+    if match is None:
+        return name, None
+    return '%' + match[3].strip(), dict(region=match[2], permutations=[match[1]])
+
+
+def model_instance_scopes(placements, regions):
+    """Resolve compiled indices to names before importing an authoring scene.
+
+    A membership in multiple regions is shared, as in native render-model
+    import. A single region uses the existing editable include-list properties.
+    No compiled tag blocks are retained on Blender objects.
+    """
+    memberships = {}
+    for region in regions:
+        for permutation in region.permutations:
+            for index in permutation.instance_indices:
+                memberships.setdefault(index, {}).setdefault(region.name, []).append(permutation.name)
+    scopes = {}
+    for placement in placements:
+        membership = memberships.get(placement.index, {})
+        scope = None
+        if len(membership) == 1:
+            region, permutations = next(iter(membership.items()))
+            scope = dict(region=region, permutations=permutations)
+        scopes[placement.name.casefold()] = scope
+    return scopes
 
 
 def shader_alias_path(value):
