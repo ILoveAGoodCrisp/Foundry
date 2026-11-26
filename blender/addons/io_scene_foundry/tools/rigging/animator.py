@@ -609,6 +609,7 @@ def draw_pose_section(layout, name, label):
     expanded = getattr(state, prop)
     section = layout.column(align=True)
     header = section.row(align=True)
+    header.alignment = 'LEFT'
     header.use_property_split = header.use_property_decorate = False
     header.prop(state, prop, text=label, emboss=False,
                 icon='TRIA_DOWN' if expanded else 'TRIA_RIGHT')
@@ -629,17 +630,23 @@ def draw_hand_attachment(layout, arm, side):
 
 def draw_foot_controls(layout, arm):
     settings = arm.pose.bones[settings_control_name]
+    controls_by_side = {'L': [], 'R': []}
+    for prop, fk, *_ in rig.ik_target_bake_contexts(arm):
+        control = arm.pose.bones.get(foot_roll_control_bone_name(fk.name))
+        if control is None:
+            continue
+        for side in controls_by_side:
+            if fk.name.endswith('.'+side) or control.name.startswith(f'IK_{side.lower()}_'):
+                controls_by_side[side].append((control, prop))
+                break
     for side, label in (('L', 'Left Foot'), ('R', 'Right Foot')):
-        controls = [pb for pb in arm.pose.bones
-                    if pb.bone.get('foundry_foot_roll') == 'control' and pb.name.endswith('.'+side)]
+        controls = controls_by_side[side]
         if not controls:
             continue
         body = draw_pose_section(layout, 'foot_'+side.lower(), label)
         if body is None:
             continue
-        for control in controls:
-            fk_name = control.name.replace('IK_', 'FK_', 1).replace('_roll', '')
-            prop = rig.ik_blend_property_name(fk_name)
+        for control, prop in controls:
             if prop in settings:
                 body.prop(settings, f'["{prop}"]', text='Foot IK', slider=True)
             col = body.column(align=True)

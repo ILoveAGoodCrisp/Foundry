@@ -1,3 +1,4 @@
+from collections import Counter
 from pathlib import Path
 import time
 import bpy
@@ -7,6 +8,7 @@ import numpy as np
 import types
 
 from ..tags.decorator_set import DecoratorSetTag
+from ..scenario_authoring_scope import require_reach_authoring_coverage
 
 from ..tags.scenario import ScenarioMetadataTag
 from .. import utils
@@ -17,6 +19,8 @@ DECORATOR_ATTR_SCALE = "decorator_scale"
 DECORATOR_ATTR_TINT = "decorator_tint"
 DECORATOR_ATTR_SOURCE = "decorator_source"
 DECORATOR_ATTR_PLACEMENT = "nwo_decorator_placement"
+
+_decorator_type_menu_items = {}  # Blender keeps references to dynamic enum strings.
 
 class NWO_OT_GetDecoratorTypes(bpy.types.Operator):
     bl_idname = "nwo.get_decorator_types"
@@ -39,15 +43,18 @@ class NWO_OT_GetDecoratorTypes(bpy.types.Operator):
     
     
     def type_items(self, context):
-        with DecoratorSetTag(path=context.object.nwo.marker_game_instance_tag_name) as decorator:
-            decorator_type_items = decorator.get_decorator_types()
-            if not decorator_type_items:
-                return [("default", "default", "")]
-            
-        items = []
-        for v in decorator_type_items:
-            items.append((v.decorator_type_name, v.decorator_type_name, ""))
+        if context is None or context.object is None:
+            return []
+        with DecoratorSetTag(path=context.object.nwo.marker_decorator_tag_name, tag_must_exist=True) as decorator:
+            types = decorator.get_decorator_types()
 
+        counts = Counter(row.decorator_type_name.casefold() for row in types)
+        items = []
+        for row in types:
+            name, index = row.decorator_type_name, row.decorator_type_index
+            label = f'{name} (Type {index})' if counts[name.casefold()] > 1 else name
+            item = (f'type_{index}', label, '', index)
+            items.append(_decorator_type_menu_items.setdefault(item, item))
         return items
     
     decorator_type: bpy.props.EnumProperty(
@@ -57,12 +64,17 @@ class NWO_OT_GetDecoratorTypes(bpy.types.Operator):
     
     def execute(self, context):
         nwo = context.object.nwo
-        if str(Path(utils.get_tags_path(), nwo.marker_game_instance_tag_name)):
-            nwo.marker_game_instance_tag_variant_name = self.decorator_type
-            return {'FINISHED'}
-        
-        self.report({'ERROR'}, "Tag does not exist. Cannot find decorator types")
-        return {"FINISHED"}
+        selection = self.decorator_type
+        with DecoratorSetTag(path=nwo.marker_decorator_tag_name, tag_must_exist=True) as decorator:
+            row = next((row for row in decorator.get_decorator_types()
+                        if selection == f'type_{row.decorator_type_index}'), None)
+        if row is None:
+            self.report({'ERROR'}, 'The selected decorator type is unavailable')
+            return {'CANCELLED'}
+
+        nwo.marker_game_instance_tag_variant_name = row.decorator_type_name
+        nwo.decorator_type_index = row.decorator_type_index
+        return {'FINISHED'}
     
 class NWO_OT_ExportDecorators(bpy.types.Operator):
     bl_idname = "nwo.export_decorators"
@@ -250,6 +262,8 @@ def _decorator_cloud_proxies(ob, matrix_world, evaluated=None):
     
     coords = _vector_attribute(mesh, 'position', (0, 0, 0))
     normals = _vector_attribute(mesh, DECORATOR_ATTR_NORMAL, (0.0, 0.0, 1.0))
+    surface_basis = (matrix_world.to_3x3().inverted_safe().transposed()
+                     if DECORATOR_ATTR_NORMAL in mesh.attributes else None)
     info = _color_attribute(mesh, DECORATOR_ATTR_INFO, (0.0, ob.nwo.decorator_ground_tint, ob.nwo.decorator_motion_scale, 1.0))
     scales = _color_attribute(mesh, DECORATOR_ATTR_SCALE, (1.0, 1.0, 1.0, 1.0))
     tints = _color_attribute(mesh, DECORATOR_ATTR_TINT, (*ob.nwo.decorator_tint, 1.0))
@@ -271,10 +285,13 @@ def _decorator_cloud_proxies(ob, matrix_world, evaluated=None):
         if transforms is not None and not placement.data[idx].value:
             continue
         normal = Vector(normals[idx])
+        surface_hit = None
         if normal.length_squared < 0.000001:
             normal = Vector((0.0, 0.0, 1.0))
         else:
             normal.normalize()
+            if surface_basis is not None:
+                surface_hit = (matrix_world @ Vector(coords[idx]), (surface_basis @ normal).normalized())
 
         nwo = types.SimpleNamespace()
         nwo.marker_game_instance_tag_name = tag_path
@@ -294,6 +311,7 @@ def _decorator_cloud_proxies(ob, matrix_world, evaluated=None):
         proxy.name = f"{ob.name}:{idx}"
         proxy.type = 'EMPTY'
         proxy.nwo = nwo
+        proxy.surface_hit = surface_hit
         local_matrix = transforms.data[idx].value if transforms is not None else Matrix.LocRotScale(
             Vector(coords[idx]),
             _decorator_rotation_from_normal(normal, info[idx][0]),
@@ -368,16 +386,18 @@ def _decorator_uniform_scale(ob):
     return sum(scale) / 3
 
 def export_decorators(corinth, decorator_objects=None, *, context=None, scenario_path=None,
-                      tags_root=None, game=None):
+                      tags_root=None, game=None, new_scenario=False):
     context = context or bpy.context
     scene_nwo = context.scene.nwo
     if not scene_nwo.decorators_from_blender:
         return 0
+    game = game or utils.get_project(scene_nwo.scene_project).game
+    if game == 'reach' and not new_scenario:
+        require_reach_authoring_coverage(scene_nwo, owners={'decorators_from_blender'})
     scenario_path = scenario_path if scenario_path is not None else utils.get_asset_tag(".scenario", True)
     if decorator_objects is None:
         decorator_objects = gather_decorators(context)
 
-    game = game or utils.get_project(scene_nwo.scene_project).game
     tags_root = tags_root if tags_root is not None else utils.get_tags_path()
     from .scenario.targets import scenario_targets
     default_child = scene_nwo.decorators_from_blender_child_scenario if corinth else ''
@@ -403,6 +423,7 @@ def export_decorators(corinth, decorator_objects=None, *, context=None, scenario
 
 def _export_decorators_to_scenario(scenario, decorator_objects):
     game = scenario.game
+    surface_transform = utils.halo_transforms_matrix(Matrix.Identity(4)) if game == 'reach' else None
     
     from ..tags.scenario import ScenarioDecoratorPlacement, ScenarioDecoratorSet
     from ..tags.scenario_decorators import replace_decorators
@@ -428,20 +449,31 @@ def _export_decorators_to_scenario(scenario, decorator_objects):
         placements = []
         for ob in objects:
             variant = ob.nwo.marker_game_instance_tag_variant_name.strip().lower()
-            if not types_by_name or variant and variant not in types_by_name:
+            if not types or variant and variant not in types_by_name:
                 raise ValueError(f'{ob.name}: invalid decorator type {variant!r}')
-            type_index = types_by_name[variant] if variant else next(iter(types_by_name.values()))
+            type_index = types_by_name[variant] if variant else types[0].decorator_type_index
             imported_index = ob.nwo.decorator_type_index
             if variant and types_by_index.get(imported_index) == variant:
                 type_index = imported_index
             matrix = utils.halo_transforms_matrix(ob.matrix_world)
             q = matrix.to_quaternion()
+            surface_point = surface_normal = None
+            surface_hit_is_fallback = False
+            if surface_transform is not None and (hit := getattr(ob, 'surface_hit', None)) is not None:
+                point, normal = hit
+                point = surface_transform @ point
+                normal = (surface_transform.to_3x3() @ normal).normalized()
+                surface_point, surface_normal = tuple(point), tuple(normal)
+                # Imported clouds derive these values from the placement pose itself.
+                surface_hit_is_fallback = ((point - matrix.translation).length <= .0001
+                                           and (normal - q @ Vector((0., 0., 1.))).length <= .0001)
             placements.append(ScenarioDecoratorPlacement(tuple(matrix.translation), (q.x, q.y, q.z, q.w),
                 _decorator_uniform_scale(ob), type_index,
                 _byte_value(ob.nwo.decorator_motion_scale * 255), _byte_value(ob.nwo.decorator_ground_tint * 255),
                 tuple(utils.linear_to_srgb(c) for c in ob.nwo.decorator_tint),
                 ob.nwo.decorator_permutation_index, ob.nwo.decorator_cluster_index,
-                ob.nwo.decorator_bsp_index))
+                ob.nwo.decorator_bsp_index, surface_point=surface_point, surface_normal=surface_normal,
+                surface_hit_is_fallback=surface_hit_is_fallback))
         records.append(ScenarioDecoratorSet(path, Path(path).stem, tuple(placements)))
 
     print("--- Writing decorators to Tag")

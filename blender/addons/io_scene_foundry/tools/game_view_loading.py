@@ -3,20 +3,7 @@ import bpy
 import gpu
 import numpy as np
 from gpu_extras.batch import batch_for_shader
-
-
-def content_rect(area, region):
-    """Usable window pixels, excluding Blender's overlapping edge regions."""
-    left,bottom=region.x,region.y
-    right,top=left+region.width,bottom+region.height
-    for other in area.regions:
-        if other==region or other.width<=1 or other.height<=1:continue
-        if other.x>=right or other.x+other.width<=left or other.y>=top or other.y+other.height<=bottom:continue
-        if other.alignment=='TOP':top=min(top,other.y)
-        elif other.alignment=='BOTTOM':bottom=max(bottom,other.y+other.height)
-        elif other.alignment=='LEFT':left=max(left,other.x+other.width)
-        elif other.alignment=='RIGHT':right=min(right,other.x)
-    return left-region.x,bottom-region.y,right-region.x,top-region.y
+from ..game.game_view_display import content_rect, display_rect
 
 
 class LoadingScreen:
@@ -80,7 +67,7 @@ class LoadingScreen:
                 self.texture.filter_mode(False)
                 self.uploaded=self.serial
             # Fit the whole screen: cropping could hide the tag paths at its edges.
-            left,bottom,right,top=content_rect(self.area,self.region)
+            left,bottom,right,top=display_rect(self.area,self.region,context.window_manager)
             if right<=left or top<=bottom:return
             scale=min((right-left)/width,(top-bottom)/height)
             x=left+(right-left-width*scale)/2

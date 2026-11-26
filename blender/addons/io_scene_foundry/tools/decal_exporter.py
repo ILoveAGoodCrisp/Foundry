@@ -6,7 +6,8 @@ import bpy
 from mathutils import Vector
 
 from .. import utils
-from ..tags.scenario import ScenarioDecalExport, ScenarioDocument
+from ..scenario_authoring_scope import require_reach_authoring_coverage
+from ..tags.scenario import ScenarioDecalExport
 from .scenario.targets import scenario_targets
 
 
@@ -46,11 +47,13 @@ def decal_placement(ob, game='halo1'):
                               cull_angle=ob.nwo.decal_cull_angle)
 
 
-def export_decals(decal_objects=None, *, scenario_path=None, tags_root=None, game=None):
+def export_decals(decal_objects=None, *, scenario_path=None, tags_root=None, game=None, new_scenario=False):
     settings = utils.get_scene_props()
     if not settings.decals_from_blender:
         return 0
     game = game or utils.get_project(settings.scene_project).game
+    if game == 'reach' and not new_scenario:
+        require_reach_authoring_coverage(settings, owners={'decals_from_blender'})
     if decal_objects is None:
         decal_objects = gather_decals(bpy.context)
     scenario_path = scenario_path or utils.get_asset_tag('.scenario', True)

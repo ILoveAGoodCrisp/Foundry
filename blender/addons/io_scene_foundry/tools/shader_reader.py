@@ -220,6 +220,10 @@ def tag_to_nodes(corinth: bool, mat: bpy.types.Material, tag_path: str, always_e
     # node trees can affect their appearance for the rest of this session.
     if mat.library is not None:
         return
+    from .mcc_materials import shader_override, configure_shader, finish_material
+    override = shader_override(mat)
+    if override:
+        tag_path = override['shader']
     
     if not Path(utils.get_tags_path(), utils.relative_path(tag_path)).exists():
         return
@@ -239,6 +243,7 @@ def tag_to_nodes(corinth: bool, mat: bpy.types.Material, tag_path: str, always_e
                     shader.to_nodes(mat, always_extract_bitmaps, layout=False)
             case 'shader':
                 with ShaderTag(path=tag_path) as shader:
+                    configure_shader(shader, override)
                     shader.to_nodes(mat, always_extract_bitmaps, layout=False)
             case 'shader_decal':
                 with ShaderDecalTag(path=tag_path) as shader:
@@ -280,6 +285,8 @@ def tag_to_nodes(corinth: bool, mat: bpy.types.Material, tag_path: str, always_e
                 with ShaderTag(path=tag_path) as shader:
                     shader.to_nodes(mat, always_extract_bitmaps, layout=False)
     
+    if override:
+        finish_material(mat, override)
     if shader is not None:
         mat.nwo.set_shader_type(Path(shader.system_path).suffix, shader.game)
         mat.nwo.game_functions = ",".join(shader.game_functions)
@@ -300,7 +307,7 @@ def tag_to_nodes(corinth: bool, mat: bpy.types.Material, tag_path: str, always_e
                 mat.nwo.uses_blender_nodes = True
                 for node in mat.node_tree.nodes:
                     if node.type == 'GROUP' and node.node_tree is not None:
-                        family = node.node_tree.name.partition('.')[2]
+                        family = node.node_tree.name.partition('.')[2].partition('.')[0]
                         if family in {'shader', 'shader_custom', 'shader_decal', 'shader_foliage',
                                       'shader_glass', 'shader_halogram', 'shader_terrain'}:
                             mat.nwo.set_shader_type('.' + family, target_game)

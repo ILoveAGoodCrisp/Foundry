@@ -1,0 +1,484 @@
+"""BSP workspace views for compiled seams and scenario lighting probes."""
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from textwrap import wrap
+from typing import TYPE_CHECKING
+
+import bpy
+
+from ...coordinate_system import CoordinateSystem
+from ...tags import scenario_structure_inspection as tags
+from . import airprobes, cubemaps, seam_build
+from .objective_overlay import Overlay
+
+if TYPE_CHECKING:
+    from ...game.sapien_structure_bindings import FloorContacts
+
+
+VIEWS = {'SEAMS': tags.read_seams, 'PROBES': tags.read_probes}
+_executor = None
+_pending, _catalogs, _errors = {}, {}, {}
+_overlay = Overlay()
+_issue_overlay = Overlay()
+_seam_preview = None
+_placement_issues = ()
+
+
+@dataclass(frozen=True)
+class PlacementIssue:
+    label: str
+    detail: str
+    position: tuple[float, float, float] | None
+    edges: tuple[tuple[tuple[float, float, float], tuple[float, float, float]], ...] = ()
+    exports: tuple[str, ...] = ()
+    floors: 'FloorContacts | None' = None
+
+
+def placement_issues(preview):
+    if preview is None:
+        return ()
+    review = preview.decal_review
+    paths = {item.index: Path(item.path).stem for item in preview.bsps}
+    result = []
+    for loss in review.projection_losses if review is not None else ():
+        index = int(loss.placement.partition(':')[2]) + 1
+        bsp = paths.get(loss.bsp, f'BSP {loss.bsp + 1}')
+        result.append(PlacementIssue(f'Decal {index} · {bsp}', 'Zone sets ' + ', '.join(loss.zone_sets),
+                                     loss.position))
+    for point in review.firing_points.unverified if review is not None else ():
+        zone = point.zone_name or f'Zone {point.zone + 1}'
+        area = f'Area {point.area + 1}' if point.area >= 0 else 'Unassigned area'
+        bsp = paths.get(point.bsp, f'BSP {point.bsp + 1}')
+        detail = f'{area}. {point.review_detail}' if point.review_detail else area
+        result.append(PlacementIssue(f'Firing Point {point.point + 1} · {zone} · {bsp}', detail,
+                                     point.position, floors=point.floors))
+    for issue in review.attachment_issues if review is not None else ():
+        label = f'{issue.kind.title()} · {issue.label}'
+        if issue.bsp >= 0:
+            label += ' · ' + paths.get(issue.bsp, f'BSP {issue.bsp + 1}')
+        result.append(PlacementIssue(label, issue.detail, issue.position, floors=issue.floors))
+    for defect in preview.open_edges:
+        count = len(defect.lines)
+        label = f'Open Edges · {defect.name} · {defect.bsp}'
+        detail = f'Reach Tool marked {count} open or degenerate edge{"s" if count != 1 else ""} on this collision mesh.'
+        result.append(PlacementIssue(label, detail, None, defect.lines, defect.exports))
+    return tuple(result)
+
+
+def request(state):
+    global _executor
+    if state.view not in VIEWS or not state.source or state.view in _pending or state.view in _catalogs or state.view in _errors:
+        return
+    if _executor is None:
+        _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='Foundry Structure Inspection')
+    _pending[state.view] = _executor.submit(VIEWS[state.view], state.source, state.root)
+    if not bpy.app.timers.is_registered(finish):
+        bpy.app.timers.register(finish, first_interval=.1)
+
+
+def finish():
+    from . import clusters
+    state = bpy.context.window_manager.nwo_cluster_browser
+    for view, future in tuple(_pending.items()):
+        if not future.done():
+            continue
+        del _pending[view]
+        try:
+            _catalogs[view] = future.result()
+        except (OSError, ValueError, RuntimeError, TypeError) as exc:
+            _errors[view] = str(exc)
+        else:
+            if view == 'SEAMS':
+                populate_seams(state)
+            else:
+                populate_probes(state)
+        clusters.redraw()
+    return .1 if _pending else None
+
+
+def clear(state=None):
+    global _seam_preview, _placement_issues
+    if bpy.app.timers.is_registered(finish):
+        bpy.app.timers.unregister(finish)
+    for future in _pending.values():
+        future.cancel()
+    _pending.clear()
+    _catalogs.clear()
+    _errors.clear()
+    _seam_preview = None
+    _placement_issues = ()
+    _overlay.clear()
+    _issue_overlay.clear()
+    if state is not None:
+        state.seam_preview = False
+        state.seams.clear()
+        state.seam_issues.clear()
+        state.seam_issue = ''
+        state.probes.clear()
+
+
+def shutdown():
+    global _executor
+    clear()
+    if _executor is not None:
+        _executor.shutdown(wait=False, cancel_futures=True)
+        _executor = None
+
+
+def set_seam_preview(state, review):
+    global _seam_preview, _placement_issues
+    _seam_preview = review
+    _placement_issues = placement_issues(review)
+    state.seam_issues.clear()
+    for index, issue in enumerate(_placement_issues):
+        row = state.seam_issues.add()
+        row.index = index
+        row.name = issue.label
+    state.seam_issue = ''
+    _issue_overlay.clear()
+    state.seam_preview = review is not None
+
+
+def seam_catalog(state):
+    if state.seam_preview and _seam_preview is not None:
+        return _seam_preview.topology
+    return _catalogs.get('SEAMS')
+
+
+def can_filter_seams(state):
+    return not state.seam_preview or (_seam_preview is not None and bool(_seam_preview.compatible or _seam_preview.bsps))
+
+
+def populate_seams(state, context=None):
+    from . import clusters
+    topology = seam_catalog(state)
+    state.seams.clear()
+    if topology is not None:
+        bsp = clusters.selected_bsp(state, state.seam_bsp) if can_filter_seams(state) else None
+        for index, seam in enumerate(topology.seams):
+            if bsp is not None and not any(link.index == bsp.index for link in seam.links):
+                continue
+            row = state.seams.add()
+            row.index = index
+            source = 'Local' if seam.local else 'Seam'
+            if state.seam_preview:
+                source = 'Preview'
+            row.name = f'{source} {seam.geometry.index}'
+        if state.seam not in state.seams:
+            state.seam = state.seams[0].name if state.seams else ''
+    clusters.redraw()
+
+
+def probe_rows(state):
+    probes = _catalogs.get('PROBES')
+    if probes is None:
+        return ()
+    return probes.airprobes if state.probe_kind == 'AIRPROBES' else probes.cubemaps
+
+
+def populate_probes(state, context=None):
+    from . import clusters
+    state.probes.clear()
+    for i, probe in enumerate(probe_rows(state)):
+        row = state.probes.add()
+        row.index = i
+        row.name = f'{i} · {probe.name}' if probe.name else f'{i} · Unnamed'
+    if state.probe not in state.probes:
+        state.probe = state.probes[0].name if state.probes else ''
+    clusters.redraw()
+
+
+def selected_seam(state):
+    row = state.seams.get(state.seam)
+    catalog = seam_catalog(state)
+    return catalog.seams[row.index] if catalog is not None and row is not None and row.index in range(len(catalog.seams)) else None
+
+
+def selected_probe(state):
+    row = state.probes.get(state.probe)
+    return probe_rows(state)[row.index] if row is not None else None
+
+
+def selected_placement_issue(state):
+    row = state.seam_issues.get(state.seam_issue) if state.seam_preview else None
+    return _placement_issues[row.index] if row is not None and row.index in range(len(_placement_issues)) else None
+
+
+def draw_browser(layout, context, state):
+    issue = None
+    if state.view == 'SEAMS':
+        seam_build.draw(layout, state, _seam_preview)
+        if state.seam_preview and state.seam_issues:
+            row = layout.row(align=True)
+            row.prop_search(state, 'seam_issue', state, 'seam_issues')
+            issue = selected_placement_issue(state)
+            if issue is not None and (issue.position is not None or issue.edges):
+                row.operator('nwo.frame_bsp_inspection', text='', icon='VIEWZOOM').placement = True
+            if issue is not None:
+                for line in wrap(issue.detail, 55):
+                    layout.label(text=line)
+                if issue.floors is not None and any(issue.floors.positions()):
+                    layout.operator('nwo.frame_bsp_inspection', text='Frame Floor Contacts', icon='VIEWZOOM').floor = True
+                    labels = tuple(label for position, label in zip(issue.floors.positions(),
+                                                                    ('Saved (blue)', 'Rebuilt (yellow)', 'Walkable (green)'))
+                                   if position is not None)
+                    for line in wrap(' · '.join(labels), 55):
+                        layout.label(text=line)
+                    if issue.floors.walkable is not None:
+                        layout.operator('nwo.cursor_to_reviewed_floor', icon='CURSOR')
+                for source in issue.exports:
+                    for line in wrap(f'Export {source}', 55):
+                        layout.label(text=line)
+    catalog = seam_catalog(state) if state.view == 'SEAMS' else _catalogs.get(state.view)
+    if catalog is None and state.view in _errors:
+        for line in wrap(_errors[state.view], 55):
+            layout.label(text=line, icon='ERROR')
+        return
+    if catalog is None:
+        layout.label(text='Loading compiled seams…' if state.view == 'SEAMS' else 'Loading lighting probes…')
+        return
+    if state.view == 'SEAMS':
+        if can_filter_seams(state):
+            layout.prop_search(state, 'seam_bsp', state, 'bsps', text='BSP Filter')
+        if state.seams:
+            layout.prop_search(state, 'seam', state, 'seams')
+            seam = selected_seam(state)
+            if seam is not None and seam.geometry.vertices:
+                layout.prop(state, 'seam_triangles')
+                layout.operator('nwo.frame_bsp_inspection', text='Frame Seam', icon='VIEWZOOM')
+        else:
+            filtered = state.seam_bsp and can_filter_seams(state)
+            layout.label(text='No seams match the selected BSP.' if filtered else 'No compiled seams.')
+    else:
+        layout.prop(state, 'probe_kind', expand=True)
+        if state.probe_kind == 'AIRPROBES':
+            collection = state.airprobe_collection
+            airprobes.draw_controls(layout, context, state, collection)
+            if collection is not None:
+                if airprobes.selected(context, collection) is not None:
+                    layout.operator('nwo.frame_bsp_inspection', text='Frame Probe', icon='VIEWZOOM')
+                return
+        else:
+            cubemaps.draw_controls(layout, context, state)
+            if state.cubemap_collection is not None:
+                return
+        if state.probes:
+            layout.prop_search(state, 'probe', state, 'probes')
+            layout.operator('nwo.frame_bsp_inspection', text='Frame Probe', icon='VIEWZOOM')
+        else:
+            layout.label(text='No probes in the scenario.')
+    rows = state.seams if state.view == 'SEAMS' else state.probes
+    if rows or issue is not None and (issue.position is not None or issue.edges):
+        layout.prop(state, 'xray')
+
+
+def bsp_names(paths, mask):
+    return tuple(Path(paths[i]).stem if i < len(paths) and paths[i] else f'BSP {i} (unassigned)'
+                 for i in range(mask.bit_length()) if mask & (1 << i))
+
+
+def draw_inspector(layout, context, state):
+    if state.view == 'SEAMS':
+        seam = selected_seam(state)
+        if seam is not None:
+            status = 'Preview' if state.seam_preview else 'Compiled'
+            layout.label(text=f'{Path(seam.path).name} · {status}', icon='LOCKED')
+            g = seam.geometry
+            layout.label(text=f'{len(g.edges)} edges · {len(g.triangles)} triangles')
+            if not seam.links:
+                layout.label(text='No matching compiled BSP attachments.')
+            for link in seam.links:
+                box = layout.box()
+                box.label(text=Path(link.path).stem, icon='MESH_DATA')
+                if link.clusters:
+                    for line in wrap('Clusters ' + ', '.join(map(str, link.clusters)), 55):
+                        box.label(text=line)
+                box.label(text=f'{link.mapped_edges} mapped edges')
+        topology = seam_catalog(state)
+        if topology and topology.notices:
+            detail = layout.box()
+            for notice in topology.notices:
+                for line in wrap(notice, 55):
+                    detail.label(text=line, icon='INFO')
+    else:
+        if state.probe_kind == 'AIRPROBES':
+            collection = state.airprobe_collection
+            if collection is not None:
+                airprobes.draw_properties(layout, context, state, collection)
+                return
+        elif state.cubemap_collection is not None:
+            ob = cubemaps.selected(context, state.cubemap_collection)
+            if ob is not None:
+                cubemaps.draw_properties(layout, ob.nwo, 'reach')
+            return
+        probe = selected_probe(state)
+        if probe is None:
+            return
+        layout.label(text=probe.name or 'Unnamed Probe')
+        layout.label(text='Position ' + ', '.join(f'{value:.3f}' for value in probe.position))
+        if state.probe_kind == 'AIRPROBES':
+            layout.label(text=Path(probe.lighting).stem if probe.lighting else 'Automatic Lighting', icon='LIGHT')
+            assignments = bsp_names(_catalogs['PROBES'].bsps, probe.bsp_mask)
+        else:
+            resolutions = tags.cubemaps.RESOLUTIONS
+            resolution = f'{resolutions[probe.resolution]} px' if probe.resolution in range(len(resolutions)) else 'Unknown Resolution'
+            layout.label(text=f'{resolution} · {len(probe.references)} reference points')
+            assignments = tuple(Path(path).stem for path in probe.bsps)
+        for line in wrap(' · '.join(assignments) if assignments else 'Automatic BSP Assignment', 55):
+            layout.label(text=line)
+
+
+def seam_lines(state, selected, coordinates):
+    others, outline, mesh = [], [], []
+    catalog = seam_catalog(state)
+    for row in state.seams:
+        seam = catalog.seams[row.index]
+        g = seam.geometry
+        if not g.edges and seam is not selected:
+            continue
+        points = tuple(coordinates.position(p, world_units=True) for p in g.vertices)
+        lines = outline if seam is selected else others
+        for a, b in g.edges:
+            lines.extend((points[a], points[b]))
+        if seam is selected:
+            edges = {tuple(sorted(pair)) for a, b, c in g.triangles for pair in ((a, b), (b, c), (c, a))}
+            for a, b in sorted(edges):
+                mesh.extend((points[a], points[b]))
+    return others, outline, mesh
+
+
+def probe_lines(rows, selected, coordinates):
+    others, highlight = [], []
+    radius = coordinates.distance(.15, world_units=True)
+    for probe in rows:
+        center = coordinates.position(probe.position, world_units=True)
+        lines = highlight if probe is selected else others
+        size = radius * (1.6 if probe is selected else 1)
+        lines.extend(marker_lines(center, size))
+    return others, highlight
+
+
+def marker_lines(center, size):
+    for axis in range(3):
+        a, b = center.copy(), center.copy()
+        a[axis] -= size
+        b[axis] += size
+        yield a
+        yield b
+
+
+def draw_overlay(context, state):
+    catalog = seam_catalog(state) if state.view == 'SEAMS' else _catalogs.get(state.view)
+    if catalog is None:
+        return
+    coordinates = CoordinateSystem.from_scene(context.scene.nwo)
+    if state.view == 'SEAMS':
+        seam = selected_seam(state)
+        key = id(catalog), state.seam_bsp, state.seam, coordinates
+        _overlay.draw_geometry(key, lambda: seam_lines(state, seam, coordinates),
+                               (bool(state.seams), seam is not None, state.seam_triangles),
+                               ((.25, .8, .8, .68), (1, .6, .2, 1), (.93, .77, .47, .55)),
+                               (1.2, 3, 1), xray=state.xray)
+        issue = selected_placement_issue(state)
+        if issue is not None and (issue.position is not None or issue.edges):
+            _issue_overlay.draw_geometry((issue, coordinates), lambda: issue_lines(issue, coordinates),
+                                         (True, True, True, True),
+                                         ((1, .38, .2, 1), (.25, .7, 1, 1), (1, .8, .18, 1), (.35, 1, .35, 1)),
+                                         (3, 2, 2, 2), xray=state.xray)
+    else:
+        if state.probe_kind == 'AIRPROBES' and state.airprobe_collection is not None:
+            return
+        if state.probe_kind == 'CUBEMAPS' and state.cubemap_collection is not None:
+            return
+        rows, probe = probe_rows(state), selected_probe(state)
+        key = id(catalog), state.probe_kind, state.probe, coordinates
+        _overlay.draw_geometry(key, lambda: probe_lines(rows, probe, coordinates),
+                               (bool(rows), probe is not None), ((.41, .8, 1, .75), (1, .64, .2, 1)),
+                               (1.45, 3), xray=state.xray)
+
+
+def issue_lines(issue, coordinates):
+    if issue.edges:
+        return [coordinates.position(p, world_units=True) for edge in issue.edges for p in edge], [], [], []
+    _, authored = probe_lines((issue,), issue, coordinates)
+    if issue.floors is None:
+        return authored, [], [], []
+    contacts = []
+    for position, radius in zip(issue.floors.positions(), (.07, .04, .03), strict=True):
+        if position is None:
+            contacts.append([])
+            continue
+        center = coordinates.position(position, world_units=True)
+        contacts.append(list(marker_lines(center, coordinates.distance(radius, world_units=True))))
+    return authored, *contacts
+
+
+class NWO_OT_CursorToReviewedFloor(bpy.types.Operator):
+    bl_idname = 'nwo.cursor_to_reviewed_floor'
+    bl_label = 'Cursor to Walkable Floor'
+    bl_description = 'Move the 3D cursor to a nearby walkable position verified in the rebuilt BSP preview'
+    bl_options = {'UNDO'}
+
+    def execute(self, context):
+        from . import clusters
+
+        state = clusters.browser(context)
+        issue = selected_placement_issue(state) if state is not None and state.view == 'SEAMS' else None
+        if issue is None or issue.floors is None or issue.floors.walkable is None:
+            return {'CANCELLED'}
+        coordinates = CoordinateSystem.from_scene(context.scene.nwo)
+        context.scene.cursor.location = coordinates.position(issue.floors.walkable.position, world_units=True)
+        return {'FINISHED'}
+
+
+class NWO_OT_FrameBspInspection(bpy.types.Operator):
+    bl_idname = 'nwo.frame_bsp_inspection'
+    bl_label = 'Frame BSP Inspection Item'
+    placement: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    floor: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    def execute(self, context):
+        from . import clusters
+        from .objectives import frame_points
+        from .. import game_view
+
+        state = clusters.browser(context)
+        if state is None or self.floor and state.view != 'SEAMS':
+            return {'CANCELLED'}
+        catalog = seam_catalog(state) if state.view == 'SEAMS' else _catalogs.get(state.view)
+        if catalog is None:
+            return {'CANCELLED'}
+        coordinates = CoordinateSystem.from_scene(context.scene.nwo)
+        collection = state.airprobe_collection if state.view == 'PROBES' and state.probe_kind == 'AIRPROBES' else None
+        if collection is not None:
+            ob = airprobes.selected(context, collection)
+            points = (ob.matrix_world.translation,) if ob else ()
+        elif state.view == 'PROBES' and state.probe_kind == 'CUBEMAPS' and state.cubemap_collection is not None:
+            ob = cubemaps.selected(context, state.cubemap_collection)
+            points = (ob.matrix_world.translation,) if ob else ()
+        elif state.view == 'SEAMS':
+            if self.floor:
+                issue = selected_placement_issue(state)
+                floors = issue.floors if issue is not None else None
+                points = tuple(coordinates.position(position, world_units=True)
+                               for position in floors.positions() if position is not None) if floors else ()
+            elif self.placement:
+                issue = selected_placement_issue(state)
+                if issue is not None and issue.edges:
+                    points, *_ = issue_lines(issue, coordinates)
+                else:
+                    points = (coordinates.position(issue.position, world_units=True),) if issue and issue.position else ()
+            else:
+                seam = selected_seam(state)
+                points = tuple(coordinates.position(p, world_units=True) for p in seam.geometry.vertices) if seam else ()
+        else:
+            probe = selected_probe(state)
+            points = (coordinates.position(probe.position, world_units=True),) if probe else ()
+        if not points:
+            return {'CANCELLED'}
+        live = game_view._live
+        if live is not None and live.scene == context.scene and live.window == context.window and live.camera_source == 'GAME':
+            live.set_camera_source('BLENDER')
+        minimum = .12 if self.floor else 2
+        return {'FINISHED'} if frame_points(context.screen, points, coordinates.distance(minimum, world_units=True)) else {'CANCELLED'}

@@ -1,12 +1,15 @@
-"""Game-filtered lighting controls and explicitly applied numeric adjustments."""
+"""Game-filtered lighting controls with live numeric and rendering-view edits."""
+from types import SimpleNamespace
+import math
+
 import bpy
 
 from ..game import remote_graphics
 from .. import utils
-from . import haloscript_toggle
+from . import haloscript_quick, haloscript_toggle
 
 _adjustment_items = {game: tuple((key, spec.label,
-    f'Value to apply, from {spec.minimum:g} to {spec.maximum:g}; Read retrieves the current game value', 0, index + 1)
+    f'Adjust live from {spec.minimum:g} to {spec.maximum:g}', 0, index + 1)
     for index, (key, spec) in enumerate(remote_graphics.ADJUSTMENTS.items()) if game in spec.games)
     for game in remote_graphics.GAMES}
 _view_items = {game: remote_graphics.view_items(game) for game in remote_graphics.GAMES}
@@ -32,6 +35,7 @@ def _get_adjustment(self):
 
 def _set_adjustment(self, value):
     self['_adjustment'] = value
+    self['_value_revision'] = self.get('_value_revision', 0) + 1
 
 
 def _value_key(props):
@@ -45,6 +49,7 @@ def _get_value(self):
 
 def _set_value(self, value):
     self[_value_key(self)] = value
+    self['_value_revision'] = self.get('_value_revision', 0) + 1
 
 
 def _views(self, context):
@@ -58,37 +63,76 @@ def _get_view(self):
 
 def _set_view(self, value):
     self['_view'] = value
+    self['_view_revision'] = self.get('_view_revision', 0) + 1
+
+
+def _update_graphics(props, context, action):
+    if getattr(context, 'haloscript_live_graphics', None) != props:
+        return
+    try:
+        session = _haloscript()._selected(context)
+    except (OSError, ValueError):
+        return
+    if session.info().state != 'connected':
+        return
+    try:
+        if action == 'APPLY':
+            option = remote_graphics.adjustment(session.protocol.game, props.adjustment)
+            if not math.isfinite(props.value):
+                raise ValueError('Enter a finite graphics value')
+            value = min(option.maximum, max(option.minimum, props.value))
+            if value != props.value:
+                _set_value(props, value)
+        prepare(context, session, SimpleNamespace(action=action), live=True)
+    except (OSError, ValueError, RuntimeError) as exc:
+        haloscript_quick._live_error(context, session, 'graphics', exc)
 
 
 class NWO_HaloScriptGraphicsProperties(bpy.types.PropertyGroup):
     adjustment: bpy.props.EnumProperty(name='Adjustment', items=_adjustments,
-        get=_get_adjustment, set=_set_adjustment, options={'SKIP_SAVE'})
-    value: bpy.props.FloatProperty(name='Value to Apply', get=_get_value, set=_set_value,
-        precision=3, options={'SKIP_SAVE'}, description='Staged value; click Apply to change the selected tool, or Read to copy its current value')
+        get=_get_adjustment, set=_set_adjustment, options={'SKIP_SAVE'},
+        update=lambda self, context: _update_graphics(self, context, 'READ'),
+        description='Choose an adjustment and read its current game value')
+    value: bpy.props.FloatProperty(name='Value', get=_get_value, set=_set_value,
+        precision=3, options={'SKIP_SAVE'},
+        update=lambda self, context: _update_graphics(self, context, 'APPLY'),
+        description='Adjust the selected setting live in the game')
     view: bpy.props.EnumProperty(name='Rendering View', items=_views,
-        get=_get_view, set=_set_view, options={'SKIP_SAVE'})
+        get=_get_view, set=_set_view, options={'SKIP_SAVE'},
+        update=lambda self, context: _update_graphics(self, context, 'VIEW'),
+        description='Switch the game rendering view immediately')
     diagnostics_expanded: bpy.props.BoolProperty(name='Lighting Diagnostics', default=False, options={'SKIP_SAVE'})
 
 
-def prepare(context, session, operator):
+def prepare(context, session, operator, *, live=False):
     """Capture the current editor selection before queuing an operation."""
     props = context.window_manager.nwo_haloscript.graphics
     game = session.protocol.game
+    key = 'GRAPHICS:' + operator.action
     if operator.action in {'READ', 'APPLY'}:
         operator._adjustment = props.adjustment
+        operator._revision = props.get('_value_revision', 0)
         operator._label = remote_graphics.adjustment(game, props.adjustment).label
         expression = remote_graphics.adjustment_command(game, props.adjustment,
             None if operator.action == 'READ' else props.value)
+        if operator.action == 'APPLY':
+            key = 'GRAPHICS:ADJUSTMENT:' + props.adjustment
     elif operator.action in {'VIEW', 'VIEW_RESET'}:
         operator._label = 'Rendering view'
+        operator._revision = props.get('_view_revision', 0)
         expression = remote_graphics.view_command(game, 0 if operator.action == 'VIEW_RESET' else int(props.view))
+        key = 'GRAPHICS:VIEW'
     elif operator.action == 'SWITCH':
         option = remote_graphics.SWITCHES.get(operator.key)
         operator._label = option.label if option else 'Graphics setting'
         expression = remote_graphics.switch_command(game, operator.key, operator.enabled)
+        key += ':' + operator.key
     else:
         raise ValueError('Choose a lighting or graphics action')
     operator._session, operator._connections = session, session.info().connections
+    if live:
+        return haloscript_quick.queue_live_update(session, key, expression, operator._label,
+            completed=lambda context, result: completed(context, operator, result))
     return session.submit(expression)
 
 
@@ -101,16 +145,17 @@ def completed(context, operator, result):
     current = selected is operator._session and selected.info().connections == operator._connections
     props = context.window_manager.nwo_haloscript.graphics
     if operator.action == 'READ':
-        import math
         if result.type_id != 6 or not isinstance(result.value, (int, float)) or not math.isfinite(result.value):
             raise ValueError('The game did not return a numeric graphics value')
-        if current and props.adjustment == operator._adjustment:
-            props.value = result.value
+        if (current and props.adjustment == operator._adjustment
+                and props.get('_value_revision', 0) == operator._revision):
+            _set_value(props, result.value)
         return f'{operator._label}: {result.value:g}'
     if operator.action == 'SWITCH':
         return operator._label + (': enabled' if operator.enabled else ': disabled')
-    if current and operator.action == 'VIEW_RESET':
-        props.view = '0'
+    if (current and operator.action == 'VIEW_RESET'
+            and props.get('_view_revision', 0) == operator._revision):
+        _set_view(props, 0)
     return operator._label + ': applied'
 
 
@@ -120,8 +165,9 @@ def _haloscript():
 
 
 def _switch(layout, key, spec):
-    row = layout.row(align=True)
-    row.label(text=spec.label)
+    split = layout.split(factor=.54, align=True)
+    split.label(text='Auto Exposure' if key == 'AUTO_EXPOSURE' else spec.label)
+    row = split.row(align=True)
     for enabled, label in ((True, 'Enable'), (False, 'Disable')):
         op = row.operator('nwo.haloscript_graphics_action', text=label)
         op.action, op.key, op.enabled = 'SWITCH', key, enabled
@@ -135,7 +181,7 @@ def _group(layout, context, session, game, title):
     if not toggles and not switches:
         return
     box = layout.box()
-    box.label(text='Exposure / Post-processing' if title == 'Image' else title)
+    box.label(text='Image & Exposure' if title == 'Image' else title)
     column = box.column(align=True)
     for key, spec in toggles:
         haloscript_toggle.draw(column, context, 'GRAPHICS:' + key, spec.label, session)
@@ -156,17 +202,16 @@ def draw(layout, context, session, busy=False):
     box = controls.box()
     box.label(text='Adjustments')
     column = box.column(align=True)
-    column.prop(props, 'adjustment', text='')
+    column.context_pointer_set('haloscript_live_graphics', props)
     row = column.row(align=True)
-    row.prop(props, 'value', text='Value')
-    row.operator('nwo.haloscript_graphics_action', text='Read').action = 'READ'
-    row.operator('nwo.haloscript_graphics_action', text='Apply').action = 'APPLY'
+    row.prop(props, 'adjustment', text='')
+    row.operator('nwo.haloscript_graphics_action', text='', icon='FILE_REFRESH').action = 'READ'
+    column.prop(props, 'value')
     box = controls.box()
     column = box.column(align=True)
-    column.prop(props, 'view')
-    row = column.row(align=True)
-    row.operator('nwo.haloscript_graphics_action', text='Apply View').action = 'VIEW'
-    row.operator('nwo.haloscript_graphics_action', text='Normal View').action = 'VIEW_RESET'
+    column.context_pointer_set('haloscript_live_graphics', props)
+    column.prop(props, 'view', text='View')
+    column.operator('nwo.haloscript_graphics_action', text='Normal View').action = 'VIEW_RESET'
     box = controls.box()
     box.prop(props, 'diagnostics_expanded', emboss=False,
              icon='TRIA_DOWN' if props.diagnostics_expanded else 'TRIA_RIGHT')

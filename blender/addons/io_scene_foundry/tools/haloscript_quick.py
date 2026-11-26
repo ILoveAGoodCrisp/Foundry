@@ -16,6 +16,7 @@ _empty_destinations = [('NONE', 'Select a BSP / zone set', '', 0, 0)]
 _squad_cache = {}
 _squad_ids = {}
 _empty_squads = [('NONE', 'Select an AI squad', '', 0, 0)]
+_live_updates = {}
 
 
 def ai_scenario(props, session):
@@ -108,6 +109,63 @@ def panel_scenario(props, session=None):
     return remote_quick.loaded_scenario(root, session)
 
 
+def _live_error(context, session, label, error):
+    props = context.window_manager.nwo_haloscript
+    props.result = f'Could not update {label}: {error}'[:1024]
+    props.result_session = str(session.pid)
+
+
+def queue_live_update(session, key, expression, label, *, completed=None):
+    submit = session._submit_latest_operation if callable(expression) else session._submit_latest
+    future = submit(key, expression)
+    watch_live_update(session, key, future, label, completed=completed)
+    return future
+
+
+def watch_live_update(session, key, future, label, *, completed=None):
+    _live_updates[session, key] = session.info().connections, future, label, completed
+
+
+def _update_factor(props, context, name, *, action=None):
+    # Apply edits from the sliders. Scripted property assignments can still
+    # stage a value for the explicit quick command.
+    if getattr(context, 'haloscript_live_factors', None) != props:
+        return
+    try:
+        session = _haloscript()._selected(context)
+    except (OSError, ValueError):
+        return
+    info = session.info()
+    if info.state != 'connected':
+        return
+    try:
+        action = action or name.upper()
+        expression = remote_quick.command(session.protocol.game, action, factor=getattr(props, name))
+        queue_live_update(session, action, expression, name.replace('_', ' '))
+    except (OSError, ValueError, RuntimeError) as exc:
+        _live_error(context, session, name, exc)
+
+
+def sync_live(context):
+    for (session, key), (connections, future, label, completed) in tuple(_live_updates.items()):
+        if not future.done():
+            continue
+        del _live_updates[session, key]
+        if future.cancelled():
+            continue
+        try:
+            selected = _haloscript()._selected(context)
+        except (OSError, ValueError):
+            continue
+        if selected is session and session.info().connections == connections:
+            try:
+                result = future.result()
+                if completed is not None:
+                    completed(context, result)
+            except Exception as exc:
+                _live_error(context, session, label, exc)
+
+
 class NWO_HaloScriptQuickProperties(bpy.types.PropertyGroup):
     squad: bpy.props.EnumProperty(name='AI Squad', items=squad_items,
         get=_get_squad, set=_set_squad, options={'SKIP_SAVE'})
@@ -127,10 +185,12 @@ class NWO_HaloScriptQuickProperties(bpy.types.PropertyGroup):
         description='Insertion point index to apply when loading the scenario; Set also changes it in the running game')
     speed: bpy.props.FloatProperty(name='Game Speed', default=1.0, min=0.0, max=10.0,
         subtype='FACTOR', precision=2, options={'SKIP_SAVE'},
-        description='Simulation speed factor; zero pauses, one is normal. Click Apply to send')
+        update=lambda self, context: _update_factor(self, context, 'speed'),
+        description='Adjust game speed live. Zero pauses the game and one is normal speed')
     gravity: bpy.props.FloatProperty(name='Gravity', default=1.0, min=0.0, soft_max=10.0,
         subtype='FACTOR', precision=2, options={'SKIP_SAVE'},
-        description='Gravity relative to normal Halo gravity; click Apply to send')
+        update=lambda self, context: _update_factor(self, context, 'gravity'),
+        description='Adjust gravity live. One is normal gravity')
     import_screenshot: bpy.props.BoolProperty(name='Import into Blender', default=False, options={'SKIP_SAVE'},
         description='Create an image reference aligned to the current view, or active camera when looking through it')
     screenshot_path: bpy.props.StringProperty(name='Last Screenshot', subtype='FILE_PATH', options={'SKIP_SAVE'})
@@ -321,6 +381,7 @@ _sections_actions = {
     'HUD & View': ('HUD_ON', 'HUD_OFF', 'FIRST_PERSON', 'WIREFRAME'),
     'Rendering': ('LIGHTS_ON', 'LIGHTS_OFF', 'RENDER_STRUCTURE', 'RENDER_INSTANCES', 'RENDER_SKY'),
     'World Physics': ('COLLISION_RAYS', 'PHYSICS_DEBUG', 'HAVOK_STATS'),
+    'Set Dressing': remote_quick.SET_DRESSING_DIAGNOSTICS,
     **remote_quick.BSP_DIAGNOSTICS,
     'Cheat Actions': tuple(action for action in remote_quick.CHEAT_ACTIONS
         if 'CAMOUFLAGE' not in action and not any(remote_quick.toggle_read(game, action) for game in remote_quick.GAMES)),
@@ -330,6 +391,35 @@ _sections_actions = {
 }
 _section_menu_names = {title: 'NWO_MT_HaloScriptActions' + ''.join(c for c in title if c.isalnum())
                        for title in _sections_actions}
+_section_descriptions = {
+    'Checkpoints': 'Save or restore a checkpoint and check save status',
+    'Map': 'Restart the map, reset breakables or check difficulty',
+    'Mission State': 'Test mission success and failure',
+    'Scripting': 'Debug or recompile scenario scripts',
+    'Content Source': 'Choose where the game loads scenario tags from',
+    'AI Actions': 'Change how AI interacts with players',
+    'HUD & View': 'Change the HUD and first-person view',
+    'Rendering': 'Show or hide lights, level geometry and sky',
+    'World Physics': 'Inspect physics and collision in the level',
+    'Set Dressing': 'Inspect decorator bounds and control set dressing visibility',
+    'Cheat Actions': 'Run one-off cheats in the game',
+    'Camouflage': 'Give or remove active camouflage',
+    'Game Camera': 'Switch game cameras or move the player to the camera',
+    'BSP Seams': 'Inspect seam edges and triangles between BSPs',
+    'Portals & Visibility': 'Inspect portals, clusters and visibility in the level',
+    'Instanced Geometry': 'Inspect placed instances and their collision and bounds',
+    'Actors & Behavior': 'Inspect actor state, orders and behaviour',
+    'Paths & Movement': 'Show AI paths, destinations and obstacles',
+    'Perception & Targets': 'Inspect AI sight, hearing and targets',
+    'Combat & Firing': 'Show firing positions, aiming and combat ranges',
+    'Navigation & Hints': 'Show AI navigation sectors, links and hints',
+}
+_section_labels = {
+    'Portals & Visibility': 'Visibility', 'Instanced Geometry': 'Instances',
+    'Actors & Behavior': 'Actors', 'Paths & Movement': 'Paths', 'Perception & Targets': 'Perception',
+    'Combat & Firing': 'Combat', 'Navigation & Hints': 'Navigation',
+}
+_camera_labels = {'CAMERA_OFF': 'Player', 'CAMERA_THIRD_PERSON': '3rd Person'}
 
 
 def _sections(layout, game, sections):
@@ -338,7 +428,7 @@ def _sections(layout, game, sections):
         actions = _sections_actions[title]
         actions = [action for action in actions if remote_quick.available(game, action)]
         if actions:
-            grid.menu(_section_menu_names[title], text=title)
+            grid.menu(_section_menu_names[title], text=_section_labels.get(title, title))
 
 
 class _ActionsMenu:
@@ -354,42 +444,42 @@ class _ActionsMenu:
             _action(controls, session.protocol.game, action)
 
 
-def draw_simulation(layout, context):
+def draw_simulation(layout, context, *, include_gravity=True):
     props = context.window_manager.nwo_haloscript.quick
-    for prop, action in (('speed', 'SPEED'), ('gravity', 'GRAVITY')):
-        row = layout.row(align=True)
-        row.prop(props, prop)
-        row.operator('nwo.haloscript_quick_action', text='Apply').action = action
+    sliders = layout.column(align=True)
+    sliders.context_pointer_set('haloscript_live_factors', props)
+    sliders.prop(props, 'speed', text='Speed', slider=True)
+    if include_gravity:
+        sliders.prop(props, 'gravity', slider=True)
 
 
 def draw_quick_commands(layout, context, game, *, session=None):
     from . import game_view
+    _action(layout, game, 'DEBUGGING')
+    _action(layout, game, 'RUN_GAME_SCRIPTS')
     row = layout.row(align=True)
     for action in ('PAUSE', 'RESUME'):
         _action(row, game, action)
-    _action(layout, game, 'DEBUGGING')
-    row = layout.row(align=True)
-    row.prop(context.window_manager.nwo_haloscript.quick, 'speed')
-    _action(row, game, 'SPEED', text='Apply')
+    draw_simulation(layout, context, include_gravity=False)
     layout.separator()
     row = layout.row(align=True)
     for action in remote_quick.CAMERA_MODE_ACTIONS:
-        _action(row, game, action)
+        _action(row, game, action, text=_camera_labels.get(action))
     _action(layout, game, 'TELEPORT')
     game_view.draw_follow_toggle(layout, context, session)
     layout.separator()
     for actions in (('SAVE', 'REVERT'), ('CORE_SAVE', 'CORE_LOAD')):
         row = layout.row(align=True)
         for action in actions:
-            _action(row, game, action)
+            _action(row, game, action, text='Revert' if action == 'REVERT' else None)
     row = layout.row(align=True)
     _action(row, game, 'RESTART', text='Map Reset')
-    _action(row, game, 'RESTART_RANDOM', text='Map Reset (Random Seed)')
+    _action(row, game, 'RESTART_RANDOM', text='New Seed')
 
 
 class NWO_MT_HaloScriptQuickCommands(bpy.types.Menu):
     bl_label = 'Quick Commands'
-    bl_description = 'Common game testing commands: simulation speed, debugging, camera controls, checkpoints, core saves and map reset'
+    bl_description = 'Open shortcuts for simulation, cameras, checkpoints and map reset'
 
     def draw(self, context):
         hs = _haloscript()
@@ -411,6 +501,7 @@ def draw(layout, context, session, busy):
 class NWO_OT_HaloScriptBrowseScenario(bpy.types.Operator):
     bl_idname = 'nwo.haloscript_browse_scenario'
     bl_label = 'Choose Scenario Tag'
+    bl_description = 'Browse the project’s tags folder for a scenario'
     bl_options = {'INTERNAL'}
     filepath: bpy.props.StringProperty(subtype='FILE_PATH', options={'SKIP_SAVE'})
     filter_glob: bpy.props.StringProperty(default='*.scenario', options={'HIDDEN'})
@@ -495,12 +586,13 @@ def draw_scenario(layout, context, session, busy):
     box = controls.box()
     box.label(text='Load Scenario')
     box = box.column(align=True)
+    _action(box, game, 'RUN_GAME_SCRIPTS')
     row = box.row(align=True)
     row.prop(props, 'difficulty', text='')
     if game != 'halo1': row.prop(props, 'coop_players')
     if game in remote_quick.LATER:
         row = box.row(align=True)
-        row.prop(props, 'insertion_point')
+        row.prop(props, 'insertion_point', text='Insertion')
         _action(row, game, 'INSERTION_POINT', text='Set', panel_settings=True)
     row = box.row()
     row.enabled = bool(source)
@@ -519,6 +611,8 @@ def draw_scenario(layout, context, session, busy):
     _action(box, game, 'CURRENT_ZONE')
     _sections(controls, game, ('Checkpoints', 'Map'))
     _sections(controls, game, ('Mission State', 'Scripting', 'Content Source'))
+    from . import haloscript_scripts
+    haloscript_scripts.draw(layout, context)
 
 
 def draw_gameplay(layout, context, session, busy):
@@ -555,7 +649,7 @@ def draw_display(layout, context, session, busy):
     controls = _controls(layout, session, busy)
     game = _game(session)
     _action(controls, game, 'DEBUGGING')
-    _sections(controls, game, ('HUD & View', 'Rendering', 'World Physics'))
+    _sections(controls, game, ('HUD & View', 'Rendering', 'World Physics', 'Set Dressing'))
     box = controls.box()
     box.label(text='Scenario Geometry')
     box = box.column(align=True)
@@ -567,7 +661,7 @@ def draw_cheats(layout, context, session, busy):
     toggles = tuple(action for action in remote_quick.CHEAT_ACTIONS if labels[action].startswith('Toggle '))
     controls = _controls(layout, session, busy)
     _sections(controls, _game(session), ('Cheat Actions', 'Camouflage'))
-    grid = controls.grid_flow(columns=2, align=True)
+    grid = controls.grid_flow(columns=-2, align=True)
     for action in toggles:
         _action(grid, _game(session), action)
 
@@ -591,8 +685,7 @@ def draw_camera(layout, context, session, busy):
     box = box.column(align=True)
     row = box.row(align=True)
     for action in remote_quick.CAMERA_MODE_ACTIONS:
-        _action(row, game, action)
-    draw_focus(box, session, busy)
+        _action(row, game, action, text=_camera_labels.get(action))
     _action(box, game, 'TELEPORT')
     if game == 'halo1': return
     box = controls.box()
@@ -628,11 +721,18 @@ property_classes = (NWO_HaloScriptQuickProperties,)
 operator_classes = (NWO_OT_HaloScriptBrowseScenario, NWO_OT_HaloScriptScenarioUseAsset, NWO_OT_HaloScriptImportScenario)
 menu_classes = (NWO_MT_HaloScriptQuickCommands, NWO_MT_HaloScriptQuickCamera, NWO_MT_HaloScriptQuickGameplay,
                 NWO_MT_HaloScriptQuickDisplay, NWO_MT_HaloScriptQuickScenario, NWO_MT_HaloScriptQuickCheats) + tuple(
-    type(name, (_ActionsMenu, bpy.types.Menu), {'bl_label': title, '__module__': __name__})
+    type(name, (_ActionsMenu, bpy.types.Menu), {
+        'bl_label': title,
+        'bl_description': _section_descriptions.get(title, f'Open {title.lower()} debug controls'),
+        '__module__': __name__,
+    })
     for title, name in _section_menu_names.items())
 
 
 def clear():
+    for _, future, _, _ in _live_updates.values():
+        future.cancel()
+    _live_updates.clear()
     _destination_cache.clear()
     _destination_ids.clear()
     _squad_cache.clear()

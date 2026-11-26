@@ -37,8 +37,11 @@ class NWO_OT_LoadTemplate(bpy.types.Operator):
         full_path = Path(utils.get_tags_path(), tag_path)
         utils.copy_file(template_full_path, full_path) 
         if self.tag_type == 'model':
+            local_components = set()
             for component in ('render_model', 'collision_model',
                               'model_animation_graph', 'physics_model'):
+                if not scene_nwo.copy_referenced_tags:
+                    continue
                 template = getattr(scene_nwo, f'template_{component}', '').strip()
                 if not template:
                     continue
@@ -49,9 +52,12 @@ class NWO_OT_LoadTemplate(bpy.types.Operator):
                         utils.copy_file(source, destination)
                     else:
                         self.report({'WARNING'}, f'Tag template does not exist: {source}')
+                local_components.add(component)
             with ModelTag(path=tag_path) as model:
                 model.set_asset_paths(preserve_missing=True)
-                model.set_model_overrides(scene_nwo.template_render_model, scene_nwo.template_collision_model, scene_nwo.template_model_animation_graph, scene_nwo.template_physics_model)
+                model.set_model_overrides(scene_nwo.template_render_model, scene_nwo.template_collision_model,
+                                          scene_nwo.template_model_animation_graph, scene_nwo.template_physics_model,
+                                          local_components=local_components)
         else:
             with ObjectTag(path=tag_path) as tag:
                 tag.set_model_tag_path(str(Path(asset_dir, asset_name).with_suffix(".model")))

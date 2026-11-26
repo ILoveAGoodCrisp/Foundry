@@ -60,6 +60,7 @@ class Tracker:
         self.ai_reachable=set()
         self.pending_apply=None
         self.graph_cost=.001
+        self.playing = False
 
     def clear(self):
         if self.future is not None:self.future.cancel()
@@ -137,7 +138,7 @@ class Tracker:
                            and (link.stream.target.connections,link.stream.target.context)==self.binding)
         return handles
 
-    def apply(self,context,snapshot,*,budget=None):
+    def apply(self,context,snapshot,*,budget=None,allow_geometry=True):
         if snapshot.binding!=runtime_objects.binding(self.session):
             self.pending_apply=None
             return True
@@ -214,7 +215,7 @@ class Tracker:
             if marker.instance_collection is not None:
                 kind='COLLECTION' if wm.nwo_game_view_runtime_geometry else 'NONE'
                 if marker.instance_type!=kind:marker.instance_type=kind;changed=True
-            if (wm.nwo_game_view_runtime_geometry and marker.instance_collection is None
+            if (allow_geometry and wm.nwo_game_view_runtime_geometry and marker.instance_collection is None
                     and obj.definition not in self.geometry_failed and work.geometry_budget):
                 work.geometry_budget-=1
                 selected,active=tuple(context.selected_objects),context.view_layer.objects.active
@@ -258,10 +259,17 @@ class Tracker:
 
     def tick(self,context):
         global _status
+        from . import game_view, game_view_play
         info=self.session.info()
         if info.state in {'exited','closed','error'}:return False
         if info.state!='connected':_status='Runtime tracking: waiting for TagTest';return True
         if self.window.scene!=self.scene:return True
+        view = game_view._live
+        owns_view = view is not None and view.session is self.session and view.scene == self.scene
+        playing = owns_view and game_view_play.active(view)
+        if self.playing and not playing:
+            self.next_read = 0
+        self.playing = playing
         expected=runtime_objects.binding(self.session)
         if self.binding is not None and self.binding!=expected:
             self.clear();self.binding=None;self.geometry_failed.clear()
@@ -272,10 +280,8 @@ class Tracker:
                 future,self.future=self.future,None
                 value=future.result()
             began=time.perf_counter()
-            finished=self.apply(context,value,budget=WorkBudget())
-            from . import game_view
-            view=game_view._live
-            if view is not None and view.session is self.session and view.scene==self.scene:
+            finished=self.apply(context,value,budget=WorkBudget(),allow_geometry=not playing)
+            if owns_view:
                 monitor=view.performance()
                 monitor.record('runtime',time.perf_counter()-began)
                 work=self.pending_apply
@@ -288,12 +294,16 @@ class Tracker:
             if self.ai_counts[1]:_status+=f'; {self.ai_counts[1]} AI unassigned'
             if value.ai_detail:_status+='; '+value.ai_detail
         if time.monotonic()>=self.next_read:
-            self.future=runtime_objects.snapshot(self.session);self.next_read=time.monotonic()+.1
+            self.future=runtime_objects.snapshot(self.session)
+            self.next_read = time.monotonic() + (.25 if playing else .1)
         return True
 
 
 def start(context,session):
     global _tracker,_status
+    from .game_view import gameplay_preview
+    if gameplay_preview(session):
+        raise ValueError('TagTest Live View is gameplay-only in this build')
     if _tracker is not None and _tracker.session is session and _tracker.scene==context.scene:return
     stop()
     _tracker=Tracker(context,session);_status='Discovering runtime characters and vehicles…'
@@ -357,6 +367,12 @@ def clear_saved(*args):
 
 
 def draw(layout,context,session):
+    from .game_view import gameplay_preview
+    if gameplay_preview(session):
+        return
+    ready = runtime_objects.supported(session) and session.info().state == 'connected'
+    if not ready and _tracker is None:
+        return
     box=layout.box()
     wm=context.window_manager
     box.prop(wm,'nwo_game_view_runtime_expanded',text='Runtime Objects',emboss=False,
@@ -365,10 +381,9 @@ def draw(layout,context,session):
     row=box.row(align=True)
     row.prop(wm,'nwo_game_view_runtime_characters');row.prop(wm,'nwo_game_view_runtime_vehicles')
     box.prop(wm,'nwo_game_view_runtime_geometry')
-    row=box.row();row.enabled=session is not None and session.info().state=='connected'
+    row=box.row();row.enabled=ready or _tracker is not None
     row.operator('nwo.game_view_runtime',text='Stop Tracking' if _tracker else 'Track Runtime Objects',
                  icon='PAUSE' if _tracker else 'PLAY')
-    if _status:box.label(text=_status)
     marker=context.view_layer.objects.active
     if marker is not None and marker.nwo.get('runtime_ai_actor'):
         kind=marker.nwo.get('runtime_ai_kind','UNASSIGNED')
@@ -377,10 +392,29 @@ def draw(layout,context,session):
         else:box.label(text=kind.title()+' • '+marker.nwo.get('runtime_ai_source',''))
 
 
+def draw_status(layout):
+    if _status:
+        layout.label(text=_status)
+
+
 class NWO_OT_RuntimeObjects(bpy.types.Operator):
     bl_idname='nwo.game_view_runtime'
     bl_label='Track Runtime Objects'
-    bl_description='Follow live characters and vehicles with read-only empties; geometry is optional'
+    bl_description='Follow live characters and vehicles with read-only Blender markers'
+
+    @classmethod
+    def poll(cls, context):
+        from .game_view import gameplay_preview
+        from .haloscript import _selected
+        try:
+            return not gameplay_preview(_selected(context))
+        except (OSError, ValueError):
+            return _tracker is not None
+
+    @classmethod
+    def description(cls, context, properties):
+        return 'Stop tracking runtime objects in Blender' if _tracker is not None else cls.bl_description
+
     def execute(self,context):
         try:
             if _tracker is not None:stop()

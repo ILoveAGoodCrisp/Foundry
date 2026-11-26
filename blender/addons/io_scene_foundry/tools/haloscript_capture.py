@@ -24,7 +24,7 @@ class NWO_HaloScriptCaptureProperties(bpy.types.PropertyGroup):
     filename: bpy.props.StringProperty(name='Filename', default='animation_capture', maxlen=59,
         options={'SKIP_SAVE'}, description='JMM filename in the project root; each recording overwrites this file. Change the name to keep separate takes')
     origin_mode: bpy.props.EnumProperty(name='Origin Object', items=animation_capture.ORIGIN_ITEMS,
-        default='PLAYER', options={'SKIP_SAVE'})
+        default='NONE', options={'SKIP_SAVE'})
     origin: bpy.props.StringProperty(name='Scenario Object', options={'SKIP_SAVE'}, search=_origin_names,
         search_options={'SUGGESTION'}, description='Named object in the loaded scenario used as the capture origin')
     origin_expression: bpy.props.StringProperty(name='Object Expression', default='(player_get 0)',
@@ -155,8 +155,13 @@ def prepare(context, session, operator):
             if binding[0] is not session or origin not in catalog.names:
                 raise ValueError('Choose an origin object from the loaded scenario')
             origin_binding = binding[1], binding[-1]
+        target = None
+        if props.origin_mode == 'SELECTED':
+            from . import haloscript_target
+            target = haloscript_target.selected(context, session)
         future = recorder.start(session, props.filename, origin, origin_binding=origin_binding,
-            origin_mode=props.origin_mode, origin_expression=props.origin_expression, origin_catalog=catalog)
+            origin_mode=props.origin_mode, origin_expression=props.origin_expression, origin_catalog=catalog,
+            object_target=target)
         props.filepath = str(recorder.get(session).path)
         return future
     # Never prevent Stop from saving the capture because an import target is
@@ -201,10 +206,16 @@ def completed(context, operator, capture):
 class NWO_OT_HaloScriptImportCapture(bpy.types.Operator, ImportHelper):
     bl_idname = 'nwo.haloscript_import_capture'
     bl_label = 'Import Captured JMM'
-    bl_description = 'Import a completed JMM onto the selected armature, using the 30 fps option above'
+    bl_description = 'Import the captured JMM onto the chosen armature'
     bl_options = {'REGISTER', 'UNDO'}
     filter_glob: bpy.props.StringProperty(default='*.jmm;*.JMM', options={'HIDDEN'})
     choose_file: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    @classmethod
+    def description(cls, context, properties):
+        if properties.choose_file:
+            return 'Browse for a JMM recording to import onto the chosen armature'
+        return cls.bl_description
 
     def invoke(self, context, event):
         props = context.window_manager.nwo_haloscript.capture
@@ -240,37 +251,41 @@ def draw(layout, context, session, busy):
     capture = recorder.get(session)
     recording = capture is not None and capture.status in {'STARTING', 'RECORDING', 'STOPPING'}
     if not supported:
-        layout.label(text='Recording requires Reach or H4 / 2AMP TagTest', icon='INFO')
-        if game in {'halo4', 'halo2a'}:
-            layout.label(text='Launch a supported TagTest with HaloScript enabled')
+        message = ('Connect to a supported TagTest' if game in animation_capture.GAMES
+                   else 'Recording is unavailable for this game')
+        layout.label(text=message, icon='INFO')
     setup = layout.column(align=True)
     setup.enabled = supported and not recording and not busy
-    setup.prop(props, 'filename')
-    setup.label(text='Saves in project root; overwrites the same filename')
-    setup.prop(props, 'origin_mode')
+    setup.prop(props, 'filename', text='File')
+    setup.prop(props, 'origin_mode', text='Origin')
     if props.origin_mode == 'NAMED':
         setup.prop(props, 'origin')
     elif props.origin_mode == 'CUSTOM':
         setup.prop(props, 'origin_expression')
+    elif props.origin_mode == 'SELECTED':
+        from . import haloscript_target
+        try:
+            setup.label(text=haloscript_target.selected(context, session).label)
+        except (OSError, ValueError, RuntimeError) as exc:
+            setup.label(text=str(exc), icon='INFO')
     elif props.origin_mode == 'DROPPED':
         target = getattr(session, 'model_target', None)
         setup.label(text='Origin: ' + Path(target.tag).name if target else 'Drop an object in the selected tool first')
-    layout.label(text='Records the character possessed by the player')
     row = layout.row(align=True)
     row.enabled = supported and session is not None and session.info().state == 'connected' and not busy
     start = row.row(align=True)
     start.enabled = not recording
-    start.operator('nwo.haloscript_capture', text='Start Recording', icon='REC').action = 'START'
+    start.operator('nwo.haloscript_capture', text='Record', icon='REC').action = 'START'
     stop = row.row(align=True)
     stop.enabled = capture is not None and capture.status in {'RECORDING', 'FAILED'}
-    stop.operator('nwo.haloscript_capture', text='Stop Recording', icon='PAUSE').action = 'STOP'
+    stop.operator('nwo.haloscript_capture', text='Stop', icon='PAUSE').action = 'STOP'
     if recording:
         layout.label(text=f'{capture.status.title()}: {capture.path.name}', icon='REC')
     imports = layout.box().column(align=True)
-    imports.prop(props, 'armature')
+    imports.prop(props, 'armature', text='Rig')
     imports.prop(props, 'auto_import')
     imports.prop(props, 'downsample')
-    imports.prop(props, 'filepath')
+    imports.prop(props, 'filepath', text='JMM')
     row = imports.row(align=True)
     row.enabled = not recording and not busy
     row.operator('nwo.haloscript_import_capture', icon='IMPORT')
@@ -279,7 +294,6 @@ def draw(layout, context, session, busy):
     possession.label(text='Character Possession')
     possession = possession.column(align=True)
     haloscript_toggle.draw(possession, context, 'QUICK:CHEAT_BUMP_POSSESSION', 'Bump Possession', session)
-    possession.label(text='Walk into a character to take control')
     if game in {'halo4', 'halo2a'}:
         quick = context.window_manager.nwo_haloscript.quick
         possession.prop(quick, 'squad')

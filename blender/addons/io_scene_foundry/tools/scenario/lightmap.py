@@ -8,13 +8,14 @@ import bpy
 from subprocess import CalledProcessError
 
 from ...game.patches import ToolPatcher
+from ...game import lightmap_farm
 
 from ...tags.lightmapper_globals import LightmapperGlobalsTag
 
 from ...tags.scenario import ScenarioMetadataTag
 from ...tags.structure_lighting import ScenarioStructureLightingInfoTag
 from ...tags.backend import read_only_tags
-from ... import utils, foundry_output
+from ... import utils, foundry_output, scenario_build_logs
 from ..tag_farm import scenario_path as validated_scenario_path
 import os
 
@@ -559,12 +560,7 @@ class LightMapper:
         os.makedirs(log_dir, exist_ok=True)
         with open(log_filename, "w") as log:
             p = utils.run_tool(
-                    [
-                        "faux_farm_" + stage,
-                        self.blob_dir,
-                        str(thread_index),
-                        str(self.thread_count),
-                    ],
+                    list(lightmap_farm.worker(self.blob_dir, stage, thread_index, self.thread_count)),
                     True,
                     log_file=log,
                     force_tool_fast=True,
@@ -592,18 +588,8 @@ class LightMapper:
                 self.abort_tool_error(stage, returncode=returncode, log_filename=log_filename)
                 return False
 
-        if not self.run_tool_or_abort(
-            [
-                "faux_farm_" + stage + "_merge",
-                self.blob_dir,
-                str(self.thread_count),
-            ],
-            "faux_farm_" + stage + "_merge",
-            force_tool_fast=True,
-        ):
-            return False
-
-        return True
+        args = lightmap_farm.merge(self.blob_dir, stage, self.thread_count)
+        return self.run_tool_or_abort(list(args), args[0], force_tool_fast=True)
 
     def lightmap_halo2(self):
         """Bake individual H2 BSPs, farming only when multiple workers are requested."""
@@ -684,7 +670,13 @@ class LightMapper:
         )
 
     def lightmap_reach(self):
-        return self._lightmap_farm(reach=True)
+        tags = Path(utils.get_tags_path()).resolve()
+        scenario = tags / Path(self.scenario).with_suffix('.scenario')
+        with scenario_build_logs.record('Lightmaps', scenario, tags) as log:
+            result = self._lightmap_farm(reach=True)
+            if log is not None and result.lightmap_failed:
+                log.finish('Failed', result.lightmap_message)
+            return result
 
     def lightmap_halo3(self):
         """Run the H3/ODST local farm without Reach Tool memory patches."""
@@ -692,7 +684,6 @@ class LightMapper:
 
     def _lightmap_farm(self, *, reach):
         self.blob_dir_name = str(calc_job_id(self.scenario, self.bsp))
-        self.analytical_light = "true"
         self.blob_dir = os.path.join("faux", self.blob_dir_name)
         self.start_time = datetime.datetime.now()
         
@@ -702,109 +693,14 @@ class LightMapper:
             patcher = ToolPatcher(tool_path)
             self.tool_patches = patcher.reach_lightmap_color(return_patches=True)
 
-        print("\n\nFaux Data Sync")
-        print(
-            "-------------------------------------------------------------------------\n"
-        )
-        # self.print_exec_time()
-        if not self.run_tool_or_abort(["faux_data_sync", self.scenario, self.bsp], "faux_data_sync", force_tool_fast=True):
-            return self
-
-        print("\nFaux Farm")
-        print(
-            "-------------------------------------------------------------------------\n"
-        )
-        # self.print_exec_time()
-        begin_args = [
-            "faux_farm_begin",
-            self.scenario,
-            self.bsp,
-            self.light_group if reach else (self.light_group or "all"),
-            self.quality,
-            self.blob_dir_name,
-        ]
-        if reach:
-            begin_args.append(self.analytical_light)
-        if not self.run_tool_or_abort(
-            begin_args,
-            "faux_farm_begin",
-            force_tool_fast=True
-        ):
-            return self
-
-        print("\nDirect Illumination")
-        print(
-            "-------------------------------------------------------------------------\n"
-        )
-        if not self.farm("dillum"):
-            return self
-        print("\nCasting Photons")
-        print(
-            "-------------------------------------------------------------------------\n"
-        )
-        if not self.farm("pcast"):
-            return self
-        print("\nExtended Illumination")
-        print(
-            "-------------------------------------------------------------------------\n"
-        )
-        if reach:
-            if not self.farm("radest_extillum"):
+        for label, task in lightmap_farm.steps(self.scenario, self.bsp, self.quality, self.light_group,
+                                               self.blob_dir_name, reach=reach):
+            print(f'\n{label}\n' + '-' * 73 + '\n')
+            scenario_build_logs.note(label)
+            finished = (self.farm(task) if isinstance(task, str) else
+                        self.run_tool_or_abort(list(task), task[0], force_tool_fast=True))
+            if not finished:
                 return self
-        else:
-            if not self.farm("radest"):
-                return self
-            if not self.farm("extillum"):
-                return self
-        print("\nFinal Gather")
-        print(
-            "-------------------------------------------------------------------------\n"
-        )
-        if not self.farm("fgather"):
-            return self
-
-        print("\nFaux Farm Process Finalise")
-        print(
-            "-------------------------------------------------------------------------\n"
-        )
-        if not self.run_tool_or_abort(["faux_farm_finish", self.blob_dir], "faux_farm_finish", force_tool_fast=True):
-            return self
-
-        if not reach:
-            for command in (
-                "faux-build-linear-textures-with-intensity-from-quadratic",
-                "faux-compress-scenario-bitmaps-dxt5",
-                "faux-farm-compression-merge",
-            ):
-                if not self.run_tool_or_abort(
-                    [command, self.scenario, self.bsp], command, force_tool_fast=True
-                ):
-                    return self
-            self.lightmap_message = f"{utils.formalise_string(self.quality)} Quality lightmap complete"
-            return self
-
-        if not self.run_tool_or_abort(
-            [
-                "faux-reorganize-mesh-for-analytical-lights",
-                self.scenario,
-                self.bsp,
-            ],
-            "faux-reorganize-mesh-for-analytical-lights",
-            force_tool_fast=True
-        ):
-            return self
-        if not self.run_tool_or_abort(
-            [
-                "faux-build-vmf-textures-from-quadratic",
-                self.scenario,
-                self.bsp,
-                "true",
-                "true",
-            ],
-            "faux-build-vmf-textures-from-quadratic",
-            force_tool_fast=True
-        ):
-            return self
         self.lightmap_message = f"{utils.formalise_string(self.quality)} Quality lightmap complete"
         return self
 

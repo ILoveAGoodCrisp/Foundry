@@ -13,8 +13,12 @@ HALO1_SHADER_EXTENSIONS = (
     '.shader_transparent_generic', '.shader_transparent_glass',
     '.shader_transparent_meter', '.shader_transparent_plasma', '.shader_transparent_water',
 )
-cinematic_event_props = ("sound_tag", "female_sound_tag", "effect", "music")
-scene_props = ('template_render_model', 'template_collision_model', 'template_physics_model', 'template_model_animation_graph', 'parent_animation_graph', 'render_model_path', 
+cinematic_event_props = ("sound_tag", "female_sound_tag", "effect", "music", "script_damage_tag", "script_env_bitmap")
+camera_event_tag_fields = {
+    'cinematic_screen_effect': ('screen_effects', 'active_screen_effect_index', 'screen_effect'),
+    'cinematic_texture_movie': ('texture_movies', 'active_texture_movie_index', 'bink_movie'),
+}
+scene_props = ('template_decorator_set', 'template_particle_model', 'template_render_model', 'template_collision_model', 'template_physics_model', 'template_model_animation_graph', 'parent_animation_graph', 'render_model_path',
                'template_model', 'template_biped', 'template_crate', 'template_creature', 'template_device_control', 'template_device_dispenser', 'template_device_machine',
                'template_device_terminal', 'template_effect_scenery', 'template_equipment', 'template_giant', 'template_scenery', 'template_vehicle', 'template_weapon', 'template_scenario', 'cinematic_scenario', 'animation_cmd_path', 'cinematic_transition_settings')
 
@@ -39,6 +43,31 @@ def active_actor_attachment(context):
 
     index = min(max(nwo.active_attachment_index, 0), len(nwo.attachments) - 1)
     return nwo.attachments[index]
+
+
+def active_polyart_region(scene_nwo):
+    if scene_nwo.asset_type != 'polyart' or not scene_nwo.regions_table:
+        return None
+    index = min(max(0, scene_nwo.regions_table_active_index), len(scene_nwo.regions_table)-1)
+    return scene_nwo.regions_table[index]
+
+
+def active_camera_event(context, prop):
+    camera = context.object
+    if camera is not None and camera.type == 'CAMERA':
+        collection, index_prop, _ = camera_event_tag_fields[prop]
+        rows = getattr(camera.nwo, collection)
+        index = getattr(camera.nwo, index_prop)
+        if index < len(rows):
+            return rows[index]
+
+
+def active_cinematic_event(context):
+    settings = context.scene.nwo
+    index = settings.active_cinematic_event_index
+    if 0 <= index < len(settings.cinematic_events):
+        return settings.cinematic_events[index]
+
 
 def tag_list_items(list_type):
     if not utils.current_project_valid():
@@ -87,7 +116,12 @@ class NWO_GetTagsList(bpy.types.Operator):
 
     @classmethod
     def description(cls, context, properties):
-        return properties.tag_path or cls.bl_description
+        if properties.tag_path:
+            return properties.tag_path
+        if properties.list_type in {'haloscript_scenario', 'haloscript_object', 'haloscript_cinematic'}:
+            kind = properties.list_type.removeprefix('haloscript_')
+            return f'Search the project for {kind} tags'
+        return cls.bl_description
 
     def tag_list_items(self, context):
         return tag_list_items(self.list_type)
@@ -139,7 +173,9 @@ class NWO_GetTagsList(bpy.types.Operator):
         elif self.list_type.startswith('light'):
             nwo = context.object.data.nwo
         elif self.list_type in cinematic_event_props:
-            nwo = context.scene.nwo.cinematic_events[scene_nwo.active_cinematic_event_index]
+            nwo = active_cinematic_event(context)
+            if nwo is None:
+                return {'CANCELLED'}
         elif self.list_type in event_data_props:
             animation = scene_nwo if scene_nwo.asset_type == 'single_animation' else scene_nwo.animations[scene_nwo.active_animation_index]
             event = animation.animation_events[animation.active_animation_event_index]
@@ -148,9 +184,18 @@ class NWO_GetTagsList(bpy.types.Operator):
             nwo = active_actor_attachment(context)
             if nwo is None:
                 return {'CANCELLED'}
+        elif self.list_type in camera_event_tag_fields:
+            nwo = active_camera_event(context, self.list_type)
+            if nwo is None:
+                return {'CANCELLED'}
+        elif self.list_type == 'template_polyart_asset':
+            nwo = active_polyart_region(scene_nwo)
+            if nwo is None:
+                return {'CANCELLED'}
         else:
             nwo = context.object.nwo
-        setattr(nwo, self.list_type, tag_path)
+        prop = camera_event_tag_fields[self.list_type][2] if self.list_type in camera_event_tag_fields else self.list_type
+        setattr(nwo, prop, tag_path)
         redraw_area(context, 'VIEW_3D')
         return {'FINISHED'}
     
@@ -190,8 +235,8 @@ def extensions_from_type(list_type):
             return ('.sky', '.scenery')
         case "marker_game_instance_tag_name":
             if project is not None and project.game in {'halo2', 'halo3', 'halo3odst'}:
-                from ..legacy.references import ASS_GAME_OBJECT_EXTENSIONS
-                return ASS_GAME_OBJECT_EXTENSIONS
+                from ..legacy.references import ass_game_object_extensions
+                return ass_game_object_extensions(project.game)
             return (".crate", ".scenery", ".effect_scenery", ".device_control", ".device_machine", ".device_terminal",
                         ".device_dispenser", ".biped", ".creature", ".giant", ".vehicle", ".weapon", ".equipment",
                         ".prefab", ".light", ".cheap_light", ".leaf")
@@ -231,6 +276,12 @@ def extensions_from_type(list_type):
             return (".model_animations") if halo1 else (".model_animation_graph")
         case 'template_physics_model':
             return (".physics") if halo1 else (".physics_model")
+        case 'template_particle_model':
+            return ('.particle_model',)
+        case 'template_decorator_set':
+            return ('.decorator_set',)
+        case 'template_polyart_asset':
+            return ('.polyart_asset',)
         case 'fp_model_path':
             return (".render_model")
         case 'gun_model_path':
@@ -284,16 +335,22 @@ def extensions_from_type(list_type):
             return (".scenario")
         case 'animation_cmd_path':
             return (".model_animation_graph")
-        case 'sound_tag':
-            return (".sound")
-        case 'female_sound_tag':
-            return (".sound")
+        case 'sound_tag' | 'female_sound_tag':
+            return (".sound", ".sound_looping") if project is not None and project.game == 'halo2a' else (".sound",)
         case 'effect':
             return (".effect")
+        case 'script_damage_tag':
+            return (".damage_effect",)
+        case 'script_env_bitmap':
+            return (".bitmap",)
         case 'music':
             return (".sound", ".sound_looping")
-        case 'screen_effect':
+        case 'screen_effect' | 'cinematic_screen_effect':
             return (".area_screen_effect")
+        case 'cinematic_texture_movie':
+            return ".bink"
+        case 'cubemap':
+            return ".bitmap"
         case 'cinematic_transition_settings':
             return (".cinematic_transition")
         case 'event_sound_tag':
@@ -368,7 +425,7 @@ class NWO_TagExplore(bpy.types.Operator):
                 if not open_in_explorer(self.filepath):
                     self.report({'WARNING'}, "Failed to open file")
         else:
-            setattr(self.nwo, 'path' if self.prop == 'sky_path' else self.prop, relative_path(self.filepath))
+            setattr(self.nwo, self.target_prop(), relative_path(self.filepath))
             if getattr(self, "do_rename", False):
                 context.object.active_material.name = Path(self.filepath).with_suffix("").name
         return {"FINISHED"}
@@ -389,7 +446,9 @@ class NWO_TagExplore(bpy.types.Operator):
         elif self.prop.startswith('light'):
             nwo = context.object.data.nwo
         elif self.prop in cinematic_event_props:
-            nwo = context.scene.nwo.cinematic_events[scene_nwo.active_cinematic_event_index]
+            nwo = active_cinematic_event(context)
+            if nwo is None:
+                return
         elif self.prop in event_data_props:
             animation = scene_nwo if scene_nwo.asset_type == 'single_animation' else scene_nwo.animations[scene_nwo.active_animation_index]
             event = animation.animation_events[animation.active_animation_event_index]
@@ -398,11 +457,24 @@ class NWO_TagExplore(bpy.types.Operator):
             nwo = active_actor_attachment(context)
             if nwo is None:
                 return
+        elif self.prop in camera_event_tag_fields:
+            nwo = active_camera_event(context, self.prop)
+            if nwo is None:
+                return
+        elif self.prop == 'template_polyart_asset':
+            nwo = active_polyart_region(scene_nwo)
+            if nwo is None:
+                return
         else:
             nwo = context.object.nwo
             
         self.nwo = nwo
-        self.filepath = str(Path(get_tags_path(), relative_path(getattr(nwo, 'path' if self.prop == 'sky_path' else self.prop, ""))))
+        self.filepath = str(Path(get_tags_path(), relative_path(getattr(nwo, self.target_prop(), ""))))
+
+    def target_prop(self):
+        if self.prop in camera_event_tag_fields:
+            return camera_event_tag_fields[self.prop][2]
+        return 'path' if self.prop == 'sky_path' else self.prop
 
     def invoke(self, context, event):
         if not utils.require_project(self):
@@ -465,6 +537,12 @@ def get_glob_from_prop(prop):
             return "*.model_animations" if halo1 else "*.model_*_graph"
         case 'template_physics_model':
             return "*.physics" if halo1 else "*.physics_model"
+        case 'template_particle_model':
+            return '*.particle_model'
+        case 'template_decorator_set':
+            return '*.decorator_set'
+        case 'template_polyart_asset':
+            return '*.polyart_asset'
         case 'render_model_path':
             return "*.model;*.gbxmodel" if halo1 else "*.render_model"
         case 'shader_path':
@@ -507,16 +585,22 @@ def get_glob_from_prop(prop):
             return '*.scenario'
         case 'animation_cmd_path':
             return "*.model_*_graph"
-        case 'sound_tag':
-            return "*.sound"
-        case 'female_sound_tag':
-            return "*.sound"
+        case 'sound_tag' | 'female_sound_tag':
+            return ';'.join('*' + extension for extension in extensions_from_type(prop))
         case 'effect':
             return "*.effect"
+        case 'script_damage_tag':
+            return "*.damage_effect"
+        case 'script_env_bitmap':
+            return "*.bitmap"
         case 'music':
             return "*.sound;*.sound_looping"
-        case 'screen_effect':
+        case 'screen_effect' | 'cinematic_screen_effect':
             return "*.a*s*n_effect"
+        case 'cinematic_texture_movie':
+            return "*.bink"
+        case 'cubemap':
+            return "*.bitmap"
         case 'cinematic_transition_settings':
             return "*.cinematic_transition"
         case 'event_sound_tag':

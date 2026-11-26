@@ -30,7 +30,8 @@ class NWO_HaloScriptDeviceProperties(bpy.types.PropertyGroup):
     expanded: bpy.props.BoolProperty(name='Device Controls', default=False, options={'SKIP_SAVE'})
     target: bpy.props.EnumProperty(name='Target', items=(
         ('DROPPED', 'Last Dropped Object', 'Use the last device dropped from this panel (Reach)'),
-        ('NAMED', 'Named Device', 'Use an object name from the loaded scenario')), options={'SKIP_SAVE'})
+        ('NAMED', 'Named Device', 'Use an object name from the loaded scenario'),
+        ('SELECTED', 'Selected Blender Object', 'Use the active scenario device, linked drop or tracked runtime device')), options={'SKIP_SAVE'})
     device_name: bpy.props.StringProperty(name='Device Name', options={'SKIP_SAVE'})
     action: bpy.props.EnumProperty(name='Command', items=_actions, get=_get_action, set=_set_action, options={'SKIP_SAVE'})
     group: bpy.props.StringProperty(name='Device Group', description='Device group name in the loaded scenario', options={'SKIP_SAVE'})
@@ -48,10 +49,20 @@ class NWO_HaloScriptDeviceProperties(bpy.types.PropertyGroup):
 
 def start(context, session, action, enabled):
     props = context.window_manager.nwo_haloscript.device
+    reference = (selected_target(context, session) if props.target == 'SELECTED'
+                 and 'device' in remote_device.COMMANDS[action].parameters else None)
     return remote_device.start(session, action, use_dropped=props.target == 'DROPPED', device_name=props.device_name,
         group=props.group, track=props.track, value=props.value, seconds=props.seconds,
         duration=props.duration, acceleration=props.acceleration, deceleration=props.deceleration,
-        enabled=props.position_flag if action == 'ANIMATE_POSITION' else enabled)
+        enabled=props.position_flag if action == 'ANIMATE_POSITION' else enabled, reference=reference)
+
+
+def selected_target(context, session):
+    from . import haloscript_target
+    target = haloscript_target.selected(context, session)
+    if Path(target.tag).suffix.lower()[1:] not in remote_device.reach_model.DEVICE_TYPES:
+        raise ValueError('Select a device object in Blender')
+    return target
 
 
 def draw(layout, context, session, busy=False):
@@ -73,9 +84,10 @@ def draw(layout, context, session, busy=False):
                 error = 'Enter a scenario device name'
         elif session is not None:
             try:
-                target = remote_device.dropped_target(session)
+                target = (selected_target(context, session) if props.target == 'SELECTED'
+                          else remote_device.dropped_target(session))
                 col.label(text='Target: ' + Path(target.tag).name)
-            except ValueError as exc:
+            except (OSError, ValueError, RuntimeError) as exc:
                 error = str(exc)
     for param in spec.parameters:
         if param in {'device', 'enabled'}:

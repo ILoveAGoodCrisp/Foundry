@@ -19,6 +19,8 @@ class NWO_GamePlacementProperties(bpy.types.PropertyGroup):
         description='Distance from the surface in Halo world units; placement uses the marker origin', options={'SKIP_SAVE'})
     distance: bpy.props.FloatProperty(name='Floor Search Distance', default=100, min=.01, max=10000,
         description='Maximum distance downward in Halo world units', options={'SKIP_SAVE'})
+    objects:bpy.props.BoolProperty(name='Include Object Surfaces',default=False,
+        description='Include game objects in Sapien floor queries, ignoring the selected object itself',options={'SKIP_SAVE'})
 
 
 def basis(pose):
@@ -36,12 +38,15 @@ def aligned(pose, normal):
     return Matrix((forward.normalized(),up.cross(forward).normalized(),up)).transposed()
 
 
-def placement_matrices(matrices, hits, convention, *, align=False, offset=0, active=0, group=False):
+def placement_matrices(matrices, hits, convention, *, align=False, offset=0, active=0, group=False, allow_mirrored=False):
     from . import haloscript_dropped as drops
     if (not matrices or len(hits) != (1 if group else len(matrices))
             or not 0 <= active < len(matrices)):
         raise ValueError('Incomplete surface placement result')
-    poses = [drops.matrix_pose(matrix,convention) for matrix in matrices]
+    reflection = Matrix.Scale(-1., 4)
+    mirrors = [allow_mirrored and matrix.is_negative for matrix in matrices]
+    poses = [drops.matrix_pose(matrix @ reflection if mirror else matrix, convention)
+             for matrix, mirror in zip(matrices, mirrors)]
     result = []
     if group:
         pivot = poses[active]
@@ -57,7 +62,7 @@ def placement_matrices(matrices, hits, convention, *, align=False, offset=0, act
             axes = aligned(pose,hit.normal) if align else basis(pose)
             position = Vector(hit.position)+Vector(hit.normal)*offset
             result.append(drops.pose_matrix(drops.sync.Pose(tuple(position),tuple(axes.col[0]),tuple(axes.col[2]),pose.scale),convention))
-    return result
+    return [matrix @ reflection if mirror else matrix for matrix, mirror in zip(result, mirrors)]
 
 
 @dataclass
@@ -70,22 +75,50 @@ class Target:
 def targets(context, view):
     from . import game_view, haloscript_dropped as drops, haloscript_transform as transforms
     from ..game.game_view_editing import target_key
+    from .scenario import attachments
+
+    sapien = getattr(view, 'sapien_sync', None)
+    graph = context.evaluated_depsgraph_get()
     selected = []
-    for marker in context.selected_objects:
+    markers = tuple(context.selected_objects)
+    scenario_selection = {marker for marker in markers if game_view.eligible(marker)}
+    for marker in markers:
         link = next((link for link in drops._links if link.marker == marker and link.stream.session is view.session),None)
         if link is not None:
             link.sample()
             address = ('DROP',link.stream.target)
-        elif game_view.eligible(marker):
-            binding = view.edits.bindings.get(marker.session_uid) if view.edits else None
-            value = transforms.sample(context,ob=marker,selected_only=False)
-            if (binding is None or binding.error or binding.recovering
-                    or getattr(binding,'blocked','') or binding.identity != target_key(value)):
-                raise ValueError(f'{marker.name}: wait for its Game View object link before placing')
-            address = ('SCENARIO',binding.handle,target_key(value))
+            matrix = marker.evaluated_get(graph).matrix_world.copy()
+        elif marker in scenario_selection:
+            matrix = marker.evaluated_get(graph).matrix_world.copy()
+            if sapien is not None:
+                from ..game.object_transform import key
+                if attachments.attached(marker):
+                    if attachments.selected_ancestor(marker, scenario_selection) is not None:
+                        continue
+                    raise ValueError(f'{marker.name}: move its attachment parent or detach it before placing')
+                identity = marker.nwo.scenario_object_identifier
+                point = sapien.state['placements'].model.get(identity)
+                if (point is None or key(marker.nwo.scenario_object_source_scenario) != key(sapien.source)
+                        or key(marker.nwo.marker_game_instance_tag_name) != key(point.definition)
+                        or matrix.is_negative != point.mirrored):
+                    raise ValueError(f'{marker.name}: wait for Sapien to sync this placement before placing')
+                if point.identifier.source == 0:
+                    raise ValueError(f'{marker.name}: change its compiled placement in the BSP source and rebuild the BSP')
+                proper = matrix @ Matrix.Scale(-1., 4) if point.mirrored else matrix
+                value = transforms.sample(context, ob=marker, selected_only=False, matrix=proper, game='reach')
+                address = ('SAPIEN', value)
+            else:
+                binding = view.edits.bindings.get(marker.session_uid) if view.edits else None
+                value = transforms.sample(context, ob=marker, selected_only=False, matrix=matrix)
+                if (binding is None or binding.error or binding.recovering
+                        or getattr(binding,'blocked','') or binding.identity != target_key(value)):
+                    raise ValueError(f'{marker.name}: wait for its Game View object link before placing')
+                address = ('SCENARIO',binding.handle,target_key(value))
         else: continue
-        matrix = marker.evaluated_get(context.evaluated_depsgraph_get()).matrix_world.copy()
-        transforms.matrix_components(matrix)
+        if marker.library or marker.override_library or marker.nwo.get('runtime_read_only'):
+            raise ValueError(f'{marker.name}: select a local authored placement')
+        if link is not None:
+            transforms.matrix_components(matrix)
         selected.append(Target(marker,matrix,address))
     if not selected: raise ValueError('Select a linked drop or scenario object in Game View')
     return selected
@@ -151,9 +184,16 @@ def read_shared_depth(view, texture):
         future.set_exception(ValueError(f'Could not read shared game depth: {exc}'))
 
 
+class SurfaceCameraPending(ValueError):
+    pass
+
+
 def surface_uv(context,frame,position):
     from . import camera_sync
+    from ..game.game_view_display import display_rect, contains
     from ..game import game_view_geometry as geometry
+    if not contains(display_rect(context.area, context.region, context.window_manager), position):
+        raise ValueError('Click inside the Live View display')
     if camera_sync.current_cinematic_anchor(context) is not None:
         raise ValueError('Use a scenario scene for game surface placement')
     projection,camera,_ = geometry.matrices(frame[6])
@@ -161,16 +201,22 @@ def surface_uv(context,frame,position):
     if (not np.allclose(camera[:3,3],desired.location,atol=.002,rtol=0)
             or not np.allclose(-camera[:3,2],desired.forward,atol=.002,rtol=0)
             or not np.allclose(camera[:3,1],desired.up,atol=.002,rtol=0)):
-        raise ValueError('Wait for the game camera to catch up before placing')
+        raise SurfaceCameraPending('Wait for the game camera to catch up before placing')
     u0,v0,u1,v1 = geometry.crop(projection,context.region_data.window_matrix)
     return (u0+(u1-u0)*position[0]/context.region.width,
             v1-(v1-v0)*position[1]/context.region.height)
 
 
-def engine_floors(view, positions, distance, align, handles=None):
+def engine_floors(view, positions, distance, align, handles=None,*,objects=False):
+    from .game_view import sapien_session
     from ..game import engine_collision
     reach=view.session.protocol.game=='reach'
-    if reach:
+    sapien=sapien_session(view.session)
+    if sapien:
+        from ..game import sapien_sync_native as authoring
+        authoring.require_ready(view.session.process)
+        expected=view.session.info().connections,authoring.model_context(view.session.process)
+    elif reach:
         from ..mantini import mantini_spatial_native as native
         expected=native.map_snapshot(view.session)
     else:engine_collision.require(view.session)
@@ -178,6 +224,27 @@ def engine_floors(view, positions, distance, align, handles=None):
     if len(handles)!=len(positions):raise ValueError('Incomplete floor snap targets')
     token = view.map,view.connections
     def query(client,deadline):
+        if sapien:
+            from ..game.sapien_navigation import collision_rays
+
+            ignores = []
+            for item in handles:
+                if not objects or type(item) is int:
+                    ignores.append(item if type(item) is int else 0xffffffff)
+                else:
+                    try:
+                        poses = view.sapien_sync.state['objects']
+                        ignores.append(poses.apply(item, deadline, inspect=True)[0])
+                    except ValueError as exc:
+                        if 'no active object' not in str(exc):
+                            raise
+                        ignores.append(0xffffffff)
+            rays = [((x, y, z + .001), (0, 0, -distance)) for x, y, z in positions]
+            hits = collision_rays(view.session, rays, deadline, expected, ignores=ignores, objects=objects)
+            if any(hit is None for hit in hits):
+                raise ValueError('No game collision surface below one of the selected objects')
+            return hits
+
         def cast(origin,ignore):
             if reach:
                 hit=native._request(view.session,client,deadline,1,origin,(0,0,-distance),expected=expected,details=True)
@@ -205,10 +272,48 @@ def engine_floors(view, positions, distance, align, handles=None):
     return view.session._submit_operation(query,10)
 
 
+def available(context):
+    from . import game_view
+
+    if game_view.editing_available(context):
+        return True
+    view = game_view._live
+    controller = getattr(view, 'sapien_sync', None)
+    if not (controller and not controller.failed and 'placements' in controller.state and 'objects' in controller.state
+            and view.depth and view.frame is not None and view.editing_scenario()
+            and view.loading_screen is None and context.scene == view.scene
+            and context.mode == 'OBJECT' and view.camera_source == 'BLENDER'):
+        return False
+    from .scenario import workspaces
+    return (context.area == view.area
+            or context.window == view.window and workspaces.mode(context.workspace) == 'OBJECTS')
+
+
+def floor_supported(session):
+    from .game_view import sapien_session
+    from ..game import engine_collision
+
+    try:
+        if sapien_session(session):
+            from ..game.sapien_sync_native import require_ready
+            require_ready(session.process)
+        elif session.protocol.game == 'reach':
+            from ..mantini.mantini_spatial_native import require
+            require(session)
+        elif session.protocol.game == 'halo1':
+            # The full Halo 1 validation reads the native mailbox on invoke.
+            return bool(getattr(session.process, 'h1_objects', None))
+        else:
+            engine_collision.require(session)
+    except (ValueError, RuntimeError, OSError):
+        return False
+    return True
+
+
 def live(context):
     from . import game_view
     view = game_view._live
-    if not game_view.editing_available(context) or view.undoing or getattr(view,'suspended',False):
+    if not available(context) or view.undoing or getattr(view,'suspended',False):
         raise ValueError('Start Game View with Blender camera control in this viewport')
     return view
 
@@ -216,9 +321,15 @@ def live(context):
 class NWO_OT_GameSurfacePlace(bpy.types.Operator):
     bl_idname = 'nwo.game_surface_place'
     bl_label = 'Place on Game Surface'
-    bl_description = 'Click a rendered game surface to move the selected linked markers there as a group; placement uses the active marker origin'
+    bl_description = 'Click a game surface to move the selected objects there as a group'
     bl_options = {'UNDO'}
     floor: bpy.props.BoolProperty(default=False,options={'HIDDEN','SKIP_SAVE'})
+
+    @classmethod
+    def description(cls, context, properties):
+        if properties.floor:
+            return 'Lower each selected object onto the game surface below it'
+        return cls.bl_description
 
     @classmethod
     def poll(cls,context):
@@ -228,6 +339,8 @@ class NWO_OT_GameSurfacePlace(bpy.types.Operator):
         except (ValueError,RuntimeError,ReferenceError): return False
 
     def invoke(self,context,event):
+        from .game_view import sapien_session
+
         self.owns_modal = False
         try:
             self.view = live(context)
@@ -239,7 +352,14 @@ class NWO_OT_GameSurfacePlace(bpy.types.Operator):
             self.convention = CoordinateSystem.from_scene(utils.get_scene_props())
             props = context.window_manager.nwo_game_placement
             self.align,self.offset,self.distance = props.align,props.offset,props.distance
-            self.active = next((i for i,target in enumerate(self.selected) if target.marker == context.view_layer.objects.active),0)
+            self.objects = props.objects and sapien_session(self.view.session)
+            anchors = {target.marker: i for i, target in enumerate(self.selected)}
+            active = context.view_layer.objects.active
+            if getattr(self.view, 'sapien_sync', None) is not None and active and active not in anchors:
+                from .scenario import attachments
+                if attachments.attached(active):
+                    active = attachments.selected_ancestor(active, anchors)
+            self.active = anchors.get(active, 0)
             self.future = None
             self.stage = 'CLICK'
             self.started = time.monotonic()
@@ -254,9 +374,10 @@ class NWO_OT_GameSurfacePlace(bpy.types.Operator):
             self.view.placing = True
             if self.floor:
                 from .haloscript_dropped import matrix_pose
-                positions = [matrix_pose(target.matrix,self.convention).position for target in self.selected]
+                positions = [target.address[1].position if target.address[0] == 'SAPIEN'
+                             else matrix_pose(target.matrix, self.convention).position for target in self.selected]
                 handles=[target.address[1].entry[1] if target.address[0]=='DROP' else target.address[1] for target in self.selected]
-                self.future = engine_floors(self.view,positions,self.distance,self.align or self.offset != 0,handles)
+                self.future = engine_floors(self.view,positions,self.distance,self.align or self.offset != 0,handles,objects=self.objects)
                 self.stage = 'FLOOR'
             return {'RUNNING_MODAL'}
         except (ValueError,RuntimeError,OSError) as exc:
@@ -286,15 +407,20 @@ class NWO_OT_GameSurfacePlace(bpy.types.Operator):
                 verify(context,self.view,self.selected,self.token)
                 if not self.floor and self.view.last_text != self.camera:
                     raise ValueError('The camera moved; place the objects again')
+                if self.stage != 'CLICK' and time.monotonic()-self.started > 15:
+                    raise ValueError('Surface query timed out; try again')
                 if event.type == 'LEFTMOUSE' and event.value == 'PRESS' and self.stage == 'CLICK':
                     x,y = event.mouse_x-self.region.x,event.mouse_y-self.region.y
                     if not 0 <= x < self.region.width or not 0 <= y < self.region.height:
                         raise ValueError('Click inside the game viewport')
-                    self.view.picking_ray(context,(x,y))
                     self.position = x,y
-                    self.future = depth_frame(self.view)
+                    self.depth_serial = None
                     self.started = time.monotonic()
                     self.stage = 'DEPTH'
+                if (self.stage == 'DEPTH' and self.future is None and self.depth_serial != self.view.serial
+                        and self.view.frame is not None and time.monotonic() - self.view.last_frame <= .5):
+                    self.depth_serial = self.view.serial
+                    self.future = depth_frame(self.view)
                 if self.future is not None and self.future.done():
                     value = self.future.result()
                     if self.stage == 'DEPTH':
@@ -302,17 +428,27 @@ class NWO_OT_GameSurfacePlace(bpy.types.Operator):
                         if time.monotonic()-stamp > .5: raise ValueError('The depth frame expired; place the objects again')
                         surfaces = Surfaces(frame)
                         if self.floor:raise ValueError('Floor snapping requires an engine collision result')
-                        hits = [surfaces.at(surface_uv(context,frame,self.position))]
+                        try:
+                            uv = surface_uv(context, frame, self.position)
+                        except SurfaceCameraPending:
+                            # Capture can still contain an earlier engine camera
+                            # after the Blender viewport has finished moving.
+                            self.future = None
+                            return {'RUNNING_MODAL'}
+                        hits = [surfaces.at(uv)]
                     else: hits = value
                     matrices = placement_matrices([target.matrix for target in self.selected],hits,self.convention,
-                        align=self.align,offset=self.offset,active=self.active,group=not self.floor)
+                        align=self.align,offset=self.offset,active=self.active,group=not self.floor,
+                        allow_mirrored=getattr(self.view, 'sapien_sync', None) is not None)
                     verify(context,self.view,self.selected,self.token)
-                    apply(context,self.selected,matrices)
+                    if getattr(self.view, 'sapien_sync', None) is not None:
+                        from .scenario.placement_tools import apply_matrices
+                        apply_matrices(context, [(target.marker, matrix) for target, matrix in zip(self.selected, matrices)])
+                    else:
+                        apply(context,self.selected,matrices)
                     self.finish(context)
                     self.view.message = 'Snapped to game floor' if self.floor else 'Placed on game surface'
                     return {'FINISHED'}
-                if self.future is not None and time.monotonic()-self.started > 15:
-                    raise ValueError('Surface query timed out; try again')
             return {'RUNNING_MODAL'}
         except (ValueError,RuntimeError,OSError,ReferenceError) as exc:
             self.finish(context)
@@ -323,20 +459,23 @@ class NWO_OT_GameSurfacePlace(bpy.types.Operator):
 
 
 def draw(layout,context, *, actions=True, settings=True):
+    if not available(context): return
     from . import game_view
-    if not game_view.editing_available(context): return
     props = context.window_manager.nwo_game_placement
     box = layout.box()
     if actions:
         row = box.row(align=True)
         row.operator_context = 'INVOKE_DEFAULT'
         row.operator('nwo.game_surface_place',text='Place on Surface',icon='PIVOT_CURSOR')
-        row.operator('nwo.game_surface_place',text='Drop to Floor',icon='TRIA_DOWN').floor = True
+        if floor_supported(game_view._live.session):
+            row.operator('nwo.game_surface_place',text='Drop to Floor',icon='TRIA_DOWN').floor = True
     else: box.label(text='Surface Placement')
     if settings:
         box.prop(props,'align')
         box.prop(props,'offset')
         box.prop(props,'distance')
+        view=game_view._live
+        if view and game_view.sapien_session(view.session): box.prop(props, 'objects')
 
 
 classes = (NWO_GamePlacementProperties,NWO_OT_GameSurfacePlace)

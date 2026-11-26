@@ -1,6 +1,7 @@
 """H1 object drops and verified debug controls in the Halo Bridge sidebar."""
 import bpy
 from ..game import halo1_debug, halo1_objects, remote_quick
+from . import haloscript_quick
 
 _items = {}
 _empty_tags = [('NONE', 'Refresh loaded tags', '', 0, 0)]
@@ -57,12 +58,21 @@ class NWO_Halo1Properties(bpy.types.PropertyGroup):
         get=lambda s: get_selection(s, 'object'), set=lambda s, v: set_selection(s, 'object', v), options={'SKIP_SAVE'})
     distance: bpy.props.FloatProperty(name='Drop Distance', default=3, min=.1, max=100, options={'SKIP_SAVE'},
         description='Distance ahead of the game camera in Halo world units')
-    master_gain: bpy.props.FloatProperty(name='Master', default=1, min=0, max=1, options={'SKIP_SAVE'})
-    music_gain: bpy.props.FloatProperty(name='Music', default=1, min=0, max=1, options={'SKIP_SAVE'})
-    effects_gain: bpy.props.FloatProperty(name='Effects', default=1, min=0, max=1, options={'SKIP_SAVE'})
+    master_gain: bpy.props.FloatProperty(name='Master', default=1, min=0, max=1, options={'SKIP_SAVE'},
+        description='Adjust the master volume live',
+        update=lambda self, context: haloscript_quick._update_factor(self, context, 'master_gain', action='H1_MASTER_GAIN'))
+    music_gain: bpy.props.FloatProperty(name='Music', default=1, min=0, max=1, options={'SKIP_SAVE'},
+        description='Adjust the music volume live',
+        update=lambda self, context: haloscript_quick._update_factor(self, context, 'music_gain', action='H1_MUSIC_GAIN'))
+    effects_gain: bpy.props.FloatProperty(name='Effects', default=1, min=0, max=1, options={'SKIP_SAVE'},
+        description='Adjust the effects volume live',
+        update=lambda self, context: haloscript_quick._update_factor(self, context, 'effects_gain', action='H1_EFFECTS_GAIN'))
 
 
 def start(context, session, action):
+    from .game_view import gameplay_preview
+    if gameplay_preview(session):
+        raise ValueError('TagTest Live View is gameplay-only in this build')
     props = context.window_manager.nwo_haloscript.halo1
     if action == 'LINK':
         from ..game.halo1_object_sync import link
@@ -121,16 +131,57 @@ def picker_status(session):
         return None, str(exc)
     value = getattr(session, 'h1_object_snapshot', None)
     if value is None:
-        return None, 'Click Refresh Loaded Tags to populate the picker'
+        return None, 'Click Refresh Loaded Tags to list tags'
     if value.binding != expected:
-        return None, 'Map or connection changed; refresh loaded tags'
+        return None, 'Map or connection changed'
     if not value.tags:
         return value, 'This map has no supported object tags loaded'
     return value, ''
 
 
+def draw_drops(controls, context, session):
+    from . import haloscript_dropped
+    props = context.window_manager.nwo_haloscript.halo1
+    model = context.window_manager.nwo_haloscript.model
+    value, message = picker_status(session)
+    box = controls.box()
+    box.prop(props, 'source', expand=True)
+    if props.source == 'FILE':
+        box.label(text='Object Tag')
+        row = box.row(align=True)
+        row.prop(model, 'tag_override', text='')
+        row.operator('nwo.get_tags_list', text='', icon='VIEWZOOM').list_type = 'haloscript_object'
+        row.operator('nwo.haloscript_browse_model', text='', icon='FILE_FOLDER')
+    else:
+        box.label(text=f'Loaded Object Tags ({len(value.tags) if value else 0})')
+        box.operator('nwo.halo1_object_action', text='Refresh Loaded Tags', icon='FILE_REFRESH').action = 'REFRESH'
+        if message:
+            box.label(text=message, icon='INFO')
+        row = box.row()
+        row.enabled = value is not None and bool(value.tags)
+        row.prop(props, 'tag', text='')
+    box.prop(props, 'distance')
+    box.prop(model, 'import_marker', text='Drop as Marker')
+    if model.import_marker:
+        box.prop(model, 'import_geometry')
+        box.prop(model, 'wake_physics')
+    row = box.row()
+    row.enabled = bool(model.tag_override.strip()) if props.source == 'FILE' else value is not None and props.tag != 'NONE'
+    row.operator('nwo.halo1_object_action', text='Drop Object', icon='ADD').action = 'DROP'
+    box = controls.box()
+    box.label(text=f'Dropped Objects ({len(value.objects) if value else 0})')
+    box.prop(props, 'object', text='')
+    box.prop(model, 'import_geometry')
+    row = box.row()
+    row.enabled = value is not None and props.object != 'NONE'
+    row.operator('nwo.halo1_object_action', text='Link Marker', icon='LINKED').action = 'LINK'
+    row.operator('nwo.halo1_object_action', text='Delete Drop', icon='TRASH').action = 'DELETE'
+    haloscript_dropped.draw_status(controls, context, session, boxed=True)
+
+
 def draw(layout, context, session, busy, panel):
     from . import haloscript_quick as quick
+    from .game_view import gameplay_preview
     props = context.window_manager.nwo_haloscript.halo1
     controls = quick._controls(layout, session, busy)
     def actions(parent, keys):
@@ -138,44 +189,11 @@ def draw(layout, context, session, busy, panel):
     def toggles(section):
         box = controls.box()
         box.label(text=section)
-        actions(box.grid_flow(columns=2, align=True), ('H1_' + entry[0] for entry in halo1_debug.TOGGLES[section]))
+        grid = box.grid_flow(columns=1 if section == 'Object Debug' else -2, align=True)
+        actions(grid, ('H1_' + entry[0] for entry in halo1_debug.TOGGLES[section]))
     if panel == 'OBJECTS':
-        from . import haloscript_dropped
-        model = context.window_manager.nwo_haloscript.model
-        value, message = picker_status(session)
-        box = controls.box()
-        box.prop(props, 'source', expand=True)
-        if props.source == 'FILE':
-            box.label(text='Object Tag')
-            row = box.row(align=True)
-            row.prop(model, 'tag_override', text='')
-            row.operator('nwo.get_tags_list', text='', icon='VIEWZOOM').list_type = 'haloscript_object'
-            row.operator('nwo.haloscript_browse_model', text='', icon='FILE_FOLDER')
-        else:
-            box.label(text=f'Loaded Object Tags ({len(value.tags) if value else 0})')
-            box.operator('nwo.halo1_object_action', text='Refresh Loaded Tags', icon='FILE_REFRESH').action = 'REFRESH'
-            if message:
-                box.label(text=message, icon='INFO')
-            row = box.row()
-            row.enabled = value is not None and bool(value.tags)
-            row.prop(props, 'tag', text='')
-        box.prop(props, 'distance')
-        box.prop(model, 'import_marker', text='Drop as Marker')
-        if model.import_marker:
-            box.prop(model, 'import_geometry')
-            box.prop(model, 'wake_physics')
-        row = box.row()
-        row.enabled = bool(model.tag_override.strip()) if props.source == 'FILE' else value is not None and props.tag != 'NONE'
-        row.operator('nwo.halo1_object_action', text='Drop Object', icon='ADD').action = 'DROP'
-        box = controls.box()
-        box.label(text=f'Dropped Objects ({len(value.objects) if value else 0})')
-        box.prop(props, 'object', text='')
-        box.prop(context.window_manager.nwo_haloscript.model, 'import_geometry')
-        row = box.row()
-        row.enabled = value is not None and props.object != 'NONE'
-        row.operator('nwo.halo1_object_action', text='Link to Blender', icon='LINKED').action = 'LINK'
-        row.operator('nwo.halo1_object_action', text='Delete Selected', icon='TRASH').action = 'DELETE'
-        haloscript_dropped.draw_status(controls, context, session, boxed=True)
+        if not gameplay_preview(session):
+            draw_drops(controls, context, session)
         toggles('Object Debug')
         actions(controls, ('COLLISION',))
     elif panel == 'GAMEPLAY':
@@ -189,10 +207,10 @@ def draw(layout, context, session, busy, panel):
         box = controls.box()
         box.label(text='Audio')
         actions(box.row(align=True), ('H1_SOUND_ON', 'H1_SOUND_OFF'))
+        gains = box.column(align=True)
+        gains.context_pointer_set('haloscript_live_factors', props)
         for key in halo1_debug.GAINS:
-            row = box.row(align=True)
-            row.prop(props, key.lower()[3:])
-            quick._action(row, 'halo1', key, text='Apply', panel_settings=True)
+            gains.prop(props, key.lower()[3:], slider=True)
         toggles('Audio Debug')
     elif panel == 'CHEATS':
         quick.draw_cheats(layout, context, session, busy)

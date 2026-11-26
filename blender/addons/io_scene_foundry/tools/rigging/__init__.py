@@ -7,6 +7,7 @@ import bpy
 from mathutils import Euler, Matrix, Vector
 from ...constants import WU_SCALAR
 from ... import utils
+from .face import build_face_controls, face_fk_collection_name, face_fk_source
 from .shapes import *
 
 bone_x = 0, (1 / WU_SCALAR), 0
@@ -50,6 +51,7 @@ foundry_bone_collection_names = (
     pedestal_collection_name,
     aim_collection_name,
     fk_collection_name,
+    face_fk_collection_name,
     ik_collection_name,
     settings_control_collection_name,
     misc_control_collection_name,
@@ -92,8 +94,13 @@ reach_fp_ik_fix_render_models = frozenset({
 def needs_reach_fp_ik_fix(tag_path: str) -> bool:
     return str(tag_path).replace("/", "\\").lower() in reach_fp_ik_fix_render_models
 
+hock_bone_suffixes = ("horselink", "hock", "cannon", "cannon_bone")
+hoof_bone_suffixes = ("foot", "hoof")
+
 # Bone that should be connected
 bone_links = (
+    *((upper, lower, hock, hoof) for upper, lower in (("thigh", "calf"), ("thigh", "shin"), ("upper_leg", "lower_leg"))
+      for hock in hock_bone_suffixes for hoof in hoof_bone_suffixes),
     ("upperarm", "forearm", "hand"),
     ("upperarm", "forearm", "wriste"),
     ("thigh", "calf", "foot"),
@@ -166,7 +173,7 @@ finger_ik_chain_bone_suffixes = (
 )
 finger_ik_endpoint_bone_suffixes = ("index3", "thumb3", "pinky3", "ring3", "middle3", "finger3", "index_tip", "thumb_tip", "pinky_tip", "ring_tip", "middle_tip", "finger_tip")
 hand_ik_source_bone_suffixes = ("hand", "wriste")
-ik_endpoint_bone_suffixes = ("foot", "tarsus", *hand_ik_source_bone_suffixes, "toe_atr_u", *finger_ik_endpoint_bone_suffixes)
+ik_endpoint_bone_suffixes = (*hoof_bone_suffixes, "tarsus", *hand_ik_source_bone_suffixes, "toe_atr_u", *finger_ik_endpoint_bone_suffixes)
 generate_new_finger_ik_controls = False
 generate_new_foot_roll_controls = True
 
@@ -233,14 +240,14 @@ class HaloRig:
         
         self.bones_with_fk_controllers = set()
     
-    def build_and_apply_control_shapes(self, pedestal=None, pitch=None, yaw=None, aim_control=None, aim_control_only=False, reverse_control=False, reach_fp_fix=False, constraints_only=False):
+    def build_and_apply_control_shapes(self, pedestal=None, pitch=None, yaw=None, aim_control=None, aim_control_only=False, reverse_control=False, reach_fp_fix=False, constraints_only=False, *, shapes_only=False):
         if pedestal is None:
             pedestal = utils.get_pose_bone(self.rig_ob, pedestal_name)
         elif isinstance(pedestal, str):
             pedestal = self.rig_ob.pose.bones.get(pedestal)
         shape_scale, pedestal_translation = root_control_shape_transform(self.rig_ob, pedestal, reach_fp_fix, fallback_scale=self.shape_scale)
         if not aim_control_only:
-            if pedestal is not None:
+            if pedestal is not None and (not shapes_only or pedestal.custom_shape is None):
                 shape_ob = bpy.data.objects.get(pedestal_shape_name)
                 if shape_ob is None:
                     shape_data = bpy.data.meshes.new(pedestal_shape_name)
@@ -294,7 +301,7 @@ class HaloRig:
             if not (pedestal or pitch or yaw or aim_control):
                 return
 
-            if not aim_control_only and not constraints_only and pedestal is not None and aim_control is not None:
+            if not shapes_only and not aim_control_only and not constraints_only and pedestal is not None and aim_control is not None:
                 pedestal_name_for_sync = pedestal.name
                 aim_control_name_for_sync = aim_control.name
                 pitch_name_for_sync = pitch.name if pitch is not None else None
@@ -312,6 +319,12 @@ class HaloRig:
                 aim_control = self.rig_pose.bones.get(aim_control_name_for_sync)
                 pitch = self.rig_pose.bones.get(pitch_name_for_sync) if pitch_name_for_sync else None
                 yaw = self.rig_pose.bones.get(yaw_name_for_sync) if yaw_name_for_sync else None
+
+            if shapes_only:
+                aim_control, pitch, yaw = (
+                    bone if bone is not None and bone.custom_shape is None else None
+                    for bone in (aim_control, pitch, yaw)
+                )
 
             if not constraints_only and (aim_control is not None or pitch is not None or yaw is not None):
                 shape_ob = bpy.data.objects.get(aim_shape_name)
@@ -366,7 +379,7 @@ class HaloRig:
                     # if wireframe:
                     #     self.rig_data.bones[yaw.name].show_wire = True
 
-            if aim_control is not None and pitch is not None and yaw is not None:
+            if not shapes_only and aim_control is not None and pitch is not None and yaw is not None:
                         
                 # def add_aim_control_driver(c, invert):
                 #     result = c.driver_add('influence')
@@ -582,6 +595,7 @@ class HaloRig:
 
         clear_foundry_bone_collection_assignments(self.rig_data)
         face_bone_names = face_deform_bone_names(self.rig_data)
+        face_collection = None
         
         for bone in self.rig_data.bones:
             no_digit_name = bone.name.strip("0123456789")
@@ -601,6 +615,10 @@ class HaloRig:
             else:
                 if bone.name == settings_control_name or bone.name.startswith(f"{settings_control_name}."):
                     settings_collection.assign(bone)
+                elif bone.get(face_fk_source):
+                    if face_collection is None:
+                        face_collection = ensure_top_level_bone_collection(self.rig_data, face_fk_collection_name)
+                    face_collection.assign(bone)
                 elif no_digit_name.startswith("FK_"):
                     fk_collection.assign(bone)
                 elif no_digit_name.startswith(("IK_", "PT_")):
@@ -944,8 +962,14 @@ class HaloRig:
                         add_settings_control_prop_driver(con, self.rig_ob, gun_control_prop_name)
                     self.bones_with_fk_controllers.add(gun_pose_bone_name)
         
-    def build_fk_ik_rig(self, reverse_controls=False, constraints_only=False, reach_fp_ik_fix=False):
+    def build_fk_ik_rig(self, reverse_controls=False, constraints_only=False, reach_fp_ik_fix=False, *, hoof_upgrades=(), upgrade_face=False):
         """Generates an FK/IK skeleton for the halo rig"""
+        face_controls = build_face_controls(
+            self.rig_ob, self.forward, reverse=reverse_controls,
+            add_missing=not constraints_only or upgrade_face, preserve_animation=upgrade_face,
+        )
+        self.rig_pose = self.rig_ob.pose
+        self.bones_with_fk_controllers.update(face_controls)
         
         deform_fk_mapping = {}
         fk_ik_mapping = {}
@@ -975,12 +999,12 @@ class HaloRig:
             existing_head_fk_names = []
 
             for bone in self.rig_pose.bones:
-                if is_fk_control_bone(bone.name):
+                if is_fk_control_bone(bone.name) and not bone.bone.get(face_fk_source):
                     fk_bone_names.append(bone.name)
                     if bone_name_matches_suffix(bone.name[3:], "head"):
                         existing_head_fk_names.append(bone.name)
                     dbone = deform_bone_from_fk_name(bone.name)
-                    if dbone is not None:
+                    if dbone is not None and dbone.name not in face_controls:
                         deform_fk_mapping[dbone.name] = bone.name
                     if is_ik_endpoint_fk_name(bone.name):
                         ik_name = bone.name.replace("FK_", "IK_", 1)
@@ -999,6 +1023,20 @@ class HaloRig:
                         point_bone_tail_global_up(fk_head)
 
                 if ik_target_specs:
+                    for name in hoof_upgrades:
+                        source = edit_bones[name].parent
+                        foot = edit_bones[deform_fk_mapping[name]]
+                        hock = edit_bones.new(fk_control_name(source.name))
+                        hock.head, hock.tail, hock.parent = source.head, foot.head, foot.parent
+                        align_edit_bone_roll_to_source(hock, source)
+                        hock.use_deform = False
+                        # The old calf and hoof frames are also animation frames.
+                        # Insert the new link without rewriting either of them.
+                        foot.use_connect = False
+                        foot.parent = hock
+                        deform_fk_mapping[source.name] = hock.name
+                        fk_bone_names.append(hock.name)
+
                     remove_legacy_fk_ik_slider_bones(edit_bones)
                     if root is not None:
                         settings_bone = ensure_settings_control_bone(edit_bones, root, self.scale)
@@ -1031,14 +1069,7 @@ class HaloRig:
                         pole_target.use_connect = False
                         pole_target.use_deform = False
 
-                        root_fkb = fkb.parent.parent
-                        mid_fkb = fkb.parent
-                        if root is not None and reach_fp_ik_fix and "_hand." in fkb.name:
-                            pole_pos = calculate_lateral_pole_position(root, root_fkb, mid_fkb, fkb)
-                        else:
-                            pole_pos = calculate_pole_position(root_fkb, mid_fkb, fkb)
-                        pole_target.head = pole_pos
-                        pole_target.tail = pole_pos + (mid_fkb.y_axis.normalized() * max(mid_fkb.length * 0.35, 0.01))
+                        place_limb_pole(pole_target, fkb, root, reach_fp_ik_fix)
 
                         fk_ik_mapping[fkb_name] = ik_name, pt_name, 0.0
                         ik_bone_names.append(ik_name)
@@ -1122,24 +1153,6 @@ class HaloRig:
                 # elif bone.name[-1] == "1":
                 #     get_chain_digit(bone, idx + 1) # NOTE Moving to pre-defined chains only
                     
-            def fk_name(name):
-                no_prefix = utils.remove_node_prefix(name)
-                side = ""
-                
-                if len(no_prefix) > 2:
-                    halo_side = no_prefix[0:2]
-                    if halo_side == "r_":
-                        side = ".R"
-                    elif halo_side == "l_":
-                        side = ".L"
-                        
-                if side:
-                    end = no_prefix[2:]
-                else:
-                    end = no_prefix
-                
-                return f"FK_{end}{side}"
-
             bpy.ops.object.mode_set(mode='EDIT', toggle=False)
             
             root = self.rig_data.edit_bones[0]
@@ -1152,7 +1165,7 @@ class HaloRig:
                     if next_bone_idx < len(chain):
                         next_edit_bone = self.rig_data.edit_bones[chain[next_bone_idx]]
                     
-                    fk_bone = self.rig_data.edit_bones.new(fk_name(bone_name))
+                    fk_bone = self.rig_data.edit_bones.new(fk_control_name(bone_name))
                         
                     fk_bone.head = edit_bone.head
 
@@ -1169,7 +1182,7 @@ class HaloRig:
                                 avg += child.head
                             fk_bone.tail = avg / len(children)
 
-                        elif is_hand_ik_source_name(bone_name):
+                        elif is_hand_ik_source_name(bone_name) or is_hoof_ik_endpoint(edit_bone):
                             fk_bone.tail = edit_bone.tail
                         else:
                             fk_bone.tail = predict_tail_from_previous(previous_fk_bone, edit_bone)
@@ -1188,7 +1201,7 @@ class HaloRig:
                     else:
                         fk_bone.parent = previous_fk_bone
                         # Preserve translation freedom in the source chain.
-                        fk_bone.use_connect = edit_bone.use_connect
+                        fk_bone.use_connect = edit_bone.use_connect and not is_hoof_ik_endpoint(edit_bone)
                         
                     deform_fk_mapping[edit_bone.name] = fk_bone.name
                     fk_bone_names.append(fk_bone.name)
@@ -1201,7 +1214,7 @@ class HaloRig:
                 if edit_bone.name in deform_fk_mapping or not is_torso_deform_bone_name(edit_bone.name):
                     continue
 
-                torso_fk_name = fk_name(edit_bone.name)
+                torso_fk_name = fk_control_name(edit_bone.name)
                 if self.rig_data.edit_bones.get(torso_fk_name) is not None:
                     continue
 
@@ -1225,7 +1238,7 @@ class HaloRig:
                 parent_fk = self.rig_data.edit_bones.get(parent_fk_name) if parent_fk_name is not None else None
                 fk_bone.parent = parent_fk or edit_bone.parent
 
-            if not fk_bone_names:
+            if not fk_bone_names and not face_controls:
                 bpy.ops.object.mode_set(mode='OBJECT', toggle=False)
                 self.rig_pose = self.rig_ob.pose
                 self.build_extra_control_bones(deform_fk_mapping, constraints_only, reverse_controls)
@@ -1239,9 +1252,6 @@ class HaloRig:
             for fkb in fk_bones_for_ik:
                 if fkb.parent is None or fkb.parent.parent is None:
                     continue
-                root_fkb = fkb.parent.parent
-                mid_fkb = fkb.parent
-
                 ikb = self.rig_data.edit_bones.new(fkb.name.replace("FK_", "IK_"))
                 ikb: bpy.types.EditBone
                 copy_edit_bone_transform(ikb, fkb)
@@ -1254,12 +1264,7 @@ class HaloRig:
                     continue
 
                 pole_target = self.rig_data.edit_bones.new(ikb.name.replace("IK_", "PT_"))
-                if reach_fp_ik_fix and "_hand." in fkb.name:
-                    pole_pos = calculate_lateral_pole_position(root, root_fkb, mid_fkb, fkb)
-                else:
-                    pole_pos = calculate_pole_position(root_fkb, mid_fkb, fkb)
-                pole_target.head = pole_pos
-                pole_target.tail = pole_pos + (mid_fkb.y_axis.normalized() * max(mid_fkb.length * 0.35, 0.01))
+                place_limb_pole(pole_target, fkb, root, reach_fp_ik_fix)
                 pole_target.parent = None
                 
                 fk_ik_mapping[fkb.name] = ikb.name, pole_target.name, 0.0
@@ -1464,10 +1469,18 @@ class HaloRig:
                 if settings_pb is not None:
                     add_ik_control_prop_driver(con, self.rig_ob, ik_blend_property_name(fkb_name))
 
-            # Older rigs pinned the ankle to the roll target after solving IK.
-            # That detached it from the calf whenever the target was out of
-            # reach. Let the connected IK chain determine its position instead.
+            # Attach a disconnected hoof to the cannon bone, including when the
+            # target is beyond the leg's reach.
             clear_matching_constraints(fkb, ik_copy_location_constraint_name, 'COPY_LOCATION', self.rig_ob)
+            if not reverse_controls and is_hoof_ik_endpoint(fkb):
+                con = cast(bpy.types.Constraint, fkb.constraints.new('COPY_LOCATION'))
+                con.name = ik_copy_location_constraint_name
+                con.target, con.subtarget = self.rig_ob, fkb.parent.name
+                con.head_tail = 1.0
+                con.target_space = con.owner_space = 'POSE'
+                con.influence = 0.0
+                if settings_pb is not None:
+                    add_ik_control_prop_driver(con, self.rig_ob, ik_blend_property_name(fkb_name))
 
             clear_matching_constraints(
                 fkb,
@@ -1487,7 +1500,7 @@ class HaloRig:
 
         fit_control_shapes_to_mesh(self.rig_ob, deform_fk_mapping, fk_ik_mapping)
         from .enhancements import configure_animator_controls, record_generated_rest
-        configure_animator_controls(self.rig_ob, reverse_controls)
+        configure_animator_controls(self.rig_ob, fk_to_deform_mapping, inverted=reverse_controls)
         record_generated_rest(self.rig_ob)
 
 def clear_ik_inversion_constraints(ikb: bpy.types.PoseBone, rig_ob: bpy.types.Object):
@@ -1555,7 +1568,34 @@ HaloRig.build_and_apply_control_shapes = control_rig_build_in_rest_position(Halo
 HaloRig.build_fk_ik_rig = control_rig_build_in_rest_position(HaloRig.build_fk_ik_rig)
 HaloRig.apply_halo_bone_shape = control_rig_build_in_rest_position(HaloRig.apply_halo_bone_shape)
 
+def ensure_imported_control_shapes(armature: bpy.types.Object, pedestal: bpy.types.PoseBone | None = None, *, reach_fp_fix: bool | None = None):
+    """Fill in missing pedestal and aim shapes without editing the rig."""
+    if armature.pose is None:
+        return
+    if pedestal is None:
+        pedestal = armature.pose.bones.get(armature.nwo.biped_controller_bone)
+        if pedestal is not None:
+            reach_fp_fix = False
+        else:
+            pedestal = utils.get_pose_bone(armature, pedestal_name)
+    aim_control = armature.pose.bones.get(armature.nwo.control_aim)
+    if aim_control is None:
+        aim_control = utils.get_pose_bone(armature, aim_control_name)
+    pitch = utils.get_pose_bone(armature, aim_pitch_name)
+    yaw = utils.get_pose_bone(armature, aim_yaw_name)
+    if not any(bone is not None and bone.custom_shape is None for bone in (pedestal, aim_control, pitch, yaw)):
+        return
+
+    if reach_fp_fix is None:
+        reach_fp_fix = needs_reach_fp_ik_fix(armature.nwo.node_order_source)
+    rig = HaloRig(has_pose_bones=True)
+    rig.rig_ob = armature
+    rig.build_and_apply_control_shapes(pedestal=pedestal, pitch=pitch, yaw=yaw, aim_control=aim_control,
+                                       reach_fp_fix=reach_fp_fix, shapes_only=True)
+
 def fk_ik_chain_count(fkb: bpy.types.PoseBone):
+    if is_hoof_ik_endpoint(fkb):
+        return 3
     if is_finger_ik_source_name(fkb.name):
         return max(len(finger_ik_chain_pose_bones(fkb)) - 1, 0)
 
@@ -2120,7 +2160,7 @@ def align_edit_bone_roll_to_x_mirror(target_bone: bpy.types.EditBone, source_bon
 def x_mirrored_vector(vector: Vector) -> Vector:
     return Vector((-vector.x, vector.y, vector.z))
 
-def calculate_pole_position(root_bone: bpy.types.EditBone, mid_bone: bpy.types.EditBone, end_bone: bpy.types.EditBone, distance_scale=1.25):
+def calculate_pole_position(root_bone: bpy.types.EditBone, mid_bone: bpy.types.EditBone, end_bone: bpy.types.EditBone, distance_scale=1.25, *, behind=False):
     a = root_bone.head.copy()
     b = mid_bone.head.copy()
     c = end_bone.head.copy()
@@ -2143,7 +2183,7 @@ def calculate_pole_position(root_bone: bpy.types.EditBone, mid_bone: bpy.types.E
 
     pole_dir.normalize()
     dist = max((b - a).length, (c - b).length) * distance_scale
-    return b + pole_dir * dist
+    return projection - pole_dir * dist if behind else b + pole_dir * dist
 
 def calculate_lateral_pole_position(rig_root: bpy.types.EditBone, root_bone: bpy.types.EditBone, mid_bone: bpy.types.EditBone, end_bone: bpy.types.EditBone, distance_scale=1.25):
     chain_axis = end_bone.head - root_bone.head
@@ -2160,6 +2200,18 @@ def calculate_lateral_pole_position(rig_root: bpy.types.EditBone, root_bone: bpy
     dist = max((mid_bone.head - root_bone.head).length, (end_bone.head - mid_bone.head).length) * distance_scale
     return mid_bone.head + pole_dir * dist
 
+def _limb_pole_bones(end: bpy.types.EditBone):
+    mid = end.parent.parent if is_hoof_ik_endpoint(end) else end.parent
+    return mid.parent, mid
+
+def place_limb_pole(pole: bpy.types.EditBone, end: bpy.types.EditBone, rig_root: bpy.types.EditBone, reach_fp_ik_fix: bool):
+    root, mid = _limb_pole_bones(end)
+    if rig_root is not None and reach_fp_ik_fix and "_hand." in end.name:
+        pole.head = calculate_lateral_pole_position(rig_root, root, mid, end)
+    else:
+        pole.head = calculate_pole_position(root, mid, end, behind=is_hoof_ik_endpoint(end))
+    pole.tail = pole.head + mid.y_axis.normalized() * max(mid.length * 0.35, 0.01)
+
 def update_ik_pole_angles(edit_bones, fk_ik_mapping):
     # Mirroring control rolls can rotate a limb's local axes by 180 degrees.
     # Calibrate after that adjustment on both new builds and updates, or the
@@ -2168,7 +2220,8 @@ def update_ik_pole_angles(edit_bones, fk_ik_mapping):
         if pole_name is None:
             continue
         end = edit_bones[fk_name]
-        angle = calculate_pole_angle(end.parent.parent, end, edit_bones[pole_name].head)
+        root, _ = _limb_pole_bones(end)
+        angle = calculate_pole_angle(root, end, edit_bones[pole_name].head)
         fk_ik_mapping[fk_name] = ik_name, pole_name, angle
 
 
@@ -2464,7 +2517,7 @@ def is_foot_ik_source_name(name: str) -> bool:
     if name.startswith(("FK_", "IK_", "PT_")):
         name = name[3:]
 
-    return any(bone_name_matches_suffix(name, suffix) for suffix in ("foot", "tarsus", "toe_atr_u"))
+    return any(bone_name_matches_suffix(name, suffix) for suffix in (*hoof_bone_suffixes, "tarsus", "toe_atr_u"))
 
 def is_hand_ik_source_name(name: str) -> bool:
     if name.startswith(("FK_", "IK_", "PT_")):
@@ -2478,7 +2531,13 @@ def is_foot_roll_source_name(name: str) -> bool:
     elif name.startswith("CTRL_"):
         name = name[5:]
 
-    return any(bone_name_matches_suffix(name, suffix) for suffix in ("foot", "tarsus"))
+    return any(bone_name_matches_suffix(name, suffix) for suffix in (*hoof_bone_suffixes, "tarsus"))
+
+def is_hoof_ik_endpoint(bone: bpy.types.Bone | bpy.types.EditBone | bpy.types.PoseBone) -> bool:
+    hock = bone.parent
+    return (is_foot_roll_source_name(bone.name) and hock is not None
+            and any(bone_name_matches_suffix(hock.name.removeprefix("FK_"), suffix) for suffix in hock_bone_suffixes)
+            and hock.parent is not None and hock.parent.parent is not None)
 
 def is_finger_ik_source_name(name: str) -> bool:
     if name.startswith(("FK_", "IK_", "PT_")):
@@ -2565,16 +2624,23 @@ def foot_roll_contacts(arm: bpy.types.Object):
     """Fit a sole profile in a level, toe-facing frame, independent of bone axes."""
     frames = {}
     sources = {}
+    tips = {}
     up = Vector((0, 0, 1))
     for bone in arm.data.bones:
         if not bone.use_deform or not is_foot_roll_source_name(bone.name):
             continue
         toe = find_foot_roll_toe_edit_bone(bone)
-        if toe is None:
+        hoof = is_hoof_ik_endpoint(bone)
+        if toe is None and not hoof:
             continue
-        forward = projected_axis(toe.head_local - bone.head_local, up)
+        tip = toe.head_local if toe is not None else bone.tail_local
+        forward = projected_axis(tip - bone.head_local, up)
+        if forward is None and hoof:
+            # If the hoof's rest axis is vertical, use the knee-to-hock plane.
+            forward = projected_axis(bone.parent.parent.head_local - bone.parent.head_local, up)
         if forward is None:
             continue
+        tips[bone.name] = tip
         side = forward.cross(up)
         frame = Matrix((side, forward, up)).transposed().to_4x4()
         frame.translation = bone.head_local
@@ -2597,8 +2663,8 @@ def foot_roll_contacts(arm: bpy.types.Object):
     contacts = {}
     for name, frame in frames.items():
         bone = arm.data.bones[name]
-        toe = find_foot_roll_toe_edit_bone(bone)
-        length = (toe.head_local - bone.head_local).length
+        tip = tips[name]
+        length = (tip - bone.head_local).length
         coords = points[name]
         if coords:
             # The lower convex hull follows rounded boot soles without floating
@@ -2617,7 +2683,7 @@ def foot_roll_contacts(arm: bpy.types.Object):
         else:
             # Skeleton-only rigs have no sole to measure; the toe joint supplies
             # a useful fallback until geometry is imported and the rig rebuilt.
-            floor = -abs((inverses[name] @ toe.head_local).z)
+            floor = -abs((inverses[name] @ tip).z)
             heel_y, toe_y, width = -length * .4, length * 1.35, length * .7
             profile = [(heel_y, floor), (toe_y, floor)]
         # A convex hull keeps the banking support calculation small while
@@ -2659,10 +2725,11 @@ def ensure_foot_roll_control_bones(edit_bones, deform_fk_mapping: dict[str, str]
             continue
 
         foot_bone = edit_bones.get(deform_name)
-        toe_bone = find_foot_roll_toe_edit_bone(foot_bone)
         ik_bone = edit_bones.get(fk_name.replace("FK_", "IK_", 1))
         contact = (contacts or {}).get(deform_name)
-        if foot_bone is None or toe_bone is None or ik_bone is None or contact is None:
+        if foot_bone is None or ik_bone is None or contact is None:
+            continue
+        if find_foot_roll_toe_edit_bone(foot_bone) is None and not is_hoof_ik_endpoint(edit_bones[fk_name]):
             continue
         frame, heel_y, toe_y, floor, width, profile, points = contact
         forward, hinge = frame.to_3x3().col[1], -frame.to_3x3().col[0]
@@ -2711,7 +2778,8 @@ def configure_foot_roll(arm, fk_name):
     control.use_custom_shape_bone_size = False
     length = control.bone['foundry_foot_length']
     control.custom_shape_scale_xyz = (length * .65,) * 3
-    control.custom_shape_translation = (length * .7, 0, control.bone['foundry_foot_width'] * (.8 if fk_name.endswith('.L') else -.8))
+    left = control.name.endswith('.L') or control.name.startswith('IK_l_')
+    control.custom_shape_translation = (length * .7, 0, control.bone['foundry_foot_width'] * (.8 if left else -.8))
     control.custom_shape_rotation_euler = (0, 0, -radians(90))
     control.custom_shape_wire_width = 2.5
 
@@ -3282,6 +3350,13 @@ def is_neck_control_bone_name(name: str) -> bool:
 
 def is_control_bone_name(name: str) -> bool:
     return name.startswith(("FK_", "IK_", "PT_", "CTRL_"))
+
+def fk_control_name(source_name: str) -> str:
+    name = utils.remove_node_prefix(source_name)
+    if name.startswith(("l_", "r_")) and len(name) > 2:
+        return f"FK_{name[2:]}.{name[0].upper()}"
+    return f"FK_{name}"
+
 
 def is_fk_control_bone(name: str) -> bool:
     legacy_slider = name == fk_ik_slider_bone_name or name.startswith(f"{fk_ik_slider_bone_name}.")

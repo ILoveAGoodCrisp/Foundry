@@ -5,7 +5,6 @@ from pathlib import Path
 import bpy
 from bpy_extras.object_utils import object_data_add
 import os
-import zipfile
 
 from ..utils import add_auto_smooth, get_scene_props, rotation_diff_from_forward, transform_scene
 from ..tools.barebones_model_format import BarebonesModelFormat
@@ -15,42 +14,51 @@ from .. import utils
 
 run_once = False
 
+
+def scale_model_items(self, context):
+    items = []
+    scale_models = Path(utils.addon_root(), "resources", "scale_models")
+
+    root_files = sorted((f for f in scale_models.iterdir() if f.is_file()), key=lambda f: f.name)
+    for file in root_files:
+        if file.suffix.lower() == '.bmf':
+            items.append((str(file), utils.formalise_string(file.stem), str(file)))
+
+    for folder in sorted((f for f in scale_models.iterdir() if f.is_dir()), key=lambda f: f.name):
+        files = [f for f in folder.iterdir() if f.is_file()]
+        if not files:
+            continue
+
+        items.append(("", utils.formalise_string(folder.name), ""))
+
+        for file in sorted(files, key=lambda f: f.name):
+            if file.suffix.lower() == '.bmf':
+                items.append((str(file), utils.formalise_string(file.stem), str(file)))
+
+    return items
+
+
+def default_scale_model_value(self, value, is_set):
+    if is_set:
+        return value
+
+    default_path = str(Path(utils.addon_root(), "resources", "scale_models", "Characters", "Spartan 2.bmf"))
+    for index, item in enumerate(scale_model_items(self, None)):
+        if item[0] == default_path:
+            return index
+    return value
+
+
 class NWO_OT_AddScaleModel(bpy.types.Operator, AddObjectHelper):
     bl_idname = "nwo.add_scale_model"
     bl_label = "Add Halo Scale Model"
     bl_description = "Adds a Halo scale model to the scene"
     bl_options = {"REGISTER", "UNDO"}
 
-    def get_model_items(self, context):
-        items = []
-        scale_models = Path(utils.addon_root(), "resources", "scale_models")
-
-        root_files = [f for f in scale_models.iterdir() if f.is_file()]
-        if root_files:
-            for file in sorted(root_files, key=lambda f: f.name):
-                if file.suffix.lower() == '.bmf':
-                    items.append((str(file),utils.formalise_string(file.with_suffix("").name), str(file)))
-
-        for folder in sorted([f for f in scale_models.iterdir() if f.is_dir()], key=lambda f: f.name):
-            files = [f for f in folder.iterdir() if f.is_file()]
-            if not files:
-                continue
-
-            items.append(("", utils.formalise_string(folder.name), ""))
-
-            for file in sorted(files, key=lambda f: f.name):
-                if file.suffix.lower() == '.bmf':
-                    items.append((
-                        str(file),
-                        utils.formalise_string(file.with_suffix("").name),
-                        str(file)
-                    ))
-
-        return items
-    
     model_name: bpy.props.EnumProperty(
         name="Name",
-        items=get_model_items,
+        items=scale_model_items,
+        get_transform=default_scale_model_value,
     )
 
     @classmethod
@@ -105,5 +113,3 @@ class NWO_OT_AddScaleModel(bpy.types.Operator, AddObjectHelper):
         old_loc = ob.location.copy()
         transform_scene(context, scale_factor, rotation_diff_from_forward('x', scene_nwo.forward_direction), 'x', scene_nwo.forward_direction, objects=[ob], actions=[], apply_rotation=True)
         ob.location = old_loc
-        
-    

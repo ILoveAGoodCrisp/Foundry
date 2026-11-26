@@ -57,6 +57,10 @@ def start(context, session, *, loop=False):
     props = context.window_manager.nwo_haloscript
     text = source(props)
     name, catalog, map_context = '', None, None
+    target = None
+    if props.percent_target == 'SELECTED' and remote_custom.has_placeholder(text):
+        from . import haloscript_target
+        target = haloscript_target.selected(context, session)
     if props.percent_target == 'NAMED' and remote_custom.has_placeholder(text):
         selected = props.percent_object
         binding, catalog = object_source(context)
@@ -67,7 +71,7 @@ def start(context, session, *, loop=False):
             raise ValueError('The loaded scenario changed; select its object again')
     return remote_custom.submit(session, text, mode=props.percent_target, custom=props.percent_expression,
         name=name, catalog=catalog, map_context=map_context,
-        loop=loop, loop_time=props.loop_time, from_text=props.expression_use_text)
+        loop=loop, loop_time=props.loop_time, from_text=props.expression_use_text, object_target=target)
 
 
 class NWO_OT_HaloScriptRefreshObjects(bpy.types.Operator):
@@ -237,7 +241,7 @@ def draw(layout, context):
     field.menu('NWO_MT_HaloScriptFiles', text='', icon='FILE_FOLDER')
     # Keep the target available before typing a command or choosing a Text.
     # Substitution still only applies to standalone $ tokens in script code.
-    layout.prop(props, 'percent_target', text='$ Object')
+    layout.prop(props, 'percent_target', text='Target')
     if props.percent_target == 'NAMED':
         row = layout.row(align=True)
         row.prop(props, 'percent_object')
@@ -245,6 +249,13 @@ def draw(layout, context):
         if props.percent_error: layout.label(text=props.percent_error)
     elif props.percent_target == 'CUSTOM':
         layout.prop(props, 'percent_expression')
+    elif props.percent_target == 'SELECTED':
+        from . import haloscript, haloscript_target
+        try:
+            target = haloscript_target.selected(context, haloscript._selected(context))
+            layout.label(text=target.label, icon='OBJECT_DATA')
+        except (OSError, ValueError, RuntimeError) as exc:
+            layout.label(text=str(exc), icon='INFO')
     elif props.percent_target == 'DROPPED':
         from . import haloscript
         try:

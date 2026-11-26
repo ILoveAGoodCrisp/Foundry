@@ -26,8 +26,9 @@ class NWO_HaloScriptCinematicScene(bpy.types.PropertyGroup):
     name: bpy.props.StringProperty(options={'SKIP_SAVE'})
     index: bpy.props.IntProperty(options={'SKIP_SAVE'})
     checked: bpy.props.BoolProperty(name='Play Scene', default=True, options={'SKIP_SAVE'},
-        description='Include this scene; if no shots are checked, play the whole scene')
-    expanded: bpy.props.BoolProperty(name='Show Shots', options={'SKIP_SAVE'})
+        description='Include this scene in Play Checked. With no shots checked, play the whole scene')
+    expanded: bpy.props.BoolProperty(name='Show Shots', options={'SKIP_SAVE'},
+        description='Show or hide the shots in this scene')
     shots: bpy.props.CollectionProperty(type=NWO_HaloScriptCinematicShot, options={'SKIP_SAVE'})
 
 
@@ -36,7 +37,7 @@ class NWO_HaloScriptCinematicProperties(bpy.types.PropertyGroup):
         description='A relative cinematic tag path or an absolute path inside the project tags folder')
     loop: bpy.props.BoolProperty(name='Loop', default=True, options={'SKIP_SAVE'})
     reset: bpy.props.BoolProperty(name='Reset', default=False, options={'SKIP_SAVE'},
-        description='Reset the current map before any Play button; reset once before playback, even when looping')
+        description='Reset the map before saving the preview checkpoint. Stop restores the reset map')
     game_camera: bpy.props.BoolProperty(name='Return Camera to Game', default=True, options={'SKIP_SAVE'},
         description='Let the cinematic control the camera when playing: stop Camera Sync and make Live Game View follow the game')
     prune: bpy.props.BoolProperty(name='Prune Header / Footer Scripts', options={'SKIP_SAVE'},
@@ -71,6 +72,9 @@ def _source(context):
 
 def sync(context, force=False):
     global _loaded
+    if utils.get_game() in remote_cinematic.CLASSIC_GAMES:
+        _loaded = None
+        return
     try:
         root, source, key = _source(context)
     except (OSError, ValueError, AttributeError, remote_cinematic.CinematicError) as exc:
@@ -154,11 +158,11 @@ def current_shot(context, scene):
 
 
 def start(context, session, action):
+    if session.protocol.game in remote_cinematic.CLASSIC_GAMES:
+        return start_classic(context, session, action)
     props = context.window_manager.nwo_haloscript.cinematic
     info = None
-    if action in {'PLAY', 'CHECKED', 'CURRENT_SCENE', 'CURRENT_SHOT'} or (
-            action == 'STOP' and session.protocol.game == 'reach'
-            and not getattr(getattr(session, 'cinematic_state', None), 'cinematic', None)):
+    if action in {'PLAY', 'CHECKED', 'CURRENT_SCENE', 'CURRENT_SHOT'}:
         sync(context, force=True)
         info = info_for(context)
     checked = {s.index: tuple(v.number for v in s.shots if v.checked) for s in props.scenes if s.checked}
@@ -171,9 +175,74 @@ def start(context, session, action):
         from .haloscript import _release_camera_control
         _release_camera_control(context, session.pid)
 
-    return remote_cinematic.start(session, action, info, checked=checked,
+    future = remote_cinematic.start(session, action, info, checked=checked,
         loop=props.loop, prune=props.prune, reset=props.reset,
         game_camera=props.game_camera, before_play=release_camera)
+    if session.live_view and action in {'PLAY', 'CHECKED', 'STOP'}:
+        from .game_view import expect_frame_pause
+        expect_frame_pause(session, future, timeout=45.)
+    return future
+
+
+def start_classic(context, session, action):
+    from ..export.classic_cinematic import playback_entry
+    from ..game.remote_quick import loaded_scenario, scenario_tag
+    from .haloscript import _release_camera_control
+
+    scene = utils.get_scene_props()
+    if action not in {'PLAY', 'CURRENT_SCENE', 'CURRENT_SHOT', 'STOP'} or scene.asset_type != 'cinematic':
+        raise remote_cinematic.CinematicError('This playback control requires an exported Halo 1 or Halo 2 cinematic')
+    tags = utils.get_tags_path()
+    scenario = scenario_tag(tags, scene.cinematic_scenario)
+    if scenario.casefold() != loaded_scenario(tags, session).casefold():
+        raise remote_cinematic.CinematicError('Load the linked scenario before using cinematic playback controls')
+    if action == 'STOP':
+        return remote_cinematic.start_classic_preview(session, scenario)
+    scene_id, shot = None, None
+    if action in {'CURRENT_SCENE', 'CURRENT_SHOT'}:
+        entry = _classic_current_scene(context, scene)
+        if entry is None or not entry.name.strip():
+            raise remote_cinematic.CinematicError('Assign the active Blender scene a cinematic scene ID first')
+        scene_id = entry.name
+        if action == 'CURRENT_SHOT':
+            shot = context.scene.nwo.current_shot
+            if shot < 1:
+                raise remote_cinematic.CinematicError('Move the playhead to an exported shot first')
+    entry = playback_entry(utils.get_data_path(), scenario, utils.get_asset_path(), scene_id=scene_id, shot=shot)
+    _release_camera_control(context, session.pid)
+    return remote_cinematic.start_classic_preview(session, scenario, entry)
+
+
+def _classic_current_scene(context, asset):
+    entries = [entry for entry in asset.cinematic_scenes if entry.scene == context.scene]
+    return entries[0] if len(entries) == 1 else None
+
+
+def draw_classic(layout, context, session, busy):
+    asset = utils.get_scene_props()
+    if asset.asset_type != 'cinematic':
+        layout.label(text='Open a Halo 1 or Halo 2 cinematic asset', icon='INFO')
+        return
+    if not asset.cinematic_scenario.strip():
+        layout.label(text='Link a scenario in the Cinematic asset settings', icon='INFO')
+        return
+    refresh = getattr(session, 'classic_refresh', None)
+    refreshing = refresh is not None and not refresh.done()
+    if refreshing:
+        layout.label(text='Refreshing Tag Test', icon='TIME')
+    ready = (session is not None and session.info().state == 'connected' and not busy and not refreshing
+             and session.protocol.game == utils.get_game())
+    row = layout.row(align=True)
+    row.enabled = ready
+    row.operator('nwo.haloscript_cinematic_action', text='Play Cinematic', icon='PLAY').action = 'PLAY'
+    row.operator('nwo.haloscript_cinematic_action', text='Stop', icon='PAUSE').action = 'STOP'
+    scene = _classic_current_scene(context, asset)
+    row = layout.row(align=True)
+    row.enabled = ready and scene is not None and bool(scene.name.strip())
+    row.operator('nwo.haloscript_cinematic_action', text='Play Scene').action = 'CURRENT_SCENE'
+    shot_row = row.row(align=True)
+    shot_row.enabled = context.scene.nwo.current_shot > 0
+    shot_row.operator('nwo.haloscript_cinematic_action', text='Play Shot').action = 'CURRENT_SHOT'
 
 
 class NWO_OT_HaloScriptCinematicOptions(bpy.types.Operator):
@@ -208,6 +277,7 @@ class NWO_OT_HaloScriptCinematicOptions(bpy.types.Operator):
 class NWO_OT_HaloScriptBrowseCinematic(bpy.types.Operator):
     bl_idname = 'nwo.haloscript_browse_cinematic'
     bl_label = 'Choose Cinematic Tag'
+    bl_description = 'Browse the project’s tags folder for a cinematic'
     bl_options = {'INTERNAL'}
     filepath: bpy.props.StringProperty(subtype='FILE_PATH', options={'SKIP_SAVE'})
     filter_glob: bpy.props.StringProperty(default='*.cinematic', options={'HIDDEN'})
@@ -254,10 +324,15 @@ class NWO_OT_HaloScriptCinematicUseAsset(bpy.types.Operator):
 
 
 def draw(layout, context, session, busy=False):
-    props = context.window_manager.nwo_haloscript.cinematic
+    if not remote_cinematic.playback_available(session):
+        return
     project = utils.get_project()
+    if project and project.game in remote_cinematic.CLASSIC_GAMES:
+        draw_classic(layout, context, session, busy)
+        return
+    props = context.window_manager.nwo_haloscript.cinematic
     if not project or project.game not in remote_cinematic.SUPPORTED_GAMES:
-        layout.label(text='Cinematic controls require Halo 3 or later', icon='INFO')
+        layout.label(text='Cinematics require Halo 3 or later', icon='INFO')
         return
     layout = layout.column(align=True)
     box = layout.box()
@@ -274,7 +349,8 @@ def draw(layout, context, session, busy=False):
         layout.label(text=info.name, icon='SEQUENCE')
     except (OSError, ValueError, AttributeError, remote_cinematic.CinematicError) as exc:
         info = None
-        layout.label(text=str(exc)[:90])
+        if props.tag_override.strip():
+            layout.label(text=str(exc)[:90], icon='INFO')
     row = layout.row(align=True)
     row.prop(props, 'loop')
     row.prop(props, 'reset')
@@ -301,10 +377,10 @@ def draw(layout, context, session, busy=False):
     row = actions.row(align=True)
     scene_button = row.row(align=True)
     scene_button.enabled = ready and current is not None
-    scene_button.operator('nwo.haloscript_cinematic_action', text='Play Current Scene').action = 'CURRENT_SCENE'
+    scene_button.operator('nwo.haloscript_cinematic_action', text='Play Scene').action = 'CURRENT_SCENE'
     shot_button = row.row(align=True)
     shot_button.enabled = ready and shot is not None
-    shot_button.operator('nwo.haloscript_cinematic_action', text='Play Current Shot').action = 'CURRENT_SHOT'
+    shot_button.operator('nwo.haloscript_cinematic_action', text='Play Shot').action = 'CURRENT_SHOT'
     if current is not None and shot is not None:
         layout.label(text=f'Blender: {current.name} / Shot {shot}')
     elif detail and utils.get_scene_props().asset_type == 'cinematic':
@@ -315,8 +391,6 @@ def draw(layout, context, session, busy=False):
     row.operator('nwo.haloscript_cinematic_action', text='Pause / Resume').action = 'PAUSE'
     if project.game in remote_cinematic.NATIVE_GAMES:
         row.operator('nwo.haloscript_cinematic_action', text='Step').action = 'STEP'
-    else:
-        layout.label(text='Pause / Resume affects the whole simulation')
     row = layout.row(align=True)
     row.enabled = ready
     row.operator('nwo.haloscript_cinematic_action', text='Show Current Shot').action = 'SHOW_SHOT'
@@ -336,7 +410,6 @@ def draw(layout, context, session, busy=False):
         row.prop(scene, 'checked', text=scene.name)
         if scene.expanded:
             box = box.column(align=True)
-            box.label(text='No shots checked = whole scene')
             for shot in scene.shots:
                 box.prop(shot, 'checked', text=f'Shot {shot.number}')
 

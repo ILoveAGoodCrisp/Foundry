@@ -57,7 +57,7 @@ def active():
 class NWO_OT_HaloScriptBlendPad(bpy.types.Operator):
     bl_idname = 'nwo.haloscript_blend_pad'
     bl_label = 'Blend Screen Graph'
-    bl_description = 'Drag inside the graph to change blend inputs, or drag its title to move the panel. Enter or Esc closes and keeps the last point'
+    bl_description = 'Drag inside the graph to change blend inputs. Hold Shift for finer control. Drag the title to move the panel; Enter or Esc closes and keeps the last point'
     bl_options = {'INTERNAL'}
 
     @classmethod
@@ -88,6 +88,7 @@ class NWO_OT_HaloScriptBlendPad(bpy.types.Operator):
             self.channel, self.view = props.screen, props.view
             self.point = (props.horizontal, props.vertical)
             self.dragging = self.moving = self.closing = False
+            self.drag_mouse = None
             self.position = None
             self.region = next(r for r in context.area.regions if r.type == 'WINDOW')
             stream = object_blend.BlendStream(session, target, self.channel, int(self.view))
@@ -118,9 +119,12 @@ class NWO_OT_HaloScriptBlendPad(bpy.types.Operator):
         try:
             with context.temp_override(window=r.window, area=r.area):
                 props = context.window_manager.nwo_haloscript.blend
-                if (ui._source(context)[3] != self.binding or props.screen != self.channel
-                        or props.view != self.view):
+                if ui._source(context)[3] != self.binding:
                     raise ValueError('Tool, animation, graph or blend screen changed; reopen the graph')
+                if props.screen != self.channel or props.view != self.view:
+                    self.channel, self.view = props.screen, props.view
+                    r.stream.screen, r.stream.view = self.channel, int(self.view)
+                    r.stream.sent = None
                 consumed = False
                 if event.type in {'ESC', 'RIGHTMOUSE', 'RET', 'NUMPAD_ENTER'} and event.value == 'PRESS':
                     self.closing, self.dragging, self.moving, consumed = True, False, False, True
@@ -132,12 +136,21 @@ class NWO_OT_HaloScriptBlendPad(bpy.types.Operator):
                         self.dragging = not self.moving and left <= x <= left+size and bottom <= y <= bottom+size
                         if self.moving:
                             self.grab_offset = (x-left, y-bottom)
+                        elif self.dragging:
+                            self.drag_mouse = (x, y)
+                            if not getattr(event, 'shift', False):
+                                props.horizontal, props.vertical = blend_pad.point(self.rect(), x, y)
                     if self.moving:
                         self.position = (x-self.grab_offset[0], y-self.grab_offset[1])
                         self.position = self.rect()[:2]
                         consumed = True
                     elif self.dragging:
-                        props.horizontal, props.vertical = blend_pad.point(self.rect(), x, y)
+                        # Relative movement keeps the current point steady when
+                        # Shift changes and when a fine drag starts off the point.
+                        dx, dy = x-self.drag_mouse[0], y-self.drag_mouse[1]
+                        props.horizontal, props.vertical = blend_pad.drag_point(self.rect(),
+                            (props.horizontal, props.vertical), dx, dy, fine=getattr(event, 'shift', False))
+                        self.drag_mouse = (x, y)
                         consumed = True
                     if event.type == 'LEFTMOUSE' and event.value == 'RELEASE':
                         self.dragging = self.moving = False
@@ -161,4 +174,5 @@ class NWO_OT_HaloScriptBlendPad(bpy.types.Operator):
 
     def draw_overlay(self):
         if _resources is not None and _resources.operator is self and bpy.context.area == _resources.area:
-            blend_pad.draw(self.shader, self.rect(), self.point, self.channel, closing=self.closing, movable=True)
+            blend_pad.draw(self.shader, self.rect(), self.point, self.channel,
+                           closing=self.closing, movable=True, fine_drag=True)

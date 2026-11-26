@@ -4,7 +4,6 @@ import re
 
 
 LEGACY_GAMES = frozenset({'halo1', 'halo2', 'halo3', 'halo3odst'})
-WORK_FOLDERS = frozenset({'models', 'export', 'animations', 'cinematics', 'work', '000'})
 MODEL_OUTPUTS = (
     'scenery', 'crate', 'biped', 'creature', 'device_control', 'device_machine',
     'device_terminal', 'device_dispenser', 'effect_scenery', 'equipment',
@@ -14,6 +13,8 @@ MODEL_OUTPUTS = (
 
 def template_tag_extensions(game, asset_type, object_type='custom', outputs=()):
     """Tag classes for the selected asset, using the source game's names."""
+    if asset_type == 'cinematic' and game in {'halo1', 'halo2'}:
+        return ()
     if asset_type in {'model', 'multi_model'}:
         types = outputs if object_type == 'custom' else (object_type,)
         excluded = {'crate'} if game == 'halo1' else set()
@@ -63,7 +64,7 @@ def asset_folders(game, asset_type):
     geometry = asset_type not in {'animation', 'single_animation', 'cinematic'}
     if game in LEGACY_GAMES:
         if asset_type == 'cinematic':
-            return ('objects',)
+            return ('camera', 'objects') if game in {'halo1', 'halo2'} else ('objects',)
         folders = []
         if asset_type == 'scenario':
             folders.append('models' if game == 'halo1' else 'structure')
@@ -152,38 +153,16 @@ def resolve_parent(data_directory, directory):
     return root, parent
 
 
-def existing_asset(parent, root):
-    """Find a sidecar in the chosen folder or any ancestor beneath data."""
-    for folder in (parent, *parent.parents):
-        if folder == root or not folder.is_relative_to(root):
-            break
-        if folder.is_dir() and any(folder.glob('*.sidecar.xml')):
-            return folder
-    return None
-
-
-def reuse_candidate(parent, name, root):
-    for folder in (parent, *parent.parents):
-        if folder == root or not folder.is_relative_to(root):
-            break
-        if folder.name.casefold() == name.casefold():
-            tail = parent.relative_to(folder).parts
-            if all(part.casefold() in WORK_FOLDERS for part in tail):
-                return folder
-    destination = parent / name
-    return destination if destination.is_dir() else None
-
-
-def folder_conflict(folder, current_blend='', save_blend=True):
-    """Report a file collision or existing contents; the caller chooses severity."""
+def folder_conflict(folder, name, save_blend=True):
+    """Report only collisions with the destination or files creation writes."""
     if not folder.exists():
         return ''
     if not folder.is_dir():
         return 'A file already has this asset name. Choose another name.'
-    current = Path(current_blend).resolve() if current_blend else None
-    for item in folder.rglob('*'):
-        if item.is_file():
-            if not save_blend and current is not None and item.resolve() == current:
-                continue
-            return 'This folder already contains files.'
+    filenames = [f'{name}.sidecar.xml']
+    if save_blend:
+        filenames.append(f'{name}.blend')
+    overwritten = [filename for filename in filenames if (folder / filename).is_file()]
+    if overwritten:
+        return f"Creating this asset will overwrite {' and '.join(overwritten)}. Other files will be kept."
     return ''

@@ -86,11 +86,13 @@ def _debug_scope_changed(self, context):
     if context is None or context.window is None:
         return
     from . import haloscript
+    from .game_view import gameplay_preview
     try:
         session = haloscript._selected(context)
     except (OSError, ValueError):
         return
     if (session.protocol.game in object_debug.TRACKED_GAMES
+            and not gameplay_preview(session)
             and bpy.ops.nwo.haloscript_object_debug.poll()):
         bpy.ops.nwo.haloscript_object_debug(action='FILTER')
 
@@ -246,6 +248,9 @@ def info_for(context):
 
 
 def start(context, session, action):
+    from .game_view import gameplay_preview
+    if gameplay_preview(session):
+        raise ValueError('TagTest Live View is gameplay-only in this build')
     props = context.window_manager.nwo_haloscript.model
     # Capture before refreshing: a removed region must fail validation rather
     # than silently broadening the clicked action to all regions.
@@ -270,10 +275,14 @@ def start(context, session, action):
                                 amount=props.damage_percentage if info.game in reach_model.SECTION_DAMAGE_GAMES else props.damage_amount)
 
 
+def debug_only_dropped(context, session):
+    from .game_view import gameplay_preview
+    return (session.protocol.game in object_debug.TRACKED_GAMES and not gameplay_preview(session)
+            and context.window_manager.nwo_haloscript.model.debug_only_dropped)
+
+
 def start_debug(context, session, action):
-    props = context.window_manager.nwo_haloscript.model
-    only_dropped = session.protocol.game in object_debug.TRACKED_GAMES and props.debug_only_dropped
-    return object_debug.start(session, action, only_dropped=only_dropped)
+    return object_debug.start(session, action, only_dropped=debug_only_dropped(context, session))
 
 
 def debug_menu(layout, context, group):
@@ -289,7 +298,8 @@ def debug_menu(layout, context, group):
 
 
 class NWO_MT_HaloScriptObjectDebugGeometry(bpy.types.Menu):
-    bl_label = 'Geometry & Bounds'
+    bl_label = 'Geometry'
+    bl_description = 'Show render models, origins and object bounds'
 
     def draw(self, context):
         debug_menu(self.layout, context, 'GEOMETRY')
@@ -297,20 +307,23 @@ class NWO_MT_HaloScriptObjectDebugGeometry(bpy.types.Menu):
 
 class NWO_MT_HaloScriptObjectDebugPhysics(bpy.types.Menu):
     bl_label = 'Physics'
+    bl_description = 'Show contact points, constraints and other physics details'
 
     def draw(self, context):
         debug_menu(self.layout, context, 'PHYSICS')
 
 
 class NWO_MT_HaloScriptObjectDebugAnimation(bpy.types.Menu):
-    bl_label = 'Animation & Nodes'
+    bl_label = 'Animation'
+    bl_description = 'Show skeletons, active nodes and animation timing'
 
     def draw(self, context):
         debug_menu(self.layout, context, 'ANIMATION')
 
 
 class NWO_MT_HaloScriptObjectDebugIdentity(bpy.types.Menu):
-    bl_label = 'Names & Functions'
+    bl_label = 'Names'
+    bl_description = 'Show object names, indices and function values'
 
     def draw(self, context):
         debug_menu(self.layout, context, 'IDENTITY')
@@ -318,6 +331,7 @@ class NWO_MT_HaloScriptObjectDebugIdentity(bpy.types.Menu):
 
 class NWO_MT_HaloScriptObjectDebugUnits(bpy.types.Menu):
     bl_label = 'Units'
+    bl_description = 'Inspect unit seats, aiming, cameras and movement'
 
     def draw(self, context):
         debug_menu(self.layout, context, 'UNITS')
@@ -325,6 +339,7 @@ class NWO_MT_HaloScriptObjectDebugUnits(bpy.types.Menu):
 
 class NWO_MT_HaloScriptObjectDebugVehicles(bpy.types.Menu):
     bl_label = 'Vehicles'
+    bl_description = 'Inspect vehicle physics, engines and suspension'
 
     def draw(self, context):
         debug_menu(self.layout, context, 'VEHICLES')
@@ -347,6 +362,7 @@ class NWO_OT_HaloScriptRefreshModel(bpy.types.Operator):
 class NWO_OT_HaloScriptBrowseModel(bpy.types.Operator):
     bl_idname = 'nwo.haloscript_browse_model'
     bl_label = 'Choose Object Tag'
+    bl_description = 'Browse the project’s tags folder for an object'
     bl_options = {'INTERNAL'}
     filepath: bpy.props.StringProperty(subtype='FILE_PATH', options={'SKIP_SAVE'})
     filter_glob: bpy.props.StringProperty(default=';'.join('*.' + t for t in reach_model.OBJECT_TYPES), options={'HIDDEN'})
@@ -407,13 +423,15 @@ class NWO_OT_HaloScriptModelUseAsset(bpy.types.Operator):
 
 
 def draw(layout, context, session, busy=False):
-    from . import haloscript_dropped
+    from . import game_view, haloscript_dropped
+    if game_view.gameplay_preview(session):
+        return
     props = context.window_manager.nwo_haloscript.model
     box = layout.box()
     header = box.row(align=True)
     header.label(text='Object Tag')
     header.operator_context = 'INVOKE_DEFAULT'
-    header.operator('nwo.haloscript_model_use_asset', text='Use Asset Tag', icon='OUTLINER_OB_MESH')
+    header.operator('nwo.haloscript_model_use_asset', text='', icon='OUTLINER_OB_MESH')
     header.operator('nwo.haloscript_refresh_model', text='', icon='FILE_REFRESH')
     box = box.column(align=True)
     row = box.row(align=True)
@@ -423,8 +441,9 @@ def draw(layout, context, session, busy=False):
     try:
         info = info_for(context)
     except (OSError, ValueError) as exc:
-        for line in textwrap.wrap(str(exc), 42):
-            box.label(text=line)
+        if props.tag_override.strip():
+            for line in textwrap.wrap(str(exc), 32):
+                box.label(text=line)
         haloscript_dropped.draw(box, context, session, busy)
         return
     box.prop(props, 'mode')
@@ -469,7 +488,6 @@ def draw(layout, context, session, busy=False):
             row = state.row()
             row.enabled = ready and matches
             row.operator('nwo.haloscript_model_action', text='Set Model Property').action = 'MODEL_PROPERTY'
-        state.label(text='Target: last panel drop in the selected tool' if matches else 'Drop this tag in the selected tool first')
     damage = layout.box()
     damage.label(text='Damage Dropped Object')
     damage = damage.column(align=True)
@@ -486,10 +504,9 @@ def draw(layout, context, session, busy=False):
     row.enabled = ready and matches and bool(choices) and (
         props.damage_scope == 'ALL' or any(region.damage for region in choices))
     row.operator('nwo.haloscript_model_action', text='Apply Damage', icon='MOD_EXPLODE').action = 'DAMAGE'
-    damage.label(text='Target: last panel drop in the selected tool' if matches else 'Drop this tag in the selected tool first')
 
 
-def draw_animation(layout, context, session, busy=False):
+def draw_animation(layout, context, session):
     from .animation.play_game_animation import draw_animation_copy_settings
 
     props = context.window_manager.nwo_haloscript.model
@@ -499,21 +516,17 @@ def draw_animation(layout, context, session, busy=False):
              icon='TRIA_DOWN' if expanded else 'TRIA_RIGHT', emboss=False)
     if expanded:
         draw_animation_copy_settings(box, context, session)
-        from . import haloscript_blend
-        game = session.protocol.game if session is not None else utils.get_game()
-        if (game in haloscript_blend.object_blend.GAMES
-                and selected_object_type(context, session) in {'biped', 'vehicle', 'giant'}):
-            haloscript_blend.draw(box, context, session, busy)
 
 
 def draw_debug(layout, context, session, busy=False):
+    from .game_view import gameplay_preview
     props = context.window_manager.nwo_haloscript.model
     box = layout.box()
     box.label(text='Object Debug')
     box = box.column(align=True)
     project = utils.get_project()
     game = session.protocol.game if session is not None else project.game if project else None
-    if game in object_debug.TRACKED_GAMES:
+    if game in object_debug.TRACKED_GAMES and not gameplay_preview(session):
         row = box.row(align=True)
         row.enabled = session is not None and session.info().state == 'connected' and not busy
         row.prop(props, 'debug_only_dropped')
@@ -521,10 +534,6 @@ def draw_debug(layout, context, session, busy=False):
         target = getattr(session, 'model_target', None)
         if props.debug_only_dropped:
             box.label(text='Target: ' + Path(target.tag).name if target else 'Drop an object in the selected tool first')
-        else:
-            box.label(text='Target: all objects')
-    else:
-        box.label(text='Target: all objects')
     controls = box.column(align=True)
     controls.enabled = session is not None and session.info().state == 'connected' and not busy
     for action in ('MASTER', 'COLLISION', 'PHYSICS'):

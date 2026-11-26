@@ -1,5 +1,6 @@
 """Live scenario object transforms and one-way prefab placement updates."""
 from dataclasses import dataclass, replace
+from functools import lru_cache
 import math
 from pathlib import Path
 import time
@@ -19,6 +20,8 @@ GAME_INSTANCE = '_connected_geometry_marker_type_game_instance'
 class NWO_HaloScriptTransformProperties(bpy.types.PropertyGroup):
     wake_physics: bpy.props.BoolProperty(name='Wake Physics on Deselect', default=False, options={'SKIP_SAVE'},
         description='Wake a synced scenario object only after it is deselected in Blender')
+    wake_physics_after_transform: bpy.props.BoolProperty(name='Wake Physics After Transform', default=False, options={'SKIP_SAVE'},
+        description='Wake moved objects in Sapien once their final Blender transform is applied, even while selected')
     status: bpy.props.StringProperty(options={'SKIP_SAVE'})
     show_sync_details: bpy.props.BoolProperty(name='Object Sync Details', default=False, options={'SKIP_SAVE'})
 
@@ -112,22 +115,32 @@ class WaitingLink:
     retry_at: float = 0
 
 
+@lru_cache(maxsize=8192)
+def _saved_address(encoded, source):
+    identifier = object_transform.ObjectIdentifier.decode(encoded)
+    if identifier is not None and source:
+        return ('UID', identifier.key, object_transform.key(source))
+    return None
+
+
 def identity_counts(context):
     """Count addresses without evaluating geometry or sampling scene matrices."""
     counts = {}
-    uid_game = utils.get_game() in object_transform.UID_GAMES
+    game = utils.get_game()
+    uid_game = game in object_transform.UID_GAMES
     for ob in context.view_layer.objects:
         if ob.type != 'EMPTY' or ob.nwo.marker_type != SCENARIO_OBJECT: continue
         props = ob.nwo
-        try: identifier = object_transform.ObjectIdentifier.decode(getattr(props, 'scenario_object_identifier', ''))
+        try:
+            address = _saved_address(getattr(props, 'scenario_object_identifier', ''),
+                                     getattr(props, 'scenario_object_source_scenario', ''))
         except ValueError: continue
-        source = getattr(props, 'scenario_object_source_scenario', '')
-        if (uid_game and identifier is not None and source and not (utils.get_game() == 'halo1'
-                and props.scenario_object_unique_name and not props.get('game_view_use_identifier',False))):
-            address = ('UID', identifier.key, object_transform.key(source))
-        elif props.scenario_object_unique_name:
+        use_saved = (uid_game and address is not None and not (game == 'halo1'
+                     and props.scenario_object_unique_name and not props.get('game_view_use_identifier', False)))
+        if not use_saved:
+            if not props.scenario_object_unique_name:
+                continue
             address = ('NAME', ob.name.casefold())
-        else: continue
         counts[address] = counts.get(address, 0) + 1
     return counts
 
@@ -509,8 +522,22 @@ def recover_missing_ids(context, stream):
 class NWO_OT_HaloScriptTransform(bpy.types.Operator):
     bl_idname = 'nwo.haloscript_transform'
     bl_label = 'Sync Object or Prefab'
-    bl_description = 'Start or stop continuous object sync. Scenario objects sync both ways; prefabs sync from Blender to the game'
+    bl_description = 'Sync scenario objects both ways. Prefab transforms go from Blender to the game'
     bl_options = {'INTERNAL'}
+
+    @classmethod
+    def description(cls, context, properties):
+        if active() is not None:
+            return 'Stop syncing scenario objects and prefabs'
+        from . import haloscript,game_view
+        try:session=haloscript._selected(context)
+        except (OSError,ValueError):session=None
+        if game_view.sapien_session(session):
+            return 'Scenario object edits sync automatically in Sapien Live View; recheck imported scenario identities'
+        game = utils.get_game()
+        if game == 'reach' or game in object_transform.NATIVE_POSE_GAMES:
+            return cls.bl_description + '\nRequires TagTest launched from Foundry'
+        return cls.bl_description
 
     def execute(self, context):
         global _resources
@@ -522,9 +549,32 @@ class NWO_OT_HaloScriptTransform(bpy.types.Operator):
         from . import haloscript, haloscript_quick, game_view
         try:
             session = haloscript._selected(context)
+            if game_view.gameplay_preview(session):
+                raise ValueError('TagTest Live View is gameplay-only in this build')
+            controller=game_view.sapien_object_sync(session)
+            if controller is not None:
+                from types import SimpleNamespace
+                def check():
+                    if controller.failed:raise ValueError(controller.status or 'Sapien live authoring is paused; reload Live View')
+                    view=controller.view
+                    if (view.scene!=context.scene or session.info().state!='connected'
+                            or session.info().connections!=view.connections
+                            or game_view._live is not view):
+                        raise ValueError('The Sapien scenario or connection changed; reconnect Live View')
+                    from ..game.scenario_sync_state import model_context
+                    if model_context(session)!=view.map:raise ValueError('The Sapien scenario changed; reconnect Live View')
+                check()
+                recover_missing_ids(context,SimpleNamespace(session=session,context=controller.view.map,check=check))
+                controller.next_scan=0.
+                controller.placements.restore()
+                controller.changed_objects.update(ob.session_uid for ob in context.selected_objects)
+                props.status=''
+                return {'FINISHED'}
             if game_view.object_sync_running(session):
                 props.status = ''
                 return {'FINISHED'}
+            if game_view.sapien_session(session):
+                raise ValueError('Start Sapien Live View to sync scenario object edits')
             if _handoff is None and haloscript._busy(session.pid):
                 raise ValueError('Finish the current command before syncing objects')
             stream = (_handoff.stream if _handoff is not None and getattr(_handoff, 'suspended', False)
@@ -591,6 +641,8 @@ class NWO_OT_HaloScriptTransform(bpy.types.Operator):
 
 def draw(layout, context, session=None, busy=False):
     from . import haloscript_dropped, game_view
+    if game_view.gameplay_preview(session):
+        return
     haloscript_dropped.draw_status(layout, context, session, boxed=True)
     game = session.protocol.game if session is not None else utils.get_game()
     if game not in object_transform.GAMES:
@@ -598,40 +650,45 @@ def draw(layout, context, session=None, busy=False):
         return
     props = context.window_manager.nwo_haloscript.transform
     box = layout.box()
-    box.label(text='Object / Prefab Transform' if game in prefab_transform.GAMES else 'Scenario Object Transform', icon='OBJECT_ORIGIN')
+    box.label(text='Objects & Prefabs' if game in prefab_transform.GAMES else 'Scenario Objects', icon='OBJECT_ORIGIN')
     box = box.column(align=True)
     ob = context.view_layer.objects.active
     prefab = is_prefab(ob)
-    if prefab or ob is not None and ob.type == 'EMPTY' and ob.nwo.marker_type == SCENARIO_OBJECT:
+    scenario_object = ob is not None and ob.type == 'EMPTY' and ob.nwo.marker_type == SCENARIO_OBJECT
+    if prefab or scenario_object:
         box.label(text=ob.name)
     else:
         box.label(text='Select a Scenario Object or prefab' if game in prefab_transform.GAMES else 'Select a Scenario Object')
+    controller=game_view.sapien_object_sync(session)
+    if controller is not None:
+        box.label(text='Sapien authoring paused' if controller.failed else 'Syncing in Sapien Live View',
+                  icon='ERROR' if controller.failed else 'LINKED')
+        if controller.failed:
+            import textwrap
+            for line in textwrap.wrap(controller.status,width=45):box.label(text=line)
+        else:
+            box.prop(props, 'wake_physics_after_transform')
+            row=box.row();row.enabled=not busy
+            row.operator('nwo.haloscript_transform',text='Recheck Object Sync',icon='FILE_REFRESH')
+        return
     if game_view.object_sync_running(session):
-        box.label(text='Object sync is automatic in Game View', icon='LINKED')
+        box.label(text='Syncing in Live View', icon='LINKED')
         box.prop(props, 'wake_physics')
-        draw_sync_status(box, context, session)
         return
     running = active() is not None
     settings = box.column(align=True)
     settings.enabled = not running
     if not prefab:
-        box.label(text='Scenario objects sync in both directions')
-        if game in object_transform.NAMED_ONLY_GAMES:
-            box.label(text='Scenario placements require a unique name', icon='INFO')
         settings.prop(props, 'wake_physics')
-        if game in object_transform.UID_GAMES and ob is not None and ob.type == 'EMPTY' and ob.nwo.marker_type == SCENARIO_OBJECT and not ob.nwo.scenario_object_unique_name:
-            if ob.nwo.scenario_object_identifier and ob.nwo.scenario_object_source_scenario:
-                box.label(text='Unnamed placement: using its scenario identity')
-            else:
-                box.label(text='Missing ID: recovery runs when sync starts', icon='INFO')
+        if scenario_object and not ob.nwo.scenario_object_unique_name:
+            if game in object_transform.NAMED_ONLY_GAMES:
+                box.label(text='Placement needs a unique name', icon='INFO')
+            elif game in object_transform.UID_GAMES and not (ob.nwo.scenario_object_identifier and ob.nwo.scenario_object_source_scenario):
+                box.label(text='Missing ID. Sync will look it up', icon='INFO')
     row = box.row()
     row.enabled = running or session is not None and session.info().state == 'connected' and not busy
     row.operator('nwo.haloscript_transform', text='Stop Object Sync' if running else 'Start Object Sync',
                  icon='PAUSE' if running else 'PLAY')
-    if game == 'reach' or game in object_transform.NATIVE_POSE_GAMES:
-        box.label(text='Requires TagTest launched through Foundry')
-    if props.status: box.label(text=props.status)
-    draw_sync_status(box, context, session)
 
 
 def sync_status(context, session):

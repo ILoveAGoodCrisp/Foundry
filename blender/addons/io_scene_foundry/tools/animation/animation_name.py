@@ -128,8 +128,9 @@ def _animation_name_type_items(_self, context):
         ANIMATION_NAME_TYPE_ACTION,
         ANIMATION_NAME_TYPE_TRANSITION,
         ANIMATION_NAME_TYPE_DAMAGE,
-        ANIMATION_NAME_TYPE_BUNKER,
     ))
+    if _animation_game() not in {'halo1', 'halo2', 'halo3', 'halo3odst'}:
+        items.append(ANIMATION_NAME_TYPE_BUNKER)
     scene = getattr(context, "scene", None)
     scene_nwo = getattr(scene, "nwo", None)
     if scene_nwo is not None:
@@ -443,6 +444,8 @@ def build_shortest_animation_name(
         return _clean_custom_name(custom) or "idle"
 
     state = _clean_graph_value(state, "idle")
+    if game in {'halo1', 'halo2', 'halo3', 'halo3odst'}:
+        set_name = 'any'
     prefix = _shortest_graph_prefix(mode, weapon_class, weapon_type, set_name)
 
     if name_type == "action":
@@ -580,7 +583,8 @@ def draw_animation_name_fields(operator, layout, context):
         _draw_shared_graph_value(operator, layout, "mode", "mode_picker")
         _draw_shared_graph_value(operator, layout, "weapon_class", "weapon_class_picker")
         _draw_shared_graph_value(operator, layout, "weapon_type", "weapon_type_picker")
-        _draw_shared_graph_value(operator, layout, "set_name", "set_picker")
+        if _animation_game() not in {'halo1', 'halo2', 'halo3', 'halo3odst'}:
+            _draw_shared_graph_value(operator, layout, "set_name", "set_picker")
 
         if operator.name_type == "transition":
             _draw_shared_graph_value(operator, layout, "state", "state_picker", "Source State")
@@ -1100,7 +1104,7 @@ class NWO_OT_SetAnimationName(bpy.types.Operator):
         # edits retain the mode and %variant instead of becoming unit actions.
         if _animation_game() == "halo1" and utils.tokenise(name)[:1] == ("first-person",):
             name = convert_animation_name_for_project(name, "halo1", "reach")
-        parsed = utils.AnimationName(name)
+        parsed = utils.AnimationName(name, game=_animation_game())
         tokens = utils.tokenise(name)
         self.custom = original_name
         self.is_stance = parsed.stance
@@ -1194,7 +1198,8 @@ class NWO_OT_SetAnimationName(bpy.types.Operator):
             self._draw_graph_value(layout, "mode", "mode_picker")
             self._draw_graph_value(layout, "weapon_class", "weapon_class_picker")
             self._draw_graph_value(layout, "weapon_type", "weapon_type_picker")
-            self._draw_graph_value(layout, "set_name", "set_picker")
+            if _animation_game() not in {'halo1', 'halo2', 'halo3', 'halo3odst'}:
+                self._draw_graph_value(layout, "set_name", "set_picker")
 
             if self.name_type == "transition":
                 self._draw_graph_value(layout, "state", "state_picker", "Source State")

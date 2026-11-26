@@ -1,12 +1,12 @@
 
 
-import ctypes
 import bpy
 import os
 import time
 
 from ..tags.bitmap import BitmapTag
 from ..tags.scenario import ScenarioMetadataTag
+from ..tags.scenario_cubemaps import registration_point
 from .. import utils
 from pathlib import Path
 
@@ -14,26 +14,7 @@ from .tag_farm import FarmOperator, FarmRun, scenario_path
 
 class Cubemap:
     def __init__(self, x, y, z) -> None:
-        self.x = x
-        self.y = y
-        self.z = z
-        self.checksum_pair = self._registration_points()
-        
-    def _registration_points(self) -> tuple[int, int]:
-        checksum = self._calculate_checksum()
-        # The checksum occupies two signed 16-bit registration-point components.
-        return ctypes.c_int16(checksum).value, ctypes.c_int16(checksum >> 16).value
-    
-    def _calculate_checksum(self) -> int:
-        x, y, z = int(self.x * 10), int(self.y * 10), int(self.z * 10)
-        uVar1 = (y + -456204533) & 0xFFFFFFFF
-        uVar4 = ((z + -456204533 ^ uVar1) - (uVar1 >> 0x12 ^ uVar1 * 0x4000)) & 0xFFFFFFFF
-        uVar3 = ((-456204533 + x ^ uVar4) - (uVar4 >> 0x15 ^ uVar4 * 0x800)) & 0xFFFFFFFF
-        uVar2 = ((uVar1 ^ uVar3) - (uVar3 * 0x2000000 ^ uVar3 >> 7)) & 0xFFFFFFFF
-        uVar4 = ((uVar4 ^ uVar2) - (uVar2 >> 0x10 ^ uVar2 * 0x10000)) & 0xFFFFFFFF
-        uVar1 = ((uVar4 ^ uVar3) - (uVar4 >> 0x1c ^ uVar4 * 0x10)) & 0xFFFFFFFF
-        uVar1 = ((uVar2 ^ uVar1) - (uVar1 >> 0x12 ^ uVar1 * 0x4000)) & 0xFFFFFFFF
-        return (uVar4 ^ uVar1) - (uVar1 * 0x1000000 ^ uVar1 >> 8)
+        self.checksum_pair = registration_point((x, y, z))
 
 class CubemapFarm:
     def __init__(self, scenario_path) -> None:
@@ -75,6 +56,7 @@ class CubemapFarm:
         
             print("--- Generating cubemap bitmap tag")
             utils.run_tool(["cubemaps", self.scenario_path_no_ext, self.cubemaps_dir])
+        with ScenarioMetadataTag(path=self.scenario_path) as scenario:
             bitmap_references = scenario.set_cubemap_bitmap_references()
             if is_halo3:
                 return ""

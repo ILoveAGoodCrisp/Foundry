@@ -210,8 +210,7 @@ class NWO_OT_ExportLights(bpy.types.Operator):
 def gather_lights(context, collection_map):
     print("--- Start light gather")
     start = time.perf_counter()
-    
-    collection_map = utils.create_parent_mapping(context)
+
     scene_settings = utils.get_scene_props()
     export_settings = utils.get_export_props()
     proxies = {}
@@ -235,7 +234,7 @@ def gather_lights(context, collection_map):
                 obj = inst.instance_object
                 original = obj.original
                 nwo = original.nwo
-                parent = inst.parent
+                parent = inst.parent.original if inst.parent is not None else original
             
             if original.type != 'LIGHT' or original.data.type == 'AREA':
                 continue
@@ -247,10 +246,7 @@ def gather_lights(context, collection_map):
                 print(f"Light {original.name} has power less than zero. Ignoring")
                 continue
             
-            export_collection = parent.nwo.export_collection
-            has_export_collection = bool(parent.nwo.export_collection)
-            if has_export_collection:
-                collection = collection_map[export_collection]
+            collection = collection_map.get(parent.nwo.export_collection)
             
             proxy = utils.ExportObject()
             proxy.name = original.name
@@ -259,7 +255,7 @@ def gather_lights(context, collection_map):
             proxy.type = 'LIGHT'
             proxy.nwo = nwo
             proxy.matrix_world = inst.matrix_world.copy()
-            if has_export_collection and collection.region:
+            if collection is not None and collection.region:
                 proxy.collection_region = collection.region
                 region = collection.region
             else:

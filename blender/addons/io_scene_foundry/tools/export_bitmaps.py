@@ -78,7 +78,13 @@ class NWO_ExportBitmapsSingle(bpy.types.Operator):
         return {'FINISHED'}
 
 def bitmap_export_image(image):
-    """Resolve Foundry's cubemap preview to its original cube-layout source."""
+    """Resolve private previews to their authored, exportable image source."""
+    # Source-built material previews sample raw pixels and perform their own
+    # gamma conversion. Export their authored image with its original colour
+    # space, rather than the private Non-Color view used by the preview.
+    authored = image.get('foundry_bitmap_export_source')
+    if isinstance(authored, bpy.types.Image) and authored != image:
+        image = authored
     source = image.get('foundry_cubemap_source')
     candidates = [Path(source)] if source else []
     preview = False

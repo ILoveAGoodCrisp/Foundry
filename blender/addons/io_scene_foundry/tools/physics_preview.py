@@ -110,13 +110,13 @@ def joint_kind(nwo, corinth):
             else 'GENERIC')
 
 
-def validate_limits(marker, kind):
+def validate_limits(marker, kind, game=None):
     nwo = marker.nwo
     if kind == 'HINGE' and nwo.physics_constraint_uses_limits:
         ranges = [(nwo.hinge_constraint_minimum, nwo.hinge_constraint_maximum)]
     elif kind == 'GENERIC' and nwo.physics_constraint_uses_limits:
         ranges = [(nwo.twist_constraint_start, nwo.twist_constraint_end),
-                  (-nwo.cone_angle, nwo.cone_angle),
+                  (nwo.cone_angle_minimum if game in {'halo2', 'halo3', 'halo3odst'} else -nwo.cone_angle, nwo.cone_angle),
                   (nwo.plane_constraint_minimum, nwo.plane_constraint_maximum)]
     elif kind == 'SLIDER':
         # These are raw tag distances, unlike geometry in scene authoring units.
@@ -187,10 +187,15 @@ def build_preview(context, *, add_ground=True, default_mass=1.0):
         parent, child = resolve(marker, 'parent'), resolve(marker, 'child')
         if parent == child:
             raise ValueError(f'{marker.name}: both endpoints resolve to the same rigid body')
-        ranges = validate_limits(marker, kind)
+        ranges = validate_limits(marker, kind, game)
         if kind == 'SLIDER' and marker.nwo.prismatic_limit_friction:
             warnings.append(f'{marker.name}: prismatic friction torque is not supported by this preview')
         matrix = marker.matrix_world.copy()
+        child_frame = marker.nwo.physics_constraint_child_frame
+        if game in {'halo3', 'halo3odst'} and child_frame is not None:
+            if any(abs(matrix[r][c] - child_frame.matrix_world[r][c]) > 1e-5
+                   for r in range(4) for c in range(4)):
+                warnings.append(f'{marker.name}: Blender preview uses the parent joint frame; the independent child frame is used on export')
         if not is_joint_frame(marker.nwo.physics_constraint_type, game):
             matrix = matrix @ axis_rotation(-coordinates.to_halo_rotation)
         matrix = Matrix.LocRotScale(matrix.translation * factor, matrix.to_quaternion(), Vector((1, 1, 1)))

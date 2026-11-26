@@ -1,6 +1,7 @@
 from pathlib import Path
 import bpy
 
+from ..constants import DECORATOR_PREVIEW_MATERIAL_KEY
 from ..utils import base_material_name, get_tags_path, current_project_valid, require_project
 
 class NWO_ClearShaderPaths(bpy.types.Operator):
@@ -84,11 +85,13 @@ def clear_duplicate_materials(strip_legacy_halo_naming: bool, materials_scope=No
     replacements = {}
     to_remove = set()
     for mat in sorted(materials, key=lambda mat: mat.name != base_material_name(mat.name, strip_legacy_halo_naming)):
+        if DECORATOR_PREVIEW_MATERIAL_KEY in mat:
+            continue
         base = base_material_name(mat.name, strip_legacy_halo_naming)
         path = mat.nwo.shader_path.replace('/', '\\').casefold()
         key = (base, path,
                mat.get('foundry_source_game', mat.get('foundry_material_source_game')),
-               mat.get('halo1_decal_bitmap_index'))
+               mat.get('halo1_decal_bitmap_index'), mat.get('foundry_mcc_material_override'))
         original = canonical.setdefault(key, mat)
         if materials_scope is None or mat in materials_scope:
             if original != mat:

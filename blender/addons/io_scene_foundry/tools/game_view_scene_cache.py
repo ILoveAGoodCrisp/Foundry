@@ -6,6 +6,8 @@ class SceneCache:
     def __init__(self):
         self.candidates={}
         self.samples={}
+        self.changed = {}
+        self.next_sweep = 0.0
 
     @staticmethod
     def identity(ob,game):

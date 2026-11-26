@@ -1,4 +1,5 @@
 """Scenario Object export, refresh and child-scenario selection."""
+from collections import defaultdict
 from pathlib import Path
 from math import pi
 from types import SimpleNamespace
@@ -6,6 +7,7 @@ import bpy
 from mathutils import Euler, Matrix, Vector
 
 from ... import utils, import_transform
+from ...scenario_authoring_scope import clear_reach_authoring_coverage, require_reach_authoring_coverage
 from ...scenario_object_identity import ObjectIdentifier
 from ...props.scenario_objects import authored_options, expansion_property
 from ...tags.backend import read_only_tags
@@ -49,8 +51,11 @@ def object_placement(ob, game, scenario):
         raise ValueError(f'{ob.name}: scenario objects require uniform scale')
     nwo = ob.nwo
     region = utils.true_region(nwo)
-    origin = next((i for i, row in enumerate(scenario.block(scenario.tag.root(), 'structure bsps'))
-                   if (ref := scenario.reference(row, 'structure bsp')) is not None and ref.ShortName == region), -1)
+    if hasattr(scenario, 'structure_names'):
+        origin = next((i for i, name in enumerate(scenario.structure_names) if name == region), -1)
+    else:
+        origin = next((i for i, row in enumerate(scenario.block(scenario.tag.root(), 'structure bsps'))
+                       if (ref := scenario.reference(row, 'structure bsp')) is not None and ref.ShortName == region), -1)
     parent = ob.parent
     parent_name = parent.name if game not in {'halo1', 'halo2'} and parent is not None and parent.nwo.marker_type == SCENARIO_OBJECT else ''
     if parent_name and parent.nwo.scenario_child_scenario != nwo.scenario_child_scenario:
@@ -69,20 +74,30 @@ def object_placement(ob, game, scenario):
         placement = parent_placement.inverted_safe() @ placement
     position, rotation, scale = placement.decompose()
     euler = rotation.to_euler('ZYX')
+    managed_attachment = game == 'reach' and parent_name and nwo.get('scenario_marker_attachment')
+    if managed_attachment:
+        # The parent/marker relationship is authored; its displayed offset is
+        # a derived preview and must never become a placement transform.
+        position, euler, scale = Vector((0,0,0)), Euler((0,0,0)), Vector((1,1,1))
+    from .node_poses import staged
     return ObjectExport(nwo.scenario_object_type, ob.name, utils.relative_path(nwo.marker_game_instance_tag_name.strip()),
         tuple(position), (euler.z, -euler.y, euler.x), abs(scale.x), nwo.scenario_object_unique_name,
-        authored_options(nwo, game), origin_bsp=origin, mirrored=placement.determinant() < 0,
+        authored_options(nwo, game), origin_bsp=origin, mirrored=False if managed_attachment else placement.determinant() < 0,
         parent_name=parent_name, editor_folder=nwo.scenario_editor_folder,
         identifier=ObjectIdentifier.decode(getattr(nwo, 'scenario_object_identifier', '')) if game != 'halo1' else None,
-        source_scenario=getattr(nwo, 'scenario_object_source_scenario', ''))
+        source_scenario=getattr(nwo, 'scenario_object_source_scenario', ''),
+        node_orientations=staged(nwo) if game == 'reach' else None)
 
 
-def export_scenario_objects(*, context=None, objects=None, scenario_path=None, tags_root=None, game=None):
+def export_scenario_objects(*, context=None, objects=None, scenario_path=None, tags_root=None, game=None,
+                            new_scenario=False):
     settings = utils.get_scene_props()
     game = game or utils.get_project(settings.scene_project).game
     enabled = {block for block, *_ in object_types(game) if getattr(settings, authoring_property(block))}
     if not enabled:
         return 0
+    if game == 'reach' and not new_scenario:
+        require_reach_authoring_coverage(settings, owners={authoring_property(block) for block in enabled})
     if objects is None:
         objects = gather_scenario_objects(context or bpy.context)
     objects = [ob for ob in objects if ob.nwo.scenario_object_type in enabled]
@@ -125,70 +140,8 @@ def export_scenario_objects(*, context=None, objects=None, scenario_path=None, t
 
 
 def read_scenario_objects(scenario, inherited_bsps=()):
-    """Keep native authored settings for every supported placement category."""
-    from ...tags.scenario_markers import editor_folder_name
-    result = []
-    root = scenario.tag.root()
-    names = [str(scenario.value(row, 'name')) for row in scenario.block(root, 'object names')]
-    for block, palette, extension, _ in object_types(scenario.game):
-        # The game's current schema can include categories absent from older tags.
-        if root.field(block) is None or root.field(palette) is None:
-            continue
-        definitions = [scenario.reference(row, 'name') for row in scenario.block(root, palette)]
-        for index, row in enumerate(scenario.block(root, block)):
-            type_index = scenario.value(row, 'type')
-            if type_index == -1:
-                continue # Sapien keeps unassigned rows; these are not object placements.
-            if not 0 <= type_index < len(definitions) or definitions[type_index] is None:
-                raise ValueError(f'{scenario.path}: {block}[{index}] has an invalid palette index')
-            definition = definitions[type_index].RelativePathWithExtension
-            name_index = scenario.value(row, 'name')
-            unique_name = 0 <= name_index < len(names) and bool(names[name_index])
-            name = names[name_index] if unique_name else f'{Path(definition).stem}:{index}'
-            transform = placement_path(scenario.game, block)
-            position = tuple(native_field(row, (*transform, 'position')).value.to_array())
-            rotation = native_field(row, (*transform, 'rotation')).value
-            scale = 1. if scenario.game == 'halo1' else native_field(row, ('object data', 'scale')).value or 1.
-            options = {}
-            for field in object_fields(scenario.game, block):
-                native = native_field(row, field.path, required=False)
-                if native is None:
-                    continue
-                value = native.value
-                catalog = native.options()
-                if catalog is not None:
-                    value = sum(1 << bit for bit, _, enabled in catalog.flags if enabled) if catalog.is_flags else catalog.current
-                elif field.kind == 'rgb_color':
-                    value = tuple((value.value >> bit & 255) / 255 for bit in (16, 8, 0))
-                elif field.kind == 'real_rgb_color':
-                    value = (value.red, value.green, value.blue)
-                elif field.kind in {'real_bounds', 'angle_bounds'}:
-                    value = (value.lower, value.upper)
-                elif hasattr(value, 'to_array'):
-                    value = tuple(value.to_array())
-                options[field.path] = value
-            parent_index = -1
-            mirrored = False
-            folder = ''
-            if scenario.game != 'halo1':
-                owner = row.field('object data').as_struct()
-                transform_flags = owner.field('transform flags')
-                if transform_flags is not None:
-                    mirrored = transform_flags.get_flag('mirrored')
-                elif scenario.game == 'halo2':
-                    mirrored = any(field.get_flag('mirrored') for field in owner.fields_all()
-                        if field.type_name == 'word flags' and field.options() and any(name == 'mirrored' for _, name, _ in field.options().flags))
-                if owner.field('parent id') is not None:
-                    parent_index = owner.field('parent id').as_struct().field('parent object').value
-                folder_field = owner.field('editor folder')
-                if folder_field is not None:
-                    folder = editor_folder_name(scenario, folder_field.value)
-            result.append((ObjectExport(block, name, definition, position,
-                (rotation.yaw, rotation.pitch, rotation.roll), scale, unique_name, options,
-                mirrored=mirrored, editor_folder=folder,
-                identifier=placement_identifier(scenario.game, block, index, row),
-                source_scenario=scenario.path), parent_index, name_index))
-    return result
+    from ...tags.scenario_object_edits import read_placements
+    return read_placements(scenario, inherited_bsps)
 
 
 def apply_object_properties(nwo, point, game):
@@ -335,58 +288,120 @@ def recover_scenario_object_ids(context, *, scenario_path, tags_root, game, vali
     return recovered, missing - len(recovered)
 
 
-def refresh_scenario_objects(context, *, scenario_path=None, tags_root=None, game=None):
-    settings = utils.get_scene_props()
+def refresh_scenario_objects(context, *, scenario_path=None, tags_root=None, game=None, merge=None,
+                             capture_rollback=False):
+    settings = context.scene.nwo
     game = game or utils.get_project(settings.scene_project).game
-    tags_root = Path(tags_root or utils.get_tags_path())
-    scenario_path = Path(scenario_path or utils.get_asset_tag('.scenario', True))
+    scoped = scenario_path is not None and game == 'reach'
+    tags_root = Path(tags_root or utils.get_tags_path()).resolve()
+    scenario_path = (tags_root / (scenario_path or utils.get_asset_tag('.scenario', True))).resolve()
+    from .object_collections import ObjectCollections, PATH, ROOT, SOURCE, source_key
     # Read everything before deleting any Blender placement. A broken tag leaves the scene intact.
     records = []
     visited = set()
+    baselines = {}
+    group_snapshot = None
     def read(path, child_name='', inherited_bsps=()):
+        nonlocal group_snapshot
         full_path = (tags_root / path).resolve()
+        if not full_path.is_relative_to(tags_root):
+            raise ValueError('Scenario references must stay inside the project tags folder')
         if full_path in visited:
             return
         visited.add(full_path)
         with ScenarioDocument(full_path, tags_root=tags_root, game=game, must_exist=True) as scenario:
+            if merge is not None:
+                # An undo-save can read the previous tag through save history.
+                # Bind these markers to the exact destination written by the merge.
+                scenario._tag = scenario.api.TagFile.read_from_bytes(merge[0])
             references = bsp_references(scenario) or inherited_bsps
-            records.append((child_name, read_scenario_objects(scenario, references)))
-            if supports_child_scenarios(game):
+            placements = read_scenario_objects(scenario, references)
+            records.append((child_name, placements))
+            if game == 'reach':
+                from ...tags import scenario_devices, scenario_object_edits
+                from ...tags.scenario_resource_layout import object_layout
+                baselines[str(full_path).casefold()] = dict(revision=scenario_object_edits.revision(scenario),
+                    baseline=sorted({point.identifier.encode() for point, _, _ in placements if point.identifier}),
+                    layout=object_layout(scenario))
+                if full_path == scenario_path:
+                    group_snapshot = scenario_devices.snapshot(scenario), scenario_devices.revision(scenario)
+            if merge is None and supports_child_scenarios(game):
                 key = 'child scenario' if game == 'halo1' else 'tag'
                 for row in scenario.block(scenario.tag.root(), 'child scenarios'):
                     ref = scenario.reference(row, key)
-                    if ref is not None and Path(ref.Filename).parent == (tags_root / scenario_path).resolve().parent:
+                    if ref is not None and (scoped or Path(ref.Filename).parent == scenario_path.parent):
                         read(Path(ref.RelativePathWithExtension), ref.ShortName, references)
     with read_only_tags():
         read(scenario_path)
-    old = {ob for ob in context.scene.objects if ob.type == 'EMPTY' and ob.nwo.marker_type == SCENARIO_OBJECT}
+    sources = {source_key(path.relative_to(tags_root)) for path in visited}
+    def belongs(ob):
+        if ob.type != 'EMPTY' or ob.nwo.marker_type != SCENARIO_OBJECT:
+            return False
+        if not scoped:
+            return True
+        return (source_key(ob.nwo.scenario_object_source_scenario) in sources
+                and not ob.nwo.get('runtime_read_only') and not ob.nwo.get('live_drop_kept'))
+    old = {ob for ob in context.scene.objects if belongs(ob)}
     # Collection instances are also placements even when their source objects are not linked to the scene.
     with utils.DepsgraphRead():
         for instance in context.evaluated_depsgraph_get().object_instances:
             original = (instance.instance_object if instance.is_instance else instance.object).original
-            if original.type == 'EMPTY' and original.nwo.marker_type == SCENARIO_OBJECT:
+            if belongs(original):
                 old.add(original)
+    if scoped:
+        local = set(context.scene.objects)
+        if any(ob not in local or ob.library or ob.override_library or len(ob.users_scene) != 1 for ob in old):
+            raise ValueError('Make shared, linked or instanced scenario placements local to this scene before reloading')
+    if merge is not None:
+        from .object_edits import merged_references
+        child, placements = records[0]
+        placements = merged_references(old, placements, merge[1])
+        records[0] = child, placements
+        baselines[str(scenario_path).casefold()]['baseline'] = sorted({
+            point.identifier.encode() for point, _, _ in placements if point.identifier is not None})
     old_collections = [collection for collection in context.scene.collection.children_recursive
-                       if collection.get('nwo_scenario_object_placements')]
-    generated = []
-    from .object_collections import ObjectCollections, PATH
-    old_nodes = list(dict.fromkeys(c for root in old_collections for c in root.children_recursive if c.get(PATH)))
-    collections = []
+                       if collection.get('nwo_scenario_object_placements')
+                       and (not scoped or collection.get(SOURCE) in sources)]
+    if scoped:
+        shared = {collection for scene in bpy.data.scenes if scene != context.scene
+                  for collection in scene.collection.children_recursive}
+        old_collections = [collection for collection in old_collections if collection not in shared]
+    old_nodes = {c for root in old_collections for c in root.children_recursive if c.get(PATH)}
+    from ..game_view_scene import Prepared
+    prepared = Prepared(context.scene, context.scene, context.window)
+    points = []
     try:
-        source = (tags_root / scenario_path).resolve().relative_to(tags_root.resolve())
-        hierarchy = ObjectCollections(context.scene, source=source, created=collections, reuse=False,
-                                      blocks=(point.block for _, rows in records for point, _, _ in rows))
+        source = scenario_path.relative_to(tags_root)
+        # Child scenarios may already have their own imported objects tree.
+        roots = {c.get(SOURCE) for c in old_collections if c.get(ROOT)} if scoped else set()
+        owners = {source_key(source): source}
+        categories = defaultdict(set)
+        if not scoped:
+            categories[source_key(source)] = set()
+        for _, placements in records:
+            for point, _, _ in placements:
+                owner = source_key(point.source_scenario)
+                if owner in roots:
+                    owners[owner] = point.source_scenario
+                else:
+                    owner = source_key(source)
+                categories[owner].add(point.block)
+        hierarchies = {owner: ObjectCollections(context.scene, source=owners[owner], created=prepared.collections,
+                       reuse=scoped, record=prepared.set, blocks=blocks) for owner, blocks in categories.items()}
         for child_name, placements in records:
             named = {}
             parents = []
             native_named = {name_index: (point, parent_index) for point, parent_index, name_index in placements if point.unique_name}
             for point, parent_index, name_index in placements:
                 ob = bpy.data.objects.new(point.name, None)
-                generated.append(ob)
+                prepared.created.append(ob)
+                points.append(point)
                 ob.empty_display_type = 'ARROWS'
                 apply_object_properties(ob.nwo, point, game)
                 ob.nwo.scenario_child_scenario = child_name
                 ob.matrix_world = object_import_matrix(point, parent_index, native_named, game)
+                owner = source_key(point.source_scenario)
+                hierarchy = hierarchies[owner if owner in roots else source_key(source)]
                 hierarchy.place(ob, point.block, point.editor_folder)
                 if point.unique_name:
                     named[name_index] = ob
@@ -396,28 +411,90 @@ def refresh_scenario_objects(context, *, scenario_path=None, tags_root=None, gam
                     world = ob.matrix_world.copy()
                     ob.parent = named[parent_index]
                     ob.matrix_world = world
+            if game == 'reach':
+                from . import attachments
+                attachments.prepare(context, [ob for ob, _ in parents])
+        context.view_layer.update()
+        if scoped:
+            from .object_edits import refresh_bindings
+            matches, detach = refresh_bindings(context, old, prepared.created, points)
     except Exception:
-        for ob in generated:
-            bpy.data.objects.remove(ob, do_unlink=True)
-        for collection in reversed(collections):
-            bpy.data.collections.remove(collection)
+        prepared.rollback()
         raise
-    # Free original names before giving the imported objects their exact scripted names.
-    for ob in old:
-        bpy.data.objects.remove(ob, do_unlink=True)
-    for old_collection in (*reversed(old_nodes), *old_collections):
-        if not old_collection.all_objects:
-            bpy.data.collections.remove(old_collection)
-    hierarchy.restore_names()
-    for ob, point in zip(generated, (p for _, placements in records for p, _, _ in placements)):
-        ob.name = point.name
+    rollback = None
+    try:
+        generated = prepared.created
+        if scoped:
+            from .object_edits import RefreshRollback, reuse_placements
+            active = context.view_layer.objects.active
+            selected = tuple(context.selected_objects)
+            if merge is not None:
+                rollback = RefreshRollback(context, prepared, old, detach)
+            generated = reuse_placements(generated, points, matches, (*old_nodes, *old_collections))
+            if matches:
+                remaining = [stage for stage in prepared.created if stage not in matches]
+                bpy.data.batch_remove(tuple(matches))
+                prepared.created[:] = remaining
+            old.difference_update(matches.values())
+            if active in old:
+                active = None
+            selected = tuple(ob for ob in selected if ob not in old)
+            for ob, world in detach:
+                ob.parent = None
+                ob.matrix_world = world
+        # Free original names before giving the imported objects their exact scripted names.
+        for ob in old:
+            if rollback is not None:
+                rollback.retire(ob)
+            else:
+                bpy.data.objects.remove(ob, do_unlink=True)
+        if not scoped:
+            # Remove descendants before their parents when rebuilding a legacy import.
+            for collection in dict.fromkeys(c for root in old_collections for c in reversed(root.children_recursive)
+                                            if c in old_nodes):
+                if not collection.all_objects:
+                    bpy.data.collections.remove(collection)
+            for collection in old_collections:
+                if not collection.all_objects:
+                    bpy.data.collections.remove(collection)
+            for hierarchy in hierarchies.values():
+                hierarchy.restore_names()
+        for ob, point in zip(generated, points):
+            if ob.name != point.name:
+                ob.name = f'Foundry Placement {ob.session_uid}'
+        for ob, point in zip(generated, points):
+            ob.name = point.name
+        if game == 'reach':
+            from . import object_edits
+            object_edits.accept_refresh(context.scene, scenario_path, tags_root, baselines, group_snapshot)
+            if merge is None:
+                clear_reach_authoring_coverage(settings, {authoring_property(block) for block, *_ in object_types(game)},
+                                               sources if scoped else None)
+        if scoped:
+            layer = context.view_layer
+            layer.update()
+            for ob in selected:
+                if layer.objects.get(ob.name) == ob:
+                    ob.select_set(True, view_layer=layer)
+            if active is not None and layer.objects.get(active.name) == active:
+                layer.objects.active = active
+    except Exception:
+        if rollback is not None:
+            rollback.restore()
+        elif merge is not None:
+            prepared.rollback()
+        raise
+    if capture_rollback:
+        return generated, rollback
+    if rollback is not None:
+        rollback.finish()
     return generated
 
 
 class NWO_OT_ResetScenarioObjectID(bpy.types.Operator):
     bl_idname = 'nwo.reset_scenario_object_id'
     bl_label = 'Reset Object ID'
-    bl_description = 'Give this copied or changed Scenario Object a new ID on its next export; live UID sync resumes after exporting and reloading the map'
+    bl_description = 'Give this copied or changed Scenario Object an independent placement ID on its next sync or save'
     bl_options = {'UNDO'}
 
     @classmethod
@@ -433,20 +510,43 @@ class NWO_OT_ResetScenarioObjectID(bpy.types.Operator):
 class NWO_OT_RefreshScenarioObjects(bpy.types.Operator):
     bl_idname = 'nwo.refresh_scenario_objects'
     bl_label = 'Update Scenario Objects From Tag'
-    bl_description = 'Replace all Blender Scenario Object placements with placements and settings from the asset scenario and its child scenarios'
+    bl_description = 'Reload scenario placements and device groups from the saved scenario and its child scenarios'
     bl_options = {'UNDO'}
+
+    scenario: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
 
     @classmethod
     def poll(cls, context):
-        return context.scene.nwo.asset_type == 'scenario' and utils.valid_nwo_asset(context) and utils.get_project() is not None
+        if context.mode != 'OBJECT' or utils.get_project() is None:
+            return False
+        from .workspaces import mode
+        return mode(context.workspace) == 'OBJECTS' or (
+            context.scene.nwo.asset_type == 'scenario' and utils.valid_nwo_asset(context))
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_confirm(self, event, title='Reload Scenario Object Placements?',
+            message='Any unsaved edits to these placements and device groups will be discarded.',
+            confirm_text='Reload Placements')
 
     def execute(self, context):
         try:
-            objects = refresh_scenario_objects(context)
+            args = {}
+            if self.scenario or utils.get_game() == 'reach':
+                from .. import game_view
+                from . import save_history, trigger_volumes
+                path, root = trigger_volumes.source_path(self.scenario or utils.get_asset_tag('.scenario', True))
+                view = game_view._live
+                if view is not None and view.scene == context.scene:
+                    raise ValueError('Stop Live View before reloading placements from the saved scenario tag')
+                if self.scenario:
+                    args = dict(scenario_path=path, tags_root=root, game='reach')
+            placements = refresh_scenario_objects(context, **args)
+            if self.scenario or utils.get_game() == 'reach':
+                save_history.forget_external(context.scene, path)
         except Exception as exc:
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
-        self.report({'INFO'}, f'Updated {len(objects)} scenario object placements')
+        self.report({'INFO'}, f'Reloaded {len(placements)} scenario object placements')
         return {'FINISHED'}
 
 
@@ -558,6 +658,13 @@ def _expandable_box(layout, nwo, path, title):
 
 
 def draw_scenario_object(layout, nwo, game):
+    from .object_authoring import draw as draw_authoring
+    draw_authoring(layout, bpy.context)
+    if game == 'reach':
+        from .object_authoring import controller
+        if controller(bpy.context) is None and bpy.context.object:
+            from .attachments import draw
+            draw(layout, bpy.context, bpy.context.object)
     from ..haloscript_dropped_placements import draw as draw_kept_drop
     draw_kept_drop(layout, bpy.context)
     from ...ui.panel import draw_tag_path
@@ -569,7 +676,14 @@ def draw_scenario_object(layout, nwo, game):
     if game != 'halo1':
         if nwo.scenario_object_identifier:
             layout.operator('nwo.reset_scenario_object_id', icon='FILE_REFRESH')
-        layout.prop(nwo, 'scenario_editor_folder')
+        from .placement_tools import can_edit
+        if game == 'reach' and can_edit(bpy.context):
+            row = layout.row(align=True)
+            row.operator_context = 'INVOKE_DEFAULT'
+            row.operator('nwo.assign_scenario_editor_folder', text=nwo.scenario_editor_folder or 'Assign Editor Folder',
+                         icon='FILE_FOLDER')
+        else:
+            layout.prop(nwo, 'scenario_editor_folder')
     groups = {}
     for field in object_fields(game, nwo.scenario_object_type):
         path = field.path[:-1]
@@ -588,6 +702,9 @@ def draw_scenario_object(layout, nwo, game):
                     flags.prop(nwo, field.property_name(name))
         else:
             row = box.row(align=True)
+            if game == 'reach' and field.index_block == 'device groups':
+                from .devices import draw_assignment
+                if draw_assignment(row, bpy.context, nwo, field): continue
             row.prop(nwo, field.property_name())
             if field.path[-1] == 'variant name' and bpy.ops.nwo.get_model_variants.poll():
                 row.operator_menu_enum('nwo.get_model_variants', 'variant', text='', icon='DOWNARROW_HLT')

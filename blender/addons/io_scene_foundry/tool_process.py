@@ -9,6 +9,7 @@ import sys
 import threading
 
 from .exceptions import ExportCancelled
+from . import scenario_build_logs
 
 
 SHADER_PROMPT = re.compile(rb"choose\s+a\s+type\s+for\s+the\s+shader\s+['\"]([^'\"\r\n]+)['\"]", re.I)
@@ -34,6 +35,11 @@ TOOL_ANSI_ESCAPE = re.compile(rb"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x
 TOOL_FATAL_OUTPUT = re.compile(
     rb"^[ \t]*(?:EXCEPTION(?:[ \t]+halt\b|_[A-Z_]+\b|[ \t]+\(that's all I know!\))|"
     rb"###[ \t]*ASSERTION[ \t]+FAILED\b|FATAL[ \t]+ERROR!)[^\r\n]*", re.I | re.M)
+TOOL_ANIMATION_FAILURE = re.compile(rb"^[^\r\n]*\bcannot import animations\b[^\r\n]*", re.I | re.M)
+TOOL_JMI_FAILURE = re.compile(rb"^[^\r\n]*\bunknown JMI version\b[^\r\n]*", re.I | re.M)
+TOOL_RENDER_FAILURE = re.compile(
+    rb"^[^\r\n]*(?:\bunable to import render model\b|"
+    rb"\bNo actors or origins found, ASS file is not valid\b)[^\r\n]*", re.I | re.M)
 
 
 class ToolOutputNormalizer:
@@ -110,8 +116,21 @@ def shader_prompt_error(output):
 
 
 def tool_fatal_error(output):
-    """Classic Tool can print a fatal assertion but still exit with code zero."""
-    match = TOOL_FATAL_OUTPUT.search(ToolOutputNormalizer.visible_text(output))
+    """Tool can report failed compilation or a fatal assertion and exit zero."""
+    visible = ToolOutputNormalizer.visible_text(output)
+    render_failure = TOOL_RENDER_FAILURE.search(visible)
+    if render_failure:
+        return ExportCancelled(
+            f"Tool did not import render geometry: {render_failure[0].decode(errors='replace').strip()}")
+    jmi_failure = TOOL_JMI_FAILURE.search(visible)
+    if jmi_failure:
+        return ExportCancelled(
+            f"Tool did not import JMI geometry: {jmi_failure[0].decode(errors='replace').strip()}")
+    animation_failure = TOOL_ANIMATION_FAILURE.search(visible)
+    if animation_failure:
+        return ExportCancelled(
+            f"Tool did not import animations: {animation_failure[0].decode(errors='replace').strip()}")
+    match = TOOL_FATAL_OUTPUT.search(visible)
     if match:
         return ExportCancelled(
             f"Tool reported a fatal error: {match[0].decode(errors='replace').strip()}")
@@ -125,7 +144,12 @@ def check_tool_process(launch, command, cwd, stdout=None, stderr=None,
     return monitor_tool_process(process, command, stdout, stderr)
 
 
-def monitor_tool_process(process, command, stdout=None, stderr=None):
+def monitor_tool_process(process, command, stdout=None, stderr=None, *, build_log=None):
+    if build_log is None:
+        build_log = scenario_build_logs.current()
+    if build_log is not None:
+        invocation = subprocess.list2cmdline(command)
+        build_log.write(f'\n> {invocation}\n'.encode('utf-8', errors='replace'))
     messages = queue.Queue()
 
     def read(source, pipe):
@@ -168,6 +192,8 @@ def monitor_tool_process(process, command, stdout=None, stderr=None):
         pending[source] += data
         records = re.split(rb'(?<=[\r\n])', pending[source])
         pending[source] = records.pop()
+        if build_log is not None and records:
+            build_log.write(b''.join(records))
         for record in records:
             write(source, record)
             if fatal_error is None:
@@ -206,6 +232,7 @@ class MonitoredToolProcess:
     """Background Popen interface that propagates prompt errors on poll/wait."""
     def __init__(self, launch, command, cwd, stdout=None, stderr=None, tool_patches=None):
         self._result = Future()
+        build_log = scenario_build_logs.current()
         self._process = launch(command, cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                stdin=subprocess.DEVNULL, tool_patches=tool_patches)
         owned = []
@@ -223,7 +250,7 @@ class MonitoredToolProcess:
             result = None
             failure = None
             try:
-                result = monitor_tool_process(self._process, command, stdout, stderr)
+                result = monitor_tool_process(self._process, command, stdout, stderr, build_log=build_log)
             except BaseException as error:
                 failure = error
             finally:

@@ -28,8 +28,8 @@ def _submit(context, key, enabled, token, target_pid=None):
         raise RuntimeError('Wait for the current game state and tool connection')
     group, action = key.split(':', 1)
     if group == 'OBJECT':
-        only_dropped = session.protocol.game in object_debug.TRACKED_GAMES and props.model.debug_only_dropped
-        future = object_debug.start(session, action, only_dropped=only_dropped, enabled=enabled)
+        from .haloscript_model import debug_only_dropped
+        future = object_debug.start(session, action, only_dropped=debug_only_dropped(context, session), enabled=enabled)
     elif group == 'GRAPHICS':
         future = session.submit(remote_graphics.toggle_command(session.protocol.game, action, enabled))
     else:
@@ -104,19 +104,18 @@ def draw(layout, context, key, label, session=None):
     state.request_initial(session)
     token = state.token
     row = layout.row(align=True)
+    row.alignment = 'LEFT'
     known = state.known(key, token)
     row.enabled = known and state.write is None and not state.reading and session is not None and not hs._busy(session.pid)
     if key.startswith('OBJECT:') and session is not None:
-        props = context.window_manager.nwo_haloscript.model
-        if (session.protocol.game in object_debug.TRACKED_GAMES and props.debug_only_dropped
-                and getattr(session, 'model_target', None) is None):
+        from .haloscript_model import debug_only_dropped
+        if debug_only_dropped(context, session) and getattr(session, 'model_target', None) is None:
             row.enabled = False
-    suffix = '' if known else ' (unavailable)' if state.error else ' (reading…)'
     checked = state.checked(key, token)
     # Property checkboxes support Blender's drag-to-edit gesture. Operator
     # buttons keep the checkbox appearance but require a separate activation.
     row.operator_context = 'INVOKE_DEFAULT'
-    operator = row.operator('nwo.haloscript_toggle', text=label + suffix,
+    operator = row.operator('nwo.haloscript_toggle', text=label,
                             icon='CHECKBOX_HLT' if checked else 'CHECKBOX_DEHLT', emboss=False)
     operator.key, operator.enabled = key, not checked
     operator.snapshot_token = token
@@ -154,13 +153,35 @@ def sync(context):
 class NWO_OT_HaloScriptToggle(bpy.types.Operator):
     bl_idname = 'nwo.haloscript_toggle'
     bl_label = 'Set HaloScript Option'
-    bl_description = 'Set this game option with a single click; use Force Re-sync after console changes'
+    bl_description = 'Change a setting in the selected game'
     bl_options = {'INTERNAL'}
 
     key: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
     enabled: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
     snapshot_token: bpy.props.IntProperty(default=-1, options={'HIDDEN', 'SKIP_SAVE'})
     target_pid: bpy.props.IntProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    @classmethod
+    def description(cls, context, properties):
+        group, _, action = properties.key.partition(':')
+        enable = 'Enable' if properties.enabled else 'Disable'
+        if group == 'QUICK' and action == 'CHEAT_BUMP_POSSESSION':
+            description = ('Walk into a character to take control' if properties.enabled
+                           else 'Disable bump possession')
+        elif group == 'QUICK' and (command := remote_quick.COMMANDS.get(action)) is not None:
+            description = f'{enable} {command.label.removeprefix("Toggle ").lower()}'
+        elif group == 'OBJECT' and (option := object_debug.OPTIONS.get(action)) is not None:
+            description = f"{'Show' if properties.enabled else 'Hide'} {option.label.lower()} in the game"
+        elif group == 'GRAPHICS' and (option := remote_graphics.TOGGLES.get(action)) is not None:
+            description = f'{enable} {option.label.lower()} in the game'
+        else:
+            description = cls.bl_description
+        if not properties.target_pid:
+            return f'{description}\nSelect a running tool to use this setting'
+        if not state.known(properties.key, properties.snapshot_token):
+            hint = 'Game value unavailable. Try Re-sync' if state.error else 'Waiting for the game value'
+            return f'{description}\n{hint}'
+        return description
 
     def invoke(self, context, event):
         if event.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'} or getattr(event, 'is_repeat', False):
@@ -178,8 +199,8 @@ class NWO_OT_HaloScriptToggle(bpy.types.Operator):
 
 class NWO_OT_HaloScriptResyncToggles(bpy.types.Operator):
     bl_idname = 'nwo.haloscript_resync_toggles'
-    bl_label = 'Force Re-sync'
-    bl_description = 'Read the toggle values from the selected game once, including console changes'
+    bl_label = 'Re-sync Game Settings'
+    bl_description = 'Refresh the toggle values from the game after changes in the console'
     bl_options = {'INTERNAL'}
 
     @classmethod

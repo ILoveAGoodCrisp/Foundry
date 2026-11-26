@@ -97,14 +97,15 @@ class ObjectCollections:
             owner = node
         return owner
 
-    def place(self, ob, block, folder=''):
+    def place(self, ob, block, folder='', *, keep_other_collections=False):
         """Return original memberships so a failed Live View launch can undo moves."""
         before = tuple(ob.users_collection)
         target = self.collection(block, folder)
+        managed = {self.root, *self.nodes.values()} if keep_other_collections else self.local
         if ob.name not in target.objects:
             target.objects.link(ob)
         for old in before:
-            if old != target and old in self.local and old not in self.protected:
+            if old != target and old in managed and old not in self.protected:
                 old.objects.unlink(ob)
         return before
 

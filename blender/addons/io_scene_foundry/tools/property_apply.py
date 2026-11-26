@@ -30,6 +30,7 @@ game_instance = {'full': 'tag:', 'legacy': '?'}
 envfx = {'full': 'env_fx:', 'legacy': '#'}
 lightcone = {'full': 'light_cone:', 'legacy': '#'}
 airprobe = {'full': 'airprobe:', 'legacy': '#'}
+cubemap = {'full': 'cubemap:', 'legacy': '#'}
 effects = {'full': 'fx:', 'legacy': '#'}
 garbage = {'full': 'garbage:', 'legacy': '#'}
 hint = {'full': 'hint:', 'legacy': '#'}
@@ -43,7 +44,7 @@ mesh_prefixes = {prefix for dictionary in (
     rain_blocker, rain_sheet, weather_polyhedron, cookie_cutter, fog, lightmap, streaming,
 ) for prefix in dictionary.values() if prefix}
 marker_prefixes = {prefix for dictionary in (
-    model, game_instance, envfx, lightcone, airprobe, effects, garbage, hint,
+    model, game_instance, envfx, lightcone, airprobe, cubemap, effects, garbage, hint,
     pathfinding_sphere, physics_constraint, target,
 ) for prefix in dictionary.values() if prefix}
 all_prefixes = mesh_prefixes | marker_prefixes

@@ -6,10 +6,14 @@ from .decorator_exporter import NWO_OT_DecoratorCloudToInstances, NWO_OT_ExportD
 from .decorator_cloud import NWO_OT_CreateDecoratorCloud
 from .airprobe_exporter import NWO_OT_ExportAirprobes
 from .scenario.metadata import NWO_OT_ExportScenarioMetadata
+from .scenario.structure_metadata import NWO_OT_ExportStructureMetadata
 from .decal_exporter import NWO_OT_ExportDecals
+from .scenario.cubemaps import NWO_OT_AddCubemapPoint
 from .scenario.objects import NWO_OT_RefreshScenarioObjects, NWO_OT_SelectChildScenario, NWO_OT_GetScenarioAirprobes, NWO_OT_ResetScenarioObjectID
+from .scenario.object_authoring import classes as scenario_object_authoring_classes
+from .scenario.node_poses import NWO_OT_ScenarioNodePose, NWO_PT_ScenarioNodePose
 
-from .scenario.wetness import NWO_OT_GenerateWetnessData
+from .scenario.wetness_build import NWO_OT_GenerateWetnessData
 from .scenario.decal_export import NWO_OT_ExportHalo1DecalPlacements
 
 from .animation.transforms_lock import NWO_OT_LockChildBoneLocation, NWO_OT_LockChildBoneRotation, NWO_OT_LockChildBoneScale
@@ -33,7 +37,13 @@ from .animation.fcurve_transfer import NWO_OT_MovementDataToPedestal
 from .animation.composites import NWO_OT_AnimationBlendAxisAdd, NWO_OT_AnimationBlendAxisMove, NWO_OT_AnimationBlendAxisRemove, NWO_OT_AnimationDeadZoneAdd, NWO_OT_AnimationDeadZoneMove, NWO_OT_AnimationDeadZoneRemove, NWO_OT_AnimationGroupAdd, NWO_OT_AnimationGroupMove, NWO_OT_AnimationGroupRemove, NWO_OT_AnimationLeafAdd, NWO_OT_AnimationLeafMove, NWO_OT_AnimationLeafRemove, NWO_OT_AnimationPhaseSetAdd, NWO_OT_AnimationPhaseSetMove, NWO_OT_AnimationPhaseSetRemove, NWO_UL_AnimationBlendAxis, NWO_UL_AnimationDeadZone, NWO_UL_AnimationGroup, NWO_UL_AnimationLeaf, NWO_UL_AnimationPhaseSet
 from .animation.copy import NWO_OT_AnimationCopyAdd, NWO_OT_AnimationCopyMove, NWO_OT_AnimationCopyRemove, NWO_UL_AnimationCopies
 from .animation.play_game_animation import NWO_OT_AnimationNameSearch, NWO_OT_CopyGameAnimation
+from .animation import current_preview
+from .animation.preview import (
+    NWO_OT_BrowsePreviewAnimationGraph, NWO_OT_LoadAnimationSyncParticipant,
+    NWO_OT_LoadAnimationWeapon, NWO_OT_PreviewAnimation,
+)
 from .scenario.lightmap import NWO_OT_Lightmap, NWO_OT_LightmapScenario, NWO_OT_LightmapScenarioSettings
+from .scenario import lightmap_charts
 from .tag_templates import NWO_OT_LoadTemplate
 from .cubemap import NWO_OT_Cubemap
 from .scale_models import NWO_OT_AddScaleModel
@@ -65,6 +75,7 @@ from .shader_farm import NWO_FarmShaders
 from .shader_finder import NWO_ShaderFinder_Find, NWO_ShaderFinder_FindSingle
 from .shader_reader import NWO_OT_BuildShaderTemplates, NWO_OT_ShaderToNodesBulk, NWO_ShaderToNodes
 from .shader_to_material import NWO_OT_ShaderToMaterial
+from .material_convert import NWO_OT_ConvertMaterialGame, NWO_OT_MaterialConversionReport
 from .get_model_variants import NWO_GetModelVariants, NWO_OT_GetCinematicModelVariants, NWO_OT_GetModelMarkers, NWO_OT_GetModelMarkersForEvent
 from .get_zone_sets import NWO_GetZoneSets
 from .get_tag_list import NWO_GetTagsList, NWO_MT_ShaderTags, NWO_TagExplore
@@ -222,6 +233,8 @@ classes = (
     NWO_ShaderToNodes,
     NWO_OT_BuildShaderTemplates,
     NWO_OT_ShaderToMaterial,
+    NWO_OT_ConvertMaterialGame,
+    NWO_OT_MaterialConversionReport,
     NWO_OT_ShaderToNodesBulk,
     NWO_AppendFoundryMaterials,
     NWO_OT_FindFoundryShaderNodes,
@@ -241,6 +254,7 @@ classes = (
     NWO_OT_Lightmap,
     NWO_OT_LightmapScenario,
     NWO_OT_LightmapScenarioSettings,
+    *lightmap_charts.classes,
     NWO_UL_AnimationCopies,
     NWO_OT_AnimationCopyAdd,
     NWO_OT_PreviewOverlayGroups,
@@ -289,6 +303,10 @@ classes = (
     NWO_OT_ImportShader,
     NWO_FH_ImportShaderAsMaterial,
     NWO_OT_AnimationNameSearch,
+    NWO_OT_BrowsePreviewAnimationGraph,
+    NWO_OT_PreviewAnimation,
+    NWO_OT_LoadAnimationSyncParticipant,
+    NWO_OT_LoadAnimationWeapon,
     NWO_OT_CopyGameAnimation,
     NWO_OT_LockChildBoneLocation,
     NWO_OT_LockChildBoneRotation,
@@ -303,10 +321,14 @@ classes = (
     NWO_OT_ExportHalo1DecalPlacements,
     NWO_OT_ExportDecorators,
     NWO_OT_ExportScenarioMetadata,
+    NWO_OT_ExportStructureMetadata,
     NWO_OT_ExportAirprobes,
     NWO_OT_ExportDecals,
+    NWO_OT_AddCubemapPoint,
     NWO_OT_RefreshScenarioObjects,
     NWO_OT_ResetScenarioObjectID,
+    *scenario_object_authoring_classes,
+    NWO_OT_ScenarioNodePose, NWO_PT_ScenarioNodePose,
     NWO_OT_GetScenarioAirprobes,
     NWO_OT_SelectChildScenario,
     NWO_OT_GetDecoratorTypes,
@@ -317,12 +339,22 @@ classes = (
 )
 
 def register():
+    current_preview.register()
     for cls in classes:
         bpy.utils.register_class(cls)
+    lightmap_charts.register()
+    from . import tagtest_profiles
+    tagtest_profiles.register()
     from .asset_wizard_ui import register as register_asset_wizard
     register_asset_wizard()
     from . import haloscript
     haloscript.register()
+    from .scenario import ai, objectives, scenario_save, trigger_volumes, devices
+    devices.register()
+    ai.register()
+    trigger_volumes.register()
+    scenario_save.register()
+    objectives.register()
     from . import game_view
     game_view.register()
         
@@ -339,8 +371,18 @@ def register():
     )
     
 def unregister():
+    current_preview.unregister()
+    lightmap_charts.unregister()
+    from . import tagtest_profiles
+    tagtest_profiles.unregister()
     from . import game_view
     game_view.unregister()
+    from .scenario import ai, objectives, scenario_save, trigger_volumes, devices
+    devices.unregister()
+    objectives.unregister()
+    scenario_save.unregister()
+    trigger_volumes.unregister()
+    ai.unregister()
     from . import tag_farm
     tag_farm.shutdown()
     from . import haloscript

@@ -119,7 +119,7 @@ class NWO_OT_GetModelMarkers(bpy.types.Operator):
 class NWO_OT_GetCinematicModelVariants(bpy.types.Operator):
     bl_idname = "nwo.get_cinematic_model_variants"
     bl_label = "Cinematic Variants"
-    bl_description = "Returns a list of cinematic object variants"
+    bl_description = "Choose a permutation or variant from the cinematic actor's model tag"
     bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
@@ -136,8 +136,12 @@ class NWO_OT_GetCinematicModelVariants(bpy.types.Operator):
         return tag_path.is_absolute() and tag_path.exists() and tag_path.is_file()
     
     def variant_items(self, context):
-        with ObjectTag(path=context.object.nwo.cinematic_object) as object:
-            model_tag = object.get_model_tag_path()
+        with ObjectTag(path=context.object.nwo.cinematic_object, tag_must_exist=True, raise_on_error=False) as obj:
+            if not obj.valid:
+                return []
+            if obj.game == 'halo1':
+                return [(name, name, "") for name in obj.get_model_permutations()]
+            model_tag = obj.get_model_tag_path()
         if not model_tag or not Path(get_tags_path(), model_tag).exists():
             return [("default", "default", "")]
         with ModelTag(path=model_tag) as model:
@@ -157,7 +161,10 @@ class NWO_OT_GetCinematicModelVariants(bpy.types.Operator):
     
     def execute(self, context):
         nwo = context.object.nwo
-        nwo.cinematic_variant = self.variant
+        if utils.get_game() == 'halo1':
+            nwo.cinematic_permutation = self.variant
+        else:
+            nwo.cinematic_variant = self.variant
         return {'FINISHED'}
 
 class NWO_GetModelVariants(bpy.types.Operator):

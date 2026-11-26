@@ -15,7 +15,7 @@ from ..icons import get_icon_id
 from ..tools.asset_types import OBJECT_TYPE_DESCRIPTIONS, SUPPORTED_ASSETS, asset_type_items_creator
 from .asset_creation import (MODEL_OUTPUTS, asset_folders,
                              suggested_parent, name_error, name_suggestion, resolve_parent,
-                             existing_asset, reuse_candidate, folder_conflict,
+                             folder_conflict,
                              template_tag_extensions, resolve_template_tag)
 from .. import utils
 from ..coordinate_system import FORWARD_ITEMS
@@ -69,7 +69,6 @@ class NWO_OT_NewAsset(bpy.types.Operator):
     wizard_left: bpy.props.FloatProperty(options={'HIDDEN', 'SKIP_SAVE'})
     wizard_top: bpy.props.FloatProperty(options={'HIDDEN', 'SKIP_SAVE'})
     suggested_directory: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
-    reuse_existing_folder: bpy.props.BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
     wizard_step: bpy.props.EnumProperty(
         items=[('TYPE', '1  Asset type', 'Choose the project and asset type'),
                ('LOCATION', '2  Name & location', 'Name the asset and choose its parent folder'),
@@ -87,14 +86,9 @@ class NWO_OT_NewAsset(bpy.types.Operator):
                ('TAG', 'Existing asset tag', 'Import an existing tag into a clean asset scene')],
     )
 
-    def reset_reuse(self, context):
-        if getattr(self, 'wizard_initialized', False):
-            self.reuse_existing_folder = False
-
     def update_destination(self, context):
         if not getattr(self, 'wizard_initialized', False):
             return
-        self.reuse_existing_folder = False
         project = utils.get_project(self.project, use_external=False)
         if project is not None:
             previous = self.suggested_directory
@@ -151,12 +145,9 @@ class NWO_OT_NewAsset(bpy.types.Operator):
     )
     
     directory: bpy.props.StringProperty(name='Create in — parent folder', subtype='NONE',
-        description="Parent folder beneath the project's data directory; Foundry creates the asset folder",
-        update=reset_reuse)
+        description="Parent folder beneath the project's data directory; Foundry creates the asset folder")
 
     def update_asset_name(self, context):
-        if getattr(self, 'wizard_initialized', False):
-            self.reuse_existing_folder = False
         if context.area and context.area.type == 'FILE_BROWSER':
             params = context.space_data.params
             if params and params.filename != self.filename:
@@ -194,7 +185,6 @@ class NWO_OT_NewAsset(bpy.types.Operator):
                     self.object_type = 'scenery'
                 self.directory = default_asset_directory(self, project)
                 self.suggested_directory = self.directory
-                self.reuse_existing_folder = False
                 if self.template_project == self.suggested_template_project:
                     self.template_project = self.project
                     self.suggested_template_project = self.project
@@ -381,9 +371,7 @@ class NWO_OT_NewAsset(bpy.types.Operator):
         name = self.filename if filename is None else filename
         directory = (self.directory or self.filepath) if directory is None else directory
         root, parent = resolve_parent(project.data_directory, directory)
-        candidate = reuse_candidate(parent, name, root) if name else None
-        destination = candidate if getattr(self, 'reuse_existing_folder', False) and candidate else parent / name
-        destination = destination.resolve()
+        destination = (parent / name).resolve()
         if not destination.is_relative_to(root) or destination == root:
             raise ValueError("Choose an asset folder beneath this project's data directory.")
         return name, destination
@@ -397,19 +385,11 @@ class NWO_OT_NewAsset(bpy.types.Operator):
             root, parent = resolve_parent(project.data_directory, self.directory or self.filepath)
         except (ValueError, OSError) as exc:
             return str(exc), '', ''
-        candidate = reuse_candidate(parent, self.filename, root)
-        owner = existing_asset(parent, root)
-        if owner and owner != candidate:
-            return (f'This folder belongs to the existing {owner.name} asset. Create the new asset alongside it.',
-                    'SIBLING', str(owner.parent))
-        destination = candidate if candidate else parent / self.filename
+        destination = parent / self.filename
         if not destination.resolve().is_relative_to(root) or destination.resolve() == root:
             return "Choose an asset folder beneath this project's data directory.", '', ''
         if destination.exists() and not destination.is_dir():
-            return folder_conflict(destination), '', ''
-        if candidate and candidate != parent / self.filename and not getattr(self, 'reuse_existing_folder', False):
-            return (f'Use {candidate.name} as the asset folder, rather than creating another folder inside it.',
-                    'REUSE', str(candidate))
+            return folder_conflict(destination, self.filename), '', ''
         return '', '', ''
 
     def overwrite_warning(self, project):
@@ -419,11 +399,9 @@ class NWO_OT_NewAsset(bpy.types.Operator):
             name, destination = self.asset_location(project)
         except (ValueError, OSError):
             return ''
-        if not destination.is_dir() or not folder_conflict(destination, bpy.data.filepath, self.save_new_blend_file):
+        if not destination.is_dir():
             return ''
-        blend = f' and {name}.blend' if self.save_new_blend_file else ''
-        return (f'This folder already contains files. Any matching asset metadata{blend} will be overwritten. '
-                'Other files will be kept.')
+        return folder_conflict(destination, name, self.save_new_blend_file)
 
     def creation_error(self, context, project, validate_template=True):
         if project is None:
@@ -652,7 +630,6 @@ class NWO_OT_AssetWizardBrowse(bpy.types.Operator):
     def execute(self, context):
         settings = json.loads(self.wizard_settings)
         settings['directory'] = self.directory
-        settings['reuse_existing_folder'] = False
         _reopen_wizard(settings, self._return_window, self._return_area)
         return {'FINISHED'}
 

@@ -1099,14 +1099,12 @@ class ShaderToMaterialConverter:
         return 1.0 if abs(exponent) < 0.0001 else exponent
 
     def _convert_specular_power(self, power: float) -> float:
-        if abs(power) < 0.000001:
-            return 0.0
-        return 1.0 / power
+        from .material_conversion.model import reciprocal_specular_power
+        return reciprocal_specular_power(power)
 
     def _convert_roughness_to_specular_power(self, roughness: float) -> float:
-        roughness = max(float(roughness), 0.000001)
-        direct_power = max((2.0 / (roughness * roughness)) - 2.0, 0.000001)
-        return self._convert_specular_power(direct_power)
+        from .material_conversion.model import roughness_to_specular_power
+        return roughness_to_specular_power(roughness)
 
 
 class NWO_OT_ShaderToMaterial(bpy.types.Operator):

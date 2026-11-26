@@ -8,11 +8,11 @@ from . import (
     settings_control_name, ensure_settings_float_prop, ik_blend_property_name,
     foot_roll_control_bone_name, foot_roll_heel_bone_name, foot_roll_pivot_bone_name,
     foot_roll_target_bone_name, find_foot_roll_toe_pose_bone, finger_ik_chain_pose_bones,
-    is_finger_ik_source_name, finger_ik_chain_bend_axis, finger_ik_hinge_axis,
+    is_finger_ik_chain_source_name, finger_ik_chain_bend_axis, finger_ik_hinge_axis,
     finger_ik_hinge_limits, foundry_armature_constraint_name, ik_constraint_name,
 )
 
-RIG_VERSION = 5
+RIG_VERSION = 8
 SPACE_NAMES = ('Existing Follow', 'World', 'Body', 'Weapon', 'Object')
 SPACE_CONSTRAINT = 'Foundry Hand Space'
 SHAPE_FIELDS = ('custom_shape', 'custom_shape_scale_xyz', 'custom_shape_translation',
@@ -63,8 +63,12 @@ def mechanism(bone):
 
 
 def finger_chains(arm):
-    return [finger_ik_chain_pose_bones(pb) for pb in arm.pose.bones
-            if pb.name.startswith('FK_') and is_finger_ik_source_name(pb.name)]
+    fingers = [pb for pb in arm.pose.bones
+               if pb.name.startswith('FK_') and is_finger_ik_chain_source_name(pb.name)]
+    endpoints = set(fingers).difference(pb.parent for pb in fingers)
+    # Shorter chains may end before the tip joint.
+    return [[bone for bone in finger_ik_chain_pose_bones(pb) if bone.name.startswith('FK_')]
+            for pb in fingers if pb in endpoints]
 
 
 def finger_label(chain):
@@ -82,7 +86,23 @@ def hand_properties(arm, side):
             and key.endswith(suffix)] if settings else []
 
 
-def configure_animator_controls(arm, inverted=False):
+def _grip_bend_axis(chain, deform_bones, fk_to_deform):
+    if len(chain) != 2:
+        return finger_ik_chain_bend_axis(chain)
+
+    # A generated FK tip can be collinear with the preceding bone. The
+    # deform bones' rest orientations preserve the original bend.
+    root, tip = (deform_bones.get(fk_to_deform.get(pb.name, '')) for pb in chain)
+    if root is None or tip is None:
+        return None
+    direction = (tip.head_local - root.head_local).normalized()
+    local_direction = root.matrix_local.to_3x3().transposed() @ direction
+    tip_direction = tip.matrix_local.to_3x3() @ local_direction
+    bend = direction.cross(tip_direction)
+    return bend.normalized() if bend.length >= 1e-4 else None
+
+
+def configure_animator_controls(arm, fk_to_deform, inverted=False):
     settings = arm.pose.bones.get(settings_control_name)
     if settings is None:
         return
@@ -124,7 +144,7 @@ def configure_animator_controls(arm, inverted=False):
         angle_property(settings, spread, f'Spread the {label} finger', 45)
         if label == 'thumb':
             angle_property(settings, oppose, 'Rotate the thumb across the palm', 90)
-        bend = finger_ik_chain_bend_axis(chain)
+        bend = _grip_bend_axis(chain, arm.data.bones, fk_to_deform)
         for index, pb in enumerate(chain):
             helper = arm.pose.bones['CTRL_MCH_grip_'+pb.name[3:]]
             axis = finger_ik_hinge_axis(pb, bend)
@@ -206,7 +226,7 @@ def configure_foot_extras(arm, fk_name):
     heel = arm.pose.bones[foot_roll_heel_bone_name(fk_name)]
     toe = arm.pose.bones[foot_roll_pivot_bone_name(fk_name)]
     settings = arm.pose.bones[settings_control_name]
-    for name in ('Bank', 'Heel Swivel', 'Toe Swivel', 'Toe Bend'):
+    for name in ('Bank', 'Heel Swivel', 'Toe Swivel'):
         angle_property(control, name, name+' while Foot IK is enabled', 60 if name == 'Bank' else 90)
     inputs = [('roll',arm,control.path_from_id('rotation_euler')+'[2]'),
               ('bank',arm,prop_path(control,'Bank')), ('heel',arm,prop_path(control,'Heel Swivel')),
@@ -260,6 +280,7 @@ def configure_foot_extras(arm, fk_name):
                    if c.type=='COPY_TRANSFORMS' and c.target==arm),None) if source_toe else None
     toe_fk = toe_fk or source_toe
     if toe_fk is not None:
+        angle_property(control, 'Toe Bend', 'Bend the toe while Foot IK is enabled', 90)
         con = toe_fk.constraints.get('Foundry Toe Bend') or toe_fk.constraints.new('TRANSFORM')
         con.name, con.target, con.subtarget = 'Foundry Toe Bend', arm, control.name
         con.target_space = con.owner_space = 'LOCAL'

@@ -12,9 +12,18 @@ animation_names = None
 last_graph_path = None
 SPEED_GAMES = {'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'}
 
-def animation_target(nwo, session=None):
+def animation_target(nwo, session=None, context=None):
     """Resolve the command kind without sending HaloScript or reading tags."""
     kind = nwo.animation_cmd_object_type
+    if kind == 'selected':
+        if session is None:
+            raise ValueError('Connect to a game tool to animate the selected Blender object')
+        from .. import haloscript_target
+        target = haloscript_target.selected(context or bpy.context, session)
+        suffix = Path(target.tag).suffix.lower()[1:]
+        if suffix not in {'biped', 'vehicle', 'giant', 'scenery'} | reach_model.DEVICE_TYPES:
+            raise ValueError('Select a biped, vehicle, scenery or device to animate')
+        return '$', suffix == 'scenery' or suffix in reach_model.DEVICE_TYPES
     if kind == 'last_dropped':
         if session is None or session.info().state != 'connected':
             raise ValueError('Connect to a tool and drop an object first')
@@ -50,11 +59,17 @@ def draw_animation_copy_settings(layout, context, session=None):
         target = getattr(session, 'model_target', None)
         if target is not None:
             col.label(text='Target: ' + Path(target.tag).name)
+    elif nwo.animation_cmd_object_type == 'selected' and session is not None:
+        from .. import haloscript_target
+        try:
+            col.label(text=haloscript_target.selected(context, session).label)
+        except (OSError, ValueError):
+            pass
     scenery = nwo.animation_cmd_object_type == 'scenery'
     try:
-        _, scenery = animation_target(nwo, session)
+        _, scenery = animation_target(nwo, session, context)
         error = ''
-    except ValueError as exc:
+    except (OSError, ValueError) as exc:
         error = str(exc)
     if game != 'halo1':
         col.prop(nwo, 'animation_cmd_loop')
@@ -62,10 +77,16 @@ def draw_animation_copy_settings(layout, context, session=None):
         col.prop(nwo, 'animation_cmd_interpolate')
     if game in SPEED_GAMES:
         row = col.row(align=True)
-        row.prop(nwo, 'animation_cmd_speed')
-        apply = row.row(align=True)
-        apply.enabled = not error
-        apply.operator('nwo.set_game_animation_speed', text='Apply Speed')
+        row.enabled = not error
+        if not error and session is not None:
+            try:
+                from .. import haloscript_target
+                target = speed_target(context, session)
+                haloscript_target.bind(row, target)
+                row.context_pointer_set('haloscript_live_animation', nwo)
+            except (OSError, ValueError, RuntimeError):
+                row.enabled = False
+        row.prop(nwo, 'animation_cmd_speed', slider=True)
     draw_tag_path(col, nwo, 'animation_cmd_path', set_row_split=True)
     row = col.row(align=True)
     row.prop(nwo, 'animation_cmd_name')
@@ -84,22 +105,28 @@ def draw_animation_copy_settings(layout, context, session=None):
 
 
 def uses_dropped_graph(nwo):
-    return nwo.animation_cmd_object_type == 'last_dropped' and not nwo.animation_cmd_path.strip()
+    return nwo.animation_cmd_object_type in {'last_dropped', 'selected'} and not nwo.animation_cmd_path.strip()
 
 
-def animation_graph_path(context, session=None):
+def animation_graph_path(context, session=None, *, target=None):
     """Resolve the same graph for playback and search, only on explicit actions."""
     nwo = utils.get_scene_props()
     extension = '.model_animations' if utils.get_game() == 'halo1' else '.model_animation_graph'
     root = Path(utils.get_tags_path()).resolve()
-    if uses_dropped_graph(nwo):
+    if target is not None and not nwo.animation_cmd_path.strip():
+        path = reach_model.read_animation_graph(root, target.tag, game=session.protocol.game)
+    elif uses_dropped_graph(nwo):
         if session is None:
             from ..haloscript import _selected
             session = _selected(context)
-        animation_target(nwo, session)
-        target = session.model_target
+        animation_target(nwo, session, context)
+        if nwo.animation_cmd_object_type == 'selected':
+            from .. import haloscript_target
+            target = haloscript_target.selected(context, session)
+        else:
+            target = session.model_target
         path = reach_model.read_animation_graph(root, target.tag, game=session.protocol.game)
-        if session.model_target is not target:
+        if nwo.animation_cmd_object_type == 'last_dropped' and session.model_target is not target:
             raise ValueError('The dropped object changed; choose its animation again')
     else:
         path = utils.relative_path(nwo.animation_cmd_path)
@@ -155,7 +182,7 @@ def start_animation(context, session, timeout=5):
         raise ConnectionError('Wait for the selected tool to connect')
     nwo = utils.get_scene_props()
     target = getattr(session, 'model_target', None) if nwo.animation_cmd_object_type == 'last_dropped' else None
-    expression, scenery = animation_target(nwo, session)
+    expression, scenery = animation_target(nwo, session, context)
     name, path, loop = animation_settings(context, session)
     function = 'scenery_animation_start' if scenery else 'custom_animation'
     if loop:
@@ -174,7 +201,7 @@ def start_animation(context, session, timeout=5):
                    f'(if {command} (begin {speed} (= 0 0)) (= 0 1))')
     return _submit_animation(session, target, expression, command, boolean_result=not scenery, timeout=timeout,
         failure='Animation could not start; check the object, graph and animation name',
-        completed='Animation command completed')
+        completed='Animation command completed', reference=selected_target(context, session))
 
 
 def stop_animation(context, session, timeout=5):
@@ -183,11 +210,12 @@ def stop_animation(context, session, timeout=5):
         raise ConnectionError('Wait for the selected tool to connect')
     nwo = utils.get_scene_props()
     target = getattr(session, 'model_target', None) if nwo.animation_cmd_object_type == 'last_dropped' else None
-    expression, scenery = animation_target(nwo, session)
+    expression, scenery = animation_target(nwo, session, context)
     function = 'scenery_animation_idle' if scenery else 'unit_stop_custom_animation'
     return _submit_animation(session, target, expression, f'({function} {expression})', boolean_result=False,
         timeout=timeout, failure='Animation could not stop; the object may no longer exist',
-        completed='Returned to idle animation' if scenery else 'Animation stopped')
+        completed='Returned to idle animation' if scenery else 'Animation stopped',
+        reference=selected_target(context, session))
 
 
 def _speed_command(nwo, session, expression):
@@ -199,21 +227,60 @@ def _speed_command(nwo, session, expression):
     return f'(object_set_custom_animation_speed {expression} {speed:g})'
 
 
-def set_animation_speed(context, session, timeout=5):
+def set_animation_speed(context, session, timeout=5, *, reference=None, live=False):
     """Change an already playing custom animation without restarting it."""
     if session.info().state != 'connected':
         raise ConnectionError('Wait for the selected tool to connect')
     nwo = utils.get_scene_props()
     target = getattr(session, 'model_target', None) if nwo.animation_cmd_object_type == 'last_dropped' else None
-    expression, _ = animation_target(nwo, session)
+    if reference is None:
+        reference = selected_target(context, session)
+    expression = '$' if reference is not None else animation_target(nwo, session, context)[0]
     command = _speed_command(nwo, session, expression)
     return _submit_animation(session, target, expression, command, boolean_result=False, timeout=timeout,
         failure='Animation speed could not be applied; the object may no longer exist',
-        completed=f'Animation speed set to {nwo.animation_cmd_speed:g}×')
+        completed=f'Animation speed set to {nwo.animation_cmd_speed:g}×', reference=reference,
+        latest_key=('ANIMATION:SPEED', id(reference)) if live else None)
 
 
-def _submit_animation(session, target, expression, command, *, boolean_result, timeout, failure, completed):
-    if target is not None:
+def selected_target(context, session):
+    if utils.get_scene_props().animation_cmd_object_type == 'selected':
+        from .. import haloscript_target
+        return haloscript_target.selected(context, session)
+    return None
+
+
+def speed_target(context, session):
+    from .. import haloscript_target
+    nwo = utils.get_scene_props()
+    if nwo.animation_cmd_object_type == 'selected':
+        return haloscript_target.selected(context, session)
+    if nwo.animation_cmd_object_type == 'last_dropped':
+        return haloscript_target.dropped(session)
+    expression, _ = animation_target(nwo, session, context)
+    return haloscript_target.expression(session, expression, 'Animation target')
+
+
+def update_animation_speed(nwo, context):
+    if getattr(context, 'haloscript_live_animation', None) != nwo:
+        return
+    from .. import haloscript_target, haloscript_quick
+    target = None
+    try:
+        target = haloscript_target.editing(context)
+        from ..haloscript import _selected
+        if _selected(context) is not target.session:
+            raise ValueError('The selected tool changed. Choose the target again')
+        future = set_animation_speed(context, target.session, reference=target, live=True)
+        haloscript_quick.watch_live_update(target.session, ('ANIMATION:SPEED', id(target)), future, 'animation speed')
+    except (OSError, ValueError, RuntimeError) as exc:
+        if target is not None:
+            haloscript_quick._live_error(context, target.session, 'animation speed', exc)
+
+
+def _submit_animation(session, target, expression, command, *, boolean_result, timeout, failure, completed,
+                      reference=None, latest_key=None):
+    if target is not None and reference is None:
         exists = f'(>= (object_get_health {expression}) 0)'
         if not boolean_result:
             command = f'(begin {command} {exists})'
@@ -221,18 +288,30 @@ def _submit_animation(session, target, expression, command, *, boolean_result, t
     reach_model.encode_expression(command, session.protocol)
 
     def operation(client, deadline):
-        if target is not None:
+        request_command, bound = command, target
+        if reference is not None:
+            from ...game.remote_custom import substitute
+            bound = reference.resolve(client, deadline)
+            object_expression = reach_model._object_arguments(session.protocol.game, bound)[0]
+            request_command = substitute(command, object_expression)
+            exists = f'(>= (object_get_health {object_expression}) 0)'
+            if not boolean_result:
+                request_command = f'(begin {request_command} {exists})'
+            request_command = f'(if {exists} {request_command} (= 0 1))'
+        elif target is not None:
             reach_model.validate_target(session, client, deadline, target, check_health=False)
-        datum = reach_model._object_arguments(session.protocol.game, target)[1] if target is not None else None
-        result = reach_model._request(client, deadline, command, object_datum=datum,
-            object_epoch=target.context[-1] if target is not None and target.context is not None else None)
-        expected = 5 if boolean_result or target is not None else 4
+        datum = reach_model._object_arguments(session.protocol.game, bound)[1] if bound is not None else None
+        result = reach_model._request(client, deadline, request_command, object_datum=datum,
+            object_epoch=bound.context[-1] if bound is not None and bound.context is not None else None)
+        expected = 5 if boolean_result or bound is not None else 4
         if result.type_id != expected:
             raise RuntimeError('The tool returned an unexpected animation result')
         if expected == 5 and not result.value:
             raise RuntimeError(failure)
         return completed
 
+    if latest_key is not None:
+        return session._submit_latest_operation(latest_key, operation, timeout)
     return session._submit_operation(operation, timeout)
 
 
@@ -279,7 +358,7 @@ class NWO_OT_AnimationNameSearch(bpy.types.Operator):
             # Drawing the panel must not read object/model/animation tags.
             from ..haloscript import _selected
             try:
-                animation_target(scene_nwo, _selected(context))
+                animation_target(scene_nwo, _selected(context), context)
             except (OSError, ValueError) as exc:
                 cls.poll_message_set(str(exc))
                 return False

@@ -12,6 +12,12 @@ def prepare_reach_skeleton(armature):
     names = {}
     for bone in armature.data.bones:
         names.setdefault(utils.remove_node_prefix(bone.name).lower(), bone.name)
+    controller = armature.nwo.biped_controller_bone
+    if controller and controller in armature.data.bones:
+        # The legacy helper becomes a real Reach skeleton node on upgrade.
+        names['pedestal'] = controller
+        armature.data.bones[controller].use_deform = True
+        armature.nwo.biped_controller_bone = ''
     required = ('pedestal', 'aim_yaw', 'aim_pitch')
     if not all(name in names for name in required):
         utils.set_object_mode(bpy.context)
@@ -45,6 +51,8 @@ def prepare_reach_skeleton(armature):
     scene_nwo.node_usage_pose_blend_pitch = names['aim_pitch']
     for name in required:
         armature.pose.bones[names[name]].rotation_mode = 'QUATERNION'
+    from ..rigging import ensure_imported_control_shapes
+    ensure_imported_control_shapes(armature, armature.pose.bones[names['pedestal']])
     return names
 
 

@@ -38,6 +38,10 @@ LEGACY_SETTINGS = {
                             "custom_functions", "show_debugging", "run_game_scripts"}),
 }
 
+COOP_PLAYER_LIMITS = {"halo1": 2, "halo2": 2}
+
+EVENT_FILTER_GAMES = frozenset({"HaloReach", "Halo4", "Halo2A"})
+
 LEGACY_DEBUG_COMMANDS = {
     "Halo1": ("events_enabled 0", "terminal_render 0"),
     "Halo2": ("error_geometry_hide_all", "ai_hide_actor_errors 1",
@@ -47,6 +51,13 @@ LEGACY_DEBUG_COMMANDS = {
     "Halo3ODST": ("error_geometry_hide_all", "events_enabled 0", "ai_hide_actor_errors 1",
                   "terminal_render 0", "console_status_string_render 0", "events_debug_spam_render 0"),
 }
+
+
+def coop_players_command(game, players):
+    """Return the console command to start the next campaign map in co-op."""
+    players = min(players, COOP_PLAYER_LIMITS.get(game, 4))
+    command = 'set player_spawn_count' if game == 'halo1' else 'game_coop_players'
+    return f'{command} {players}'
 
 
 def legacy_init_commands(game, settings, *, is_sapien, zone_set_index=None,

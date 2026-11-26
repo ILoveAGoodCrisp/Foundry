@@ -1,5 +1,6 @@
 import re
 from contextlib import contextmanager
+from time import perf_counter
 
 import bpy
 
@@ -9,6 +10,7 @@ from ...tools.rigging import (
     aim_control_name,
     eye_track_constraint_name,
     fk_collection_name,
+    fk_control_name,
     foundry_armature_constraint_name,
     foot_roll_target_bone_name,
     gun_copy_transforms_constraint_name,
@@ -28,6 +30,7 @@ from ...tools.rigging import (
     is_finger_ik_chain_source_name,
     is_finger_ik_source_name,
     is_hand_ik_source_name,
+    is_hoof_ik_endpoint,
     look_control_name,
     look_child_of_constraint_name,
     misc_control_collection_name,
@@ -38,6 +41,7 @@ from ...tools.rigging import (
     settings_control_collection_name,
     settings_control_name,
 )
+from .face import face_fk_additive, face_fk_collection_name, face_fk_constraint
 from bpy_extras import anim_utils
 from math import atan2, ceil, floor, pi
 from mathutils import Matrix, Vector
@@ -63,6 +67,7 @@ control_rig_constraint_names = (
     head_track_constraint_name,
     neck_assist_constraint_name,
     eye_track_constraint_name,
+    face_fk_constraint,
     root_child_of_constraint_name,
     look_child_of_constraint_name,
     foundry_armature_constraint_name,
@@ -114,7 +119,7 @@ def control_bone_remove_order(arm: bpy.types.Object, control_bone_names: set[str
 
 
 def remove_control_bone_collections(armature_data: bpy.types.Armature):
-    for name in (fk_collection_name, ik_collection_name, settings_control_collection_name, misc_control_collection_name):
+    for name in (fk_collection_name, face_fk_collection_name, ik_collection_name, settings_control_collection_name, misc_control_collection_name):
         remove_empty_bone_collection(armature_data, name)
 
 
@@ -287,14 +292,16 @@ def control_rig_action_bakes(arm: bpy.types.Object, actions):
             if not assigned and named_object is not None and named_object != arm:
                 continue
 
-            frames = [point.co[0] for fc in curves for point in (*fc.keyframe_points, *fc.sampled_points)]
+            # Let Blender read the endpoints instead of copying every key into
+            # Python. Large imported graphs can contain millions of keys.
+            ranges = [fc.range() for fc in curves]
             priority = (
                 bool(animation_data and animation_data.action == action and animation_data.action_slot == slot),
                 assigned,
                 slot.identifier == identifier,
                 slot.identifier == f'OB{arm.name}',
             )
-            candidates.append((priority, slot, floor(min(frames)), ceil(max(frames))))
+            candidates.append((priority, slot, floor(min(r[0] for r in ranges)), ceil(max(r[1] for r in ranges))))
 
         if candidates:
             best_priority = max(candidate[0] for candidate in candidates)
@@ -319,8 +326,9 @@ def assign_control_rig_bake_action(arm: bpy.types.Object, action, slot):
     arm.animation_data.action_slot = slot
 
 
-def bake_control_rig_actions(context, arm: bpy.types.Object, actions):
-    bakes = control_rig_action_bakes(arm, actions)
+def bake_control_rig_actions(context, arm: bpy.types.Object, actions, *, bakes=None, skip_bone_names=()):
+    if bakes is None:
+        bakes = control_rig_action_bakes(arm, actions)
     if not bakes or not armature_has_control_rig(arm):
         return 0
 
@@ -346,7 +354,9 @@ def bake_control_rig_actions(context, arm: bpy.types.Object, actions):
 
         control_bone_names = {pb.name for pb in arm.pose.bones if is_control_bone_name(pb.name)
                               and pb.bone.get('foundry_foot_roll') != 'mechanism'
-                              and not pb.bone.get('foundry_mechanism')}
+                              and not pb.bone.get('foundry_mechanism')
+                              and not pb.bone.get(face_fk_additive)
+                              and pb.name not in skip_bone_names}
         for pb in arm.pose.bones:
             pb.select = pb.name in control_bone_names
 
@@ -366,7 +376,7 @@ def bake_control_rig_actions(context, arm: bpy.types.Object, actions):
             do_custom_props=False,
         )
         for action, slot, start, end in bakes:
-            print(f"Baking action: {action.name}")
+            print(f"Baking action: {action.name}", flush=True)
 
             assign_control_rig_bake_action(arm, action, slot)
             anim_utils.bake_action(arm, action=action, frames=range(start, end + 1), bake_options=options)
@@ -376,6 +386,7 @@ def bake_control_rig_actions(context, arm: bpy.types.Object, actions):
 
 
 def bake_imported_actions_to_control_rig(context, arm: bpy.types.Object, actions):
+    print(f"Preparing imported control rig bake: {arm.name}", flush=True)
     bakes = control_rig_action_bakes(arm, actions)
     if not bakes or not armature_has_control_rig(arm):
         return 0
@@ -388,18 +399,26 @@ def bake_imported_actions_to_control_rig(context, arm: bpy.types.Object, actions
         utils.reset_control_rig_props(arm)
 
         baked_count = 0
+        # These targets are rebuilt from FK after the rig is restored. Leave
+        # head/eye controls in the first bake: they can affect other FK sources
+        # during IK correction, before the head/eye pass mutes tracking.
+        rebuilt_targets = set()
+        if arm.pose.bones.get(settings_control_name) is not None:
+            rebuilt_targets = {bone.name for _prop, _fk, ik, pole, _chain in ik_target_bake_contexts(arm)
+                               for bone in (ik, pole)}
         set_control_rig_inverted(context, arm, True)
         utils.reset_control_rig_props(arm)
         context.view_layer.update()
         try:
-            baked_count = bake_control_rig_actions(context, arm, actions)
+            baked_count = bake_control_rig_actions(context, arm, actions, bakes=bakes, skip_bone_names=rebuilt_targets)
         finally:
+            print(f"Restoring control rig constraints: {arm.name}", flush=True)
             set_control_rig_inverted(context, arm, False)
             utils.reset_control_rig_props(arm)
             context.view_layer.update()
 
         if baked_count:
-            correct_baked_control_target_actions(context, arm, actions)
+            correct_baked_control_target_actions(context, arm, actions, bakes=bakes)
 
     return baked_count
 
@@ -510,12 +529,154 @@ def mute_constraints_by_name(arm: bpy.types.Object, constraint_names: tuple[str,
     return muted_constraints
 
 
-def correct_baked_control_target_actions(context, arm: bpy.types.Object, actions):
+def correct_baked_control_target_actions(context, arm: bpy.types.Object, actions, *, bakes=None):
     actions = list(actions)
+    if bakes is None:
+        bakes = control_rig_action_bakes(arm, actions)
     return (
-        correct_baked_ik_target_actions(context, arm, actions)
-        + correct_baked_head_look_target_actions(context, arm, actions)
+        correct_baked_ik_target_actions(context, arm, actions, bakes=bakes)
+        + correct_baked_head_look_target_actions(context, arm, actions, bakes=bakes)
     )
+
+
+class _ControlTargetKeyframes:
+    """Collect transforms while sampling, then write each curve in one batch.
+
+    Inserting keys on every bone at every frame repeatedly searches curves,
+    reallocates key arrays and tags the action during dependency evaluation.
+    The target curves have already been removed, so they can be created once
+    after the clip has been sampled. Keep visual-matrix evaluation unchanged.
+    """
+
+    def __init__(self, bones):
+        self.channels = []
+        for bone in dict.fromkeys(bones):
+            rotation = ('rotation_quaternion' if bone.rotation_mode == 'QUATERNION' else
+                        'rotation_axis_angle' if bone.rotation_mode == 'AXIS_ANGLE' else 'rotation_euler')
+            for prop in ('location', rotation, 'scale'):
+                self.channels.append((bone, prop, [[] for _ in getattr(bone, prop)]))
+
+    def capture(self, frame):
+        for bone, prop, channels in self.channels:
+            for values, value in zip(channels, getattr(bone, prop)):
+                values.extend((frame, value))
+
+    def write(self, action, slot):
+        curves = anim_utils.action_ensure_channelbag_for_slot(action, slot).fcurves
+        linear = bpy.types.Keyframe.bl_rna.properties['interpolation'].enum_items['LINEAR'].value
+        for bone, prop, channels in self.channels:
+            for index, values in enumerate(channels):
+                curve = curves.new(bone.path_from_id(prop), index=index, group_name=bone.name)
+                count = len(values) // 2
+                curve.keyframe_points.add(count)
+                curve.keyframe_points.foreach_set('co', values)
+                curve.keyframe_points.foreach_set('interpolation', [linear] * count)
+                curve.update()
+        action.update_tag()
+
+
+def _control_target_bake_frames(label, action, index, count, start, end):
+    frames = range(start, end + 1)
+    print(f"Correcting {label} [{index}/{count}]: {action.name} ({len(frames)} frames)", flush=True)
+    last_progress = perf_counter()
+    for frame in frames:
+        yield frame
+        now = perf_counter()
+        if now - last_progress >= 2.0:
+            print(f"  {label}: frame {frame - start + 1}/{len(frames)}", flush=True)
+            last_progress = now
+
+
+class _ControlTargetMatrices:
+    """Cache the fixed target topology; evaluate dependent targets in order."""
+
+    def __init__(self, arm, bones):
+        self.arm = arm
+        bones = list(bones)
+        names = {bone.name for bone in bones}
+        self.individual_updates = False
+        for bone in bones:
+            if any(parent.name in names for parent in bone.parent_recursive):
+                self.individual_updates = True
+            for con in bone.constraints:
+                if con.type == 'ARMATURE':
+                    self.individual_updates |= any(target.target == arm and target.subtarget in names for target in con.targets)
+                else:
+                    self.individual_updates |= getattr(con, 'target', None) == arm and getattr(con, 'subtarget', '') in names
+
+        # Include every potential link, even one whose weight is currently zero,
+        # since animated settings can enable it on a later frame. Driven local
+        # transforms also need evaluation before their channels are recorded.
+        paths = {path for name in names for path in pose_bone_transform_paths(name)}
+        if arm.animation_data is not None:
+            self.individual_updates |= any(curve.data_path in paths for curve in arm.animation_data.drivers)
+
+    def apply(self, context, targets, *, update=True):
+        for bone, matrix, keep_scale in targets:
+            set_pose_bone_visual_matrix(context, self.arm, bone, matrix, keep_scale=keep_scale,
+                                       update=self.individual_updates)
+        if targets and not self.individual_updates and update:
+            context.view_layer.update()
+
+
+class _IKTargetUpdate:
+    """Only evaluate IK edits immediately when the pole sample can depend on them."""
+
+    def __init__(self, arm, contexts, pole_matrices):
+        ik_names = {item[2].name for item in contexts}
+        sources = set()
+        self.always = pole_matrices.individual_updates
+        self.follow_links = []
+
+        def source(bone):
+            if bone is not None:
+                sources.add(bone)
+                sources.update(bone.parent_recursive)
+
+        for _prop, fk, _ik, pole, chain, _fix in contexts:
+            source(fk)
+            for bone in chain:
+                source(bone)
+            source(pole.parent)
+            for con in pole.constraints:
+                # Unknown/external dependencies retain the evaluated path.
+                if con.type != 'ARMATURE':
+                    self.always = True
+                    continue
+                for target in con.targets:
+                    if target.target != arm:
+                        self.always = True
+                    elif target.subtarget in ik_names:
+                        self.follow_links.append((con, target))
+                    else:
+                        source(arm.pose.bones.get(target.subtarget))
+
+        self.always |= any(bone.name in ik_names for bone in sources)
+        self.source_constraints = tuple(con for bone in sources for con in bone.constraints)
+        # A solver on another bone can also move a source bone's ancestors.
+        self.source_constraints += tuple(con for bone in arm.pose.bones for con in bone.constraints
+                                         if con.type in {'IK', 'SPLINE_IK'})
+        source_paths = {path for bone in sources for path in pose_bone_transform_paths(bone.name)}
+        for owner in (arm, arm.data):
+            if owner.animation_data is None:
+                continue
+            for curve in owner.animation_data.drivers:
+                self.always |= owner == arm and curve.data_path in source_paths
+                driver = curve.driver
+                self.always |= driver.use_self or (driver.type == 'SCRIPTED' and not driver.is_simple_expression)
+                for variable in driver.variables:
+                    for target in variable.targets:
+                        self.always |= (target.id not in (arm, arm.data)
+                                        or target.bone_target in ik_names
+                                        or any(name in target.data_path for name in ik_names))
+
+    def required(self):
+        # Constraint influences and follow weights can change with each clip
+        # and frame, so cache their links, never their current enabled state.
+        return (self.always
+                or any(not con.mute and con.influence != 0.0 for con in self.source_constraints)
+                or any(not con.mute and con.influence != 0.0 and target.weight != 0.0
+                       for con, target in self.follow_links))
 
 
 def ik_target_bake_contexts(arm: bpy.types.Object) -> list[tuple[str, bpy.types.PoseBone, bpy.types.PoseBone, bpy.types.PoseBone, list[bpy.types.PoseBone]]]:
@@ -566,7 +727,16 @@ def remove_settings_prop_fcurve(action: bpy.types.Action, arm: bpy.types.Object,
             fcurves.remove(fcurve)
 
 
-def correct_baked_ik_target_actions(context, arm: bpy.types.Object, actions):
+def _clear_control_target_curves(action, slot, paths):
+    """Remove the target channels in one scan of the resolved armature slot."""
+    bag = anim_utils.action_get_channelbag_for_slot(action, slot)
+    if bag is not None:
+        for curve in list(bag.fcurves):
+            if curve.data_path in paths:
+                bag.fcurves.remove(curve)
+
+
+def correct_baked_ik_target_actions(context, arm: bpy.types.Object, actions, *, bakes=None):
     settings_bone = arm.pose.bones.get(settings_control_name)
     contexts = ik_target_bake_contexts(arm)
     if settings_bone is None or not contexts:
@@ -575,43 +745,60 @@ def correct_baked_ik_target_actions(context, arm: bpy.types.Object, actions):
     if arm.animation_data is None:
         return 0
 
-    bakes = control_rig_action_bakes(arm, actions)
+    if bakes is None:
+        bakes = control_rig_action_bakes(arm, actions)
     if not bakes:
         return 0
 
     prop_names = [prop_name for prop_name, _fkb, _ikb, _ptb, _chain in contexts]
+    target_paths = {path for _prop, _fk, ik, pole, _chain in contexts
+                    for bone in (ik, pole) for path in pose_bone_transform_paths(bone.name)}
+    target_paths.update(settings_prop_data_path(name) for name in prop_names)
+    # This depends on the rig/tag, not on the animation frame.
+    contexts = [(*item, uses_reach_fp_hand_ik_fix(arm, item[1])) for item in contexts]
+    ik_matrices = _ControlTargetMatrices(arm, (item[2] for item in contexts))
+    pole_matrices = _ControlTargetMatrices(arm, (item[3] for item in contexts))
+    ik_update = _IKTargetUpdate(arm, contexts, pole_matrices)
     corrected_count = 0
+    correction_start = perf_counter()
 
     with control_rig_bake_state(context, arm):
         try:
-            for action, slot, start, end in bakes:
+            for index, (action, slot, start, end) in enumerate(bakes, 1):
                 assign_control_rig_bake_action(arm, action, slot)
 
-                for prop_name, _fkb, ikb, ptb, _chain in contexts:
-                    remove_settings_prop_fcurve(action, arm, prop_name)
-                    remove_pose_bone_transform_fcurves(action, arm, ikb.name)
-                    remove_pose_bone_transform_fcurves(action, arm, ptb.name)
+                _clear_control_target_curves(action, slot, target_paths)
 
-                frames = list(range(floor(start), ceil(end) + 1))
-                for frame in frames:
+                keys = _ControlTargetKeyframes(bone for _prop, _fk, ik, pole, _chain, _fix in contexts for bone in (ik, pole))
+                for prop_name in prop_names:
+                    settings_bone[prop_name] = 0.0
+                for frame in _control_target_bake_frames('IK and pole targets', action, index, len(bakes), start, end):
+                    # frame_set already evaluates the dependency graph. The IK
+                    # blend curves were removed, so these values stay at zero.
                     context.scene.frame_set(frame)
-                    for prop_name in prop_names:
-                        settings_bone[prop_name] = 0.0
-                    context.view_layer.update()
 
-                    for _prop_name, fkb, ikb, ptb, chain in contexts:
-                        reach_fp_hand_fix = uses_reach_fp_hand_ik_fix(arm, fkb)
+                    targets = []
+                    for _prop_name, fkb, ikb, _ptb, _chain, reach_fp_hand_fix in contexts:
                         ik_matrix = ik_snap_target_matrix(fkb, ikb, remove_scale=reach_fp_hand_fix)
-                        set_pose_bone_visual_matrix(context, arm, ikb, ik_matrix, keep_scale=not reach_fp_hand_fix)
+                        targets.append((ikb, ik_matrix, not reach_fp_hand_fix))
+                    ik_matrices.apply(context, targets, update=ik_update.required())
 
+                    # Active IK following, constrained sources and drivers keep
+                    # the evaluated path before the pole position is sampled.
+                    targets = []
+                    for _prop_name, fkb, _ikb, ptb, chain, reach_fp_hand_fix in contexts:
                         pole_position = pose_pole_position_for_ik_context(arm, fkb, ptb, chain)
-                        set_pose_bone_visual_matrix_translation(context, arm, ptb, pole_position, keep_scale=not reach_fp_hand_fix)
-                        keyframe_pose_bone_transform(ikb, frame)
-                        keyframe_pose_bone_transform(ptb, frame)
+                        matrix = ptb.matrix.copy()
+                        matrix.translation = pole_position
+                        targets.append((ptb, matrix, not reach_fp_hand_fix))
+                    # matrix assignment already sets the local transform
+                    # channels being recorded. frame_set evaluates the next
+                    # sample; only dependent/driven targets need an update now.
+                    pole_matrices.apply(context, targets, update=False)
+                    keys.capture(frame)
 
-                for prop_name, _fkb, ikb, ptb, _chain in contexts:
-                    set_pose_bone_transform_interpolation(action, arm, ikb.name, 'LINEAR')
-                    set_pose_bone_transform_interpolation(action, arm, ptb.name, 'LINEAR')
+                keys.write(action, slot)
+                for prop_name in prop_names:
                     settings_bone[prop_name] = 0.0
 
                 corrected_count += 1
@@ -619,10 +806,11 @@ def correct_baked_ik_target_actions(context, arm: bpy.types.Object, actions):
             for prop_name in prop_names:
                 settings_bone[prop_name] = 0.0
 
+    print(f"Corrected IK and pole targets for {corrected_count} actions in {perf_counter() - correction_start:.1f}s", flush=True)
     return corrected_count
 
 
-def correct_baked_head_look_target_actions(context, arm: bpy.types.Object, actions):
+def correct_baked_head_look_target_actions(context, arm: bpy.types.Object, actions, *, bakes=None):
     contexts = head_look_target_bake_contexts(arm)
     if not contexts:
         return 0
@@ -630,40 +818,46 @@ def correct_baked_head_look_target_actions(context, arm: bpy.types.Object, actio
     if arm.animation_data is None:
         return 0
 
-    bakes = control_rig_action_bakes(arm, actions)
+    if bakes is None:
+        bakes = control_rig_action_bakes(arm, actions)
     if not bakes:
         return 0
 
     muted_constraints = []
+    target_paths = {path for control, _sources, _axis, _distance in contexts
+                    for path in pose_bone_transform_paths(control.name)}
+    target_matrices = _ControlTargetMatrices(arm, (item[0] for item in contexts))
     corrected_count = 0
+    correction_start = perf_counter()
 
     with control_rig_bake_state(context, arm):
         try:
             muted_constraints = mute_constraints_by_name(arm, (head_track_constraint_name, eye_track_constraint_name))
-            for action, slot, start, end in bakes:
+            for index, (action, slot, start, end) in enumerate(bakes, 1):
                 assign_control_rig_bake_action(arm, action, slot)
 
-                for control_bone, _source_bones, _axis_index, _distance in contexts:
-                    remove_pose_bone_transform_fcurves(action, arm, control_bone.name)
+                _clear_control_target_curves(action, slot, target_paths)
 
-                for frame in range(floor(start), ceil(end) + 1):
+                keys = _ControlTargetKeyframes(control for control, _sources, _axis, _distance in contexts)
+                for frame in _control_target_bake_frames('head and eye targets', action, index, len(bakes), start, end):
                     context.scene.frame_set(frame)
-                    context.view_layer.update()
+                    targets = []
                     for control_bone, source_bones, axis_index, distance in contexts:
                         target_position = control_target_pose_position(source_bones, axis_index, distance)
                         matrix = control_bone.bone.matrix_local.copy()
                         matrix.translation = target_position
-                        set_pose_bone_visual_matrix(context, arm, control_bone, matrix)
-                        keyframe_pose_bone_transform(control_bone, frame)
+                        targets.append((control_bone, matrix, True))
+                    target_matrices.apply(context, targets, update=False)
+                    keys.capture(frame)
 
-                for control_bone, _source_bones, _axis_index, _distance in contexts:
-                    set_pose_bone_transform_interpolation(action, arm, control_bone.name, 'LINEAR')
+                keys.write(action, slot)
 
                 corrected_count += 1
         finally:
             for con, muted in muted_constraints:
                 con.mute = muted
 
+    print(f"Corrected head and eye targets for {corrected_count} actions in {perf_counter() - correction_start:.1f}s", flush=True)
     return corrected_count
 
 
@@ -1564,6 +1758,8 @@ def fk_chain_for_end_bone(fkb: bpy.types.PoseBone) -> list[bpy.types.PoseBone]:
         if is_finger_ik_source_name(fkb.name) and not is_finger_ik_chain_source_name(pbone.name):
             break
         chain.append(pbone)
+        if len(chain) == 4 and is_hoof_ik_endpoint(fkb):
+            break
         pbone = pbone.parent
 
     chain.reverse()
@@ -1660,7 +1856,8 @@ def pose_pole_position_for_ik_context(arm: bpy.types.Object | None, fkb: bpy.typ
     if len(chain) < 2:
         return fkb.head.copy()
 
-    pole_position = calculate_pose_pole_position(chain[0], chain[-2], fkb, pole_target, distance_scale)
+    mid = chain[1] if len(chain) == 4 and is_hoof_ik_endpoint(fkb) else chain[-2]
+    pole_position = calculate_pose_pole_position(chain[0], mid, fkb, pole_target, distance_scale)
     # Match the solver's calibrated angle in the current pose, including roll
     # around straight rest chains. A combined FP rig may have the weapon's tag
     # as its node-order source, so this cannot depend on an arms tag path.
@@ -1783,7 +1980,7 @@ def compensate_matrix_for_active_armature_follow_targets(arm: bpy.types.Object |
     follow = pbone.matrix @ unconstrained.inverted_safe()
     return follow.inverted_safe() @ matrix
 
-def set_pose_bone_visual_matrix(context: bpy.types.Context, arm: bpy.types.Object | None, pbone: bpy.types.PoseBone, matrix: Matrix, keep_scale=True):
+def set_pose_bone_visual_matrix(context: bpy.types.Context, arm: bpy.types.Object | None, pbone: bpy.types.PoseBone, matrix: Matrix, keep_scale=True, *, update=True):
     matrix = compensate_matrix_for_active_armature_follow_targets(arm, pbone, matrix)
     if not keep_scale:
         matrix = pose_matrix_without_scale(matrix)
@@ -1792,7 +1989,8 @@ def set_pose_bone_visual_matrix(context: bpy.types.Context, arm: bpy.types.Objec
     if not keep_scale:
         pbone.scale = (1.0, 1.0, 1.0)
 
-    context.view_layer.update()
+    if update:
+        context.view_layer.update()
 
 def set_pose_bone_visual_matrix_translation(context: bpy.types.Context, arm: bpy.types.Object | None, pbone: bpy.types.PoseBone, translation: Vector, keep_scale=True):
     matrix = pbone.matrix.copy()
@@ -1837,10 +2035,37 @@ def set_settings_prop_key_interpolation(arm: bpy.types.Object, prop_name: str, f
         fcurve.update()
         break
 
+def legacy_hoof_upgrades(arm: bpy.types.Object):
+    candidates = {}
+    for foot in arm.pose.bones:
+        if not foot.bone.use_deform or not is_hoof_ik_endpoint(foot):
+            continue
+        hock = foot.parent
+        control = arm.pose.bones.get(fk_control_name(foot.name))
+        if (control is not None and control.parent is not None
+                and control.parent.name == fk_control_name(hock.parent.name)
+                and arm.pose.bones.get(fk_control_name(hock.name)) is None):
+            candidates[hock.name] = foot.name
+    if not candidates:
+        return (), ()
+
+    # Deform hocks on old rigs could be animated directly. Replacing those
+    # deform transforms with FK controls would hide existing animation.
+    posed = {name for name in candidates
+             if arm.pose.bones[name].constraints or not arm.pose.bones[name].matrix_basis.is_identity}
+    paths = {path: name for name in candidates for path in pose_bone_transform_paths(name)}
+    if arm.animation_data is not None:
+        posed.update(paths[fc.data_path] for fc in arm.animation_data.drivers if fc.data_path in paths)
+    for action, slot, *_ in control_rig_action_bakes(arm, bpy.data.actions):
+        bag = anim_utils.action_get_channelbag_for_slot(action, slot)
+        posed.update(paths[fc.data_path] for fc in bag.fcurves if fc.data_path in paths)
+    return tuple(foot for name, foot in candidates.items() if name not in posed), tuple(sorted(posed))
+
+
 class NWO_OT_BuildControlRig(bpy.types.Operator):
     bl_idname = "nwo.build_control_rig"
     bl_label = "Build Control Rig"
-    bl_description = "Generates an FK & IK control rig for this armature"
+    bl_description = "Generates body and facial FK controls and limb IK controls for this armature"
     bl_options = {"UNDO"}
     
     @classmethod
@@ -1894,15 +2119,23 @@ class NWO_OT_BuildControlRig(bpy.types.Operator):
             rig.apply_halo_bone_shape()
 
         update_existing_rig = armature_has_fk_ik_control_rig(arm)
+        hoof_upgrades, posed_hocks = legacy_hoof_upgrades(arm) if update_existing_rig else ((), ())
         rig.build_fk_ik_rig(
             reverse_controls=arm.nwo.invert_control_rig,
             constraints_only=update_existing_rig,
             reach_fp_ik_fix=self.apply_reach_fp_ik_fix,
+            hoof_upgrades=hoof_upgrades,
+            upgrade_face=True,
         )
         rig.generate_bone_collections()
+        if utils.get_game(use_external=False) in {'halo1', 'halo2', 'halo3', 'halo3odst'}:
+            from ..animation.generate_blend_screen_poses import ensure_legacy_aim_control
+            ensure_legacy_aim_control(arm)
         if saved:
             restore_custom_controls(arm,saved)
         arm['foundry_last_rig_update'] = f"Version {previous_version} to {RIG_VERSION}; custom controls {'preserved' if saved else 'regenerated'}"
+        if posed_hocks:
+            self.report({'WARNING'}, "Kept existing leg rig for posed or animated hocks: " + ', '.join(posed_hocks))
         self.report({'INFO'}, "Updated Control Rig" if update_existing_rig else "Built Control Rig")
         return {'FINISHED'}
     
@@ -1915,7 +2148,7 @@ class NWO_OT_BuildControlRig(bpy.types.Operator):
         if armature_has_control_rig(context.object):
             version = int(context.object.get('foundry_control_rig_version',0))
             self.layout.label(text=f"Control rig version {version} → {RIG_VERSION}")
-            self.layout.label(text="Updates hand attachments, foot controls, grips and limb twist.")
+            self.layout.label(text="Adds facial FK controls for supported joints.")
             self.layout.prop(self,"preserve_custom_controls")
         self.layout.prop(self, "apply_deform_bone_shape")
         self.layout.prop(self, "apply_reach_fp_ik_fix")

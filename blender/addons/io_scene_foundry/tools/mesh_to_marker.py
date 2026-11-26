@@ -148,7 +148,7 @@ class NWO_MeshToMarker(bpy.types.Operator):
         if utils.poll_ui('scenario'):
             for index, (kind, label, icon) in enumerate((('decal', 'Decal', 'marker'), ('decorator', 'Decorator', 'decorator'),
                                                         ('player_start', 'Player Starting Location', 'marker'), ('cutscene_flag', 'Cutscene Flag', 'marker'),
-                                                        ('scenario_object', 'Scenario Object', 'scenario')), 5):
+                                                        ('scenario_object', 'Scenario Object', 'scenario'), ('cubemap', 'Cubemap Point', 'cubemap')), 5):
                 items.append(('_connected_geometry_marker_type_' + kind, label, '', get_icon_id(icon), index))
         return [item for item in items if marker_type_supported(item[0], utils.get_game(), utils.get_scene_props().asset_type)]
     
@@ -226,6 +226,9 @@ class NWO_MeshToMarker(bpy.types.Operator):
                 case '_connected_geometry_marker_type_airprobe':
                     ob.nwo.marker_type = '_connected_geometry_marker_type_airprobe'
                     ob.empty_display_type = 'SPHERE'
+                case '_connected_geometry_marker_type_cubemap':
+                    ob.nwo.marker_type = self.marker_type
+                    ob.empty_display_type = 'CUBE'
                 case '_connected_geometry_marker_type_game_instance':
                     ob.nwo.marker_type = '_connected_geometry_marker_type_game_instance'
                     ob.empty_display_type = 'ARROWS'

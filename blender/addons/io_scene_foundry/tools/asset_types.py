@@ -79,8 +79,8 @@ _HALO3_ASSETS = _COMMON_ASSETS | {
 _REACH_ASSETS = frozenset(a.internal_name for a in asset_types if not a.corinth_only)
 _ALL_ASSETS = frozenset(a.internal_name for a in asset_types)
 SUPPORTED_ASSETS = {
-    'halo1': _COMMON_ASSETS | {'scenario'},
-    'halo2': _COMMON_ASSETS | {'scenario', 'particle_model', 'decorator_set'},
+    'halo1': _COMMON_ASSETS | {'scenario', 'cinematic'},
+    'halo2': _COMMON_ASSETS | {'scenario', 'cinematic', 'particle_model', 'decorator_set', 'multi_model'},
     'halo3': _HALO3_ASSETS,
     'halo3odst': _HALO3_ASSETS,
     'reach': _REACH_ASSETS,
@@ -100,6 +100,8 @@ def _asset_type_items_for_game(game):
         unsupported = asset.internal_name not in supported
         suffix = f' (NOT SUPPORTED FOR {game_name})' if unsupported else ''
         description = asset.description
+        if game == 'halo2' and asset.internal_name == 'multi_model':
+            description = description.replace('a crate tag', 'a crate or scenery tag')
         if unsupported:
             description += f'\n\nFoundry does not currently support this asset workflow for {game_name}.'
         items.append((asset.internal_name, asset.display_name + suffix,

@@ -396,7 +396,7 @@ def draw(layout, context, session, busy=False):
                    or any(link.stream.session is session for link in _links))
     row.prop(context.window_manager.nwo_haloscript.model, 'wake_physics')
     if reason:
-        for line in textwrap.wrap(reason, 55):
+        for line in textwrap.wrap(reason, 32):
             layout.label(text=line)
     draw_status(layout, context, session)
 

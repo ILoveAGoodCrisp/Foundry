@@ -79,7 +79,7 @@ def gather_prefabs(context):
                 obj = inst.instance_object
                 original = obj.original
                 nwo = original.nwo
-                parent = inst.parent
+                parent = inst.parent.original if inst.parent is not None else original
             
             if not (original.type == 'EMPTY' and is_prefab_instance(nwo)):
                 continue
@@ -87,10 +87,7 @@ def gather_prefabs(context):
             if utils.ignore_for_export_fast(original, collection_map, parent):
                 continue
             
-            export_collection = parent.nwo.export_collection
-            has_export_collection = bool(parent.nwo.export_collection)
-            if has_export_collection:
-                collection = collection_map[export_collection]
+            collection = collection_map.get(parent.nwo.export_collection)
 
             proxy = utils.ExportObject()
             proxy.name = original.name
@@ -98,7 +95,7 @@ def gather_prefabs(context):
             proxy.type = original.type
             proxy.nwo = nwo
             proxy.matrix_world = inst.matrix_world.copy()
-            if has_export_collection and collection.region:
+            if collection is not None and collection.region:
                 proxy.collection_region = collection.region
                 region = collection.region
             else:

@@ -221,7 +221,8 @@ def preserve_pose(ob):
                 and all(abs(a-b) < 1e-5 for a,b in zip(matrix_values(ob.matrix_world), original)))
 
 
-def prepare(context, source, tags_root, game, *, new_scene=False, geometry=False,ai_points=False,sync_objects=True):
+def prepare(context, source, tags_root, game, *, new_scene=False, geometry=False,ai_points=False,sync_objects=True,
+            cubemap_points=False):
     records = read_records(source, tags_root, game) if sync_objects else []
     if ai_points:
         from ..tags.scenario_ai import read as read_ai
@@ -240,12 +241,31 @@ def prepare(context, source, tags_root, game, *, new_scene=False, geometry=False
             window.scene = scene
         with context.temp_override(scene=scene, view_layer=window.view_layer):
             if sync_objects:merge(context, records, source, game, prepared)
+            if sync_objects and game == 'reach':
+                from .scenario import object_edits
+                prepared.set(scene, object_edits.LEDGER, scene.get(object_edits.LEDGER, '{}'), custom=True)
+                object_edits.begin(context, source, Path(tags_root).resolve())
             if ai_points:
                 from .scenario.ai import import_catalog
                 before=set(bpy.data.collections)
                 prepared.ai_created=import_catalog(context,ai_catalog)
                 prepared.created.extend(prepared.ai_created)
                 prepared.collections.extend(set(bpy.data.collections)-before)
+                if game == 'reach':
+                    from .scenario import ai_authoring
+                    for name in ('source', 'root', 'revision', 'baseline', 'data'):
+                        draft = context.scene.nwo_ai_authoring
+                        prepared.set(draft, name, getattr(draft, name))
+                    ai_authoring.begin(context, (Path(tags_root) / source).resolve(), Path(tags_root).resolve(), ai_catalog)
+            if cubemap_points:
+                from .scenario import cubemaps
+                root = Path(tags_root).resolve()
+                path = (root / source).resolve()
+                before = set(bpy.data.collections)
+                cubemaps.load(context, path, root, game)
+                collections = set(bpy.data.collections) - before
+                prepared.collections.extend(collections)
+                prepared.created.extend(ob for collection in collections for ob in collection.objects)
             if geometry:
                 from .importer import import_game_instance_geometry
                 for ob in prepared.markers:
