@@ -45,6 +45,7 @@ from .project_config import (
 from . import foundry_output, marker_axis, face_attributes
 from .coordinate_system import CoordinateSystem, axis_rotation, geometry_matrix, rotation_between
 from .exceptions import ExportCancelled
+from .path_utils import resolved_disk_path, without_windows_extended_prefix
 from .tool_process import check_tool_process, shader_prompt_error, MonitoredToolProcess, ToolOutputNormalizer
 from .tools.node_layout import layout_nodes as arrange
 from .constants import OBJECT_TAG_EXTS, VALID_MESHES, VALID_OBJECTS, WU_SCALAR
@@ -339,9 +340,12 @@ def relative_path(path: str | Path):
     path = Path(path)
     if path.is_absolute():
         path = path.resolve()
+        ordinary_path = without_windows_extended_prefix(path)
         for root in (get_tags_path(), get_data_path()):
-            if root and path.is_relative_to(Path(root).resolve()):
-                return str(path.relative_to(Path(root).resolve()))
+            if root:
+                root = resolved_disk_path(root)
+                if ordinary_path.is_relative_to(root):
+                    return str(ordinary_path.relative_to(root))
     return str(path)
 
 
@@ -383,10 +387,7 @@ def color_3p_str(color):
 
 
 def color_3p(color):
-    red = linear_to_srgb(color.r)
-    green = linear_to_srgb(color.g)
-    blue = linear_to_srgb(color.b)
-    return red, green, blue
+    return tuple(linear_to_srgb(channel) for channel in color[:3])
 
 def color_3p_int(color):
     red = color.r * 255
@@ -1492,6 +1493,7 @@ def _tool_structured_output_text(line):
 
 def is_error_line(line):
     return (line.startswith("IMPORT FAILED") or "### ASSERTION FAILED" in line or "FATAL ERROR!" in line
+            or line.casefold().rstrip().endswith(", import aborted")
             or bool(re.match(r"^\s*(?:###\s+ERROR\b|-(?:ERROR|FATAL)-(?=\s|$))", line, re.IGNORECASE)))
 
 def get_error_explanation(line):
@@ -1507,7 +1509,7 @@ def get_error_explanation(line):
         return "You need to add a render mesh that has the region referenced above or change the named region on collision meshes to one in use by any render mesh"
     elif "no corresponding model region (will not be physical)" in line:
         return "You need to add a render mesh that has the region referenced above or change the named region on physics meshes to one in use by any render mesh"
-    elif re.match(r"^\s*(?:###\s+ERROR\b|-(?:ERROR|FATAL)-(?=\s|$))", line, re.IGNORECASE):
+    elif is_error_line(line):
         return line.strip()
     
     
@@ -1552,7 +1554,8 @@ def set_project_in_registry(project=None):
 
 def run_ek_cmd(args: list, in_background=False, *, reach_remote=False, background_tool=None,
                mouse_tool=None, start_mouse_unlocked=True, version_tool=None, snapshot_tool=None,
-               sapien_plan=None, h1_tag_reload=False, reach_font_scale=1.0, start_hidden=False, close_with_parent=False):
+               sapien_plan=None, h1_tag_reload=False, reach_font_scale=1.0, start_hidden=False, close_with_parent=False,
+               tagtest_profile_patches=()):
     """Executes a cmd line argument at the root editing kit directory"""
     if start_hidden and not reach_remote:raise ValueError('Hidden game launches require the HaloScript connection')
     if close_with_parent and not reach_remote:raise ValueError('Game View lifetime requires the HaloScript connection')
@@ -1568,6 +1571,13 @@ def run_ek_cmd(args: list, in_background=False, *, reach_remote=False, backgroun
     if sapien_plan is not None and not in_background:
         raise ValueError('Scenario selection requires an asynchronous Sapien launch')
     runtime_patches = []
+    if tagtest_profile_patches:
+        if not in_background or mouse_tool not in {'tag_test', 'tag_play'}:
+            raise ValueError('Player profiles require an asynchronous TagTest or TagPlay launch')
+        runtime_patches.extend(tagtest_profile_patches)
+    if project.game == 'halo1' and '-windowed' in command[1:]:
+        from .game.halo1_window import resize_patch_records
+        runtime_patches.extend(resize_patch_records(executable))
     if project.game == 'reach' and mouse_tool in {'tag_test', 'tag_play'} and reach_font_scale != 1.0:
         if not in_background:
             raise ValueError('Debug font scaling requires an asynchronous TagTest launch')
@@ -2665,6 +2675,8 @@ def get_marker_display(mesh_type, ob):
             return 'Player Starting Location', get_icon_id('marker')
         case '_connected_geometry_marker_type_cutscene_flag':
             return 'Cutscene Flag', get_icon_id('marker')
+        case '_connected_geometry_marker_type_cubemap':
+            return 'Cubemap Point', get_icon_id('cubemap')
         case '_connected_geometry_marker_type_scenario_object':
             return 'Scenario Object', get_icon_id('scenario')
         case '_connected_geometry_marker_type_effects':
@@ -3353,19 +3365,48 @@ material_shader_fallbacks = {
     "srf_char_skin_tension_detail_normal": "srf_char_blinn_detailnormal"
 }
 
+def _load_reach_shader_group(library: Path, name: str) -> bpy.types.NodeTree | None:
+    """Find an audited Reach template even when an older group shares its name."""
+    link = get_prefs().link_resource_nodes
+    groups = bpy.data.node_groups
+    group = groups.get((name, str(library) if link else None))
+    if group is not None and group.get('reach_source_revision'):
+        return group
+
+    if not link:
+        # Appending beside an old local template gives the new group a numeric suffix.
+        for group in groups:
+            base, _, suffix = group.name.rpartition('.')
+            if (group.library is None and base == name and suffix.isdigit()
+                    and group.get('reach_source_revision')):
+                return group
+
+    if not library.is_file():
+        return None
+    with bpy.data.libraries.load(str(library), link=link) as (source, destination):
+        if name not in source.node_groups:
+            return None
+        destination.node_groups = [name]
+    group = destination.node_groups[0]
+    if group is not None and group.get('reach_source_revision'):
+        return group
+    return None
+
+
 def add_node_from_resources(blend_name, name, check_multiple=False) -> bpy.types.NodeGroup | None:
+    lib_blend = Path(MATERIAL_RESOURCES, f'{blend_name}.blend')
     if blend_name in {'h4_nodes', 'h2amp_nodes'}:
         from .rendering.material_shader_library import load_group
-        library = Path(MATERIAL_RESOURCES, f'{blend_name}.blend')
-        if library.is_file():
-            return load_group(library, name, link=get_prefs().link_resource_nodes, fallback=check_multiple)
+        if lib_blend.is_file():
+            return load_group(lib_blend, name, link=get_prefs().link_resource_nodes, fallback=check_multiple)
         return None
+    if (blend_name == 'reach_nodes' and name.startswith('foundry_reach.')
+            and name.removeprefix('foundry_reach') in shader_exts_reach):
+        return _load_reach_shader_group(lib_blend, name)
     node_group = bpy.data.node_groups.get(name)
     if node_group is not None:
         return node_group
-    
-    lib_blend = Path(MATERIAL_RESOURCES, f'{blend_name}.blend')
-    
+
     if not lib_blend.exists():
         return
     
@@ -6044,11 +6085,14 @@ def consolidate_face_attributes(mesh: bpy.types.Mesh, *, preserve_special_faces=
     if isinstance(mesh, bpy.types.Mesh):
         face_attributes.consolidate(mesh)
         
-def connect_verts_on_edge(mesh: bpy.types.Mesh, do_degen_dissolve=True, *, spatial_search=False, boundary_only=False):
+def connect_verts_on_edge(mesh: bpy.types.Mesh, do_degen_dissolve=True, *, spatial_search=False,
+                          boundary_only=False, distance_tolerance=0.005):
     """Split edges so that stray verts become connected.
 
     Collision import can restrict this to open boundaries. Closed thin parts
     must not be joined merely because their vertices lie near another edge.
+    The distance tolerance is in mesh units. The endpoint margin is a
+    fixed fraction of the edge length.
     """
 
     bm = bmesh.new()
@@ -6070,9 +6114,8 @@ def connect_verts_on_edge(mesh: bpy.types.Mesh, do_degen_dissolve=True, *, spati
         if boundary_only and not boundary_vertices:
             return
 
-        tol=0.005
-
-        tol2 = tol * tol
+        tolerance_squared = distance_tolerance ** 2
+        endpoint_margin = 0.005
 
         vertex_tree = None
         if spatial_search:
@@ -6091,12 +6134,12 @@ def connect_verts_on_edge(mesh: bpy.types.Mesh, do_degen_dissolve=True, *, spati
             if seg.length_squared == 0.0:
                 continue
 
-            bb_min = Vector((min(a.co.x, b.co.x) - tol,
-                             min(a.co.y, b.co.y) - tol,
-                             min(a.co.z, b.co.z) - tol))
-            bb_max = Vector((max(a.co.x, b.co.x) + tol,
-                             max(a.co.y, b.co.y) + tol,
-                             max(a.co.z, b.co.z) + tol))
+            bb_min = Vector((min(a.co.x, b.co.x) - distance_tolerance,
+                             min(a.co.y, b.co.y) - distance_tolerance,
+                             min(a.co.z, b.co.z) - distance_tolerance))
+            bb_max = Vector((max(a.co.x, b.co.x) + distance_tolerance,
+                             max(a.co.y, b.co.y) + distance_tolerance,
+                             max(a.co.z, b.co.z) + distance_tolerance))
 
             stray = []
             candidates = bm.verts
@@ -6106,7 +6149,7 @@ def connect_verts_on_edge(mesh: bpy.types.Mesh, do_degen_dissolve=True, *, spati
                 # This sphere contains the segment's full tolerance cylinder;
                 # retain the original tests and vertex order below.
                 nearby = vertex_tree.find_range((a.co + b.co) * 0.5,
-                                                seg.length * 0.5 + tol)
+                                                seg.length * 0.5 + distance_tolerance)
                 candidates = (vertices[index] for index in sorted(hit[1] for hit in nearby))
             for v in candidates:
                 if not v.is_valid or v in e.verts:
@@ -6121,9 +6164,9 @@ def connect_verts_on_edge(mesh: bpy.types.Mesh, do_degen_dissolve=True, *, spati
                     continue
 
                 closest, t = geom.intersect_point_line(c, a.co, b.co)
-                if (c - closest).length_squared > tol2:
+                if (c - closest).length_squared > tolerance_squared:
                     continue
-                if tol < t < 1 - tol:
+                if endpoint_margin < t < 1 - endpoint_margin:
                     stray.append((t, v))
 
             if not stray:
@@ -6162,6 +6205,8 @@ def connect_verts_on_edge(mesh: bpy.types.Mesh, do_degen_dissolve=True, *, spati
             mesh.attributes.remove(attribute)
 
 def set_two_sided(mesh, is_io=False, match_collision_patches=False, *, orient_two_sided=False):
+    from .two_sided import FaceAttributeMatcher
+    attribute_matcher = FaceAttributeMatcher(mesh)
     face_dict = {}
     verts = mesh.vertices
     for face in mesh.polygons:
@@ -6208,6 +6253,8 @@ def set_two_sided(mesh, is_io=False, match_collision_patches=False, *, orient_tw
                     if (f1.index in render_only) != (f2.index in render_only):
                         to_remove.add(f1.index if f1.index in render_only else f2.index)
                         break
+                    if not attribute_matcher.compatible(f1, f2):
+                        continue
                     to_remove.add(f2.index)
                     if f1.normal.dot(f2.normal) < -0.98:
                         two_sided[f1.index] = True
@@ -6763,8 +6810,6 @@ class ExportCollection:
             case 'exclude':
                 self.non_export = True
 
-        for ob in collection.objects:
-            ob.nwo.export_collection = collection.name
 
     def inherit(self, parent_export_collection):
         if parent_export_collection.region is not None and self.region is None:
@@ -6780,17 +6825,25 @@ class ExportCollection:
         self.non_export = self.non_export or other.non_export
 
 def create_parent_mapping(context):
+    collection_map, object_collections = export_collection_scope(context.scene)
     for ob in bpy.data.objects:
-        ob.nwo.export_collection = ""
-
-    collection_map: dict[str: ExportCollection] = {}
-    for collection in context.scene.collection.children:
-        recursive_parent_mapper(collection, collection_map, None)
-            
+        ob.nwo.export_collection = object_collections.get(ob, "")
     return collection_map
 
-def recursive_parent_mapper(collection: bpy.types.Collection, collection_map: dict[str: ExportCollection], parent_export_collection: ExportCollection | None):
+
+def export_collection_scope(scene):
+    """Resolve export collection membership and inheritance without writing to objects."""
+    collection_map: dict[str, ExportCollection] = {}
+    object_collections = {}
+    for collection in scene.collection.children:
+        recursive_parent_mapper(collection, collection_map, object_collections, None)
+    return collection_map, object_collections
+
+
+def recursive_parent_mapper(collection: bpy.types.Collection, collection_map: dict[str, ExportCollection],
+                            object_collections, parent_export_collection: ExportCollection | None):
     export_collection = ExportCollection(collection)
+    object_collections.update((ob, collection.name) for ob in collection.objects)
     if parent_export_collection is not None:
         export_collection.inherit(parent_export_collection)
 
@@ -6798,10 +6851,11 @@ def recursive_parent_mapper(collection: bpy.types.Collection, collection_map: di
         collection_map[collection.name].merge(export_collection)
     else:
         collection_map[collection.name] = export_collection
-            
+
     for child in collection.children:
-        recursive_parent_mapper(child, collection_map, export_collection)
-        
+        recursive_parent_mapper(child, collection_map, object_collections, export_collection)
+
+
 def reduce_suffix(name: str) -> str:
     """Reduce Blender's .00X suffix by 1, or strip it if .001"""
     m = re.match(r"^(.*)\.(\d{3})$", name)
@@ -6889,7 +6943,7 @@ class AnimationStateType(Enum):
     OBJECT_FUNCTION_OVERLAY = 4
 
 class AnimationName:
-    def __init__(self, name: str):
+    def __init__(self, name: str, *, game: str = ''):
         self.data_name = name.replace(":", " ")
         self.tag_name = name.replace(" ", ":")
         self.valid = False
@@ -6907,11 +6961,11 @@ class AnimationName:
         self.custom = False
         self.stance = False
 
-        self._parse(name)
+        self._parse(name, game)
         if not self.valid and not self.custom:
             print_warning(f"Invalid animation name: {name!r}. Keeping the original name.")
 
-    def _parse(self, name: str):
+    def _parse(self, name: str, game: str = ''):
         
         tokens = list(tokenise(name))
         if not tokens:
@@ -6978,6 +7032,9 @@ class AnimationName:
                 self.direction = source_tokens[-2]
                 self.region = source_tokens[-1]
                 source_tokens = source_tokens[:-2]
+
+        if game in {'halo1', 'halo2', 'halo3', 'halo3odst'} and len(source_tokens) > 4:
+            return  # Legacy graphs have no animation-set level.
 
         # Expand the abbreviated source name to the mode / weapon class /
         # weapon type / set / state layout used by the animation graph.
@@ -7240,12 +7297,14 @@ class ExportObject:
         self.material_slots = None
         self.vertex_groups = None
         self.eval_ob = None
+        self.mesh_bounds = None
         self.empty_display_type = ""
         self.pose = None
         self.empty_display_size = 1
         self.invert_topology = False
         self.for_pca = False
         self.pca_animations = []
+        self.pca_source_keys = None
         self.modifiers = tuple()
         self.transform: Matrix = None
         self.collection_region = ""
