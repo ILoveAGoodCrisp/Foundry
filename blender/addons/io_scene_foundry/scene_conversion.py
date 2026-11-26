@@ -291,10 +291,10 @@ def _axis_mapping(rotation):
     return result
 
 
-def _permute(values, mapping, factor=1., *, signs=True):
+def _permute(values, mapping, *, signs=True):
     result = Vector((0, 0, 0))
     for source, (destination, sign) in enumerate(mapping):
-        result[destination] = values[source] * factor * (sign if signs else 1.)
+        result[destination] = values[source] * (sign if signs else 1.)
     return result
 
 
@@ -332,15 +332,15 @@ def _scale_curve(curve, factor):
     curve.update()
 
 
-def _channel_transform(path, index, factor, mapping, marker, root, physical_scale=False):
+def _channel_transform(path, index, scale_factors, mapping, marker, root, physical_scale=False):
     multiplier, destination = 1., index
     if path in {'location', 'delta_location'}:
-        multiplier = factor
+        multiplier = scale_factors[index]
         if marker or root:
             destination, sign = mapping[index]
             multiplier *= sign
     elif path.endswith('.location'):
-        multiplier = factor  # Pose channels remain in their bone-local frame.
+        multiplier = scale_factors[index]  # Pose channels remain in their bone-local frame.
     elif marker and path in {'rotation_euler', 'delta_rotation_euler'}:
         destination, multiplier = mapping[index]
     elif marker and path in {'rotation_quaternion', 'delta_rotation_quaternion', 'rotation_axis_angle'}:
@@ -350,7 +350,7 @@ def _channel_transform(path, index, factor, mapping, marker, root, physical_scal
     elif marker and path in {'scale', 'delta_scale'}:
         destination, _ = mapping[index]
     elif physical_scale and path == 'scale':
-        multiplier = factor
+        multiplier = scale_factors[index]
     return destination, multiplier
 
 
@@ -367,7 +367,7 @@ def _driver_expression(driver):
     return expression
 
 
-def _retarget_driver_variables(drivers, objects, markers, factor, mapping):
+def _retarget_driver_variables(drivers, objects, markers, scale_factors, mapping):
     """Expressions read source values in their original units before output conversion."""
     for curve in drivers:
         driver = curve.driver
@@ -382,15 +382,16 @@ def _retarget_driver_variables(drivers, objects, markers, factor, mapping):
                 match = re.fullmatch(r'([a-z_]+)\[([0-3])\]', target.data_path)
                 if match:
                     path, index = match[1], int(match[2])
-                    destination, multiplier = _channel_transform(path, index, factor, mapping,
+                    destination, multiplier = _channel_transform(path, index, scale_factors, mapping,
                         target.id in markers, target.id.parent is None,
                         target.id.type in {'LIGHT', 'LATTICE'})
                     target.data_path = f'{path}[{destination}]'
             elif (variable.type == 'TRANSFORMS' and target.transform_type.startswith('LOC_')
                   and target.transform_space == 'WORLD_SPACE'):
-                destination, sign = mapping['XYZ'.index(target.transform_type[-1])]
+                index = 'XYZ'.index(target.transform_type[-1])
+                destination, sign = mapping[index]
                 target.transform_type = f'LOC_{"XYZ"[destination]}'
-                multiplier = sign * factor
+                multiplier = sign * scale_factors[index]
             if multiplier != 1.:
                 expression = re.sub(r'\b' + re.escape(variable.name) + r'\b',
                                     f'({variable.name} / {multiplier!r})', expression)
@@ -400,10 +401,10 @@ def _retarget_driver_variables(drivers, objects, markers, factor, mapping):
             driver.expression = expression
 
 
-def _transform_curves(curves, factor, mapping, marker, root, physical_scale=False):
+def _transform_curves(curves, scale_factors, mapping, marker, root, physical_scale=False):
     for curve in curves:
         destination, multiplier = _channel_transform(curve.data_path, curve.array_index,
-                                                     factor, mapping, marker, root, physical_scale)
+                                                     scale_factors, mapping, marker, root, physical_scale)
         if multiplier != 1.:
             if isinstance(curve, bpy.types.FCurve) and curve.driver:
                 driver = curve.driver
@@ -446,7 +447,7 @@ def _rotation_channels(ob, rotation, mapping, marker, root):
             ob.delta_rotation_euler = (q @ ob.delta_rotation_euler.to_quaternion()).to_euler(order)
 
 
-def convert_scene(context, destination):
+def convert_scene(context, destination, *, scale_factors=None):
     """Convert coordinates while retaining the user's selection and auto-key setting."""
     from . import utils
     selection, active = list(context.selected_objects), context.view_layer.objects.active
@@ -454,7 +455,7 @@ def convert_scene(context, destination):
     mapping = {}
     context.scene.tool_settings.use_keyframe_insert_auto = False
     try:
-        return _convert_scene(context, destination, mapping)
+        return _convert_scene(context, destination, mapping, scale_factors)
     finally:
         context.scene.tool_settings.use_keyframe_insert_auto = auto_key
         utils.deselect_all_objects()
@@ -467,19 +468,24 @@ def convert_scene(context, destination):
             context.view_layer.objects.active = active
 
 
-def _convert_scene(context, destination, object_map):
-    """Preserve exported placement while changing the active scene's convention."""
+def _convert_scene(context, destination, object_map, scale_factors):
+    """Apply a convention change or a custom resize in the active scene."""
     from . import utils
     scene = context.scene
     source = CoordinateSystem.from_scene(scene.nwo)
     factor, angle = source.conversion_to(destination)
-    if factor == 1. and angle == 0.:
+    if scale_factors is None:
+        scale_factors = (factor,) * 3
+    # Quantities with a single distance value use the largest axis factor.
+    factor = max(scale_factors)
+    if scale_factors == (1., 1., 1.) and angle == 0.:
         return False
     objects, mapping = isolate_scope(scene)
     object_map.update(mapping)
     channels = private_actions(scene, objects)
     context.view_layer.update()
     rotation = axis_rotation(angle)
+    scale = Matrix.Diagonal(scale_factors)
     mapping = _axis_mapping(rotation)
     game = utils.get_game(scene.nwo.scene_project)
     markers = {ob for ob in objects if marker_axis.uses_scene_axes(ob, game)}
@@ -503,7 +509,8 @@ def _convert_scene(context, destination, object_map):
     # Reuse Foundry's distance, modifier, light and rest-bone scaling. Rotations
     # belong to object placement; pose rotations remain in their rest-bone frame.
     utils.transform_scene(context, factor, 0., source.forward, source.forward,
-                          objects=objects, actions=[], marker_objects=(), scale_light_energy=True)
+                          objects=objects, actions=[], marker_objects=(), scale_light_energy=True,
+                          scale_vector=scale_factors)
     for ob in objects:
         for name, value in authored[ob].items():
             setattr(ob, name, value)
@@ -523,13 +530,13 @@ def _convert_scene(context, destination, object_map):
             root = False
         _rotation_channels(ob, rotation, mapping, marker, root)
         for name in ('location', 'delta_location'):
-            value = getattr(ob, name)
-            setattr(ob, name, _permute(value, mapping, factor) if marker or root else value * factor)
+            value = scale @ getattr(ob, name)
+            setattr(ob, name, _permute(value, mapping) if marker or root else value)
         if ob.type in {'LIGHT', 'LATTICE'}:
-            ob.scale *= factor
+            ob.scale = scale @ ob.scale
         ob.nwo.water_volume_flow_direction += angle
     for constraint, inverse in child_of_bindings.items():
-        inverse.translation *= factor
+        inverse.translation = scale @ inverse.translation
         if constraint.owner_space == 'WORLD' and constraint.target_space == 'WORLD':
             if constraint.target in markers and not constraint.subtarget:
                 inverse = rotation @ inverse
@@ -538,13 +545,13 @@ def _convert_scene(context, destination, object_map):
         constraint.inverse_matrix = inverse
     for ob in objects:
         if ob.animation_data:
-            _retarget_driver_variables(ob.animation_data.drivers, objects, markers, factor, mapping)
-            _transform_curves(ob.animation_data.drivers, factor, mapping, ob in markers,
+            _retarget_driver_variables(ob.animation_data.drivers, objects, markers, scale_factors, mapping)
+            _transform_curves(ob.animation_data.drivers, scale_factors, mapping, ob in markers,
                               ob.parent is None, ob.type in {'LIGHT', 'LATTICE'})
     for (action, _), (owner, slot) in channels.items():
         curves = utils.get_fcurves(action, slot)
         if curves:
-            _transform_curves(curves, factor, mapping, owner in markers,
+            _transform_curves(curves, scale_factors, mapping, owner in markers,
                               isinstance(owner, bpy.types.Object) and owner.parent is None,
                               isinstance(owner, bpy.types.Object) and owner.type in {'LIGHT', 'LATTICE'})
     scene.frame_set(scene.frame_current, subframe=scene.frame_subframe)
@@ -559,15 +566,17 @@ def _convert_scene(context, destination, object_map):
                 basis = ob.matrix_basis.copy()
                 effective_parent = (ob.matrix_world @ basis.inverted_safe()
                                     @ ob.matrix_parent_inverse.inverted_safe())
-                target = placement_matrix(world[ob], factor, angle, marker=ob in markers)
+                original = world[ob]
+                target = placement_matrix(original, 1., angle, marker=ob in markers)
                 if ob.type in {'LIGHT', 'LATTICE'}:
-                    target = axis_rotation(angle) @ Matrix.Scale(factor, 4) @ world[ob]
+                    target = target @ scale.to_4x4()
+                target.translation = rotation @ (scale @ original.translation)
                 ob.matrix_parent_inverse = effective_parent.inverted_safe() @ target @ basis.inverted_safe()
         context.view_layer.update()
     scene.nwo.forward_direction = destination.forward
     scene.nwo.scale = destination.scale
     for collection in collect_collections(scene):
-        collection.instance_offset = rotation @ (collection.instance_offset * factor)
+        collection.instance_offset = rotation @ (scale @ collection.instance_offset)
     # View distances follow the converted geometry, only in the invoking screen.
     if context.screen:
         for area in context.screen.areas:
@@ -576,5 +585,5 @@ def _convert_scene(context, destination, object_map):
                     space.clip_start *= factor
                     space.clip_end *= factor
                     space.region_3d.view_distance *= factor
-                    space.region_3d.view_location = rotation @ (space.region_3d.view_location * factor)
+                    space.region_3d.view_location = rotation @ (scale @ space.region_3d.view_location)
     return True

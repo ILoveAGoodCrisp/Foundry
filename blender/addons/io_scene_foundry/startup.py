@@ -9,9 +9,11 @@ from .tools.decal_exporter import export_decals
 from .tools.decorator_exporter import export_decorators
 from .tools.airprobe_exporter import export_airprobes
 from .tools.scenario.metadata import export_scenario_metadata
+from .tools.scenario.structure_metadata import export_structure_metadata
 from .tools.scenario.objects import export_scenario_objects
 
 from . import utils, runtime_state
+from .exceptions import ExportCancelled
 
 # -----------------------------------------------------------------------------
 # Globals
@@ -64,6 +66,23 @@ def load_projects():
 @persistent
 def load_set_output_state(dummy):
     utils.foundry_output_state = utils.get_export_props().show_output
+
+
+@persistent
+def unlink_imported_instance_proxies(import_context):
+    """Keep transferred proxies as mesh dependencies outside scene collections."""
+    for item in import_context.import_items:
+        if item.id_type != 'OBJECT':
+            continue
+
+        ob = item.id
+        if ob is None or not ob.nwo.proxy_type:
+            continue
+
+        # Collection membership belongs to the collection, even for linked objects.
+        for collection in ob.users_collection:
+            if collection.is_editable:
+                collection.objects.unlink(ob)
 
 
 def add_imported_sets(items):
@@ -139,10 +158,19 @@ def initialize_scene_defaults(scene):
         p.old = "default"
         p.name = "default"
 
+    default_scene_id = "010"
     if not nwo.cinematic_scenes:
+        from .cinematic_setup import DEFAULT_SCENE_PLACEHOLDER
         c = nwo.cinematic_scenes.add()
-        c.name = "010"
+        c.name = default_scene_id
         c.scene = nwo.id_data
+        c[DEFAULT_SCENE_PLACEHOLDER] = True
+    elif not nwo.sidecar_path or nwo.asset_type != 'cinematic':
+        # Older Foundry versions stored this starter entry even in non-cinematic files.
+        first_scene = nwo.cinematic_scenes[0]
+        if (first_scene.name == "default" and first_scene.scene == scene
+                and nwo.cinematic_scenes.get(default_scene_id) is None):
+            first_scene.name = default_scene_id
 
 
 def initialize_foundry(context):
@@ -168,45 +196,36 @@ def save_object_positions_to_tags(dummy):
     if not utils.valid_nwo_asset():
         return
 
-    asset_type = nwo.asset_type
+    if nwo.asset_type != 'scenario':
+        return
 
-    if nwo.scenario_objects_export_on_save and asset_type == 'scenario':
-        print("Exporting Scenario Objects")
-        export_scenario_objects(context=bpy.context)
+    def sync(label, writer, *args, **kwargs):
+        print(f"Exporting {label}")
+        try:
+            writer(*args, **kwargs)
+        except ExportCancelled as error:
+            utils.print_warning(f"{label} skipped on save. {error}")
 
-    if nwo.scenario_metadata_export_on_save and asset_type == 'scenario':
-        print("Exporting Scenario Metadata")
-        export_scenario_metadata(context=bpy.context)
+    if nwo.scenario_objects_export_on_save:
+        sync("Scenario Objects", export_scenario_objects, context=bpy.context)
 
-    if nwo.prefabs_export_on_save and asset_type == 'scenario' and utils.is_corinth():
-        print("Exporting Prefabs")
-        export_prefabs()
+    if nwo.scenario_metadata_export_on_save:
+        sync("Scenario Metadata", export_scenario_metadata, context=bpy.context)
 
-    if nwo.lights_export_on_save and asset_type == 'scenario' and utils.supports_game_feature('lighting_info'):
-        print("Exporting Lights")
-        export_lights(*utils.get_asset_info())
+    if nwo.structure_metadata_export_on_save and utils.supports_game_feature('structure_metadata'):
+        sync("Structure Metadata", export_structure_metadata, bpy.context)
 
-    if (
-        nwo.decals_export_on_save
-        and asset_type == 'scenario'
-        and nwo.decals_from_blender
-    ):
-        print("Exporting Decals")
-        export_decals()
+    if nwo.prefabs_export_on_save and utils.is_corinth():
+        sync("Prefabs", export_prefabs)
 
-    if (
-        nwo.decorators_export_on_save
-        and asset_type == 'scenario'
-        and nwo.decorators_from_blender
-    ):
-        print("Exporting Decorators")
-        export_decorators(utils.is_corinth(bpy.context))
+    if nwo.lights_export_on_save and utils.supports_game_feature('lighting_info'):
+        sync("Lights", export_lights, *utils.get_asset_info())
 
-    if (
-        nwo.airprobes_export_on_save
-        and asset_type == 'scenario'
-        and nwo.airprobes_from_blender
-        and utils.supports_game_feature('airprobes')
-    ):
-        print("Exporting Airprobes")
-        export_airprobes()
+    if nwo.decals_export_on_save and nwo.decals_from_blender:
+        sync("Decals", export_decals)
+
+    if nwo.decorators_export_on_save and nwo.decorators_from_blender:
+        sync("Decorators", export_decorators, utils.is_corinth(bpy.context))
+
+    if nwo.airprobes_export_on_save and nwo.airprobes_from_blender and utils.supports_game_feature('airprobes'):
+        sync("Airprobes", export_airprobes)
