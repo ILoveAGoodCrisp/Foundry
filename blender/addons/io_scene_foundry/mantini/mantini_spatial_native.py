@@ -48,6 +48,19 @@ class CollisionHit:
     object_handle: int | None
 
 
+@dataclass(frozen=True)
+class FloorSector:
+    position: tuple
+    reference_frame: int
+    bsp: int
+    sector: int
+    kind: int
+    surface: int
+    instance: int
+    normal: tuple
+    cluster: int
+
+
 def collision_hit(result):
     """Verified Reach x64 collision_result: kind +0, object datum +0x40.
 
@@ -118,6 +131,9 @@ def _request(session, client, deadline, operation, position, vector, *, point=No
         data[0x40:0x40+len(point.point_set)] = point.point_set.encode('ascii')
         data[0x60:0x60+len(point.name)] = point.name.encode('ascii')
         struct.pack_into('<3f', data, 0x140, position[0], position[1], position[2]+.1)
+    if operation == 25:
+        struct.pack_into('<3f', data, 0x140, *xyz(position))
+        struct.pack_into('<hhi', data, 0x16c, -1, -1, -1)
     # The collision result contains an inline, initially empty scratch buffer.
     struct.pack_into('<h', data, 0xc8, -1)
     remaining = deadline-time.monotonic()
@@ -149,6 +165,17 @@ def _request(session, client, deadline, operation, position, vector, *, point=No
     if operation == 24:
         if status != OBJECT: raise RuntimeError('Runtime object snapshot failed')
         return None
+    if operation == 25:
+        if status not in (HIT, MISS):
+            raise RuntimeError('Floor sector query failed')
+        hit = _floor_hit(result) if status == HIT else None
+        if details:
+            kind = struct.unpack_from('<I', result, 0xa0)[0]
+            contact = xyz(struct.unpack_from('<3f', result, 0xa8)) if kind in range(1, 5) else None
+            if hit is not None and contact is None:
+                raise ValueError('TagTest returned a floor sector without its world collision.')
+            return contact, hit
+        return hit
     if operation == 22:
         if status != OBJECT: raise RuntimeError('Scenario UID lookup failed')
         handle = struct.unpack_from('<I', result, 0x184)[0]
@@ -192,6 +219,35 @@ def create_point(session, client, deadline, point):
     point.validate()
     # This probe supplies optional floor pathfinding metadata, never the XYZ.
     return _request(session, client, deadline, 2, point.position, (0, 0, -1000), point=point)
+
+
+def _floor_hit(result):
+    frame, bsp = struct.unpack_from('<hh', result, 0x16c)
+    packed_bsp, sector = struct.unpack_from('<hh', result, 0x178)
+    if bsp != packed_bsp or sector < 0:
+        return None
+    # The surface index is local to the structure BSP or the hit instance.
+    kind = struct.unpack_from('<i', result, 0xa0)[0]
+    surface = struct.unpack_from('<i', result, 0xf4)[0]
+    instance = struct.unpack_from('<i', result, 0xdc)[0] if kind == 3 else -1
+    normal = struct.unpack_from('<3f', result, 0xcc)
+    location_bsp, cluster, other_bsp, other_cluster = struct.unpack_from('<4B', result, 0xb4)
+    cluster = cluster if (location_bsp, cluster) == (other_bsp, other_cluster) and location_bsp == bsp else -1
+    return FloorSector(xyz(struct.unpack_from('<3f', result, 0x160)), frame, bsp, sector,
+                       kind, surface, instance, normal, cluster)
+
+
+def floor_sector(session, client, deadline, origin, distance, *, expected):
+    if getattr(session.process, 'mantini_pose_version', 0) < 12:
+        raise ValueError('Relaunch Reach TagTest through Foundry to query firing-point sectors')
+    return _request(session, client, deadline, 25, origin, (0, 0, -distance), expected=expected)
+
+
+def floor_trace(session, client, deadline, origin, vector, *, expected):
+    if getattr(session.process, 'mantini_pose_version', 0) < 12:
+        raise ValueError('Relaunch Reach TagTest through Foundry to query firing-point sectors')
+    contact, hit = _request(session, client, deadline, 25, origin, vector, expected=expected, details=True)
+    return contact, hit if hit is not None and hit.reference_frame == -1 else None
 
 
 def update_point(session, client, deadline, point, index):
@@ -381,6 +437,8 @@ def handler_code(base, memory, batch=0, runtime=0):
         c.label('not_batch')
     c.emit(bytes.fromhex('83 7b 0c 16'))
     c.jump(b'\x0f\x84', 'object_identifier')
+    c.emit(bytes.fromhex('83 7b 0c 19'))
+    c.jump(b'\x0f\x84', 'floor_sector')
     c.emit(bytes.fromhex('83 7b 0c 02'))
     c.jump(b'\x0f\x84', 'point')
     c.emit(bytes.fromhex('83 7b 0c 03'))
@@ -420,6 +478,14 @@ def handler_code(base, memory, batch=0, runtime=0):
     c.emit(bytes.fromhex('84 c0'))
     c.jump(b'\x0f\x84', 'miss')
     c.emit(bytes.fromhex('f3 0f 6f 83 a8 00 00 00 f3 0f 7f 83 80 00 00 00'))
+    c.emit(bytes.fromhex('b8 01 00 00 00'))
+    c.jump(b'\xe9', 'publish')
+    c.label('floor_sector')
+    # Read the same floor, reference frame and sector used by native XYZ points.
+    c.emit(bytes.fromhex('48 8d 8b 40 01 00 00 48 8d 53 2c 4c 8d 83 60 01 00 00 4c 8d 8b a0 00 00 00'))
+    c.call(base + 0x1390e50)
+    c.emit(bytes.fromhex('89 83 78 01 00 00 85 c0'))
+    c.jump(b'\x0f\x88', 'miss')
     c.emit(bytes.fromhex('b8 01 00 00 00'))
     c.jump(b'\xe9', 'publish')
     c.label('point')
@@ -677,4 +743,4 @@ def install(process, memory):
     process.patch(process.base+PARENT_CHECK, bytes.fromhex('83 78 14 ff 75 04 b0 01 eb 07'),
                   b'\xe9'+struct.pack('<i', memory+guard_at-process.base-PARENT_CHECK-5)+b'\x90'*5)
     process.mantini_spatial_mailbox = memory+MAILBOX
-    process.mantini_pose_version = 11
+    process.mantini_pose_version = 12

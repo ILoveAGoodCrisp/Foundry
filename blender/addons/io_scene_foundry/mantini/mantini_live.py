@@ -88,9 +88,10 @@ def blend_input(session, channel, horizontal, vertical):
     if not channel: raise ValueError('Select a blend screen first')
     if not all(math.isfinite(v) and -1 <= v <= 1 for v in (horizontal, vertical)):
         raise ValueError('Blend inputs must be between -1 and 1')
+    h, v = (f'{value:.9f}'.rstrip('0').rstrip('.') for value in (horizontal, vertical))
     expression = (f'(begin (set debug_animation_override_blend_channel_input {quote(channel)}) '
-                  f'(set debug_animation_blend_test_horizontal {horizontal:.2f}) '
-                  f'(set debug_animation_blend_test_vertical {vertical:.2f}))')
+                  f'(set debug_animation_blend_test_horizontal {h}) '
+                  f'(set debug_animation_blend_test_vertical {v}))')
     encode_expression(expression, session.protocol)
     generation = session.info().connections
     def operation(client, deadline):
