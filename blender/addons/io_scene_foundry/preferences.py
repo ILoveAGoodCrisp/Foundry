@@ -11,8 +11,9 @@ from bpy.props import BoolProperty, StringProperty, EnumProperty, CollectionProp
 
 from . import startup
 from .constants import IMPORT_TEMPLATE_DEFAULT, IMPORT_TEMPLATE_ITEMS
-from .utils import ProjectJSON, get_prefs, get_scene_props, get_tags_path, is_corinth, project_icon, read_projects_list, relative_path, setup_projects_list, write_projects_list, addon_root, formalise_string
+from .utils import ProjectJSON, get_prefs, get_scene_props, get_tags_path, is_corinth, project_icon, read_projects_list, relative_path, setup_projects_list, write_projects_list
 from .utils import set_scene_project, set_project_list_index, project_selection_updates_suspended
+from .tools.scale_models import default_scale_model_value, scale_model_items
 from .project_config import (CUSTOM_DIRECTORY_GAMES, DEFAULT_PROJECT_IMAGE, PROJECT_FIELDS, configuration_key,
                              directory_path, new_project_record, project_image_path, project_record,
                              stored_directory, unique_project_name, default_asset_folder_name,
@@ -913,6 +914,7 @@ def draw_foundry_preferences(layout, prefs, context=None, show_save_button=False
         row = box.row(align=True)
         row.prop(prefs, "sidebar_icons_only")
         box.prop(prefs, 'use_new_asset_editor_wizard')
+        box.prop(prefs, 'export_completion_sound')
 
     box = _settings_box(layout, "Halo Tools", prefs, 'settings_tools_expanded')
     if box is not None:
@@ -934,6 +936,7 @@ def draw_foundry_preferences(layout, prefs, context=None, show_save_button=False
         row.prop(prefs, "copy_scenario_path_on_sapien_launch")
         row = box.row(align=True)
         row.prop(prefs, "update_legacy_init_on_launch")
+        box.prop(prefs, "mcc_profile_on_launch")
 
     box = _settings_box(layout, "Import & Bitmaps", prefs, 'settings_import_expanded')
     if box is not None:
@@ -1022,6 +1025,12 @@ class FoundryPreferences(AddonPreferences):
 
     welcome_complete: BoolProperty(default=False, options={'HIDDEN'})
 
+    mcc_profile_on_launch: BoolProperty(
+        name="Use MCC Appearance on Game Launch",
+        description="Use the most recently saved MCC appearance on game launch. Profiles set to Saved Profile use their own armour and colours. Saved gamertags and Reach credits still apply when following this preference",
+        default=True,
+    )
+
     update_legacy_init_on_launch: BoolProperty(
         name="Update H1/H2/H3/ODST init.txt on Launch",
         description="Update init.txt in the root editing kit folder when launching Halo 1, Halo 2, Halo 3, or ODST Sapien or Tag Test. Disable to preserve the existing file; Foundry's launch settings and custom init commands will not be written",
@@ -1108,6 +1117,11 @@ class FoundryPreferences(AddonPreferences):
         description="Show only icons in the Foundry, HaloScript and Mantini sidebars; disable to show panel names beside them",
         default=False,
         update=update_sidebar_icons_only,
+    )
+    export_completion_sound: BoolProperty(
+        name="Play Sound on Export Completion",
+        description="Play the Windows notification sound when a Foundry asset export succeeds",
+        default=False,
     )
     settings_projects_expanded: BoolProperty(default=False)
     settings_tools_expanded: BoolProperty(default=False)
@@ -1286,37 +1300,11 @@ class FoundryPreferences(AddonPreferences):
         description="Renames the active material after settings its shader path"
     )
     
-    def default_scale_model_items(self, context):
-        items = []
-        scale_models = Path(addon_root(), "resources", "scale_models")
-
-        root_files = [f for f in scale_models.iterdir() if f.is_file()]
-        if root_files:
-            for file in sorted(root_files, key=lambda f: f.name):
-                if file.suffix.lower() == '.bmf':
-                    items.append((str(file), formalise_string(file.with_suffix("").name), str(file)))
-
-        for folder in sorted([f for f in scale_models.iterdir() if f.is_dir()], key=lambda f: f.name):
-            files = [f for f in folder.iterdir() if f.is_file()]
-            if not files:
-                continue
-
-            items.append(("", formalise_string(folder.name), ""))
-
-            for file in sorted(files, key=lambda f: f.name):
-                if file.suffix.lower() == '.bmf':
-                    items.append((
-                        str(file),
-                        formalise_string(file.with_suffix("").name),
-                        str(file)
-                    ))
-
-        return items
-    
     default_scale_model: EnumProperty(
         name="Default Scale Model",
         description="The default scale model to create using the Add > Mesh > Halo Scale Model operator",
-        items=default_scale_model_items,
+        items=scale_model_items,
+        get_transform=default_scale_model_value,
     )
 
     def draw(self, context):
