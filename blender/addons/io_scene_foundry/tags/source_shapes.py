@@ -1,4 +1,4 @@
-"""Optional Halo 4 authoring identities retained in compiled render geometry.
+"""Optional authoring identities retained in compiled render geometry.
 
 Keep full keys: key1 is not a position or a source vertex array index. Names
 are keyed by key2, including namespaces. Missing/ambiguous identities stay on
@@ -8,7 +8,7 @@ from dataclasses import replace
 
 
 def attach_source_shapes(records, geometry, game):
-    if game != 'halo4':
+    if game not in {'halo4', 'halo2a'}:
         return records
     field = geometry.field('shapeNames')
     names_block = None if field is None else field.as_block()

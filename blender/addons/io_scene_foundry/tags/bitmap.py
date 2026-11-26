@@ -1,5 +1,7 @@
 """Blender-facing bitmap extraction backed by blam-tags."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from math import sqrt
 from functools import cached_property
 import os
@@ -17,12 +19,23 @@ from .. import utils
 import bpy
 
 path_cache: set[Path] = set()
+_generate_bitmap_plates = ContextVar('foundry_generate_bitmap_plates', default=True)
 NORMAL_DEBUG_GAMMA = 2.2
 NORMAL_DEBUG_GAMMA_LOOKUP = tuple(
     int(round(((i / 255.0) ** NORMAL_DEBUG_GAMMA) * 255.0))
     for i in range(256)
 )
 NORMAL_DEBUG_GAMMA_LOOKUP_NP = np.array(NORMAL_DEBUG_GAMMA_LOOKUP, dtype=np.uint8)
+
+@contextmanager
+def skip_bitmap_plate_generation():
+    """Extract individual bitmap frames for display without composing a plate."""
+    token = _generate_bitmap_plates.set(False)
+    try:
+        yield
+    finally:
+        _generate_bitmap_plates.reset(token)
+
 
 def clear_path_cache():
     global path_cache
@@ -926,7 +939,7 @@ class BitmapTag(BlenderTag, TagDocument):
             return save_path
         return self._save_single_raw_tiff(frame_index, suffix, not blue_channel_fix)
         
-    def save_to_tiff(self, blue_channel_fix=False, format='tiff') -> str | None:
+    def save_to_tiff(self, blue_channel_fix=False, format='tiff', *, use_cache=True) -> str | None:
         global path_cache
         if format != 'tiff':
             raise BitmapExtractionError(f'Bitmap extraction only supports TIFF output: {format}')
@@ -938,9 +951,9 @@ class BitmapTag(BlenderTag, TagDocument):
                               if self.is_cubemap else
                               Path(self._raw_tiff_save_path(first_suffix)))
         expected_tif_path = expected_tiff_path.with_suffix('.tif')
-        if expected_tiff_path in path_cache and expected_tiff_path.exists():
+        if use_cache and expected_tiff_path in path_cache and expected_tiff_path.exists():
             return str(expected_tiff_path)
-        elif expected_tif_path in path_cache and expected_tif_path.exists():
+        elif use_cache and expected_tif_path in path_cache and expected_tif_path.exists():
             return str(expected_tif_path)
         
         
@@ -954,7 +967,7 @@ class BitmapTag(BlenderTag, TagDocument):
             
             # Classic frames are extracted natively; Blender uses the first
             # frame, not a Tool-generated plate. Do not require a kit executable.
-            if not self.is_cubemap and self.game not in {'halo1', 'halo2'}:
+            if _generate_bitmap_plates.get() and not self.is_cubemap and self.game not in {'halo1', 'halo2'}:
                 full_tiff_path = Path(tiff_path)
                 utils.run_tool(["plate", str(full_tiff_path.with_suffix(""))], null_output=True)
                 # create plate but no longer use it blender

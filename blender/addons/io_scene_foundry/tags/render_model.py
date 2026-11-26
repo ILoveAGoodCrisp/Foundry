@@ -3,6 +3,7 @@
 from dataclasses import dataclass, replace
 from typing import cast
 
+from .. import utils
 from .backend import TagDocument
 from .blender import BlenderTag
 from .render_geometry import with_legacy_index_topology
@@ -434,10 +435,31 @@ class RenderModelMetadataTag(BlenderTag, TagDocument):
             for index in reversed(range(original_count)):
                 parts.delete(index)
         decoded = decode_tag.render_model_meshes()
+        node_count = len(self.block(self.tag.root(), 'nodes'))
         records = []
         for index, mesh in enumerate(decoded):
             node_indices = tuple(tuple(map(int, value)) for value in mesh['node_indices'])
             node_weights = tuple(tuple(map(float, value)) for value in mesh['node_weights'])
+            rigid_node_index = (-1 if mesh['rigid_node_index'] is None
+                                else int(mesh['rigid_node_index']))
+            if rigid_node_index >= node_count:
+                # Stock H2 redalder saplings specify rigid node 1 with only
+                # node 0 present. Their decoded vertex bindings still identify
+                # the correct bone. Recover it without changing the source tag.
+                node_weights = tuple(tuple(weight if 0 <= node < node_count else 0.0
+                                           for node, weight in zip(indices, weights))
+                                     for indices, weights in zip(node_indices, node_weights))
+                weighted_nodes = {node for indices, weights in zip(node_indices, node_weights)
+                                  for node, weight in zip(indices, weights) if weight > 0}
+                fully_weighted = (len(node_weights) == len(mesh['positions'])
+                                  and all(any(weight > 0 for weight in weights)
+                                          for weights in node_weights))
+                fallback = next(iter(weighted_nodes)) if len(weighted_nodes) == 1 and fully_weighted else -1
+                utils.print_warning(
+                    f'{self.path}: mesh {index} has invalid rigid node {rigid_node_index} '
+                    f'({node_count} nodes); using '
+                    + (f'vertex-bound node {fallback}' if fallback >= 0 else 'vertex weights'))
+                rigid_node_index = fallback
             parts = tuple(StructureBspRenderPart(
                 material_index=int(part['material_index']),
                 index_start=int(part['index_start']),
@@ -469,8 +491,7 @@ class RenderModelMetadataTag(BlenderTag, TagDocument):
                 vertex_colors=tuple(tuple(map(float, value))
                                     for value in mesh['vertex_colors']),
                 indices=tuple(map(int, mesh['indices'])),
-                rigid_node_index=(-1 if mesh['rigid_node_index'] is None
-                                  else int(mesh['rigid_node_index'])),
+                rigid_node_index=rigid_node_index,
                 parts=parts,
                 water=water,
             ))
@@ -490,10 +511,30 @@ class RenderModelMetadataTag(BlenderTag, TagDocument):
                     source = permutations[permutation.clone_name]
                     for offset in range(permutation.mesh_count):
                         index = permutation.mesh_index + offset
-                        if records[index].parts:
+                        clone_mesh = records[index]
+                        if clone_mesh.parts:
                             continue
                         source_mesh = records[source.mesh_index + offset]
                         raw_parts = self.block(raw_meshes[index], 'parts')
+                        if not raw_parts and not clone_mesh.positions and not clone_mesh.indices:
+                            # A bufferless clone with no local parts inherits the source materials.
+                            records[index] = replace(source_mesh, index=index)
+                            continue
+                        if (not source_mesh.parts and source_mesh.indices
+                                and self.value(raw_meshes[source.mesh_index + offset], 'index buffer type') == 'triangle list'):
+                            # H4's male MP techsuit owns the buffers but leaves
+                            # its material table to the clone. Its triangle-list
+                            # ranges are already in the decoded index space.
+                            parts = tuple(StructureBspRenderPart(
+                                material_index=int(self.value(part, 'render method index')),
+                                index_start=int(self.value(part, 'index start')),
+                                index_count=int(self.value(part, 'index count')),
+                                part_type=int(self.value(part, 'part type')),
+                            ) for part in raw_parts)
+                            if parts and all(p.index_start >= 0 and p.index_count >= 0
+                                    and p.index_start + p.index_count <= len(source_mesh.indices) for p in parts):
+                                records[index] = replace(source_mesh, index=index, parts=parts)
+                                continue
                         if len(raw_parts) != len(source_mesh.parts):
                             raise ValueError(f'{self.path}: clone mesh {index} has a different part count from its source')
                         parts = tuple(replace(part,
@@ -501,7 +542,7 @@ class RenderModelMetadataTag(BlenderTag, TagDocument):
                             part_type=int(self.value(raw_part, 'part type')),
                         ) for part, raw_part in zip(source_mesh.parts, raw_parts))
                         records[index] = replace(source_mesh, index=index, parts=parts)
-        if self.game == 'halo4':
+        if self.game == 'halo4' or (self.game == 'halo2a' and self.scene_nwo.asset_type == 'cinematic'):
             from .source_shapes import attach_source_shapes
             geometry = self.required_field(self.tag.root(), 'render geometry').as_struct()
             records = attach_source_shapes(records, geometry, self.game)

@@ -13,8 +13,10 @@ from .backend import RelativeTagPath, TagDocument, TagPathInput, TagReference
 from .blender import BlenderTag
 from .animation_names import (
     DIRECTIONS,
+    REACH_PLUS_GAMES,
     REGIONS,
     animation_name_key,
+    convert_animation_copy_for_project,
     convert_animation_name_for_project,
     copies_from_paths,
     normalized_animation_graph_path,
@@ -54,10 +56,34 @@ class AnimationGraphEventAnimation:
 
 
 @dataclass(frozen=True)
+class SyncActionParticipant:
+    animation: str
+    initiator: bool
+    start_offset: tuple[float, ...]
+    start_facing: tuple[float, ...]
+
+
+@dataclass(frozen=True)
+class SyncAction:
+    group: str
+    name: str
+    participants: tuple[SyncActionParticipant, ...]
+    other_objects: tuple[TagReference | None, ...]
+    weapon_class: str = 'any'
+
+
+@dataclass(frozen=True)
 class AnimationGraphIkChain:
     name: str
     start_node: str
     effector_node: str
+
+
+@dataclass(frozen=True)
+class AnimationGraphWeaponIkPoint:
+    source_marker: str
+    destination_marker: str
+    pole: tuple[float, ...]
 
 
 class AnimationGraphIkChainInput(Protocol):
@@ -213,6 +239,49 @@ class AnimationGraphTag(BlenderTag, TagDocument):
             return [name for name in names if contains in name]
         return names
 
+    def sync_actions(self) -> list[SyncAction]:
+        if self.game not in REACH_PLUS_GAMES:
+            return []
+        names = self.animation_names()
+        content = self.required_field(self.tag.root(), 'content').as_struct()
+        if content is None:
+            return []
+        records = []
+        for mode in self.block(content, 'modes'):
+            for weapon_class in self.block(mode, 'weapon class'):
+                groups = weapon_class.field('sync actions groups')
+                if groups is None or (entries := groups.as_block()) is None:
+                    continue
+                for group in entries:
+                    for action in self.block(group, 'sync actions'):
+                        participants = []
+                        for participant in self.block(action, 'same type participants'):
+                            if self.optional_flag(participant, 'flags', 'Disabled'):
+                                continue
+                            reference = self.required_field(participant, 'animation').as_struct()
+                            if reference is None:
+                                continue
+                            index = int(self.value(reference, 'animation'))
+                            if int(self.value(reference, 'graph index')) != -1 or not 0 <= index < len(names):
+                                continue
+                            offset = cast(ArrayValue, self.value(participant, 'start offset'))
+                            facing = cast(ArrayValue, self.value(participant, 'start facing'))
+                            participants.append(SyncActionParticipant(
+                                names[index], self.optional_flag(participant, 'flags', 'Initiator'),
+                                tuple(offset.to_array()), tuple(facing.to_array()),
+                            ))
+                        if participants:
+                            others = tuple(
+                                self.reference(participant, 'object type', skip_unsupported=True)
+                                for participant in self.block(action, 'other participants')
+                                if not self.optional_flag(participant, 'flags', 'Disabled')
+                            )
+                            records.append(SyncAction(
+                                str(self.value(group, 'name')), str(self.value(action, 'name')),
+                                tuple(participants), others, str(self.value(weapon_class, 'label') or 'any'),
+                            ))
+        return records
+
     def _animation_path_index(self, element: blam_tags.TagStruct) -> int:
         animation = self.required_field(element, 'animation').as_struct()
         if animation is None:
@@ -331,7 +400,7 @@ class AnimationGraphTag(BlenderTag, TagDocument):
                     sets_field = weapon_type.field('sets')
                     sets = None if sets_field is None else sets_field.as_block()
                     if sets is None:
-                        set_records = ((weapon_type, type_tokens + ['any']),)
+                        set_records = ((weapon_type, type_tokens),)
                     else:
                         set_records = tuple(
                             (animation_set,
@@ -369,13 +438,15 @@ class AnimationGraphTag(BlenderTag, TagDocument):
 
                         for transition in self.block(animation_set, 'transitions'):
                             if self.game in {'halo2', 'halo3', 'halo3odst'}:
-                                source_state = str(self.value(transition, 'full name'))
+                                source_state = str(self.value(
+                                    self.required_field(transition, 'state info').as_struct(), 'state name'))
                             else:
                                 source_state = str(self.value(transition, 'state name'))
                             for destination in self.block(transition, 'destinations'):
                                 if self.game in {'halo2', 'halo3', 'halo3odst'}:
-                                    destination_mode = str(self.value(destination, 'full name'))
-                                    destination_state = str(self.value(destination, 'mode'))
+                                    destination_mode = str(self.value(destination, 'mode'))
+                                    destination_state = str(self.value(
+                                        self.required_field(destination, 'state info').as_struct(), 'state name'))
                                 else:
                                     destination_mode = str(self.value(destination, 'mode name'))
                                     destination_state = str(self.value(destination, 'state name'))
@@ -398,7 +469,8 @@ class AnimationGraphTag(BlenderTag, TagDocument):
         paths = self.animation_state_paths()
         renames = renames_from_paths(paths)
         rename_pairs = set(renames)
-        copies = copies_from_paths(paths) if self.game != 'halo1' else []
+        prefix_size = 3 if self.game in {'halo2', 'halo3', 'halo3odst'} else 4
+        copies = copies_from_paths(paths, prefix_size=prefix_size) if self.game != 'halo1' else []
         covered_renames: set[tuple[str, str]] = set()
         existing_copies = {
             (animation_name_key(item.source_name), animation_name_key(item.name))
@@ -419,10 +491,12 @@ class AnimationGraphTag(BlenderTag, TagDocument):
                     break
             if not eligible:
                 continue
-            converted_source = (convert_animation_name_for_project(
-                source, self.game, target_game) if convert_names else source)
-            converted_destination = (convert_animation_name_for_project(
-                destination, self.game, target_game) if convert_names else destination)
+            converted_source, converted_destination = source, destination
+            if convert_names and target_game:
+                converted_source = convert_animation_copy_for_project(source, self.game, target_game)
+                converted_destination = convert_animation_copy_for_project(destination, self.game, target_game)
+                if converted_source is None or converted_destination is None:
+                    continue  # Keep individual renames when a hierarchy cannot be represented.
             if animation_name_key(converted_source) == animation_name_key(converted_destination):
                 continue
             key = (animation_name_key(converted_source), animation_name_key(converted_destination))
@@ -823,6 +897,25 @@ class AnimationGraphTag(BlenderTag, TagDocument):
         """Compatibility name for callers that only need skeleton ordering."""
         return [node.name for node in self.nodes()]
 
+    def _imposter_node_fields(self):
+        for node in self.block(self._definitions(), 'skeleton nodes'):
+            field = node.field('additional flags')
+            options = None if field is None else field.options()
+            if options is not None and options.is_flags:
+                for _, name, enabled in options.flags:
+                    if name == 'important for imposter':
+                        yield str(self.value(node, 'name')), field, enabled
+                        break
+
+    def imposter_node_flags(self) -> dict[str, bool]:
+        return {name: enabled for name, _, enabled in self._imposter_node_fields()}
+
+    def set_imposter_node_flags(self, flags: dict[str, bool]) -> None:
+        for name, field, enabled in self._imposter_node_fields():
+            if name in flags and enabled != flags[name]:
+                field.set_flag('important for imposter', flags[name])
+                self.tag_has_changes = True
+
     def additional_nodes(self) -> list[AnimationGraphDefaultNode]:
         records: list[AnimationGraphDefaultNode] = []
         field = self.tag.root().field('additional node data')
@@ -952,6 +1045,106 @@ class AnimationGraphTag(BlenderTag, TagDocument):
             chains.append(AnimationGraphIkChain(name, node_names[start], node_names[effector]))
         return chains
 
+    def _direct_ik_tables(self):
+        root = self.tag.root()
+        if self.game == 'halo1':
+            return self.block(root, 'units'), 'ik points', 'weapons', 'name', 'ik point'
+        content = root.field('content')
+        content = content.as_struct() if content is not None else None
+        return (self.block(content, 'modes') if content is not None else (),
+                'mode ik', 'weapon class', 'label', 'weapon ik')
+
+    @staticmethod
+    def _direct_ik_block(record, name):
+        if record is None:
+            return ()
+        # The Halo 2 schema retains the tag editor's field metadata suffix.
+        field = record.field(name) or record.field(name + '|AABBCC')
+        return field.as_block() if field is not None else ()
+
+    def has_preview_ik(self) -> bool:
+        chains = self._definitions().field('ik chains')
+        if chains is not None and chains.as_block():
+            return True
+        modes, mode_ik, classes, _, weapon_ik = self._direct_ik_tables()
+        return any(self._direct_ik_block(mode, mode_ik)
+                   or any(self._direct_ik_block(weapon, weapon_ik) for weapon in self.block(mode, classes))
+                   for mode in modes)
+
+    def direct_ik_points(self, animation_name) -> tuple[dict[str, str], dict[str, str]]:
+        """Return source-to-target marker pairs for Mode IK and Weapon IK."""
+        modes, mode_ik, classes, class_label, weapon_ik = self._direct_ik_tables()
+        by_mode = {str(self.value(mode, 'label')).casefold(): mode for mode in modes}
+        default_mode = by_mode.get('any')
+        mode = by_mode.get(animation_name.mode.casefold(), default_mode)
+        if mode is None:
+            return {}, {}
+
+        def find_class(mode):
+            weapons = {str(self.value(weapon, class_label)).casefold(): weapon for weapon in self.block(mode, classes)}
+            return weapons.get(animation_name.weapon_class.casefold(), weapons.get('any'))
+
+        weapon = find_class(mode)
+        if weapon is None and default_mode is not None and mode is not default_mode:
+            weapon = find_class(default_mode)
+
+        def pairs(record, field):
+            return {str(self.value(point, 'marker')).casefold(): str(self.value(point, 'attach to marker')).casefold()
+                    for point in self._direct_ik_block(record, field)}
+
+        return pairs(mode, mode_ik), pairs(weapon, weapon_ik)
+
+    def weapon_ik_points(self, animation_name, animation_index: int, target_usage: str):
+        """Resolve the closest graph IK set along the animation's state path."""
+        def entries(record, field_name):
+            field = record.field(field_name)
+            block = field.as_block() if field is not None else None
+            return block if block is not None else ()
+
+        definitions = self._definitions()
+        sets = entries(definitions, 'ik sets')
+        points = entries(definitions, 'ik data')
+        content = self.tag.root().field('content')
+        if not sets or not points or content is None or (record := content.as_struct()) is None:
+            return ()
+        set_index = -1
+
+        def update_set(record):
+            nonlocal set_index
+            field = record.field('ik set')
+            if field is not None and 0 <= int(field.value) < len(sets):
+                set_index = int(field.value)
+
+        for field_name, label in zip(('modes', 'weapon class', 'weapon type', 'sets'),
+                                     (animation_name.mode, animation_name.weapon_class,
+                                      animation_name.weapon_type, animation_name.set)):
+            records = {str(self.value(item, 'label')).casefold(): item for item in entries(record, field_name)}
+            record = records.get(label.casefold(), records.get('any'))
+            if record is None:
+                break
+            update_set(record)
+        if record is not None:
+            for field_name in ('actions', 'overlay animations'):
+                for entry in entries(record, field_name):
+                    if (str(self.value(entry, 'label')).casefold() == animation_name.state.casefold()
+                            and self._animation_path_index(entry) == animation_index):
+                        update_set(entry)
+
+        result = []
+        if set_index >= 0:
+            for record in entries(sets[set_index], 'ik points'):
+                index = int(self.value(record, 'ik point'))
+                if not 0 <= index < len(points) or self.optional_flag(record, 'flags', 'disable'):
+                    continue
+                point = points[index]
+                if str(self.value(point, 'attach to')).replace(' ', '_').casefold() != target_usage:
+                    continue
+                pole = cast(ArrayValue, self.value(point, 'pole marker'))
+                result.append(AnimationGraphWeaponIkPoint(str(self.value(point, 'source marker')),
+                                                          str(self.value(point, 'destination marker')),
+                                                          tuple(pole.to_array())))
+        return result
+
     @staticmethod
     def _ik_target_bone_name(chain_name: str, target_kind: str) -> str:
         return f'{chain_name}_{target_kind}_target'
@@ -1048,6 +1241,31 @@ class AnimationGraphTag(BlenderTag, TagDocument):
         if self._definitions().field('imported events') is None:
             return None
         return self.reference(self._definitions(), 'imported events')
+
+    def frame_event_offsets(self, animation_name: str, event_type: str) -> tuple[int, ...]:
+        """Return matching frame indices in the graph's native sample rate."""
+        from .frame_event_list import FrameEventListTag
+
+        key = animation_name_key(animation_name)
+        frames = set()
+        for animation in self.block(self._definitions(), 'animations'):
+            if animation_name_key(str(self.value(animation, 'name'))) != key:
+                continue
+            holder = animation
+            if animation.field('frame events') is None:
+                shared_field = animation.field('shared animation data')
+                shared = shared_field.as_block() if shared_field is not None else None
+                if not shared:
+                    continue
+                holder = shared[0]
+            for event in self.block(holder, 'frame events'):
+                if canonical_frame_event(self._event_enum(self.value(event, 'type'))) == event_type:
+                    frames.add(int(self.value(event, 'frame')))
+        reference = self.frame_event_list()
+        if reference is not None and self.path_exists(reference):
+            with FrameEventListTag(path=reference) as event_list:
+                frames.update(event_list.frame_event_offsets(animation_name, event_type))
+        return tuple(sorted(frames))
 
     def events_from_blender(self, blender_animations: dict[str, object] | None = None) -> None:
         definitions = self._definitions()
@@ -1542,6 +1760,25 @@ class AnimationGraphTag(BlenderTag, TagDocument):
             events = converted_events
         return apply_event_map_to_blender(events, imported_animations)
 
+    def replacement_corrections_match_automatic(self, index: int) -> bool:
+        from .replacement_correction import matches_automatic
+        return self.game == 'reach' and matches_automatic(self.tag, index)
+
+    def setup_replacement_corrections(self, requested, previous, read_skeletons):
+        from .replacement_correction import reconcile, Update
+        if self.game != 'reach':
+            raise ValueError('Automatic replacement corrections are supported for Reach only')
+        if not any(space == 'local' or key in previous for key, (space, _) in requested.items()):
+            return Update([], dict(previous))
+        # Validate and edit a detached document; a failed plan cannot leave a
+        # partially updated graph, even when a caller catches the exception.
+        candidate = type(self.tag).read_from_bytes(self.tag.write_to_bytes())
+        update = reconcile(candidate, requested, previous, read_skeletons)
+        if update.changed:
+            self._tag = candidate
+            self.tag_has_changes = True
+        return update
+
     def setup_overlay_groups(self, animation_names: Iterable[str] = (), *,
                              profile: str = 'auto', previous=None,
                              overrides=None, dry_run: bool = False):
@@ -1839,7 +2076,7 @@ class AnimationGraphTag(BlenderTag, TagDocument):
                     self.required_field(group, 'Desired Mesh Count').set(frame_count)
             self.tag_has_changes = True
 
-    def set_world_animations(self, animation_names: Iterable[str]) -> None:
+    def set_world_animations(self, animation_names: Iterable[str], *, enabled: bool = True) -> None:
         # Sidecar/export names use colon-separated graph paths, while H1 Tool
         # writes the same names with spaces into model_animations.
         targets = {name.replace(' ', ':') for name in animation_names}
@@ -1859,7 +2096,7 @@ class AnimationGraphTag(BlenderTag, TagDocument):
                 flags = self.required_field(shared[0], 'internal flags')
             else:
                 continue
-            flags.set_flag('world relative', True)
+            flags.set_flag('world relative', enabled)
             self.tag_has_changes = True
 
     def update_vehicle_suspension(

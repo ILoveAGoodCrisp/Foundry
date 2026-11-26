@@ -51,12 +51,8 @@ class CheapLightTag(BlenderTag, TagDocument):
             strength_node = intensity_function.to_blend_nodes(name=intensity_function_name, normalize=True)
         
         if attachment is not None:
-            if intensity_function.input:
-                attachment.function_names.add(intensity_function.input)
-            if intensity_function.range and intensity_function.is_ranged:
-                attachment.function_names.add(intensity_function.range)
-            if intensity_function.output_modifier and intensity_function.output_modifier_type.value > 0:
-                attachment.function_names.add(intensity_function.output_modifier)
+            from .connected_material import function_attributes
+            attachment.function_names.update(function_attributes(color_node) | function_attributes(strength_node))
 
         utils.make_halo_light(data, primary_scale, secondary_scale, color_node, strength_node, game=self.game, new_import=True)
         

@@ -7,69 +7,41 @@ class ObjectTag(BlenderTag, ObjectDocument):
     def __init__(self, path='', *, tag_must_exist=False, **kwargs):
         super().__init__(path, tag_must_exist=tag_must_exist, **kwargs)
 
-    def functions_to_blender(self):
-        from .connected_material import Function, game_functions
-        from .function_driver import Halo1Function, ObjectFunctions
+    def read_object_functions(self):
+        from .. import utils
+        from .connected_material import Function, GameFunctionType, game_functions
+        from .function_driver import Halo1Function
+
+        result = {}
         if self.game == 'halo1':
             object_struct = self.object_struct()
             inputs = self.get_halo1_function_inputs()
             inputs = {name: source.replace(' ', '_') if source.replace(' ', '_') in game_functions
                       else source for name, source in inputs.items()}
-            result = ObjectFunctions()
             for index, element in enumerate(self.block(object_struct, 'functions')):
                 if index >= 4:
                     break
                 name = f'{chr(97 + index)} out'
                 function = Halo1Function.read(self, element, inputs)
-                result.decoded[name] = function
-                result[name] = []
+                result[name] = function
                 usage = str(self.value(element, 'usage')).strip()
                 if usage and usage != name:
-                    result.decoded[usage] = function
-                    result[usage] = []
+                    result[usage] = function
             return result
-        candidates = [e for e in self.block(self.object_struct(), 'functions')
-                      if self.value(e, 'export name').strip()
-                      and self.value(e, 'export name') != self.value(e, 'import name')
-                      and self.value(e, 'export name') not in game_functions]
-        if not candidates:
-            return {}
-        decoded = {}
-        try:
-            for element in candidates:
+        for element in self.block(self.object_struct(), 'functions'):
+            name = self.value(element, 'export name')
+            builtin = game_functions.get(name)
+            if (not name.strip() or name == self.value(element, 'import name')
+                    or (builtin is not None and builtin.function_type != GameFunctionType.OBJECT)):
+                continue
+            try:
                 function = Function()
                 function.from_native_object(self, element)
-                decoded[self.value(element, 'export name')] = function
-        except ValueError as exc:
-            raise ValueError(
-                f'Cannot decode native object functions in {self.system_path}: {exc}') from exc
-        for name, function in decoded.items():
-            function.make_node_group(name)
-        dependencies = ObjectFunctions(decoded=decoded)
-        for name, function in decoded.items():
-            if self.game in {'reach', 'halo3', 'halo3odst'}:
-                # The importer evaluates decoded functions on each object's
-                # properties. A shared shader helper must read that value;
-                # baking a particular object's curve into a globally named
-                # group makes other objects with the same export name inherit it.
-                tree = function.make_node_group(name)
-                tree.nodes.clear()
-                output = tree.nodes.new('NodeGroupOutput'); output.location = (240, 0)
-                attribute = tree.nodes.new('ShaderNodeAttribute'); attribute.location = (0, 0)
-                attribute.attribute_type = 'INSTANCER'; attribute.attribute_name = name
-                tree.links.new(attribute.outputs['Fac'], output.inputs[0])
-            else:
-                function.to_blend_nodes(name=name)
-            dependencies[name] = []
-            if function.input.strip():
-                dependencies[name].append(function.input)
-            for dependency in (function.range, function.scale_by,
-                               function.turn_off_with):
-                if dependency.strip():
-                    dependencies[name].append(
-                        dependency if self.game == 'halo2' or dependency not in decoded
-                        else decoded[dependency].input)
-        return dependencies
+            except ValueError as exc:
+                utils.print_warning(f'{self.path}: could not read object function {name!r} ({exc})')
+                continue
+            result[name] = function
+        return result
 
     def attachments_to_blender(self, armature, markers, parent_collection):
         records = [record for record in self.get_attachments()

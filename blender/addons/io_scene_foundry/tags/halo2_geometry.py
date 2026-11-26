@@ -5,10 +5,114 @@ surface. The parallel collision leaf supplies BSP2D trees for that node's
 plane. Only those trees' surfaces may own the referenced render triangle.
 """
 from collections import defaultdict
-from math import isclose
+from dataclasses import replace
+from math import dist, isclose
 
 from .classic_geometry import _area, _subtract
 from .prefab import StructureBspSurfaceMapping
+
+
+# Tag-space tolerance, independent of the Blender import scale. The relative
+# area cap below keeps genuinely small surfaces from being discarded.
+_COVERAGE_TOLERANCE = 2e-5
+
+
+def _area_tolerance(polygon, area):
+    perimeter = sum(dist(a, b) for a, b in zip(polygon, polygon[1:] + polygon[:1]))
+    return min(area * .001, _COVERAGE_TOLERANCE * perimeter)
+
+
+def _surface_coverage(points, plane, candidates):
+    """Return real render matches and the collision area they do not cover.
+
+    A leaf reference identifies candidate surfaces, not complete coverage.
+    Reject rounding-sized edge contacts, then subtract the union of the
+    accepted triangles. Work relative to one corner to avoid cancellation.
+    """
+    origin = points[0]
+    drop = max(range(3), key=lambda axis: abs(plane[axis]))
+    axes = [axis for axis in range(3) if axis != drop]
+
+    def project(vertices):
+        return [tuple(p[a] - origin[a] for a in axes) for p in vertices]
+
+    polygon = project(points)
+    area = _area(polygon)
+    if not area:
+        return (), []
+    # BSP surfaces are normally convex. Triangulate a concave outline before
+    # clipping so disconnected remainders cannot become a bridged polygon.
+    turns = [(b[0]-a[0])*(c[1]-b[1]) - (b[1]-a[1])*(c[0]-b[0])
+             for a, b, c in zip(polygon, polygon[1:]+polygon[:1], polygon[2:]+polygon[:2])]
+    if min(turns) < -area*1e-12 and max(turns) > area*1e-12:
+        from mathutils import Vector
+        from mathutils.geometry import tessellate_polygon
+        corners = [Vector((x, y, 0)) for x, y in polygon]
+        parts = [[polygon[p] if isinstance(p, int) else (p.x, p.y) for p in tri]
+                 for tri in tessellate_polygon([corners])]
+    else:
+        parts = [polygon]
+
+    matches, cutters = [], []
+    for identity, vertices in candidates:
+        clip = project(vertices)
+        overlaps = [_subtract(part, clip)[1] for part in parts]
+        overlap = sum(_area(piece) for piece in overlaps)
+        limit = min(area, _area(clip))
+        tolerance = sum(_area_tolerance(piece, limit) for piece in overlaps if piece)
+        if overlap > max(1e-20, tolerance):
+            matches.append(identity)
+            cutters.append(clip)
+    if not matches:
+        return (), [points]
+
+    remaining = parts
+    for clip in cutters:
+        remaining = [piece for part in remaining for piece in _subtract(part, clip)[0]]
+    if sum(_area(piece) for piece in remaining) <= _area_tolerance(polygon, area):
+        return tuple(matches), []
+
+    def unproject(piece):
+        result = []
+        for point in piece:
+            vertex = list(origin)
+            for axis, component in zip(axes, point):
+                vertex[axis] += component
+            vertex[drop] -= sum(plane[axis] * point[i] for i, axis in enumerate(axes)) / plane[drop]
+            result.append(tuple(vertex))
+        return result
+
+    return tuple(matches), [unproject(piece) for piece in remaining
+                            if _area(piece) > _area_tolerance(piece, area)]
+
+
+def _retain_collision_remainders(record, mappings, meshes):
+    """Append editable collision fragments without changing source indices."""
+    vertices, surfaces, polygons = list(record.vertices), list(record.surfaces), list(record.polygons)
+    resolved = []
+    fragments = []
+    for surface, polygon, pairs in zip(record.surfaces, record.polygons, mappings, strict=True):
+        if not pairs or surface.invalid:
+            resolved.append(StructureBspSurfaceMapping(surface.index, (), ()))
+            continue
+        candidates = []
+        for face, section in sorted(pairs):
+            mesh = meshes[section]
+            candidates.append(((face, section), [mesh.positions[i] for i in mesh.indices[face*3:face*3+3]]))
+        accepted, remaining = _surface_coverage(
+            [record.vertices[i] for i in polygon], record.planes[surface.plane_index], candidates)
+        resolved.append(StructureBspSurfaceMapping(surface.index, (), accepted))
+        # With no accepted match, the existing whole surface remains collision
+        # only. With partial coverage, import only the uncovered fragments.
+        if accepted:
+            fragments.extend((surface, piece) for piece in remaining)
+    for source, points in fragments:
+        index = len(surfaces)
+        polygons.append(tuple(range(len(vertices), len(vertices)+len(points))))
+        vertices.extend(points)
+        surfaces.append(replace(source, index=index))
+        resolved.append(StructureBspSurfaceMapping(index, (), ()))
+    return replace(record, vertices=tuple(vertices), surfaces=tuple(surfaces), polygons=tuple(polygons)), resolved
 
 
 def _strip_faces(doc, section, mesh):
@@ -147,16 +251,45 @@ def surface_mappings(doc, owner, collision, meshes, sections, *, leaves_name='le
                 _, intersection = _subtract(triangle, polygon)
                 if intersection and _area(intersection) > max(1e-12, _area(triangle) * 1e-7):
                     mappings[surface].add((face, section))
-    return record, [StructureBspSurfaceMapping(i, (), tuple(sorted(pairs)))
-                    for i, pairs in enumerate(mappings)]
+    return _retain_collision_remainders(record, mappings, meshes)
+
+
+def instance_placements(doc, instances):
+    """Pair native render instances with their authoritative H2 tag records."""
+    clusters = doc.block(doc.tag.root(), 'clusters')
+    cluster_sources = set()
+    # Clusters precede placements in the native scene. An instance may itself
+    # be named cluster_0, so take only the first native occurrence of each name.
+    for index in range(len(clusters)):
+        native = next((item for item in instances if item['mesh_type'] == 'render'
+                       and item['name'] == f'cluster_{index}' and item['object_index'] >= 0), None)
+        if native is not None:
+            cluster_sources.add(native['object_index'])
+    native = [item for item in instances if item['mesh_type'] == 'render'
+              and item['object_index'] >= 0 and item['object_index'] not in cluster_sources]
+    placements = list(doc.block(doc.tag.root(), 'instanced geometry instances'))
+    if len(native) != len(placements):
+        raise ValueError('Halo 2 native instance placements do not match tag placements')
+    definitions = doc.block(doc.tag.root(), 'instanced geometries definitions')
+    sources = {}
+    for item, row in zip(native, placements, strict=True):
+        definition = int(doc.value(row, 'instance definition'))
+        if not 0 <= definition < len(definitions):
+            raise ValueError('Halo 2 instance definition is out of range')
+        previous = sources.setdefault(definition, item['object_index'])
+        if previous != item['object_index'] or item['name'] != str(doc.value(row, 'name')):
+            raise ValueError('Halo 2 native instance identity does not match its tag definition')
+    return list(zip(native, placements, strict=True))
 
 
 def bsp_mappings(doc, meshes, instances):
     """Resolve native scene mesh IDs to cluster/instance mapping groups."""
     root = doc.tag.root()
     clusters = doc.block(root, 'clusters')
-    cluster_instances = {i['name']: i for i in instances if i['mesh_type'] == 'render'
-                         and i['name'].startswith('cluster_') and i['object_index'] >= 0}
+    cluster_instances = {}
+    for instance in instances:
+        if instance['mesh_type'] == 'render' and instance['object_index'] >= 0:
+            cluster_instances.setdefault(instance['name'], instance)
     cluster_meshes, sections, source_ids = {}, {}, {}
     for index, cluster in enumerate(clusters):
         instance = cluster_instances.get(f'cluster_{index}')
@@ -176,14 +309,9 @@ def bsp_mappings(doc, meshes, instances):
     if len(collisions):
         record, mappings = surface_mappings(doc, root, collisions[0], cluster_meshes, sections)
         groups.append((record, mappings, source_ids, True))
-    native_instances = [i for i in instances if i['mesh_type'] == 'render' and i['object_index'] >= 0
-                        and i['object_index'] not in source_ids.values()]
-    placements = list(doc.block(root, 'instanced geometry instances'))
-    if len(native_instances) != len(placements):
-        raise ValueError('Halo 2 native instance placements do not match tag placements')
     definitions = doc.block(root, 'instanced geometries definitions')
     seen = set()
-    for native, placement in zip(native_instances, placements):
+    for native, placement in instance_placements(doc, instances):
         definition_index = int(doc.value(placement, 'instance definition'))
         source = native['object_index']
         if (definition_index, source) in seen:

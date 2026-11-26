@@ -50,6 +50,7 @@ OBJECT_BLOCKS = {
     'creatures': 'creatures', 'giants': 'giants',
     'effect_scenerys': 'effect scenery', 'lights': 'light volumes',
 }
+PAIRED_PLACEMENT_GROUPS = frozenset({'*cen', '*ipd', '*ehi', '*qip', '*eap'})
 
 SALT_BLOCKS = {
     'next scenery object id salt': 'scenery', 'next block object id salt': 'crates',
@@ -58,14 +59,20 @@ SALT_BLOCKS = {
 }
 
 METADATA = {'names', 'object names', 'editor folders'}
+NEUTICLE_FIELDS = {'neuticles', 'neuticle palette'}
+CREATURE_PALETTE = 'creature palette'
+CREATURE_SELECTORS = {CREATURE_PALETTE, 'flocks', 'designer zones'}
+LIGHT_FIELDS = {'lights': 'light volumes', 'light palette': 'light volumes palette'}
+LEGACY_SOUND_CLUSTERS = 'cluster data'
 
 # These blocks address each other by index, even when only one block changed.
 DEPENDENCIES = (
     {'decals', 'decal palette'},
     {'decorators', 'decorator palette'},
     {'thespian', 'scripting data', 'character palette'},
-    {'trigger volumes', 'scenario trigger volumes mopp code', 'named location volumes'},
-    {'neuticles', 'neuticle palette'},
+    {'trigger volumes', 'scenario trigger volumes mopp code'},
+    NEUTICLE_FIELDS,
+    {'light volumes', 'light volumes palette'},
     {'scenario cluster data', 'acoustics palette', 'background sound palette',
      'sound environment palette', 'atmosphere', 'atmosphere palette',
      'atmospheric fog palette', 'weather palette', 'camera fx palette',
@@ -95,7 +102,7 @@ def _walk(struct):
             yield field
 
 
-def _fingerprint(field):
+def _fingerprint(field, *, canonical_block_counts=False):
     digest = sha256()
     layouts = {}
 
@@ -121,11 +128,21 @@ def _fingerprint(field):
         digest.update(str(len(rows)).encode())
         for row in rows:
             # Preserve unnamed flag bits and internal scalar fields as well.
-            digest.update(row.raw)
+            raw = row.raw
+            children = dynamic_fields(row)
+            if canonical_block_counts:
+                children = tuple(children)
+                raw = bytearray(raw)
+                for child in children:
+                    # Some tag writers leave the inline count stale. The
+                    # parsed child block supplies the authoritative count.
+                    if child.type_name == 'block' and child.offset + 4 <= len(raw):
+                        raw[child.offset:child.offset + 4] = len(child.as_block()).to_bytes(4, 'little')
+            digest.update(raw)
             # Scalar values are already in raw bytes. Only recurse into values
             # stored outside the row; decorator buffers can contain millions of
             # scalar fields, and walking those in Python makes every save slow.
-            for child in dynamic_fields(row):
+            for child in children:
                 visit(child)
 
     if field is not None:
@@ -260,9 +277,9 @@ def _folder_path(block, index):
     return tuple(reversed(parts))
 
 
-def _compact_metadata(document, resource, old, origins, baseline, changed):
+def _compact_metadata(document, resource, old, origins, baseline, changed, *, scenario=None, resource_tails=None):
     """Translate both newly copied scenario indices and retained local indices."""
-    roots = {'scenario': document.tag.root(), 'resource': old.root()}
+    roots = {'scenario': document.tag.root() if scenario is None else scenario, 'resource': old.root()}
     target_root = resource.tag.root()
     name_field = target_root.field('names') or target_root.field('object names')
     folder_field = target_root.field('editor folders')
@@ -333,14 +350,16 @@ def _compact_metadata(document, resource, old, origins, baseline, changed):
         field = target_root.field(name)
         if field is None or field.type_name != 'block' or name in METADATA:
             continue
-        for row in field.as_block():
+        tail = resource_tails.get(name) if resource_tails else None
+        for index, row in enumerate(field.as_block()):
+            row_origin = 'resource' if tail is not None and index >= tail else origin
             for leaf, kind in _metadata_fields(row):
                 if name_field is not None and kind == 'name':
-                    add_name(origin, int(leaf.value))
-                    leaf.set(remaps[origin][0][int(leaf.value)])
+                    add_name(row_origin, int(leaf.value))
+                    leaf.set(remaps[row_origin][0][int(leaf.value)])
                 elif folder_field is not None and kind == 'folder':
-                    add_folder(origin, int(leaf.value))
-                    leaf.set(remaps[origin][1][int(leaf.value)])
+                    add_folder(row_origin, int(leaf.value))
+                    leaf.set(remaps[row_origin][1][int(leaf.value)])
 
     for field, entries, table_index in ((name_field, names, 0), (folder_field, folders, 1)):
         if field is None:
@@ -368,6 +387,7 @@ def _compact_metadata(document, resource, old, origins, baseline, changed):
 
     if name_field is not None:
         from .scenario_objects import name_metadata, native_object_type
+        owned = set()
         for target_name, source_name in OBJECT_BLOCKS.items():
             field = target_root.field(target_name)
             if field is None or source_name == 'light volumes':
@@ -376,6 +396,10 @@ def _compact_metadata(document, resource, old, origins, baseline, changed):
                 name = row.field('name')
                 if name is None or name.value == -1:
                     continue
+                if resource_tails:
+                    if name.value in owned:
+                        raise ValueError(f'{resource.path} would assign one object name to two placements.')
+                    owned.add(name.value)
                 entry = name_field.as_block()[name.value]
                 type_field, index_field = name_metadata(entry, document.game)
                 type_field.set(native_object_type(document.game, source_name))
@@ -455,22 +479,257 @@ def _copy_layer_field(source, destination, layer):
                                    target_set.field('placements').as_block(), layer)
 
 
-def _sync_resource(document, resource, is_changed, per_bsp, baseline, partitioned=False):
+def _object_palette_key(row):
+    ref = row.field('name').value
+    return (ref[0], ref[1].replace('\\', '/').casefold()) if ref else None
+
+
+def append_creature_palette(destination, indexed_rows):
+    return append_object_palette(destination, indexed_rows, CREATURE_PALETTE)
+
+
+def append_object_palette(destination, indexed_rows, palette):
+    """Preserve the existing selectors and map a second palette into it."""
+    from .scenario_markers import block_definition
+
+    limit = block_definition('reach', palette)['max_count']
+    keys = [_object_palette_key(row) for row in destination]
+    by_key = {key: i for i, key in reversed(tuple(enumerate(keys)))}
+    slots = {-1: -1}
+    for i, row in indexed_rows:
+        key = _object_palette_key(row)
+        if i < len(keys) and keys[i] == key:
+            slot = i
+        elif key in by_key:
+            slot = by_key[key]
+        else:
+            if len(keys) >= limit:
+                raise ValueError(f'The combined {palette} exceeds the Reach limit.')
+            slot = destination.add()
+            _copy_struct(row, destination[slot])
+            by_key[key] = slot
+            keys.append(key)
+        slots[i] = slot
+    return slots
+
+
+def _retain_linked_placements(document, source, baseline, target, old, fields, copied):
+    """Carry linked-only placements and their palette references through a paired save."""
+    from .scenario_markers import block_definition
+    from .scenario_object_resource_merge import bsp_mapping, remap_bsp_fields
+    from .scenario_objects import object_identifier
+
+    def bsp_names(owner, field):
+        return tuple(ref.RelativePath.casefold() if (ref := document.reference(row, 'structure bsp')) else None
+                     for row in document.block(owner, field))
+
+    def placement_key(row, names):
+        identity = object_identifier(row)
+        if identity is None:
+            return None
+        uid, kind, owner, bsp = identity.key
+        if owner == 0 and 0 <= bsp < len(names) and names[bsp] is not None:
+            bsp = names[bsp]
+        return uid, kind, owner, bsp
+
+    saved_bsps, draft_bsps = (bsp_names(owner, 'structure bsps') for owner in (baseline, source))
+    linked_bsps = bsp_names(old, 'structure references')
+    tails, remap = {}, None
+    for local, name, palette, _ in fields:
+        destination = document.block(target, local)
+        if local not in copied:
+            if len(destination) and draft_bsps != linked_bsps:
+                if remap is None:
+                    remap = bsp_mapping(document, source, old)
+                for row in destination:
+                    remap_bsp_fields(row, remap)
+            continue
+        previous, authored = (document.block(owner, name) for owner in (baseline, source))
+        original = document.block(old, local)
+        known = {placement_key(row, saved_bsps) for row in previous}
+        known.update(placement_key(row, draft_bsps) for row in authored)
+        retained = []
+        for index, row in enumerate(original):
+            identity = placement_key(row, linked_bsps)
+            if identity is None and row.field('type').value >= 0:
+                raise ValueError(f'Assign scenario IDs to the linked {name} before saving their resource.')
+            if identity is not None and identity not in known:
+                retained.append(index)
+        if len(destination) + len(retained) > block_definition('reach', name)['max_count']:
+            raise ValueError(f'Keeping the linked {name} would exceed the Reach placement limit.')
+        previous_palette = {_object_palette_key(row) for row in document.block(baseline, palette)}
+        old_palette = document.block(old, palette)
+        used = {original[i].field('type').value for i in retained}
+        if any(not -1 <= slot < len(old_palette) for slot in used):
+            raise ValueError(f'The linked {name} use an invalid palette slot.')
+        retained_palette = ((i, row) for i, row in enumerate(old_palette)
+                            if i in used or _object_palette_key(row) not in previous_palette)
+        slots = append_object_palette(document.block(target, palette), retained_palette, palette)
+        if not retained:
+            continue
+        if remap is None:
+            remap = bsp_mapping(document, source, old)
+        tails[local] = len(destination)
+        for index in retained:
+            row = destination[destination.paste(len(destination), original.snapshot(index))]
+            remap_bsp_fields(row, remap)
+            slot = row.field('type')
+            slot.set(slots[slot.value])
+    return tails
+
+
+def _sync_linked_creatures(document, resource, original, changed, baseline):
+    source, target = document.tag.root(), resource.tag.root()
+    stored = target.field('creatures')
+    placements = stored.as_block()
+    old_palette = original.root().field(CREATURE_PALETTE).as_block()
+    authored = baseline.field(CREATURE_PALETTE).as_block()
+    if 'creatures' in changed:
+        # Leave the regular placement writer in charge only when the main
+        # tag represents the placement data already stored in the resource.
+        same_palette = all(0 <= i < min(len(old_palette), len(authored)) and
+                           _object_palette_key(old_palette[i]) == _object_palette_key(authored[i])
+                           for row in placements if (i := row.field('type').value) != -1)
+        if len(placements) and (not same_palette or _fingerprint(stored) != _fingerprint(baseline.field('creatures'))):
+            raise ValueError('Merge the linked Creatures resource before saving changes to its placements.')
+        return None
+    if 'structure bsps' in changed and len(placements):
+        raise ValueError('Merge the linked Creatures resource before changing its BSP references.')
+    if CREATURE_SELECTORS & changed:
+        destination = target.field(CREATURE_PALETTE).as_block()
+        destination.copy_from(source.field(CREATURE_PALETTE).as_block())
+        used = {row.field('type').value for row in placements}
+        primary = {_object_palette_key(row) for row in authored}
+        retained = ((i, row) for i, row in enumerate(old_palette) if i in used or _object_palette_key(row) not in primary)
+        slots = append_creature_palette(destination, retained)
+        for row in placements:
+            field = row.field('type')
+            if field.value not in slots:
+                raise ValueError('The linked Creatures resource has an invalid placement palette index.')
+            field.set(slots[field.value])
+    if changed & METADATA:
+        _compact_metadata(document, resource, original, {'creatures': 'resource'}, baseline, changed)
+    elif not CREATURE_SELECTORS & changed:
+        return False
+    return resource.tag.write_to_bytes() != original.write_to_bytes()
+
+
+def _sync_linked_lights(document, resource, original, changed, baseline):
+    target = resource.tag.root()
+    if changed.intersection(LIGHT_FIELDS.values()):
+        stored = {name: _fingerprint(target.field(name)) for name in LIGHT_FIELDS if len(target.field(name).as_block())}
+        if any(stamp != _fingerprint(baseline.field(LIGHT_FIELDS[name])) for name, stamp in stored.items()):
+            # Foundry stores only used names and folders in the resource. Try
+            # that projection before deciding the placement data diverges.
+            for local, authored in LIGHT_FIELDS.items():
+                _copy_field(baseline.field(authored), target.field(local))
+            _compact_metadata(document, resource, original, {'lights': 'scenario'}, baseline, set(), scenario=baseline)
+            if any(stamp != _fingerprint(target.field(name)) for name, stamp in stored.items()):
+                raise ValueError('Merge the linked Light Volumes resource before saving changes to its lights.')
+        return None
+    if 'structure bsps' in changed and len(target.field('lights').as_block()):
+        raise ValueError('Merge the linked Light Volumes resource before changing its BSP references.')
+    if changed & METADATA:
+        _compact_metadata(document, resource, original, {'lights': 'resource'}, baseline, changed)
+        return resource.tag.write_to_bytes() != original.write_to_bytes()
+    return False
+
+
+def _guard_linked_cutscenes(document, resource, original, changed, baseline):
+    from .scenario_cutscene_resource_merge import FIELDS
+
+    target = resource.tag.root()
+    for local, primary in FIELDS:
+        field = target.field(local)
+        if primary not in changed or field is None or not len(field.as_block()):
+            continue
+        stored = _fingerprint(field)
+        old = baseline.field(primary)
+        if stored == _fingerprint(old):
+            continue
+        if local == 'flags':
+            # The sidecar keeps a compact editor folder table. Compare the
+            # same projection that an ordinary paired save would write.
+            _copy_field(old, field)
+            _compact_metadata(document, resource, original, {'flags': 'scenario'}, baseline, set(), scenario=baseline)
+            if stored == _fingerprint(field):
+                continue
+        raise ValueError(f'Merge Cutscenes before saving changes to the different split {primary}.')
+
+
+def _sync_resource(document, resource, is_changed, per_bsp, baseline, partitioned=False, *, prepared_decorators=False):
     source = document.tag.root()
     original = TagDocument(resource.path, tags_root=document.tags_root, game=document.game,
                            definitions=document.definitions, must_exist=True).tag
     target = resource.tag.root()
     mapping = {f.clean_name: _source_name(f.clean_name, source) for f in target.fields()
                if f.clean_name and source.field(_source_name(f.clean_name, source)) is not None}
+    ignored = {LEGACY_SOUND_CLUSTERS} if document.game == 'reach' and resource.tag.group_tag == '*sce' else set()
+    for name in ignored:
+        # Reach uses the main scenario or the separate cluster resource. Keep
+        # the old embedded records exactly as stored in the sound resource.
+        mapping.pop(name, None)
     object_resource = any(target.field(name) is not None for name in OBJECT_BLOCKS)
     relevant = set(mapping.values())
     if object_resource:
         relevant.add('object_salts')
     if resource.system_path.suffix == '.scenario_cinematics_resource':
         relevant.add('cinematics')
+    linked_creatures = (document.game == 'reach' and resource.tag.group_tag == '*rea'
+                        and target.field('creatures') is not None and target.field(CREATURE_PALETTE) is not None)
+    paired_placements = (document.game == 'reach' and not (per_bsp or partitioned)
+                         and resource.tag.group_tag in PAIRED_PLACEMENT_GROUPS)
+    if linked_creatures:
+        relevant.update(CREATURE_SELECTORS)
+    linked_performances = document.game == 'reach' and resource.tag.group_tag == 'prf*' and not (per_bsp or partitioned)
+    if linked_performances:
+        from . import scenario_performance_resource_merge
+        relevant.update(scenario_performance_resource_merge.SHARED)
     changed = {name for name in relevant if is_changed(name)}
     if not changed:
         return False
+    if linked_performances:
+        return scenario_performance_resource_merge.sync(document, resource, original, changed, baseline)
+    if document.game == 'reach' and resource.tag.group_tag in {'sky*', 'cub*', 'sslt'} and not (per_bsp or partitioned):
+        from . import scenario_lighting_resource_merge
+        return scenario_lighting_resource_merge.sync(document, resource, original, changed, baseline)
+    if document.game == 'reach' and resource.tag.group_tag == 'trg*' and not (per_bsp or partitioned):
+        from . import scenario_trigger_resource_merge
+        scenario_trigger_resource_merge.guard_paired_save(document, baseline, original.root(), changed)
+    if document.game == 'reach' and resource.tag.group_tag == 'cin*' and not (per_bsp or partitioned):
+        _guard_linked_cutscenes(document, resource, original, changed, baseline)
+    if document.game == 'reach' and resource.tag.group_tag == 'dc*s' and 'decorators' in changed:
+        if not resource.system_path.is_relative_to(document.tags_root):
+            raise ValueError('Prepare a Resource Copy or merge Decorators before saving to another tag folder.')
+        if not (prepared_decorators or per_bsp or partitioned):
+            field = original.root().field('decorators')
+            if field is not None and len(field.as_block()) and _fingerprint(field) != _fingerprint(baseline.field('decorators')):
+                raise ValueError('Merge Decorators before replacing its different split source or saved bindings.')
+    if linked_creatures:
+        preserved = _sync_linked_creatures(document, resource, original, changed, baseline)
+        if preserved is not None:
+            return preserved
+    if document.game == 'reach' and resource.tag.group_tag == '*igh' and all(target.field(name) is not None for name in LIGHT_FIELDS):
+        preserved = _sync_linked_lights(document, resource, original, changed, baseline)
+        if preserved is not None:
+            return preserved
+    if ((paired_placements or (document.game == 'reach' and resource.tag.group_tag == 'dgr*'))
+            and changed <= METADATA | {'object_salts'}):
+        # A name or folder edit elsewhere must leave the linked placement and
+        # device group tables in their original namespaces.
+        if not changed & METADATA:
+            return False
+        origins = {name: 'resource' for name in mapping if name not in METADATA}
+        _compact_metadata(document, resource, original, origins, baseline, changed)
+        return resource.tag.write_to_bytes() != original.write_to_bytes()
+    emitter_fields = (NEUTICLE_FIELDS
+                      if document.game == 'reach' and resource.tag.group_tag == '*fsc' else set())
+    if changed <= emitter_fields:
+        # Emitters have their own palette and use no object/BSP/folder indices.
+        # Leave linked effect placements and their metadata in their original namespace.
+        for name in NEUTICLE_FIELDS:
+            _copy_field(source.field(name), target.field(name))
+        return resource.tag.write_to_bytes() != original.write_to_bytes()
     layer = _layer_index(document, resource, per_bsp) if partitioned or per_bsp else None
 
     # Some stock H2 resources omit the trailing editor-folder table entirely.
@@ -492,16 +751,34 @@ def _sync_resource(document, resource, is_changed, per_bsp, baseline, partitione
         target = resource.tag.root()
         mapping['cinematics'] = 'cinematics'
 
-    origins = {f.clean_name: 'resource' for f in target.fields() if f.clean_name not in METADATA}
+    origins = {f.clean_name: 'resource' for f in target.fields() if f.clean_name not in METADATA | ignored}
     # Placements, palettes, groups and salts form a unit. Replacing any of them
     # must not leave a sibling category addressing an obsolete palette/table.
     object_fields = {name for name in mapping if (
         name in OBJECT_BLOCKS or name in {'device groups', 'going away', 'neuticles'} or
         ('palette' in name and name not in {
             'acoustics palette', 'atmosphere palette', 'camera fx palette', 'weather palette'}))}
+    object_fields.difference_update(emitter_fields)
     object_dependencies = {mapping[name] for name in object_fields} | {
         'object names', 'editor folders', 'structure bsps'}
     replace_objects = object_resource and bool(object_dependencies.intersection(changed))
+    object_updates = object_fields if replace_objects else set()
+    paired_fields = ()
+    if paired_placements and replace_objects:
+        from .scenario_object_resource_merge import GROUPS
+        paired_fields = next(fields for group, fields in GROUPS.values() if group == resource.tag.group_tag)
+        if 'structure bsps' not in changed:
+            # A Reach scenery resource also holds crates. Copy only the
+            # changed placement and palette pairs within the shared file.
+            object_updates = {field for local, name, palette, _ in paired_fields
+                              if name in changed or palette in changed for field in (local, palette)}
+    if (replace_objects and document.game == 'reach' and resource.tag.group_tag == 'dgr*'
+            and 'device groups' in object_fields and 'device groups' not in changed):
+        authored = tuple(row.field('name').value for row in source.field('device groups').as_block())
+        stored = tuple(row.field('name').value for row in target.field('device groups').as_block())
+        if authored != stored:
+            from .scenario_devices import guard_linked_lights
+            guard_linked_lights(document, authored, loaded_groups=original.root())
     replace_structure = ('structure references' in mapping and
                          (replace_objects or bool(changed - METADATA)))
     updates = set(changed)
@@ -511,7 +788,7 @@ def _sync_resource(document, resource, is_changed, per_bsp, baseline, partitione
     for name, source_name in mapping.items():
         if name in METADATA:
             continue
-        if (source_name in updates or replace_objects and name in object_fields
+        if (source_name in updates or name in object_updates
                 or replace_structure and name == 'structure references'
                 or 'structure bsps' in changed and 'structure references' in mapping):
             if layer is not None and (name in OBJECT_BLOCKS or name in {'decals', 'decorators'}):
@@ -520,7 +797,14 @@ def _sync_resource(document, resource, is_changed, per_bsp, baseline, partitione
                 _copy_field(source.field(source_name), target.field(name))
             origins[name] = 'scenario'
 
+    resource_tails = (_retain_linked_placements(document, source, baseline, target, original.root(),
+                                                 paired_fields, object_updates) if paired_fields else None)
     salts = source.field('object_salts')
+    if linked_creatures and replace_objects:
+        primary = {_object_palette_key(row) for row in baseline.field(CREATURE_PALETTE).as_block()}
+        palette = target.field(CREATURE_PALETTE).as_block()
+        old_palette = original.root().field(CREATURE_PALETTE).as_block()
+        append_creature_palette(palette, ((i, row) for i, row in enumerate(old_palette) if _object_palette_key(row) not in primary))
     if salts is not None and object_resource:
         from .scenario_objects import native_object_type
         for field in target.fields():
@@ -530,19 +814,28 @@ def _sync_resource(document, resource, is_changed, per_bsp, baseline, partitione
                               if target.field(name) is not None), None)
             if block is not None and block != 'light volumes':
                 index = native_object_type(document.game, block)
-                field.set(salts.as_array()[index].field('salt').value)
+                salt = salts.as_array()[index].field('salt').value
+                field.set(max(salt, field.value) if paired_placements else salt)
 
-    _compact_metadata(document, resource, original, origins, baseline, changed)
-    return resource.tag.write_to_bytes() != original.write_to_bytes()
+    _compact_metadata(document, resource, original, origins, baseline, changed, resource_tails=resource_tails)
+    updated = resource.tag.write_to_bytes() != original.write_to_bytes()
+    if (updated and document.game == 'reach' and resource.tag.group_tag == 'cin*'
+            and not resource.system_path.is_relative_to(document.tags_root)):
+        raise ValueError('Prepare a Resource Copy or merge Cutscenes before saving to another tag folder.')
+    return updated
 
 
 def _stage(path, data):
+    from .scenario_save_history import FilePayload
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(prefix=f'.{path.name}.', suffix='.tmp', dir=path.parent)
     temporary = Path(temporary)
     try:
         with os.fdopen(descriptor, 'wb') as stream:
-            stream.write(data)
+            if isinstance(data, FilePayload):
+                data.write_to(stream)
+            else:
+                stream.write(data)
         return temporary
     except BaseException:
         temporary.unlink(missing_ok=True)
@@ -550,15 +843,60 @@ def _stage(path, data):
 
 
 def _commit(documents):
+    _commit_files((document.system_path, document.tag.write_to_bytes()) for document in documents)
+
+
+def _commit_files(files, *, expected=None, capture=False, file_backed=None, verify=None):
+    from .scenario_save_history import FilePayload, current, disk_revision, file_bytes, revision
+    history = current()
+    if history is not None:
+        files, expected = history.plan(files, expected)
+        file_backed = history.file_backed
+    file_backed = file_backed or {}
     staged, replaced = [], []
+    payloads = {}
+    rollback = []
     try:
-        for document in documents:
-            path = document.system_path
-            previous = path.read_bytes() if path.exists() else None
-            staged.append((path, _stage(path, document.tag.write_to_bytes()), previous))
-        for path, temporary, previous in staged:
-            os.replace(temporary, path)
+        for path, data in files:
+            tracked = file_backed.get(path)
+            on_disk = isinstance(data, FilePayload) or tracked is not None
+            previous = None if on_disk else file_bytes(path)
+            actual = disk_revision(path) if on_disk else revision(previous)
+            if expected is not None and actual != expected[path]:
+                raise ValueError(f'{path.name} changed on disk during the save.')
+            if on_disk and actual is not None:
+                if tracked is not None and tracked.digest == actual and disk_revision(tracked.path) == actual:
+                    previous = tracked
+                else:
+                    storage = (tracked or data).path.parent.parent
+                    previous = FilePayload.capture(path, storage)
+                    if previous.digest != actual:
+                        raise ValueError(f'{path.name} changed while saving its previous version.')
+            script_input = path.suffix.casefold() in {'.hsc', '.scenario_hs_source_file'}
+            priority = (1 if data is None and (on_disk or script_input)
+                        else -1 if isinstance(data, FilePayload) or script_input else 0)
+            staged.append((path, _stage(path, data) if data is not None else None, previous, actual, priority))
+            if history is not None:payloads[path] = data
+            if capture:
+                rollback.append((path, previous, revision(data)))
+        if any(priority for _, _, _, _, priority in staged):
+            # Publish generated tags before their references and retire them afterwards.
+            staged.sort(key=lambda item: item[-1])
+            for path, _, _, actual, _ in staged:
+                if disk_revision(path) != actual:
+                    raise ValueError(f'{path.name} changed on disk during the save.')
+        if verify is not None:
+            verify()
+        for path, temporary, previous, _, _ in staged:
+            if temporary is None:
+                path.unlink(missing_ok=True)
+            else:
+                os.replace(temporary, path)
             replaced.append((path, previous))
+        if history is not None:
+            history.committed.update((path,(previous,payloads[path])) for path,previous in replaced)
+            for path, source in history.acknowledged_sources.items():
+                history.committed.setdefault(path, (source, source))
     except BaseException:
         for path, previous in reversed(replaced):
             if previous is None:
@@ -571,13 +909,16 @@ def _commit(documents):
                     restore.unlink(missing_ok=True)
         raise
     finally:
-        for _, temporary, _ in staged:
-            temporary.unlink(missing_ok=True)
+        for _, temporary, _, _, _ in staged:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+    return tuple(rollback)
 
 
-def save_scenario(document):
+def save_scenario(document, *, within=None):
     """Save the main scenario and affected existing resources together."""
-    references = list(_references(document))
+    references = [(reference, per_bsp) for reference, per_bsp in _references(document)
+                  if within is None or (document.tags_root / reference.RelativePathWithExtension).resolve().is_relative_to(within)]
     partitioned = {reference.Extension for reference, per_bsp in _references(document, existing_only=False)
                    if per_bsp}
     if not references:

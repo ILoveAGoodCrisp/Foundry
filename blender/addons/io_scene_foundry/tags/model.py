@@ -7,7 +7,7 @@ import random
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
-from .backend import TagDocument, ReferenceField, TagReference
+from .backend import TagDocument, ReferenceField, TagReference, read_only_tags
 from .metadata import enum_index
 
 if TYPE_CHECKING:
@@ -94,6 +94,32 @@ class ModelDocument(TagDocument):
             ))
         return set(selected)
 
+    def get_halo1_permutation_number(self, name: str) -> int:
+        if self.game != 'halo1' or not name:
+            return 0
+        for region in self.block(self.tag.root(), 'regions'):
+            for permutation in self.block(region, 'permutations'):
+                if self.value(permutation, 'name') == name:
+                    return int(self.value(permutation, 'permutation number'))
+        return 0
+
+    def get_halo1_numbered_permutations(self, number: int) -> set[tuple[str, str]]:
+        """Choose one preview permutation per region for a numbered H1 placement."""
+        if self.game != 'halo1' or number <= 0:
+            return set()
+        result = set()
+        for region in self.block(self.tag.root(), 'regions'):
+            permutations = list(self.block(region, 'permutations'))
+            if not permutations:
+                continue
+            candidates = [row for row in permutations
+                          if not self.optional_flag(row, 'flags', 'cannot be chosen randomly')]
+            chosen = next((row for row in candidates if self.value(row, 'permutation number') == number), None)
+            if chosen is None:
+                chosen = next((row for row in candidates if self.value(row, 'permutation number') == 0), permutations[0])
+            result.add((self.value(region, 'name'), self.value(chosen, 'name')))
+        return result
+
     def get_render_model(self, optional_tag_root=None, override_type=None):
         reference = self.reference_render_model.Path
         root = self.tag.root()
@@ -143,14 +169,54 @@ class ModelDocument(TagDocument):
             elif not preserve_missing:
                 self.set_reference(self.tag.root(), field, None)
 
-    def set_model_overrides(self, render_model, collision_model, model_animation_graph, physics_model):
-        # Export creates local copies of the chosen templates before this call.
+    def ensure_halo2_materials(self) -> int:
+        """Complete H2's first-import material table without replacing edits.
+
+        Tool fills this table when it loads an existing model, but a newly
+        created model can leave it empty until the next import. Read only the
+        linked components, after compilation, and append missing names using
+        the same defaults as Tool. Retain existing rows and their indices.
+        """
+        if self.game != 'halo2':
+            return 0
+        root = self.tag.root()
+        required = {}
+        with read_only_tags():
+            for field in ('collision model', 'physics_model'):
+                reference = self.reference(root, field)
+                if reference is None:
+                    continue
+                with TagDocument(reference.Filename, tags_root=self.tags_root,
+                                 game=self.game, must_exist=True) as component:
+                    for material in component.block(component.tag.root(), 'materials'):
+                        name = component.value(material, 'name')
+                        if name:
+                            required.setdefault(name, None)
+        materials = self.block(root, 'materials')
+        existing = {self.value(material, 'material name') for material in materials}
+        missing = [name for name in required if name not in existing]
+        for name in missing:
+            row = materials[materials.add()]
+            self.required_field(row, 'material name').set(name)
+            self.required_field(row, 'material type').set(0)
+            self.required_field(row, 'damage section').set(-1)
+            self.required_field(row, 'global material name').set('')
+        if missing:
+            self.tag_has_changes = True
+        return len(missing)
+
+    def set_model_overrides(self, render_model, collision_model, model_animation_graph, physics_model,
+                            *, local_components=()):
+        """Reference selected tags directly, except components copied or rebuilt locally."""
         for source, field, extension in zip(
                 (render_model, collision_model, model_animation_graph, physics_model),
                 ('render model', 'collision model', 'animation', 'physics_model'),
                 ('render_model', 'collision_model', 'model_animation_graph', 'physics_model')):
             if source and (self.tags_root / source).is_file():
-                self.set_reference(self.tag.root(), field, Path(self.asset_dir) / (self.asset_name + '.' + extension))
+                path = (Path(self.asset_dir) / (self.asset_name + '.' + extension)
+                        if extension in local_components else Path(source))
+                if (self.tags_root / path).is_file():
+                    self.set_reference(self.tag.root(), field, path)
 
     def get_variant_children(self, variant):
         result = []
@@ -192,6 +258,57 @@ class ModelDocument(TagDocument):
                 for region, choices in self._variant_region_choices(
                     variant, state, render_regions).items()}
 
+    def _halo2_region_permutations(self, variants, region, name, variant_index):
+        """Follow a region's parent variant to its authored permutations."""
+        visited = {variant_index}
+        permutations = self.block(region, 'permutations')
+        while not len(permutations):
+            parent = int(self.value(region, 'parent variant'))
+            if not 0 <= parent < len(variants) or parent in visited:
+                break
+            visited.add(parent)
+            inherited = next((entry for entry in self.block(variants[parent], 'regions')
+                              if self.value(entry, 'region name') == name), None)
+            if inherited is None:
+                break
+            region = inherited
+            permutations = self.block(region, 'permutations')
+        return permutations
+
+    def get_halo2_variant_permutations(self, variant: str) -> dict[str, str]:
+        """Resolve one render permutation per region for a scripted variant change."""
+        variants = self.variants()
+        for index, row in enumerate(variants):
+            if self.value(row, 'name') == variant:
+                break
+        else:
+            raise ValueError(f'{self.path}: variant {variant!r} does not exist')
+
+        render_regions = self.render_regions()
+        selection = {region: 'default' if 'default' in names else names[0]
+                     for region, names in render_regions.items() if names}
+        if not selection:
+            raise ValueError(f'{self.path}: no render model permutations for variant {variant!r}')
+
+        default_region = 'default' if 'default' in selection else next(iter(selection))
+        for region in self.block(row, 'regions'):
+            name = self.value(region, 'region name')
+            render_region = default_region if name == 'default' else name
+            if render_region not in selection:
+                continue
+            permutations = self._halo2_region_permutations(variants, region, name, index)
+            if not len(permutations):
+                continue
+            # A blank permutation hides the region. Pick the highest authored
+            # probability, taking the first entry on ties for repeatable playback.
+            choices = [(self.value(permutation, 'permutation name'), self.value(permutation, 'probability'))
+                       for permutation in permutations]
+            valid = [(name, weight) for name, weight in choices if not name or name in render_regions[render_region]]
+            if not valid:
+                raise ValueError(f'{self.path}: variant {variant!r} has no render permutation for {render_region!r}')
+            selection[render_region] = max(valid, key=lambda choice: choice[1])[0]
+        return selection
+
     def _variant_region_choices(self, variant, state=-1, render_regions=None):
         """Resolve render names and weights, retaining blank (hidden) choices."""
         if not variant:
@@ -205,16 +322,18 @@ class ModelDocument(TagDocument):
             return 'default' if 'default' in names else next(iter(names), 'default')
 
         default_region = 'default' if 'default' in render_regions else next(iter(render_regions), 'default')
-        for element in self.variants():
+        variants = self.variants()
+        for variant_index, element in enumerate(variants):
             if self.value(element, 'name') != variant:
                 continue
             result = {}
             for region in self.block(element, 'regions'):
                 name = self.value(region, 'region name')
+                permutations = (self._halo2_region_permutations(variants, region, name, variant_index)
+                                if self.game == 'halo2' else self.block(region, 'permutations'))
                 if name == 'default':
                     name = default_region
                 options = result.setdefault(name, [])
-                permutations = self.block(region, 'permutations')
                 if not len(permutations):
                     options.append(('default', 1.0))
                 for permutation in permutations:
@@ -275,3 +394,70 @@ class ModelDocument(TagDocument):
             permutation = random.choices(names, weights=weights, k=1)[0]
             selected.add((region, permutation))
         return selected
+
+    def get_variant_instance_names(self, variant, state=-1):
+        """Resolve a selected H3 model's extra instance-group restriction."""
+        if self.game not in {'halo3', 'halo3odst'} or not variant:
+            return None
+        entry = next((v for v in self.variants() if self.value(v, 'name') == variant), None)
+        if entry is None:
+            return None  # All Variants, or the existing unknown-variant fallback.
+        index = int(self.value(entry, 'instance group'))
+        if index == -1:
+            return None
+        reference = self.reference_render_model.Path
+        if not self.path_exists(reference):
+            return None
+        from .instance_groups import InstanceGroup, InstanceGroupMember, select_instance_names
+        groups = tuple(InstanceGroup(
+            enum_index(self.value(group, 'choice'), ('choose one member', 'choose all members')) == 1,
+            tuple(InstanceGroupMember(int(self.value(member, 'subgroup')),
+                str(self.value(member, 'instances')), float(self.value(member, 'probability')))
+                for member in self.block(group, 'member list')))
+            for group in self.block(self.tag.root(), 'instance groups'))
+        with TagDocument(reference, tags_root=self.tags_root, game=self.game, must_exist=True,
+                         definitions=self.definitions) as render:
+            names = [str(render.value(placement, 'name'))
+                     for placement in render.block(render.tag.root(), 'instance placements')]
+        return select_instance_names(names, groups, index, all_choices=state == -1)
+
+    def get_unused_instance_names(self, render_reference=None):
+        """Reach placements absent from all permutations and model groups.
+
+        None means the model context is unavailable; do not infer inactivity
+        from a standalone render tag or from Blender object names.
+        """
+        if self.game != 'reach':
+            return None
+        reference = render_reference or self.reference_render_model.Path
+        if reference is None:
+            return None
+        reference = (self.tags_root / Path(getattr(reference, 'Filename', reference))).resolve()
+        # Foreign editing-kit references need their own model context. Avoid
+        # assigning import defaults from a different project's render tag.
+        try:
+            reference.relative_to(self.tags_root)
+        except ValueError:
+            return None
+        if not reference.is_file():
+            return None
+        from .instance_activity import unused_names
+        selectors = []
+        groups_field = self.tag.root().field('instance groups')
+        if groups_field is not None:
+            for group in groups_field.as_block():
+                members = group.field('members') or group.field('member list')
+                for member in members.as_block():
+                    selectors.append(str(self.value(member, 'instances')))
+        with TagDocument(reference, tags_root=self.tags_root, game=self.game,
+                         must_exist=True, definitions=self.definitions) as render:
+            names = [str(render.value(row, 'name'))
+                     for row in render.block(render.tag.root(), 'instance placements')]
+            selected = set()
+            for region in render.block(render.tag.root(), 'regions'):
+                for permutation in render.block(region, 'permutations'):
+                    for word in range(4):
+                        field = permutation.field(f'instance mask {word * 32}-{word * 32 + 31}')
+                        if field is not None:
+                            selected.update(word * 32 + bit for bit, _, enabled in field.options().flags if enabled)
+        return unused_names(names, selected, selectors)

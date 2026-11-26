@@ -71,6 +71,18 @@ class PhysicsTag(BlenderTag, PhysicsDocument):
             self._parent_constraint(constraint, ob, armature)
             collection.objects.link(ob)
             objects.append(ob)
+            if self.game in {'halo3', 'halo3odst'}:
+                import bpy
+                from ..constraint_frames import configure_child_frame
+                frame = configure_child_frame(ob, bpy.data.objects.new(ob.name + ':child frame', None))
+                collection.objects.link(frame)
+                local = import_transform.object_matrix(constraint.matrix_b, rotate=armature is None)
+                if armature is not None:
+                    frame.parent, frame.parent_type, frame.parent_bone = armature, 'BONE', constraint.bone_child
+                    frame.matrix_world = armature.matrix_world @ armature.pose.bones[constraint.bone_child].matrix @ local
+                else:
+                    frame.matrix_world = local
+                objects.append(frame)
         return objects
 
     def _resolve_halo1_bones(self, records, armature):

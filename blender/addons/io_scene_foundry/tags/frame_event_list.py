@@ -5,6 +5,7 @@ import bpy
 
 from .blender import BlenderTag
 from .backend import TagDocument
+from .animation_names import animation_name_key
 from .. import utils
 from ..animation_events import canonical_frame_event
 
@@ -541,6 +542,14 @@ class FrameEventListTag(BlenderTag, TagDocument):
         if scripts is not None and len(scripts.as_block()):
             name = self.value(row, 'animation name')
             raise NotImplementedError(f'{self.path}: script events for {name!r} have no Blender mapping')
+
+    def frame_event_offsets(self, animation_name: str, event_type: str) -> list[int]:
+        key = animation_name_key(animation_name)
+        return [int(self.value(event, 'frame')) + int(self.value(event, 'frame offset'))
+                for row in self._root_block('frame events')
+                if animation_name_key(str(self.value(row, 'animation name'))) == key
+                for event in self.block(row, 'animation events')
+                if canonical_frame_event(self._enum(event, 'type')) == event_type]
 
     def collect_events(self, animation_names: set[str] | None = None):
         references = {kind: [self._read_reference(e, kind) for e in self._root_block(kind + ' references')]

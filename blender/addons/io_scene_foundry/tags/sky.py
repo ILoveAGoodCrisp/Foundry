@@ -66,17 +66,32 @@ class SkyDocument(TagDocument):
             lights.append(SkyLightRecord(direction, color, power))
         return tuple(lights)
 
-    def set_sky_lights(self, lights: list[SkyLightRecord]) -> None:
+    def set_sky_lights(self, lights: list[SkyLightRecord], *, templates=None) -> None:
+        """Update editable values, optionally retaining complete source light records.
+
+        Templates are detached block snapshots, in the requested output order;
+        None creates a light with defaults. Snapshotting before clearing also
+        makes removals and reordering safe for fields Blender does not expose.
+        """
         if len(lights) > MAX_SKY_LIGHTS:
             raise ValueError(f'Sky tags support at most {MAX_SKY_LIGHTS} lights; found {len(lights)}')
+        if templates is not None and len(templates) != len(lights):
+            raise ValueError('Sky light templates must match the light count')
         block = self.block(self.tag.root(), 'lights')
+        if templates is not None:
+            block.clear()
+            self.tag_has_changes = True
         while len(block) > len(lights):
             block.delete(len(block) - 1)
             self.tag_has_changes = True
         for index, light_data in enumerate(lights):
             new_light = index >= len(block)
             if new_light:
-                block.add()
+                if templates is not None and templates[index] is not None:
+                    block.paste(index, templates[index])
+                    new_light = False
+                else:
+                    block.add()
                 self.tag_has_changes = True
             light = block[index]
             angles = angles_from_direction(light_data.direction)
@@ -89,6 +104,14 @@ class SkyDocument(TagDocument):
                 radiosity_block = self.block(light, 'radiosity')
                 new_radiosity = not len(radiosity_block)
                 if new_radiosity:
+                    # Some H2 sky lights only supply direction/fog/flare data.
+                    # White at power 1 is the importer's display fallback, not
+                    # an authored light to add during an unchanged roundtrip.
+                    if (templates is not None and templates[index] is not None
+                            and tuple(light_data.color) == (1.0, 1.0, 1.0)
+                            and light_data.power == 1.0):
+                        self.tag_has_changes = True
+                        continue
                     radiosity_block.add()
                 radiosity = radiosity_block[0]
             self._set_components(radiosity, 'color', light_data.color)

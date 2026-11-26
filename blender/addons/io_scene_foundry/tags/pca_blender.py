@@ -200,7 +200,7 @@ class PCAAnimationTag(BlenderTag, PCAAnimationDocument):
                     shape_offset = self.value(anim_element, 'PCA Shape Offset')
                     coefficient_count = self.value(anim_element, 'PCA coefficient Count')
                     
-                    group_name = groups[shape_offset]
+                    group_name = groups.get(name) or groups[shape_offset]
 
                     for ob in targets.values():
                         shape_key, action, slot = self.import_animation(ob, element_index, compression_bounds, offset, count, coefficient_count, shape_offset, name, blender_animation, group_name)

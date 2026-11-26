@@ -277,4 +277,18 @@ def write_shader(shader):
             b=json.loads(n['h2_static_scale']);s=n.inputs['Scale']
             values=scalar(s)
             for j,axis in enumerate('xy'):set_basic_animation(ensure(b['parameter']),'bitmap scale '+axis,values[j])
+        if n.get('h2_static_transform'):
+            binding = json.loads(n['h2_static_transform'])
+            if n.type == 'GROUP' and n.inputs.get('Scale Multiplier') is not None:
+                multiplier = scalar(n.inputs['Scale Multiplier'])
+                for axis in ('X', 'Y'):
+                    set_basic_animation(ensure(binding['parameter']), 'bitmap scale ' + axis.lower(),
+                                        scalar(n.inputs['Scale ' + axis]) * multiplier)
+                    set_basic_animation(ensure(binding['parameter']), 'bitmap translation ' + axis.lower(),
+                                        scalar(n.inputs['Translate ' + axis]))
+                continue
+            for socket_name, kind in (('Scale', 'scale'), ('Location', 'translation')):
+                values = scalar(n.inputs[socket_name])
+                for index, axis in enumerate('xy'):
+                    set_basic_animation(ensure(binding['parameter']), 'bitmap ' + kind + ' ' + axis, values[index])
     shader.tag_has_changes=True

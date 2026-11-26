@@ -182,7 +182,10 @@ class TagDocument:
                     raise FileNotFoundError(f'Missing blam-tags schema: {schema}')
                 self._tag = self.api.TagFile.read_classic(self.system_path, schema)
             else:
-                self._tag = self.api.TagFile.read(self.system_path)
+                from .scenario_save_history import current, read_bytes
+                scope = current()
+                self._tag = (self.api.TagFile.read_from_bytes(read_bytes(self.system_path))
+                             if scope and self.system_path in scope.reads else self.api.TagFile.read(self.system_path))
         self.valid = True
 
     @property

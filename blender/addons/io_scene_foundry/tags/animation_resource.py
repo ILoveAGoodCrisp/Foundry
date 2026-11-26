@@ -1060,7 +1060,12 @@ def apply_shared_static_codec(
     return resource_data
 
 
-def apply_movement_data(animation: AnimationData, movement_data: MovementData | None) -> AnimationData:
+def apply_movement_data(
+    animation: AnimationData, movement_data: MovementData | None, *,
+    rotate_translation_deltas: bool = True,
+    translation_uses_current_rotation: bool = False,
+    yaw_uses_relative_pose: bool = False,
+) -> AnimationData:
     if movement_data is None:
         return animation
 
@@ -1079,16 +1084,38 @@ def apply_movement_data(animation: AnimationData, movement_data: MovementData | 
         FrameInfoType.DX_DY_DZ_DYAW,
         FrameInfoType.DX_DY_DZ_DANGLE_AXIS,
     )
+    reconstruct_yaw = yaw_uses_relative_pose and movement_data.frame_info_type in (
+        FrameInfoType.DX_DY_DYAW, FrameInfoType.DX_DY_DZ_DYAW,
+    )
+    previous_root_rotation = None
+
+    def yaw(rotation):
+        w, x, y, z = rotation.normalized()
+        return math.atan2(2 * (w*z + x*y), 1 - 2 * (y*y + z*z))
 
     for frame_index in range(frame_limit):
         local_delta_translation = movement_data.translations[frame_index].copy()
         local_delta_rotation = movement_data.rotations[frame_index].copy()
+        next_rotation = (accumulated_rotation @ local_delta_rotation).normalized()
+        if reconstruct_yaw:
+            root_rotation = animation.rotations[0][frame_index].copy()
+            if previous_root_rotation is not None:
+                # H3 Tool measures yaw between consecutive world-root poses.
+                # Changing skeletal pitch/roll contributes to that relative
+                # yaw, so accumulating movement yaw alone is not its inverse.
+                relative_pose = root_rotation @ previous_root_rotation.inverted()
+                next_rotation = _yaw_quaternion(
+                    yaw(local_delta_rotation)
+                    - yaw(relative_pose @ accumulated_rotation.inverted()))
+            previous_root_rotation = root_rotation
 
         if movement_data.frame_info_type == FrameInfoType.XYZ_ABSOLUTE:
             accumulated_translation = local_delta_translation
         else:
             world_delta_translation = local_delta_translation.copy()
-            world_delta_translation.rotate(accumulated_rotation)
+            if rotate_translation_deltas:
+                world_delta_translation.rotate(
+                    next_rotation if translation_uses_current_rotation else accumulated_rotation)
             accumulated_translation += world_delta_translation
 
         animation.translations[0][frame_index] = (
@@ -1096,7 +1123,7 @@ def apply_movement_data(animation: AnimationData, movement_data: MovementData | 
         )
         animation.translation_flags[0] = True
 
-        accumulated_rotation = (accumulated_rotation @ local_delta_rotation).normalized()
+        accumulated_rotation = next_rotation
 
         if movement_rotates_root:
             # Movement is object-space motion and must precede the root's

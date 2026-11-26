@@ -1,4 +1,5 @@
-from collections import defaultdict
+from collections import Counter, defaultdict
+import json
 from pathlib import Path
 from typing import cast
 from mathutils import Matrix, Vector
@@ -7,8 +8,9 @@ from .cinematic_lighting import CinematicLightingTag
 
 from .cinematic import CinematicCameraDocument, CinematicSceneDataTag, cinematic_blender_lens
 from .blender import BlenderTag
-from .cinematic_script import encode_script_data
-from .cinematic_weapon import cinematic_weapon_attachment
+from .cinematic_script import custom_cinematic_script, encode_script_data, script_from_text
+from .cinematic_cues import cue_available, move_attached_objects_script
+from .cinematic_weapon import cinematic_weapon_attachment, read_cinematic_player_weapon_clone
 from .cinematic_extra import import_extra_camera_tracks, read_texture_camera_settings
 from .. import utils
 from ..props.scene import NWO_CinematicEvent
@@ -38,9 +40,11 @@ class CinematicDialogue:
         self.character = ""
     
     
-    def to_event(self, nwo, corinth: bool): 
+    def to_event(self, nwo, corinth: bool, *, game=None):
         event = cast(NWO_CinematicEvent, nwo.cinematic_events.add())
         event.type = 'DIALOGUE'
+        if game in {'reach', 'halo2a'}:
+            event.dialogue_use_fallback = False
         if self.dialogue is not None:
             event.sound_tag = self.dialogue.RelativePathWithExtension
         if self.female_dialogue is not None:
@@ -58,22 +62,25 @@ class CinematicDialogue:
         
     
         
-    def from_event(self, event: NWO_CinematicEvent, actor_objects: set):
-        if event.sound_tag.strip():
-            self.dialogue = utils.relative_path(event.sound_tag)
-        if event.female_sound_tag.strip():
-            self.female_dialogue = utils.relative_path(event.female_sound_tag)
-            if self.dialogue is None:
-                self.dialogue = self.female_dialogue
-        else:
-            self.female_dialogue = self.dialogue
-            
+    def from_event(self, event: NWO_CinematicEvent, actor_objects: dict, *, game=None):
+        self.blender_event = event
+        primary = event.sound_tag.strip()
+        female = event.female_sound_tag.strip()
+        self.dialogue = utils.relative_path(primary) if primary else None
+        self.female_dialogue = utils.relative_path(female) if female else None
         self.scale = event.sound_scale
         self.actor = actor_objects.get(event.actor, event.get('cinematic_lipsync_actor', ""))
         self.default_sound_effect = event.default_sound_effect
         self.subtitle = event.subtitle
-        self.female_subtitle = event.female_subtitle if event.female_subtitle.strip() else self.subtitle
+        self.female_subtitle = event.female_subtitle
         self.character = event.subtitle_character
+        if game not in {'reach', 'halo2a'} or event.dialogue_use_fallback:
+            if self.dialogue is None:
+                self.dialogue = self.female_dialogue
+            if self.female_dialogue is None:
+                self.female_dialogue = self.dialogue
+            if not self.female_subtitle.strip():
+                self.female_subtitle = self.subtitle
 
 class CinematicMusic:
     @classmethod
@@ -100,8 +107,11 @@ class CinematicMusic:
         return event
         
     def from_event(self, event: NWO_CinematicEvent):
+        self.blender_event = event
         self.stops_music_at_frame = event.stop
-        self.music = utils.relative_path(event.music)
+        music = event.music.strip()
+        self.music = utils.relative_path(music) if music else None
+        self.last_music = event.foley_last_path
         
 class CinematicEffect:
     @classmethod
@@ -117,6 +127,7 @@ class CinematicEffect:
         self.state = 0
         self.effect: TagReference | str | None = None
         self.size_scale = 1
+        self.blender_event = None
         self.frame = 0
         self.marker_name = ""
         self.marker_parent = ""
@@ -137,14 +148,19 @@ class CinematicEffect:
         event.function_b = self.function_b
         event.looping = self.looping
         event.effect_state = str(self.state)
+        event.effect_size_scale = self.size_scale
+        event[CinematicCameraDocument.EFFECT_SCALE_BASELINE] = event.effect_size_scale
         
         event.frame = utils.blender_frame(self.frame + int((not corinth)))
         return event
             
     def from_event(self, event: NWO_CinematicEvent, actor_objects: dict):
         self.use_maya_value = True
-        if event.effect is not None:
-            self.effect = utils.relative_path(event.effect)
+        self.blender_event = event
+        self.size_scale = event.effect_size_scale
+        effect = event.effect.strip()
+        self.effect = utils.relative_path(effect) if effect else None
+        self.last_effect = event.cinematic_effect_last_path
         
         ob = event.marker
         if ob is None or ob.type != 'EMPTY':
@@ -181,10 +197,12 @@ class CinematicObjectFunctionKeyframe:
         
     
         
-    def from_event(self, event: NWO_CinematicEvent, actor_objects: dict):
+    def from_event(self, event: NWO_CinematicEvent, actor_objects: dict, *, game=None):
         self.clear_function = event.clear_function
+        self.blender_event = event
         self.value = event.value
-        self.interpolation_time = int(event.interpolation_time * 30)
+        ticks = event.interpolation_time * 30
+        self.interpolation_time = ticks if game in {'reach', 'halo2a'} else int(ticks)
         self.object = actor_objects.get(event.actor, "")
         self.function_name = event.function_name
         
@@ -219,6 +237,8 @@ class CinematicCustomScript:
         self.weapon_barrel = 0
         self.node_id = 0
         self.sequence_id = 0
+        self.blender_event = None
+        self.generated_release = False
 
     def set_weapon_trigger_script(self, weapon_name: str, firing: bool, barrel: int = 0, *, game: str = None):
         self.use_maya_value = True
@@ -241,7 +261,11 @@ class CinematicCustomScript:
         return event
         
     def from_event(self, event: NWO_CinematicEvent, object_tag_weapon_names: dict, actor_objects: set, corinth: bool, actor_attachment_names: dict | None = None, actor_attachment_weapon_names: dict | None = None, *, game: str = None):
+        self.blender_event = event
         self.use_maya_value = True
+        if not cue_available(game, event.script_type):
+            utils.print_warning(f'Script cue at frame {event.frame}: this script type is unavailable in this game')
+            return
         actor_name = actor_objects.get(event.actor, "")
         actor_attachment_names = actor_attachment_names or {}
         actor_attachment_weapon_names = actor_attachment_weapon_names or {}
@@ -254,11 +278,17 @@ class CinematicCustomScript:
         obj_text = f'(cinematic_object_get "{target_name}")' if target_name else 'None'
         match event.script_type:
             case 'CUSTOM':
-                if event.script_use_text:
-                    if event.text is not None:
-                        self.script = event.text.as_string()
-                else:
-                    self.script = event.script
+                try:
+                    self.script = custom_cinematic_script(corinth, event.script, event.text,
+                                                          event.script_use_text, actor_name=actor_name)
+                except ValueError as exc:
+                    utils.print_warning(f'Custom cinematic script at frame {event.frame}: {exc}')
+            case 'MOVE_ATTACHMENTS':
+                target = f'(cinematic_object_get "{actor_name}")' if actor_name else ''
+                try:
+                    self.script = move_attached_objects_script(event, target)
+                except ValueError as exc:
+                    utils.print_warning(f'Attachment move at frame {event.frame}: {exc}')
             case 'WEAPON_TRIGGER_START' | 'WEAPON_TRIGGER_STOP':
                 if actor_name:
                     if attachment_key and attachment_key != "NONE":
@@ -353,12 +383,48 @@ class CinObject():
         self.armature = None
         self.animations = None
         self.cameras = {}
+        self.shadow_shots = None
+        self.high_res_shots = None
         self.cinematic_lighting: object | None = None
         self.events = []
     
 class NativeCinematicSceneTag(BlenderTag, CinematicCameraDocument):
     """Native cinematic-scene import entry point."""
     tag_ext = 'cinematic_scene'
+    SCENE_SCRIPT_BASELINES = 'foundry_cinematic_scene_scripts'
+
+    @classmethod
+    def bind_imported_timeline_actors(cls, settings):
+        for prop, id_prop, event_type, actor_prop, index in (
+                (cls.TIMED_EFFECT_BASELINE, cls.TIMED_EFFECT_EVENT_ID, 'EFFECT', 'marker', 3),
+                (cls.FUNCTION_BASELINE, cls.FUNCTION_EVENT_ID, 'FUNCTION', 'actor', 0)):
+            baseline = json.loads(settings.get(prop, '{}'))
+            actors = {event.get(id_prop): utils.clean_text(actor.name, replace_spaces=True).casefold()
+                      for event in settings.cinematic_events
+                      if event.type == event_type and (actor := getattr(event, actor_prop)) is not None}
+            for shot in baseline.values():
+                for key, signature in shot['authored'].items():
+                    signature[index] = actors.get(key, '')
+            settings[prop] = json.dumps(baseline)
+
+    def save(self):
+        super().save()
+        pending_scripts = getattr(self, '_scene_script_baselines', None)
+        if pending_scripts is not None:
+            settings, baselines = pending_scripts
+            settings[self.SCENE_SCRIPT_BASELINES] = baselines
+            self._scene_script_baselines = None
+        for pending_attr, destination_prop in (
+                ('_actor_preload_baselines', self.ACTOR_PRELOAD_DESTINATIONS),
+                ('_actor_high_res_baselines', self.ACTOR_HIGH_RES_DESTINATIONS)):
+            pending = getattr(self, pending_attr, ())
+            if pending:
+                key = self._cinematic_destination_key()
+                for settings, value in pending:
+                    exports = dict(settings.get(destination_prop, {}).items())
+                    exports[key] = value
+                    settings[destination_prop] = exports
+            setattr(self, pending_attr, ())
 
     def _set_value(self, element, name, value):
         self.required_field(element, name).set(value)
@@ -371,18 +437,50 @@ class NativeCinematicSceneTag(BlenderTag, CinematicCameraDocument):
         self._set_value(script, 'script', encode_script_data(text))
 
     def write_export_header(self, name, reset_object_lighting, header, footer,
-                            data_path=None):
+                            data_path=None, *, scene_settings=None):
         root = self.tag.root()
         if self.game in {'halo3', 'halo3odst'}:
             self._set_value(root, 'version', 1)
+        elif self.game == 'reach' and (self.tag_is_new or self.value(root, 'version') == 0):
+            # Reach Tool treats an unversioned scene as needing source reimport.
+            self._set_value(root, 'version', 2)
         self._set_value(root, 'name', name)
         self._set_value(root, 'anchor', f'{name}_anchor')
-        if root.field('reset object lighting') is not None:
-            self._set_value(root, 'reset object lighting', int(reset_object_lighting))
-        self._set_script(root, 'header', header)
-        self._set_script(root, 'footer', footer)
+        if self.game == 'reach' and scene_settings is not None:
+            self._write_reach_scene_settings(root, scene_settings, reset_object_lighting,
+                                             {'header': header, 'footer': footer})
+        else:
+            if root.field('reset object lighting') is not None:
+                self._set_value(root, 'reset object lighting', int(reset_object_lighting))
+            self._set_script(root, 'header', header)
+            self._set_script(root, 'footer', footer)
         if data_path is not None:
             self.set_reference(root, 'data', data_path)
+
+    def _write_reach_scene_settings(self, root, settings, reset_object_lighting, scripts):
+        baselines = {key: dict(fields.items()) for key, fields in
+                     settings.get(self.SCENE_SCRIPT_BASELINES, {}).items()}
+        key = self._cinematic_destination_key()
+        previous = baselines.get(key, baselines.get('imported', {}))
+        changed = {}
+        reset_prop = 'reset_object_lighting'
+        if reset_prop in previous:
+            edited = reset_object_lighting != previous[reset_prop]
+        else:
+            edited = settings.is_property_set(reset_prop)
+        if self.tag_is_new or edited:
+            self._set_value(root, 'reset object lighting', int(reset_object_lighting))
+            changed[reset_prop] = reset_object_lighting
+        for field, text in scripts.items():
+            if field in previous:
+                edited = text != previous[field]
+            else:
+                edited = any(settings.is_property_set(field + suffix) for suffix in ('', '_text', '_use_text'))
+            if self.tag_is_new or edited:
+                self._set_script(root, field, text)
+                changed[field] = text
+        if changed:
+            self._scene_script_baselines = settings, baselines | {key: previous | changed}
 
     def _set_shot_flags(self, element, name, indices, document=None):
         document = document or self
@@ -422,14 +520,78 @@ class NativeCinematicSceneTag(BlenderTag, CinematicCameraDocument):
         self._set_value(element, 'attachment marker name', attachment_marker_name)
         self.set_reference(element, 'attachment type', attachment_type)
 
-    def write_export_objects(self, actors, script_from_text, data=None):
+    def _actor_high_res_selection(self, actor, shots, matches, existing, active, destination_key):
+        settings = actor.ob.nwo
+        imported = settings.get(self.ACTOR_HIGH_RES_BASELINE, {})
+        exports = settings.get(self.ACTOR_HIGH_RES_DESTINATIONS, {})
+        previous = exports.get(destination_key, {})
+        authored = set(actor.shots_high_res)
+        result, baseline = set(), {}
+        for index, (shot, match) in enumerate(zip(shots, matches)):
+            if not shot.in_scope and existing is not None:
+                if index in existing:
+                    result.add(index)
+                if str(index) in previous:
+                    baseline[str(index)] = previous[str(index)]
+                continue
+            if index not in actor.shots_active:
+                continue
+
+            enabled = index in authored
+            camera = shot.camera.original.nwo
+            entry = (next((item for item in camera.actors if item.actor == actor.ob), None)
+                     if camera.actors_type == 'include' else None)
+            choice = entry.high_res if entry is not None else 'DEFAULT'
+            if choice == 'DEFAULT':
+                choice = 'DEFAULT_ON' if enabled else 'DEFAULT_OFF'
+            baseline[str(index)] = choice
+            if existing is not None and match in active:
+                expected = previous.get(str(match))
+                if expected is None and (origin := camera.get(self.SHOT_EFFECT_ORIGIN)):
+                    expected = imported.get(str(origin[0]))
+                if expected is None:
+                    edited = (camera.is_property_set('use_high_res')
+                              or (entry is not None and entry.is_property_set('high_res')))
+                else:
+                    edited = choice != expected
+                if not edited:
+                    enabled = match in existing
+            if enabled:
+                result.add(index)
+
+        self._actor_high_res_baselines.append((settings, baseline))
+        return sorted(result)
+
+    def write_export_objects(self, actors, script_from_text, data=None, *, shots=(), shot_matches=None):
         objects = self.block(self.tag.root(), 'objects')
+        previous_preload, previous_high_res, previous_active = {}, {}, {}
+        preserve_high_res = self.game == 'halo2a' and data is not None and shot_matches is not None
+        data_objects = data.block(data.tag.root(), 'objects') if data is not None else None
+        if self.game == 'halo2a':
+            names = [(self.value(row, 'name') or '').casefold() for row in objects]
+            counts = Counter(names)
+            old_shot_count = len(data.block(data.tag.root(), 'shots')) if preserve_high_res else 0
+            for name, row in zip(names, objects):
+                if not name or counts[name] != 1:
+                    continue
+                flags = row.field('flags')
+                if flags is not None and 'Preload Textures' in flags.options().names:
+                    previous_preload[name] = flags.get_flag('Preload Textures')
+                if preserve_high_res:
+                    previous_high_res[name] = self._read_shot_flags(row, 'high res flags', old_shot_count)
+            if preserve_high_res:
+                data_names = [(data.value(row, 'name') or '').casefold() for row in data_objects]
+                data_counts = Counter(data_names)
+                for name, row in zip(data_names, data_objects):
+                    if name and data_counts[name] == 1:
+                        previous_active[name] = data._read_shot_flags(row, 'shots active flags', old_shot_count) or ()
+            self._actor_preload_baselines = []
+            self._actor_high_res_baselines = []
+            destination_key = self._cinematic_destination_key()
         objects.clear()
         emulate_attachment_visibility = self.game in {'halo3', 'halo3odst'}
         hidden_attachments = {}
-        data_objects = None
-        if data is not None:
-            data_objects = data.block(data.tag.root(), 'objects')
+        if data_objects is not None:
             data_objects.clear()
 
         for actor in actors:
@@ -483,7 +645,16 @@ class NativeCinematicSceneTag(BlenderTag, CinematicCameraDocument):
             self._set_available_flag(flags, 'Use Master Chief player appearance', actor_nwo.apply_player_customization)
             if self.corinth:
                 self._set_available_flag(flags, 'Primary Cortana', actor_nwo.primary_cortana)
-                self._set_available_flag(flags, 'Preload Textures', actor_nwo.preload_textures)
+                preload = actor_nwo.preload_textures
+                if self.game == 'halo2a' and 'Preload Textures' in flags.options().names:
+                    exports = actor_nwo.get(self.ACTOR_PRELOAD_DESTINATIONS, {})
+                    baseline = exports.get(destination_key, actor_nwo.get(self.ACTOR_PRELOAD_BASELINE))
+                    edited = (preload != baseline if baseline is not None
+                              else actor_nwo.is_property_set('preload_textures'))
+                    self._actor_preload_baselines.append((actor_nwo, preload))
+                    if not edited:
+                        preload = previous_preload.get(actor.name.casefold(), preload)
+                self._set_available_flag(flags, 'Preload Textures', preload)
 
             overrides = self.required_field(element, 'override creation flags')
             for name, value in (
@@ -506,7 +677,13 @@ class NativeCinematicSceneTag(BlenderTag, CinematicCameraDocument):
                     self._set_shot_flags(element, 'lightmap shadow flags', actor.shots_lightmap)
             else:
                 self._set_shot_flags(element, 'lightmap shadow flags', actor.shots_lightmap)
-                self._set_shot_flags(element, 'high res flags', actor.shots_high_res)
+                high_res = actor.shots_high_res
+                if preserve_high_res:
+                    name = actor.name.casefold()
+                    high_res = self._actor_high_res_selection(
+                        actor, shots, shot_matches, previous_high_res.get(name),
+                        previous_active.get(name, ()), destination_key)
+                self._set_shot_flags(element, 'high res flags', high_res)
                 data_element = data_objects[data_objects.add()]
                 data.required_field(data_element, 'name').set(actor.name)
                 data.required_field(data_element, 'identifier').set(actor.name)
@@ -548,6 +725,9 @@ class NativeCinematicSceneTag(BlenderTag, CinematicCameraDocument):
                             .rstrip(b'\x00').decode('utf-8-sig')) if not self.corinth else ''
             frame_counts = native.shot_frame_counts()
             scene_metadata = native.scene_metadata() if not self.corinth else None
+            if self.game == 'reach':
+                reset_field = native.required_field(native.tag.root(), 'reset object lighting')
+                reset_object_lighting = str(reset_field.options().names.index(reset_field.value))
             dialogue_shots = native.dialogue_shots()
             effect_shots = native.effect_shots()
             script_shots = native.script_shots()
@@ -558,6 +738,7 @@ class NativeCinematicSceneTag(BlenderTag, CinematicCameraDocument):
             screen_effect_shots = native.screen_effect_shots() if not self.corinth else None
             user_constraint_shots = native.user_constraint_shots() if not self.corinth else None
             lighting_shots = native.lighting_shots() if not self.corinth else None
+            clip_plane_shots = native.clip_plane_shots() if not self.corinth else None
         if self.corinth:
             with CinematicCameraDocument(self.tag_path.Filename, tags_root=utils.get_tags_path(),
                                          game=utils.get_project().game, must_exist=True) as native_scene:
@@ -565,6 +746,9 @@ class NativeCinematicSceneTag(BlenderTag, CinematicCameraDocument):
                 function_shots = native_scene.object_function_shots()
                 screen_effect_shots = native_scene.screen_effect_shots()
                 user_constraint_shots = native_scene.user_constraint_shots()
+                if self.game == 'halo2a':
+                    texture_movie_shots = native_scene.texture_movie_shots()
+                clip_plane_shots = native_scene.clip_plane_shots()
                 lighting_shots = native_scene.lighting_shots()
                 native_scene_objects = native_scene.object_records()
                 scene_metadata = native_scene.scene_metadata()
@@ -608,6 +792,13 @@ class NativeCinematicSceneTag(BlenderTag, CinematicCameraDocument):
         blender_scene.render.fps_base = 1
         cin_scene_nwo = blender_scene.nwo
         cin_scene.header, cin_scene.footer = scene_header, scene_footer
+        if self.game == 'reach':
+            cin_scene.reset_object_lighting = reset_object_lighting
+            cin_scene[NativeCinematicSceneTag.SCENE_SCRIPT_BASELINES] = {'imported': {
+                'header': script_from_text(False, scene_header),
+                'footer': script_from_text(False, scene_footer),
+                'reset_object_lighting': reset_object_lighting,
+            }}
         read_texture_camera_settings(blender_scene, scene_header)
         
         utils.print_tag(f"Importing cinematic scene: {self.tag_path.ShortName}")
@@ -617,41 +808,92 @@ class NativeCinematicSceneTag(BlenderTag, CinematicCameraDocument):
         object_lighting = defaultdict(list)
         object_events = defaultdict(list) # object name: event
         camera_events = defaultdict(list) # shot index: class instance
+        foley_baseline = {}
+        script_baseline = {}
+        clone_markers = defaultdict(set)
+        for shot in script_shots:
+            for record in shot:
+                if record.frame == int(self.corinth) and (clone := read_cinematic_player_weapon_clone(
+                        record.script, self.corinth)) is not None:
+                    name, markers = clone
+                    clone_markers[name].add(markers)
+        player_weapon_clones = {record.name: next(iter(clone_markers[record.name]))
+                                for record in native_data_objects
+                                if len(clone_markers.get(record.name, ())) == 1
+                                and record.object_type is not None
+                                and Path(record.object_type.RelativePathWithExtension).suffix.lower() == '.biped'}
+        effect_baseline = {}
+        dialogue_baseline = {}
+        function_baseline = {}
         
         for shot_index in range(len(camera_shots)):
             utils.print_step(f"Importing cinematic events for shot: {shot_index + 1}")
-            main_screen_effect = None
-            main_user_constraint = None
             
+            spoken_cues = {}
             for dialogue_record in dialogue_shots[shot_index]:
                 dialogue = CinematicDialogue.from_native(dialogue_record)
-                dialogue.to_event(cin_scene_nwo, self.corinth).frame = frame + dialogue.frame - int(self.corinth)
+                event = dialogue.to_event(cin_scene_nwo, self.corinth, game=self.game)
+                event.frame = frame + dialogue.frame - int(self.corinth)
+                if self.game == 'reach':
+                    spoken_cues[self.timeline_event_id(event, self.DIALOGUE_EVENT_ID)] = (
+                        self.dialogue_signature(dialogue, dialogue.frame))
                 object_events[dialogue.actor].append(len(cin_scene_nwo.cinematic_events) - 1)
+            if self.game == 'reach':
+                dialogue_baseline[str(shot_index)] = {'authored': spoken_cues, 'rows': list(spoken_cues.items())}
                 
+            foley = {}
             for music_record in music_shots[shot_index]:
                 music = CinematicMusic.from_native(music_record)
-                music.to_event(cin_scene_nwo, self.corinth).frame = frame + music.frame - int(self.corinth)
+                event = music.to_event(cin_scene_nwo, self.corinth)
+                event.frame = frame + music.frame - int(self.corinth)
+                if self.game == 'reach':
+                    foley[self.timeline_event_id(event, self.FOLEY_EVENT_ID)] = self.foley_signature(
+                        event.music, music.frame, music.stops_music_at_frame)
+            if self.game == 'reach':
+                foley_baseline[str(shot_index)] = {'authored': foley, 'rows': list(foley.items())}
                 
+            timed_effects, effect_rows = {}, []
             for effect_record in effect_shots[shot_index]:
                 effect = CinematicEffect.from_native(effect_record)
-                effect.to_event(cin_scene_nwo, self.corinth).frame = frame + effect.frame - int(self.corinth)
+                event = effect.to_event(cin_scene_nwo, self.corinth)
+                event.frame = frame + effect.frame - int(self.corinth)
+                if self.game == 'reach':
+                    key = self.timeline_event_id(event, self.TIMED_EFFECT_EVENT_ID)
+                    timed_effects[key] = self.effect_signature(event.effect, effect.frame, effect.marker_name, '')
+                    effect_rows.append((key, self.effect_signature(
+                        event.effect, effect.frame, effect.marker_name, effect.marker_parent)))
                 object_events[effect.marker_parent].append(len(cin_scene_nwo.cinematic_events) - 1)
+            if self.game == 'reach':
+                effect_baseline[str(shot_index)] = {'authored': timed_effects, 'rows': effect_rows}
                 
+            object_functions, function_rows = {}, []
             for function_record in function_shots[shot_index]:
                 keyframe = CinematicObjectFunctionKeyframe.from_native(function_record)
-                keyframe.to_event(cin_scene_nwo, self.corinth).frame = frame + keyframe.frame - int(self.corinth)
+                event = keyframe.to_event(cin_scene_nwo, self.corinth)
+                event.frame = frame + keyframe.frame - int(self.corinth)
+                if self.game == 'reach':
+                    key = self.timeline_event_id(event, self.FUNCTION_EVENT_ID)
+                    signature = self.function_signature(keyframe, keyframe.frame)
+                    function_rows.append((key, signature))
+                    object_functions[key] = ['', *signature[1:]]
                 object_events[keyframe.object].append(len(cin_scene_nwo.cinematic_events) - 1)
+            if self.game == 'reach':
+                function_baseline[str(shot_index)] = {'authored': object_functions, 'rows': function_rows}
                 
-            for screen_effect in screen_effect_shots[shot_index]:
-                main_screen_effect = screen_effect
-                
+            timed_scripts = {}
             for script_record in script_shots[shot_index]:
+                if script_record.frame == int(self.corinth) and (clone := read_cinematic_player_weapon_clone(
+                        script_record.script, self.corinth)) is not None and player_weapon_clones.get(clone[0]) == clone[1]:
+                    continue
                 script = CinematicCustomScript.from_native(script_record)
-                script.to_event(cin_scene_nwo).frame = frame + script.frame - int(self.corinth)
+                event = script.to_event(cin_scene_nwo)
+                event.frame = frame + script.frame - int(self.corinth)
+                if self.game == 'reach' and script.script.strip():
+                    key = self.timeline_event_id(event, self.TIMED_SCRIPT_EVENT_ID)
+                    timed_scripts[key] = [script.frame, script_from_text(False, script.script)]
+            if self.game == 'reach':
+                script_baseline[str(shot_index)] = {'authored': timed_scripts, 'rows': list(timed_scripts.items())}
                 
-            for user in user_constraint_shots[shot_index]:
-                main_user_constraint = user
-            
             utils.print_step(f"Importing cinematic lighting for shot: {shot_index + 1}")
             for assignment in lighting_shots[shot_index]:
                 cin_lighting_path = assignment.lighting
@@ -678,28 +920,32 @@ class NativeCinematicSceneTag(BlenderTag, CinematicCameraDocument):
                 for name in ('header', 'footer'):
                     value = settings_tag.value(settings_tag.required_field(shot_settings, name).as_struct(), 'script')
                     setattr(shot_camera.nwo, name, bytes(value).rstrip(b'\x00').decode('utf-8-sig'))
-                for name in ('environment darken', 'forced exposure'):
-                    field = shot_settings.field(name)
-                    if field is not None:
-                        setattr(shot_camera.nwo, name.replace(' ', '_'), field.value)
-                flags = settings_tag.required_field(shot_settings, 'flags')
-                for flag, prop in (('Instant Auto-Exposure', 'instant_auto_exposure'),
-                                    ('Force Exposure', 'force_exposure'),
-                                    ('Generate Looping Script', 'generate_looping_script')):
-                    setattr(shot_camera.nwo, prop, flag in flags.options().names and flags.get_flag(flag))
+                if self.game == 'reach':
+                    shot_camera.nwo[self.SHOT_SCRIPT_BASELINE] = {
+                        name: script_from_text(False, getattr(shot_camera.nwo, name))
+                        for name in ('header', 'footer')
+                    }
+                settings_tag.read_shot_controls(shot_settings, shot_camera.nwo)
+                if self.game == 'halo2a':
+                    settings_tag.read_shot_effects(shot_settings, shot_camera, shot_index, len(camera_shots))
             shot_camera_data.display_size *= (1 / 0.03048) * import_transform.scale_factor()
             shot_camera_data.clip_end = 100000
             camera_objects.append(shot_camera)
             
-            if main_screen_effect is not None:
-                shot_camera.nwo.screen_effect = main_screen_effect.screen_effect.RelativePathWithExtension
-            
-            if main_user_constraint is not None:
-                t, l, b, r,  = main_user_constraint.maximum_look_angles
-                shot_camera.nwo.user_input_bounds_t = abs(t)
-                shot_camera.nwo.user_input_bounds_l = abs(l)
-                shot_camera.nwo.user_input_bounds_b = abs(b)
-                shot_camera.nwo.user_input_bounds_r = abs(r)
+            self.read_clip_planes(shot_camera.nwo, clip_plane_shots[shot_index])
+            if self.game == 'halo2a':
+                self.read_camera_event_settings(shot_camera.nwo, screen_effect_shots[shot_index],
+                                                user_constraint_shots[shot_index], texture_movie_shots[shot_index])
+            else:
+                if self.game == 'reach':
+                    self.read_reach_screen_effect(shot_camera.nwo, screen_effect_shots[shot_index],
+                                                  shot_index, len(camera_shots))
+                    self.read_input_constraints(shot_camera.nwo, user_constraint_shots[shot_index])
+                elif screen_effect_shots[shot_index]:
+                    shot_camera.nwo.screen_effect = screen_effect_shots[shot_index][-1].screen_effect.RelativePathWithExtension
+                if self.game != 'reach' and user_constraint_shots[shot_index]:
+                    for name, angle in zip(self.LOOK_LIMITS, user_constraint_shots[shot_index][-1].maximum_look_angles):
+                        setattr(shot_camera.nwo, name, abs(angle))
             
             cam_frames = []
             
@@ -805,6 +1051,12 @@ class NativeCinematicSceneTag(BlenderTag, CinematicCameraDocument):
             
         blender_scene.frame_start = 1
         blender_scene.frame_end = max(1, frame - 1)
+        if self.game == 'reach':
+            cin_scene_nwo[self.FOLEY_BASELINE] = json.dumps(foley_baseline)
+            cin_scene_nwo[self.TIMED_SCRIPT_BASELINE] = json.dumps(script_baseline)
+            cin_scene_nwo[self.TIMED_EFFECT_BASELINE] = json.dumps(effect_baseline)
+            cin_scene_nwo[self.DIALOGUE_BASELINE] = json.dumps(dialogue_baseline)
+            cin_scene_nwo[self.FUNCTION_BASELINE] = json.dumps(function_baseline)
         
         utils.print_tag("Cinematic Objects")
         
@@ -823,6 +1075,12 @@ class NativeCinematicSceneTag(BlenderTag, CinematicCameraDocument):
                     utils.print_warning(f'{name}: missing cinematic animation graph {graph.RelativePathWithExtension}')
                 cin_object.object_path = obj.Filename if obj is not None else ''
                 cin_object.settings = scene_record.settings
+                if markers := player_weapon_clones.get(name):
+                    cin_object.settings.update(cinematic_clone_player_weapon=True,
+                        cinematic_player_weapon_marker=markers[0], cinematic_player_weapon_child_marker=markers[1])
+                if self.game == 'reach':
+                    cin_object.shadow_shots = scene_record.shadow_shots
+                cin_object.high_res_shots = scene_record.high_res_shots
                 cin_object.cinematic_lighting = object_lighting.get(scene_record.index)
                 cin_object.events = object_events.get(name, [])
                 object_animations.append(cin_object)
@@ -838,7 +1096,8 @@ class NativeCinematicSceneTag(BlenderTag, CinematicCameraDocument):
         light_tags = [path.Filename for path in scene_metadata.lights if self.path_exists(path)]
             
         extra_objects, extra_actions = import_extra_camera_tracks(
-            blender_scene, extra_camera_tracks, film_aperture, shot_frames, self.scene_nwo)
+            blender_scene, extra_camera_tracks, film_aperture, shot_frames, self.scene_nwo,
+            corinth=self.corinth, game=self.game)
         camera_objects.extend(extra_objects)
         actions.extend(extra_actions)
         return self.tag_path.ShortName, blender_scene, camera_objects, object_animations, scene_metadata.anchor, actions, shot_frames, light_tags

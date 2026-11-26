@@ -65,12 +65,59 @@ class CinematicLightingDocument(TagDocument):
             self.set_reference(element, 'light', copies[reference.RelativePathWithExtension][1])
         self.tag_has_changes = True
 
+    def write_authored_profile(self, profile, source_data=''):
+        from .cinematic_lighting_profile import native_parameters, update_native_parameters
+        from .cinematic_lighting_source import CinematicLightingSource
+
+        def write_fields(struct, values):
+            for name, value in values.items():
+                field = self.required_field(struct, name)
+                if (block := field.as_block()) is not None:
+                    block.clear()
+                    for row in value:
+                        write_fields(block[block.add()], row)
+                elif (array := field.as_array()) is not None:
+                    for row, entry in zip(array, value, strict=True):
+                        write_fields(row, entry)
+                elif (nested := field.as_struct()) is not None:
+                    write_fields(nested, value)
+                elif field.type_name == 'real rgb color':
+                    field.set(type(field.value)(*value))
+                elif field.type_name == 'tag reference':
+                    field.set(tuple(value) if value is not None else None)
+                elif field.type_name.endswith(' flags'):
+                    for _, flag, enabled in field.options().flags:
+                        if enabled != (flag in value):
+                            field.set_flag(flag, flag in value)
+                else:
+                    field.set(value)
+
+        root = self.tag.root()
+        if source_data:
+            source = CinematicLightingSource.from_json(source_data)
+            if source.game != self.game:
+                raise ValueError(f'Lighting settings are for {source.game}, expected {self.game}')
+            write_fields(root, update_native_parameters(source, profile))
+            self.tag_has_changes = True
+            return
+        write_fields(root, native_parameters(self.game, profile))
+        dynamic = self.block(root, 'dynamic lights')
+        dynamic.clear()
+        tag = profile['dynamic_tag']
+        if tag:
+            row = dynamic[dynamic.add()]
+            self.set_reference(row, 'light', tag)
+            flags = self.required_field(row, 'Flags')
+            flags.set_flag('follow object', profile['dynamic_follow'])
+            flags.set_flag('position at marker', profile['dynamic_at_marker'])
+            write_fields(row, {'Direction': profile['dynamic_yaw'], 'Front-Back': profile['dynamic_angle'],
+                               'Distance': profile['dynamic_distance']})
+        self.tag_has_changes = True
+
     def dynamic_lights(self):
-        # H4/H2AMP use authored probes; their Blender conversion is not implemented yet.
-        if self.game in {'halo4', 'halo2a'}:
-            return []
         result = []
-        for source_index, element in enumerate(self.block(self.tag.root(), 'dynamic lights')):
+        field = self.tag.root().field('dynamic lights')
+        for source_index, element in enumerate(field.as_block() if field is not None else ()):
             reference = self.reference(element, 'light')
             if not self.path_exists(reference):
                 continue

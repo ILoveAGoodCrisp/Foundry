@@ -106,13 +106,19 @@ def to_nodes(shader,material):
     for category,option in selected.items():shader.shader_parameters.update(shader.category_parameters[category][option])
     shader.true_parameters={p.ui_name:p for p in shader.shader_parameters.values()}
     shader.true_parameters.update(shader.shader_parameters)
-    family=render_method_family(shader)
-    material.use_nodes=True;tree=material.node_tree;tree.nodes.clear()
-    root=shader._add_group_node(tree,tree.nodes,'foundry_reach.'+family)
-    if root.node_tree is None:raise RuntimeError('Missing Reach shader group: '+family)
-    if not root.node_tree.get('reach_source_revision'):
-        raise RuntimeError('The loaded Reach group predates the source audit. Reload reach_nodes.blend before importing.')
-    choices=json.loads(root.node_tree['reach_option_choices'])
+    family = render_method_family(shader)
+    group_name = 'foundry_reach.' + family
+    group = utils.add_node_from_resources('reach_nodes', group_name)
+    if group is None:
+        raise RuntimeError(f'Missing compatible Reach shader group {group_name} in reach_nodes.blend')
+    material.use_nodes = True
+    tree = material.node_tree
+    tree.nodes.clear()
+    root = tree.nodes.new('ShaderNodeGroup')
+    root.node_tree = group
+    if root.node_tree is None:
+        raise RuntimeError(f'Blender could not assign Reach shader group {group_name} to {material.name}')
+    choices = json.loads(group['reach_option_choices'])
     unsupported=json.loads(root.node_tree.get('reach_unsupported_options','{}'));preview={}
     for category,option in selected.items():
         port=root.inputs.get(category)

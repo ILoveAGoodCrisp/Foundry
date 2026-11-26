@@ -4,7 +4,7 @@ from collections import defaultdict
 import math
 from mathutils import Color, Matrix, Vector
 
-from ..tools.rigging import HaloRig, needs_reach_fp_ik_fix
+from ..tools.rigging import HaloRig, ensure_imported_control_shapes, needs_reach_fp_ik_fix
 
 from ..constants import HALO_FACTOR
 
@@ -13,6 +13,7 @@ from .. import import_transform
 
 from .. import utils
 from .render_model import RenderModelMetadataTag
+from .halo4_clones import collect_clone_materials
 import bpy
     
 class RenderModelTag(RenderModelMetadataTag):
@@ -39,7 +40,7 @@ class RenderModelTag(RenderModelMetadataTag):
             resolved.add((region.name, permutation.name))
         return resolved
         
-    def to_blend_objects(self, collection, render: bool, markers: bool, model_collection: bpy.types.Collection, existing_armature=None, allowed_region_permutations=set(), from_vert_normals=False, no_io=False, no_armature=False, specific_io_index=None, build_control_rig=False, selected_lod: str = 'ALL'):
+    def to_blend_objects(self, collection, render: bool, markers: bool, model_collection: bpy.types.Collection, existing_armature=None, allowed_region_permutations=set(), from_vert_normals=False, no_io=False, no_armature=False, specific_io_index=None, build_control_rig=False, selected_lod: str = 'ALL', allowed_instance_names=None):
         self.collection = collection
         self.model_collection = model_collection
         self._native_nodes = RenderModelMetadataTag.nodes(self)
@@ -59,21 +60,12 @@ class RenderModelTag(RenderModelMetadataTag):
         allowed_region_permutations = self._resolve_region_permutations(
             allowed_region_permutations)
         
+        geometry = []
         if render:
             # print("Creating Render Geometry")
-            result = self._create_render_geometry(allowed_region_permutations, from_vert_normals, no_io, specific_io_index, selected_lod)
-            if result:
-                objects.extend(result)
-            else:
-                if no_armature:
-                    objects.pop(0)
-                    data = self.armature.data
-                    bpy.data.objects.remove(self.armature)
-                    bpy.data.armatures.remove(data)
-                    return objects
-                else:
-                    return objects, self.armature
-        if markers:
+            geometry = self._create_render_geometry(allowed_region_permutations, from_vert_normals, no_io, specific_io_index, selected_lod, allowed_instance_names)
+            objects.extend(geometry)
+        if markers and (not render or geometry):
             # print("Creating Markers")
             if not hasattr(self, 'bounds'):
                 self.bounds = (CompressionBounds.from_native(self._native_compression_bounds[0])
@@ -84,17 +76,33 @@ class RenderModelTag(RenderModelMetadataTag):
         for me in meshes:
             utils.consolidate_face_attributes(me)
 
-        if build_control_rig and render:
+        if build_control_rig and geometry:
             self._apply_control_rig_deform_shapes_after_geometry()
         
         if no_armature:
             objects.pop(0)
-            data = self.armature.data
-            bpy.data.objects.remove(self.armature)
-            bpy.data.armatures.remove(data)
+            self._remove_import_armature()
             return objects
         
+        reach_fp_fix = bool(self._native_nodes and self._native_nodes[0].rotation[1] == 0.5)
+        ensure_imported_control_shapes(self.armature, reach_fp_fix=reach_fp_fix)
         return objects, self.armature
+
+    def _remove_import_armature(self):
+        # Bone parenting includes a tail offset in the object's local matrix.
+        # Keep evaluated world transforms before removing that parent, otherwise
+        # decorators inherit the offset as an unparented placement.
+        self.context.view_layer.update()
+        placements = [(ob, ob.matrix_world.copy()) for ob in self.armature.children]
+        for ob, matrix in placements:
+            ob.parent = None
+            ob.parent_type = 'OBJECT'
+            ob.parent_bone = ''
+            ob.matrix_world = matrix
+        data = self.armature.data
+        bpy.data.objects.remove(self.armature)
+        bpy.data.armatures.remove(data)
+        self.armature = None
 
     def _apply_control_rig_deform_shapes_after_geometry(self):
         if self.armature is None or self.armature.type != 'ARMATURE':
@@ -121,9 +129,7 @@ class RenderModelTag(RenderModelMetadataTag):
     def _create_armature(self, existing_armature=None, build_control_rig=False):
         # print("Creating Armature")
         arm = RenderArmature(f"{self.tag_path.ShortName}", existing_armature, tag_path=self.tag_path.RelativePathWithExtension)
-        if arm.data.bones:
-            return arm.ob
-        self.nodes: list[Node] = []
+        self._blender_nodes: list[Node] = []
         uses_aim_bones = False
         uses_pedestal = False
         root = None
@@ -162,12 +168,19 @@ class RenderModelTag(RenderModelMetadataTag):
                 elif node.name.endswith('aim_yaw'):
                     yaw = node.name
                 
-            self.nodes.append(node)
+            self._blender_nodes.append(node)
             nodes_dict[node.name] = node
+
+        if arm.data.bones:
+            project = utils.get_project()
+            if build_control_rig and project and project.game in {'halo1', 'halo2', 'halo3', 'halo3odst'}:
+                from ..tools.animation.generate_blend_screen_poses import ensure_legacy_aim_control
+                ensure_legacy_aim_control(arm.ob)
+            return arm.ob
 
         reach_fp_ik_fix = reach_fp_fix and needs_reach_fp_ik_fix(self.tag_path.RelativePathWithExtension)
             
-        for node in self.nodes:
+        for node in self._blender_nodes:
             if node.parent_name and node.parent is None:
                 node.parent = nodes_dict[node.parent_name]
         
@@ -175,9 +188,10 @@ class RenderModelTag(RenderModelMetadataTag):
         arm.ob.select_set(True)
         utils.set_active_object(arm.ob)
         bpy.ops.object.mode_set(mode='EDIT', toggle=False)
-        for node in self.nodes:
+        for node in self._blender_nodes:
             arm.create_bone(node)
-        for node in self.nodes: arm.parent_bone(node)
+        for node in self._blender_nodes:
+            arm.parent_bone(node)
         bpy.ops.object.mode_set(mode='OBJECT', toggle=False)
         # Set render_model ref for node order
         arm.ob.nwo.node_order_source = self.tag_path.RelativePathWithExtension
@@ -195,10 +209,17 @@ class RenderModelTag(RenderModelMetadataTag):
             rig.build_fk_ik_rig(reverse_controls=False, reach_fp_ik_fix=reach_fp_ik_fix)
             rig.generate_bone_collections()
 
+        project = utils.get_project()
+        if project and project.game in {'halo1', 'halo2', 'halo3', 'halo3odst'}:
+            from ..legacy.biped_controller import ensure_controller
+            ensure_controller(arm.ob)
+            if build_control_rig:
+                from ..tools.animation.generate_blend_screen_poses import ensure_legacy_aim_control
+                ensure_legacy_aim_control(arm.ob)
         return arm.ob
         
 
-    def _create_render_geometry(self, allowed_region_permutations: set | str, from_vert_normals=False, no_io=False, specific_io_index=None, selected_lod: str = 'ALL'):
+    def _create_render_geometry(self, allowed_region_permutations: set | str, from_vert_normals=False, no_io=False, specific_io_index=None, selected_lod: str = 'ALL', allowed_instance_names=None):
         objects = []
         if not self._native_compression_bounds:
             utils.print_warning("Render Model has no compression info. Cannot import render model mesh")
@@ -280,6 +301,9 @@ class RenderModelTag(RenderModelMetadataTag):
                     geometry_record = native_render_meshes[mesh_index]
                     if permutation.clone_name:
                         if not allowed_region_permutations or (region.name, permutation.clone_name) in allowed_region_permutations:
+                            if self.game == 'halo4':
+                                # Register from the compiled part ranges below.
+                                continue
                             mesh = Mesh.from_native(
                                 native_render_meshes[mesh_index],
                                 materials_by_index, self.corinth,
@@ -299,14 +323,15 @@ class RenderModelTag(RenderModelMetadataTag):
                     mesh.from_vert_normals = from_vert_normals
                     mesh.tag_path = self.tag_path.RelativePathWithExtension
                     
-                    obs = mesh.create(None, None, self.nodes, self.armature,
+                    obs = mesh.create(None, None, self._blender_nodes, self.armature,
                                       real_mesh_index=real_mesh_idx)
                     for ob in obs:
                         ob_region_perms[ob] = (*region_perm, lod)
                         if lod:
                             ob.name = f'{ob.name}:{lod}'
                         
-                    original_meshes_by_perm_name.setdefault(mesh.permutation.name, mesh)
+                    if self.game != 'halo4':
+                        original_meshes_by_perm_name.setdefault(mesh.permutation.name, mesh)
                     objects.extend(obs)
                     target_collection = collection_for_lod(lod)
                     for ob in obs:
@@ -317,17 +342,22 @@ class RenderModelTag(RenderModelMetadataTag):
         if not no_io:
             if specific_io_index is not None:
                 valid_instance_indexes = {specific_io_index}
+            if allowed_instance_names is not None:
+                selected = {p.index for p in self._native_instance_placements
+                            if p.name in allowed_instance_names}
+                valid_instance_indexes = (selected if valid_instance_indexes is None
+                                          else valid_instance_indexes & selected)
             self.instance_mesh_index = self._native_instance_mesh_index
             if self.instance_mesh_index > -1:
                 if valid_instance_indexes is None:
                     for record in self._native_instance_placements:
                         self.instances.append(
-                            InstancePlacement.from_native(record, self.nodes))
+                            InstancePlacement.from_native(record, self._blender_nodes))
                 else:
                     for record in self._native_instance_placements:
                         if record.index in valid_instance_indexes:
                             self.instances.append(
-                                InstancePlacement.from_native(record, self.nodes))
+                                InstancePlacement.from_native(record, self._blender_nodes))
 
         for ob, region_perm in ob_region_perms.items():
             region, permutation, lod = region_perm
@@ -344,7 +374,7 @@ class RenderModelTag(RenderModelMetadataTag):
             instance_mesh.from_vert_normals = from_vert_normals
             instance_mesh.tag_path = self.tag_path.RelativePathWithExtension
             ios = instance_mesh.create(
-                None, None, self.nodes, self.armature, self.instances,
+                None, None, self._blender_nodes, self.armature, self.instances,
                 is_io=True)
             for ob in ios:
                 ob.data.nwo.mesh_type = "_connected_geometry_mesh_type_object_instance"
@@ -357,6 +387,10 @@ class RenderModelTag(RenderModelMetadataTag):
                 ob = instance.ob
                 if not ob:
                     continue
+
+                if self.game == 'reach':
+                    from .instance_activity import SOURCE_INSTANCE
+                    ob[SOURCE_INSTANCE] = self._native_instance_placements[instance.index].name
 
                 region_permutations = instance_region_permutations.get(instance.index)
                 if not region_permutations:
@@ -427,10 +461,47 @@ class RenderModelTag(RenderModelMetadataTag):
                 utils.hide_from_rays(ob)
 
         if self.game == 'halo4':
+            if utils.scene_set_registration_enabled():
+                self._register_halo4_clones(materials_by_index, allowed_region_permutations)
+        if self.game == 'halo4' or (self.game == 'halo2a' and self.scene_nwo.asset_type == 'cinematic'):
             from .source_shapes_blender import reconstruct_objects
             objects = reconstruct_objects(objects)
         
         return objects
+
+    def _register_halo4_clones(self, materials_by_index, selected):
+        material_paths = {}
+        materials = {}
+        for index, material in materials_by_index.items():
+            blender_material = material.blender_material
+            if blender_material is not None and material.shader_path:
+                path = material.shader_path.replace('/', '\\').casefold()
+                material_paths[index] = path
+                materials.setdefault(path, blender_material)
+
+        geometry = self.required_field(self.tag.root(), 'render geometry').as_struct()
+        mesh_parts = [
+            [(self.value(part, 'index start'), self.value(part, 'index count'),
+              material_paths.get(self.value(part, 'render method index')))
+             for part in self.block(mesh, 'parts')]
+            for mesh in self.block(geometry, 'meshes')
+        ]
+        for mapping in collect_clone_materials(self.regions, mesh_parts, selected):
+            permutation = self.scene_nwo.permutations_table.get(mapping.source)
+            if permutation is None:
+                continue
+            # Existing clone rows are authoring data. An empty collection may
+            # be intentional, so only seed overrides when creating the clone.
+            if permutation.clones.get(mapping.destination) is not None:
+                continue
+            clone = permutation.clones.add()
+            clone.name = mapping.destination
+            for source, destination in mapping.overrides:
+                override = clone.material_overrides.add()
+                override.source_material = materials[source]
+                override.destination_material = materials[destination]
+            for problem in mapping.problems:
+                utils.print_warning(f'Clone {mapping.source} → {mapping.destination}: {problem}')
     
     def _create_markers(self, allowed_region_permutations: set):
         # Model Markers
@@ -442,11 +513,12 @@ class RenderModelTag(RenderModelMetadataTag):
                                   self.bounds.z1 - self.bounds.z0) * 0.025
                               if self.bounds is not None else 0.05)
         for record in self._native_marker_groups:
-            marker_group = MarkerGroup.from_native(record, self.nodes, self.regions)
+            marker_group = MarkerGroup.from_native(record, self._blender_nodes, self.regions)
             objects.extend(marker_group.to_blender(
                 self.armature, markers_collection, marker_size_factor,
                 allowed_region_permutations,
                 target_scale_is_radius=self.game not in {'halo3', 'halo3odst'},
+                explicit_empty_permutations=self.game == 'reach',
             ))
             
         return objects

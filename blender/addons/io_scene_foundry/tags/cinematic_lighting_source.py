@@ -2,7 +2,7 @@
 
 The versioned JSON snapshot belongs to an imported assignment, not a generated
 lamp. It survives saving a blend, disabled light imports, and preview edits.
-Export continues to use the existing template path until a writer is provided.
+Export can reconstruct the source lighting tag from this snapshot.
 """
 from dataclasses import dataclass
 import json
@@ -71,6 +71,13 @@ class CinematicLightingSource:
                            'game': self.game, 'tag': self.tag,
                            'parameters': self.parameters}, separators=(',', ':'))
 
+    @classmethod
+    def from_json(cls, text):
+        data = json.loads(text)
+        if data.get('schema') != 'foundry.cinematic_lighting' or data.get('version') != 1:
+            raise ValueError('Unsupported cinematic lighting settings')
+        return cls(data['game'], data['tag'], data['parameters'])
+
     def preview_notes(self):
         """Limits travel with the data, so a future exporter cannot mistake a fit
         for the original engine lighting or silently bake an incomplete preview.
@@ -99,6 +106,8 @@ class CinematicLightingSource:
                 directions.append(direction)
             return (Probe('SH', sum_coefficients(sources), preferred_directions=tuple(directions),
                           model='h3_spherical_cap_approximation'),) if sources else ()
+        if self.game == 'halo2':
+            return (Probe('Ambient', ambient_coefficients(tuple(p['ambient_rgb'])), model='halo2_ambient'),)
         if self.game == 'reach':
             direction = source_direction(_number(p, 'Direction'), _number(p, 'Front-Back'))
             scale = _number(p, 'vmf light scale', 1.)

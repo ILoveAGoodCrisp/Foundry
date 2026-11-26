@@ -2,9 +2,46 @@
 from dataclasses import dataclass
 import ast
 import hashlib
+import math
 
 
 CHANGE_COLOR_PROPERTIES = ('Primary Color', 'Secondary Color', 'Tertiary Color', 'Quaternary Color')
+VARIANT_DEFAULT_PROPERTY = '_foundry_variant_default'
+OBJECT_FUNCTIONS_PROPERTY = '_foundry_object_functions'
+OBJECT_FUNCTION_PHASE = '_foundry_object_function_phase'
+
+_DRIVER_MATH = dict(min=min, max=max, pow=pow, floor=math.floor, cos=math.cos,
+                    sin=math.sin, sqrt=math.sqrt, abs=abs, pi=math.pi)
+
+
+def object_function_expression(function, fps):
+    """Prepare a driver and retain only dependencies present in its expression."""
+    variables = {}
+
+    def variable(name):
+        if name in {'', 'none', 'zero', 'one'}:
+            return '1.0' if name == 'one' else '0.0'
+        return variables.setdefault(name, f'v{len(variables)}')
+
+    time = f'frame/{fps:.9g}'
+    if getattr(function, 'is_object_function', False) and getattr(function, 'random_time_offset', False):
+        time = f'({time}+{variable(OBJECT_FUNCTION_PHASE)})'
+    expression = function.driver_expression(variable, time)
+    names = {node.id for node in ast.walk(ast.parse(expression, mode='eval'))
+             if isinstance(node, ast.Name)}
+    inputs = {token: name for name, token in variables.items() if token in names}
+    default = None
+    if names <= _DRIVER_MATH.keys():
+        # Only the locally generated arithmetic reaches this evaluator. Tag
+        # names are represented by variable tokens and never become Python code.
+        try:
+            value = float(eval(expression, {'__builtins__': {}, **_DRIVER_MATH}))
+        except (ArithmeticError, ValueError):
+            pass
+        else:
+            if math.isfinite(value):
+                default = value
+    return expression, inputs, default
 
 
 def refresh_driver_dependencies(owner, *sources):
@@ -104,12 +141,6 @@ def set_scalar_driver_expression(owner, curve, expression):
     expression_node = shorten(ast.parse(expression, mode='eval').body)
     configure(curve.driver, ast.unparse(expression_node))
     refresh_driver_dependencies(owner)
-
-
-class ObjectFunctions(dict):
-    def __init__(self, *args, decoded=None, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.decoded = decoded or {}
 
 
 @dataclass

@@ -2,8 +2,9 @@
 
 Mapped UV gradients are evaluated on the shaded surface, so shared materials,
 instances and geometry/UV edits need no mesh attributes or density cache. A
-scene uniform supplies projection scale and output dimensions. For multiple
-shaded viewports on one scene, the largest region supplies these two values.
+scene uniform supplies projection scale and output dimensions. The largest
+shaded viewport supplies preview values, and the render graph gets its own
+values on the evaluated scene.
 """
 import bpy
 from bpy.app.handlers import persistent
@@ -11,7 +12,6 @@ from bpy.app.handlers import persistent
 VIEW_WIDTH = '_foundry_mip_view_width'
 VIEW_HEIGHT = '_foundry_mip_view_height'
 PROJECTION = '_foundry_mip_projection'
-_rendering = False
 
 
 def pixel_dimensions(tree):
@@ -42,8 +42,6 @@ def _set_view_size(scene, size):
         if scene.get(key, 0) != value:
             scene[key] = value
             changed = True
-    if changed:
-        scene.update_tag()
     return changed
 
 
@@ -53,45 +51,33 @@ def _set_projection(scene, matrix):
     value = (abs(matrix[0][0])*.5, abs(matrix[1][1])*.5, float(abs(matrix[3][3]) < .5))
     if tuple(scene.get(PROJECTION, ())) != value:
         scene[PROJECTION] = value
-        # ID properties do not invalidate the evaluated scene automatically.
-        # Material preview reads these uniforms from that evaluated copy.
-        scene.update_tag()
         return True
     return False
-
-
-def _render_projection(scene):
-    if scene.camera:
-        depsgraph = bpy.context.evaluated_depsgraph_get()
-        camera = scene.camera.evaluated_get(depsgraph)
-        return _set_projection(scene, camera.calc_matrix_camera(depsgraph,
-            x=scene.render.resolution_x, y=scene.render.resolution_y,
-            scale_x=scene.render.pixel_aspect_x, scale_y=scene.render.pixel_aspect_y))
 
 
 def update_viewports():
     # A scene has one attribute value, so multiple shaded views use the largest
     # region's resolution/FOV. UV density and view orientation evaluate per view.
-    if _rendering or bpy.app.is_job_running('RENDER'):
+    wm = bpy.context.window_manager
+    if wm is None or wm.is_interface_locked or bpy.app.is_job_running('RENDER'):
         return .5
     sizes = {}
     views = []
-    if not bpy.app.background:
-        for window in bpy.context.window_manager.windows:
-            for area in window.screen.areas:
-                space = area.spaces.active
-                if area.type != 'VIEW_3D' or space.shading.type not in {'MATERIAL','RENDERED'}:
-                    continue
-                region = next((r for r in area.regions if r.type == 'WINDOW'), None)
-                if region is None or space.region_3d is None:
-                    continue
-                views.append((window.scene, area))
-                size = max(1, region.width), max(1, region.height)
-                previous = sizes.get(window.scene, ((0,0), None))[0]
-                if size[0]*size[1] > previous[0]*previous[1]:
-                    # Window matrix already includes viewport camera zoom;
-                    # its coordinate domain is the entire region, not the frame.
-                    sizes[window.scene] = (size, space.region_3d.window_matrix.copy())
+    for window in wm.windows:
+        for area in window.screen.areas:
+            space = area.spaces.active
+            if area.type != 'VIEW_3D' or space.shading.type not in {'MATERIAL','RENDERED'}:
+                continue
+            region = next((r for r in area.regions if r.type == 'WINDOW'), None)
+            if region is None or space.region_3d is None:
+                continue
+            views.append((window.scene, area))
+            size = max(1, region.width), max(1, region.height)
+            previous = sizes.get(window.scene, ((0,0), None))[0]
+            if size[0]*size[1] > previous[0]*previous[1]:
+                # Window matrix already includes viewport camera zoom;
+                # its coordinate domain is the entire region, not the frame.
+                sizes[window.scene] = (size, space.region_3d.window_matrix.copy())
     changed_scenes = set()
     for scene in bpy.data.scenes:
         if scene in sizes:
@@ -100,8 +86,9 @@ def update_viewports():
             changed = _set_projection(scene, matrix) or changed
         else:
             changed = _set_view_size(scene, (0,0))
-            changed = _render_projection(scene) or changed
         if changed:
+            # Scene ID properties do not automatically propagate to evaluated IDs.
+            scene.update_tag()
             changed_scenes.add(scene)
     for scene, area in views:
         if scene in changed_scenes:
@@ -110,49 +97,39 @@ def update_viewports():
 
 
 @persistent
-def render_begin(scene, *args):
-    global _rendering
-    _rendering = True
-    for scene in bpy.data.scenes:
-        _set_view_size(scene, (0,0))
-        _render_projection(scene)
+def update_render_frame(_scene, depsgraph):
+    if depsgraph is None or depsgraph.mode != 'RENDER':
+        return
+    evaluated = depsgraph.scene_eval
+    if evaluated is None or not evaluated.is_evaluated:
+        return
 
-
-@persistent
-def render_end(scene, *args):
-    global _rendering
-    _rendering = False
-
-
-@persistent
-def reset_viewports(*args):
-    global _rendering
-    _rendering = False
-    # The persistent timer reads the new viewport after Blender has laid it out.
+    # Render shaders read this graph's scene. The original scene and the
+    # viewport graph keep their own values while the render worker runs.
+    changed = _set_view_size(evaluated, (0, 0))
+    if camera := evaluated.camera:
+        render = evaluated.render
+        matrix = camera.calc_matrix_camera(depsgraph,
+            x=render.resolution_x, y=render.resolution_y,
+            scale_x=render.pixel_aspect_x, scale_y=render.pixel_aspect_y)
+        changed = _set_projection(evaluated, matrix) or changed
+    if changed:
+        # Refresh cached View Layer attributes in Cycles persistent data.
+        evaluated.update_tag()
 
 
 def register():
     if not bpy.app.background and not bpy.app.timers.is_registered(update_viewports):
         bpy.app.timers.register(update_viewports, first_interval=.1, persistent=True)
-    for handlers, fn in ((bpy.app.handlers.load_post, reset_viewports),
-                         (bpy.app.handlers.render_init, render_begin),
-                         (bpy.app.handlers.render_pre, render_begin),
-                         (bpy.app.handlers.render_complete, render_end),
-                         (bpy.app.handlers.render_cancel, render_end)):
-        if fn not in handlers:
-            handlers.append(fn)
+    if update_render_frame not in bpy.app.handlers.frame_change_post:
+        bpy.app.handlers.frame_change_post.append(update_render_frame)
 
 
 def unregister():
     if bpy.app.timers.is_registered(update_viewports):
         bpy.app.timers.unregister(update_viewports)
-    for handlers, fn in ((bpy.app.handlers.load_post, reset_viewports),
-                         (bpy.app.handlers.render_init, render_begin),
-                         (bpy.app.handlers.render_pre, render_begin),
-                         (bpy.app.handlers.render_complete, render_end),
-                         (bpy.app.handlers.render_cancel, render_end)):
-        if fn in handlers:
-            handlers.remove(fn)
+    if update_render_frame in bpy.app.handlers.frame_change_post:
+        bpy.app.handlers.frame_change_post.remove(update_render_frame)
 
 
 def _node(tree, kind, *values, operation=None):

@@ -155,12 +155,8 @@ class LightTag(BlenderTag, TagDocument):
             strength_node = intensity_function.to_blend_nodes(name=intensity_function_name, normalize=True)
         
         if attachment is not None:
-            if intensity_function.input:
-                attachment.function_names.add(intensity_function.input)
-            if intensity_function.range and intensity_function.is_ranged:
-                attachment.function_names.add(intensity_function.range)
-            if intensity_function.output_modifier and intensity_function.output_modifier_type.value > 0:
-                attachment.function_names.add(intensity_function.output_modifier)
+            from .connected_material import function_attributes
+            attachment.function_names.update(function_attributes(color_node) | function_attributes(strength_node))
                 
         gobo_tag_path = self.reference(root, 'gel bitmap')
         gobo_image = None
@@ -268,13 +264,9 @@ class LightTag(BlenderTag, TagDocument):
             nwo.light_cinema = '_connected_geometry_lighting_cinema_exclude'
         strength = intensity.to_blend_nodes(name=f'{self.tag_path.ShortName}_strength', normalize=True) if animated_intensity else None
         utils.make_halo_light(data, primary_scale, secondary_scale, strength_node_tree=strength, gobo_image=gobo_image, game=self.game, new_import=True)
-        if attachment is not None and animated_intensity:
-            if intensity.uses_input:
-                attachment.function_names.add(intensity.input)
-            if intensity.is_ranged and intensity.range:
-                attachment.function_names.add(intensity.range)
-            if intensity.output_modifier_type.value and intensity.output_modifier:
-                attachment.function_names.add(intensity.output_modifier)
+        if attachment is not None:
+            from .connected_material import function_attributes
+            attachment.function_names.update(function_attributes(strength))
         return data
         
     def to_blender(self, primary_scale="", secondary_scale="", attachment=None):

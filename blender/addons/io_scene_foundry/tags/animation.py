@@ -1,5 +1,7 @@
 from __future__ import annotations
-from ..animation_events import set_animation_enum
+from ..animation_events import (CUSTOM_OBJECT_FUNCTION, EVENT_TYPE_OBJECT_FUNCTION,
+                                EVENT_TYPE_WRINKLE_MAP, OBJECT_FUNCTION_ITEMS,
+                                add_cinematic_animation_event, set_animation_enum)
 
 from contextlib import ExitStack, nullcontext
 from dataclasses import replace
@@ -11,6 +13,7 @@ import json
 import struct
 from typing import cast
 import bpy
+from blam_tags import TagFunctionEditor
 from mathutils import Euler, Matrix, Quaternion, Vector
 
 from ..tags.frame_event_list import AnimationEvent
@@ -24,11 +27,13 @@ from ..tags.animation_graph import (
 from ..tags.animation_names import (
     DIRECTIONS as directions,
     REGIONS as regions,
+    animation_name_key,
     animation_rename_map,
     convert_animation_name_for_project,
     normalized_animation_graph_path,
 )
 from .animation_compression import import_animation_compression
+from .cinematic_import import cinematic_animation_shots
 
 from ..tags.animation_resource import (
     AnimationCodecType,
@@ -55,9 +60,7 @@ tolerance = 1e-6
 INT16_NORMALIZED_MAX = 0x7FFF
 
 EVENT_TYPE_FRAME = "_connected_geometry_animation_event_type_frame"
-EVENT_TYPE_OBJECT_FUNCTION = "_connected_geometry_animation_event_type_object_function"
 EVENT_TYPE_IMPORT = "_connected_geometry_animation_event_type_import"
-EVENT_TYPE_WRINKLE_MAP = "_connected_geometry_animation_event_type_wrinkle_map"
 EVENT_TYPE_IK_ACTIVE = "_connected_geometry_animation_event_type_ik_active"
 EVENT_TYPE_IK_PASSIVE = "_connected_geometry_animation_event_type_ik_passive"
 
@@ -162,6 +165,14 @@ FINAL_FRAME_LOOPERS = (
     "advance",
 )
 
+# Final-frame reconstruction also treats some one-shot states as loopers.
+# Preview repeats only sustained states and known locomotion cycles.
+PREVIEW_LOOP_STATES = frozenset((*FINAL_FRAME_MOVEMENT_STATES, 'idle'))
+PREVIEW_ONE_SHOT_TOKENS = frozenset((
+    'begin', 'dead', 'death', 'dive', 'ejection', 'end', 'enter', 'evade', 'exit',
+    'juke', 'jump', 'land', 'point', 'start', 'stop', 'transition',
+))
+
 POSITION_OFFSET_STATE = "position_offset"
 
 WRINKLE_FACE_REGION_MAP = [
@@ -207,6 +218,13 @@ class AnimationType(IntEnum):
     BASE = 1
     OVERLAY = 2
     REPLACEMENT = 3
+
+
+class _PreviewFrames(Enum):
+    CLIP = 'clip'
+    BASE_WITH_ENDPOINT = 'base_with_endpoint'
+    LAYER_BASE = 'layer_base'
+    LOOPING_BASE = 'looping_base'
     
 class Compression(Enum):
     medium_compression = 0
@@ -253,10 +271,14 @@ class Animation:
         self.composite_index = -1
         self.is_pose_overlay = False
         self.translate_and_scale_root_only = False
+
+    @property
+    def has_preview_frames(self) -> bool:
+        return self.composite_index < 0 and self.frame_count > 0
         
     def from_element(self, element: _NativeStruct,
                      shared_element: _NativeStruct, corinth: bool, game: str):
-        self.name = utils.AnimationName(element.Fields[0].GetStringData())
+        self.name = utils.AnimationName(element.Fields[0].GetStringData(), game=game)
         self.index = element.ElementIndex
         self.frame_count = shared_element.SelectField("frame count").Data
         if game == 'halo1':
@@ -419,7 +441,7 @@ class AnimationTag(AnimationGraphTag):
         if shared_block is not None and shared_block.Elements.Count:
             return shared_block.Elements[0]
 
-    def _resolve_render_model_path(self, render_model: str | Path | None, armature=None) -> Path | None:
+    def _resolve_render_model_path(self, render_model: str | Path | None, armature=None, *, preview=False) -> Path | None:
         candidates = []
         seen = set()
 
@@ -439,11 +461,11 @@ class AnimationTag(AnimationGraphTag):
             add_candidate(getattr(armature_nwo, "node_order_source", "") if armature_nwo is not None else "")
 
         add_candidate(render_model)
-        add_armature_node_order_source(bpy.data.objects.get("Armature"))
-        if armature is not bpy.data.objects.get("Armature"):
-            add_armature_node_order_source(armature)
-
-        add_candidate(utils.get_asset_render_model(full=True))
+        if not preview:
+            add_armature_node_order_source(bpy.data.objects.get("Armature"))
+        add_armature_node_order_source(armature)
+        if not preview:
+            add_candidate(utils.get_asset_render_model(full=True))
         for candidate in candidates:
             path = Path(candidate)
             if not path.is_absolute():
@@ -807,7 +829,8 @@ class AnimationTag(AnimationGraphTag):
         yaw_euler = yaw_rotation.to_euler("XYZ")
         return yaw_euler.z, -pitch_euler.y
 
-    def _apply_pose_overlay_blend_screen_control_basis(self, tag_animation: Animation, animation_data) -> None:
+    def _apply_pose_overlay_blend_screen_control_basis(self, tag_animation: Animation, animation_data,
+                                                      reference: FrameChannels | None = None) -> None:
         if not tag_animation.is_pose_overlay:
             return
 
@@ -828,7 +851,8 @@ class AnimationTag(AnimationGraphTag):
                 )
                 return
 
-        sample_count = min(len(vertices), max(animation_data.frame_count - 1, 0))
+        sample_start = 1 if reference is None else 0
+        sample_count = min(len(vertices), max(animation_data.frame_count - sample_start, 0))
         if sample_count < len(vertices):
             utils.print_warning(
                 f"Animation {tag_animation.name.tag_name} has {len(vertices)} blend screen vertices "
@@ -840,7 +864,7 @@ class AnimationTag(AnimationGraphTag):
 
         yaw_deltas = []
         for sample_index in range(sample_count):
-            frame_index = sample_index + 1
+            frame_index = sample_index + sample_start
             target_yaw, _target_pitch = vertices[sample_index]
             source_yaw, _source_pitch = self._pose_overlay_control_vertex(
                 animation_data,
@@ -855,17 +879,21 @@ class AnimationTag(AnimationGraphTag):
         yaw_offset_rotation = Euler((0.0, 0.0, yaw_offset), "XYZ").to_quaternion()
 
         if abs(yaw_offset) > 1e-4:
-            frame_index = 0
-            root_rotation = animation_data.rotations[0][frame_index].copy()
-            root_rotation.normalize()
+            root_rotation = (reference.rotations[0] if reference is not None else
+                             animation_data.rotations[0][0]).normalized()
+            yaw_rotation = (reference.rotations[yaw_node_index] if reference is not None else
+                            animation_data.rotations[yaw_node_index][0])
             root_inverse = root_rotation.inverted()
-            yaw_world_rotation = root_rotation @ animation_data.rotations[yaw_node_index][frame_index]
+            yaw_world_rotation = root_rotation @ yaw_rotation
             yaw_rotation = root_inverse @ (yaw_offset_rotation @ yaw_world_rotation)
             yaw_rotation.normalize()
-            animation_data.rotations[yaw_node_index][frame_index] = yaw_rotation
+            if reference is None:
+                animation_data.rotations[yaw_node_index][0] = yaw_rotation
+            else:
+                reference.rotations[yaw_node_index] = yaw_rotation
 
         for sample_index in range(sample_count):
-            frame_index = sample_index + 1
+            frame_index = sample_index + sample_start
             target_yaw, target_pitch = vertices[sample_index]
             root_rotation = animation_data.rotations[0][frame_index].copy()
             root_rotation.normalize()
@@ -879,13 +907,16 @@ class AnimationTag(AnimationGraphTag):
             yaw_rotation.normalize()
             animation_data.rotations[pitch_node_index][frame_index] = pitch_rotation
             animation_data.rotations[yaw_node_index][frame_index] = yaw_rotation
+        if reference is not None:
+            animation_data.rotation_flags[pitch_node_index] = True
+            animation_data.rotation_flags[yaw_node_index] = True
 
         max_yaw_residual = 0.0
         max_pitch_residual = 0.0
         for sample_index in range(sample_count):
             source_yaw, source_pitch = self._pose_overlay_control_vertex(
                 animation_data,
-                sample_index + 1,
+                sample_index + sample_start,
                 pitch_node_index,
                 yaw_node_index,
             )
@@ -1109,7 +1140,7 @@ class AnimationTag(AnimationGraphTag):
         if fcurves is None:
             return
 
-        data_path = pose_bone.path_from_id(f'["{property_name}"]')
+        data_path = pose_bone.path_from_id(f'["{bpy.utils.escape_identifier(property_name)}"]')
         fcurve = fcurves.find(data_path)
         if fcurve is not None:
             fcurves.remove(fcurve)
@@ -2210,8 +2241,12 @@ class AnimationTag(AnimationGraphTag):
             event["frame_count"],
         )
 
-    def _collect_regular_animation_events(self, tag_animation: Animation):
-        valid_ik_chain_names = {chain.name for chain in self.scene_nwo.ik_chains if getattr(chain, "start_node", "") and getattr(chain, "effector_node", "")}
+    def _collect_regular_animation_events(self, tag_animation: Animation, *, scalar_events=True, ik_events=True,
+                                          ik_chain_names=None, ik_target_usages=None):
+        valid_ik_chain_names = ik_chain_names
+        if valid_ik_chain_names is None:
+            valid_ik_chain_names = {chain.name for chain in self.scene_nwo.ik_chains
+                                    if chain.start_node and chain.effector_node}
         scalar_curve_cache = {}
         ik_weight_curve_cache = {}
         ik_effector_curve_cache = {}
@@ -2255,8 +2290,31 @@ class AnimationTag(AnimationGraphTag):
 
         tag_events = []
 
+        # Reach graphs can store function slots as standalone mapping curves.
+        function_events = tag_animation.shared_element.SelectField('animation object functions')
+        for element in function_events.Elements if scalar_events and function_events is not None else ():
+            slot = element.SelectField('name').GetStringData().removeprefix('animation_object_function_')
+            name = f'animation_event_function_{slot}'
+            start = element.SelectField('start frame').Data
+            frame_count = max(1, element.SelectField('frame count').Data)
+            data = element.SelectField('function curve/function/data').Data
+            mapping = TagFunctionEditor(data) if data else None
+            values = None
+            if mapping is not None:
+                span = max(1, frame_count - 1)
+                values = [mapping.evaluate(frame / span, 0.0) for frame in range(frame_count)]
+            tag_events.append({
+                'event_type': EVENT_TYPE_OBJECT_FUNCTION,
+                'name': name,
+                'start_frame': start,
+                'frame_count': frame_count,
+                'default_value': values[0] if values else 0.0,
+                'values': values,
+                'object_function_name': name,
+            })
+
         extended_events = tag_animation.shared_element.SelectField("extended data events")
-        for element in extended_events.Elements if extended_events is not None else ():
+        for element in extended_events.Elements if scalar_events and extended_events is not None else ():
             function_name = element.SelectField("name").GetStringData()
             frame_count = element.SelectField("frame count").Data
             data_index = element.SelectField("data index").Data
@@ -2273,12 +2331,17 @@ class AnimationTag(AnimationGraphTag):
             )
             
         ik_chain_events = tag_animation.shared_element.SelectField("ik chain events")
-        for element in ik_chain_events.Elements if ik_chain_events is not None else ():
+        for element in ik_chain_events.Elements if ik_events and ik_chain_events is not None else ():
             chain_name = element.SelectField("chain name").GetStringData()
             if chain_name not in valid_ik_chain_names:
                 continue
             event_type = EVENT_TYPE_IK_PASSIVE if element.SelectField("event type").Value == 1 else EVENT_TYPE_IK_ACTIVE
-            usage_name = IK_TARGET_USAGE_MAP[element.SelectField("chain usage").Value]
+            usage = element.SelectField("chain usage").Value
+            if not 0 <= usage < len(IK_TARGET_USAGE_MAP):
+                continue
+            usage_name = IK_TARGET_USAGE_MAP[usage]
+            if ik_target_usages is not None and usage_name not in ik_target_usages:
+                continue
             data_index = element.SelectField("effector weight data index").Data
             effector_transform_index = element.SelectField("effector transform data index").Data
             pole_point_index = element.SelectField("pole point data index").Data
@@ -2302,7 +2365,7 @@ class AnimationTag(AnimationGraphTag):
             
             
         wrinkle_events = tag_animation.shared_element.SelectField("facial wrinkle events")
-        for element in wrinkle_events.Elements if wrinkle_events is not None else ():
+        for element in wrinkle_events.Elements if scalar_events and wrinkle_events is not None else ():
             wrinkle_name = element.SelectField("wrinkle name").GetStringData()
             region_name = WRINKLE_FACE_REGION_MAP[element.SelectField("region").Value]
             frame_count = element.SelectField("frame count").Data
@@ -2322,8 +2385,66 @@ class AnimationTag(AnimationGraphTag):
         tag_events.sort(key=lambda event: (event["start_frame"], event["name"]))
         return tag_events
 
-    def _apply_regular_animation_events(self, tag_animation: Animation, blender_animation, armature: bpy.types.Object, imported_actions: list):
-        tag_events = self._collect_regular_animation_events(tag_animation)
+    def cinematic_events_to_blender(self, actor, identifier, active_shots, shot_frames, scene_end):
+        animations = self.get_animations()
+        clips = cinematic_animation_shots(enumerate(clip.name.tag_name for clip in animations),
+                                         identifier, active_shots)
+        function_names = {item[0] for item in OBJECT_FUNCTION_ITEMS if item[0] != CUSTOM_OBJECT_FUNCTION}
+        fcurves = None
+        count = 0
+        for shot, index in sorted(clips.items()):
+            clip = animations[index]
+            shot_start = shot_frames[shot - 1]
+            shot_end = shot_frames[shot] if shot < len(shot_frames) else scene_end + 1
+            length = shot_end - shot_start
+            for data in self._collect_regular_animation_events(clip, ik_events=False):
+                start = data['start_frame']
+                frame_count = max(1, data['frame_count'])
+                offset = self._imported_animation_frame_offset(clip)
+                first = max(0, start + offset)
+                end = min(length, start + offset + frame_count)
+                if first >= end:
+                    continue
+                values = self._event_influence_values_for_range(
+                    data['values'], data['default_value'], start, frame_count)
+                values = values[first - start - offset:end - start - offset]
+
+                event = add_cinematic_animation_event(actor, shot, values[0])
+                event.event_type = data['event_type']
+                event.use_frame_range = first != 0 or end != length
+                event.frame_start = first
+                event.frame_end = end - 1
+                if event.event_type == EVENT_TYPE_WRINKLE_MAP:
+                    event.wrinkle_map_face_region = data['wrinkle_map_face_region']
+                else:
+                    name = data['object_function_name']
+                    event.object_function_name = name if name in function_names else CUSTOM_OBJECT_FUNCTION
+                    if event.object_function_name == CUSTOM_OBJECT_FUNCTION:
+                        event.object_function_custom_name = name
+                count += 1
+
+                if all(value == values[0] for value in values[1:]):
+                    continue
+                if fcurves is None:
+                    ad = actor.animation_data_create()
+                    if ad.action is None:
+                        action = bpy.data.actions.new(f'{actor.name} Animation Events')
+                        slot = action.slots.new('OBJECT', actor.name)
+                        ad.action = action
+                        ad.action_slot = slot
+                    fcurves = utils.get_fcurves(ad.action, ad.action_slot)
+                path = actor.nwo.path_from_id(f'["{event.name}"]')
+                curve = fcurves.new(data_path=path)
+                for frame, value in enumerate(values, shot_start + first):
+                    key = curve.keyframe_points.insert(frame, value, options={'FAST'})
+                    key.interpolation = 'LINEAR'
+                curve.update()
+        if count and actor.nwo.active_cinematic_animation_event_index < 0:
+            actor.nwo.active_cinematic_animation_event_index = 0
+        return count
+
+    def _apply_regular_animation_events(self, tag_animation: Animation, blender_animation, armature: bpy.types.Object, imported_actions: list, *, scalar_events=True):
+        tag_events = self._collect_regular_animation_events(tag_animation, scalar_events=scalar_events)
         if not tag_events:
             return 0
 
@@ -2342,7 +2463,13 @@ class AnimationTag(AnimationGraphTag):
             )
 
             if event["event_type"] == EVENT_TYPE_OBJECT_FUNCTION and event["object_function_name"]:
-                blender_event.object_function_name = event["object_function_name"]
+                name = event["object_function_name"]
+                choices = blender_event.bl_rna.properties['object_function_name'].enum_items
+                if name != CUSTOM_OBJECT_FUNCTION and name in choices:
+                    blender_event.object_function_name = name
+                else:
+                    blender_event.object_function_name = CUSTOM_OBJECT_FUNCTION
+                    blender_event.object_function_custom_name = name
                 blender_event.event_value = self._event_influence_values_for_range(
                     event["values"],
                     event["default_value"],
@@ -3809,7 +3936,15 @@ class AnimationTag(AnimationGraphTag):
         if cached is not None:
             return cached
         source = getattr(self, '_skeleton_decode_source', None) or self.tag
-        cloned = type(source).read_from_bytes(source.write_to_bytes())
+        if self.game == 'halo2':
+            # Classic tags need their schema when reopening a detached copy.
+            from tempfile import TemporaryDirectory
+            with TemporaryDirectory(prefix='foundry_animation_') as directory:
+                path = Path(directory, 'animation.model_animation_graph')
+                source.write_atomic(path)
+                cloned = type(source).read_classic(path, self.definitions / self.definitions_profile / 'model_animation_graph.json')
+        else:
+            cloned = type(source).read_from_bytes(source.write_to_bytes())
         root = cloned.root()
         for prefix in ('definitions', 'resources'):
             field = root.field_path(f'{prefix}/animations')
@@ -3879,6 +4014,15 @@ class AnimationTag(AnimationGraphTag):
                 'The source channel masks and reconstruction diagnostics have been retained.')
         return pose
 
+    def _halo1_animation_channel_flags(self, index: int, node_count: int) -> list[list[bool]]:
+        fields = self.tag.root().field('animations').as_block()[index].fields()
+        # CE stores two 32-bit words per component, with the same name on each word.
+        masks = []
+        for name in ('node rotation flag data', 'node transform flag data', 'node scale flag data'):
+            low, high = (int(field.value) & 0xffffffff for field in fields if field.name == name)
+            masks.append(low | (high << 32))
+        return [[bool(mask & (1 << node)) for mask in masks] for node in range(node_count)]
+
     def _halo1_animation_movement(self, index: int) -> MovementData | None:
         """Frame-info floats follow the tag byte order, not the compressed pose.
 
@@ -3937,7 +4081,8 @@ class AnimationTag(AnimationGraphTag):
              for record in records],
         )
 
-    def _build_animation(self, tag_animation: Animation, defaults, overlay_defaults, graph, shared_static_codec, resource_cache, animation_cache, all_tag_animations, final_frame_stack=None):
+    def _build_animation(self, tag_animation: Animation, defaults, overlay_defaults, graph, shared_static_codec, resource_cache, animation_cache, all_tag_animations, final_frame_stack=None, *,
+                         preview_frames=None, restore_replacement_reference=False):
         index = tag_animation.index
         if index in animation_cache:
             return animation_cache[index]
@@ -3950,6 +4095,7 @@ class AnimationTag(AnimationGraphTag):
                 'Restart Blender after updating Foundry so it loads the bundled wheel.'
             )
         pose_defaults = [self._native_default_tuple(node) for node in defaults]
+        runtime_replacement = preview_frames is not None and index == getattr(self, '_preview_correction_index', None)
         resource = None
         if self.game in {'reach', 'halo4', 'halo2a'}:
             resource = resource_cache.get(index)
@@ -3958,7 +4104,8 @@ class AnimationTag(AnimationGraphTag):
                                                    tag_animation.resource_group_member, len(defaults))
                 resource_cache[index] = resource
         recovery = None
-        if resource is not None and tag_animation.animation_type in (AnimationType.OVERLAY, AnimationType.REPLACEMENT):
+        if (not runtime_replacement and resource is not None
+                and tag_animation.animation_type in (AnimationType.OVERLAY, AnimationType.REPLACEMENT)):
             references = {}
             for node, translation, rotation, scale, *_ in self._object_space_parent_transform_targets(tag_animation):
                 references[node] = (*[v / 100.0 for v in translation], rotation.x, rotation.y, rotation.z, rotation.w, scale)
@@ -3993,7 +4140,36 @@ class AnimationTag(AnimationGraphTag):
                         sources[node, c] = 'fallback_animation' if base_animation is not None else 'provisional_model_default'
         if not hasattr(self, '_imported_authoring_metadata'):
             self._imported_authoring_metadata = {}
-        if resource is not None and tag_animation.animation_type in (AnimationType.OVERLAY, AnimationType.REPLACEMENT):
+        legacy_replacement = (self.game in {'halo2', 'halo3', 'halo3odst'}
+                              and tag_animation.animation_type == AnimationType.REPLACEMENT)
+        if runtime_replacement:
+            # Keep the object-space parent records on the copy used for playback.
+            # The native decoder evaluates them in the graph's own convention.
+            native_pose = animation_pose(index, pose_defaults)
+            if resource is not None:
+                native_pose['animated_node_flags'] = resource.animated.tolist()
+        elif legacy_replacement:
+            from ..legacy.halo2_replacement import read_channels, reference_pose, authoring_pose as legacy_authoring_pose
+            flags = read_channels(decode_tag, index, len(defaults))
+            corrections = [(node, (*[v / 100.0 for v in translation], rotation.x, rotation.y, rotation.z, rotation.w, scale))
+                           for node, translation, rotation, scale, *_ in self._object_space_parent_transform_targets(tag_animation)]
+            native_pose = (self._authoring_decode_tag().animation_pose(index, pose_defaults)
+                           if corrections else animation_pose(index, pose_defaults))
+            if preview_frames is None or restore_replacement_reference:
+                # Without a moving base, use the authored parent reference
+                # for the inactive channels of the standalone replacement.
+                native_pose = legacy_authoring_pose(native_pose, flags, [node.parent_index for node in defaults], corrections)
+            if preview_frames is None:
+                native_pose, adjusted = reference_pose(native_pose, flags)
+                self._imported_authoring_metadata[index] = {
+                    'version': 1, 'game': self.game, 'animation_type': 'replacement',
+                    'animated_node_flags': flags, 'node_names': [node.name for node in defaults],
+                    'reference_adjustments': adjusted,
+                }
+            # Keep the source-format mask even when importing an editable
+            # action or converting the clip to a Reach-style skeleton.
+            native_pose['animated_node_flags'] = flags
+        elif resource is not None and tag_animation.animation_type in (AnimationType.OVERLAY, AnimationType.REPLACEMENT):
             native_pose = self._authoring_decode_tag().animation_pose(index, pose_defaults)
             native_pose = self._reconstruct_authoring_pose(tag_animation, native_pose, defaults, resource, recovery,
                                                           selected_base_animation.name.tag_name if selected_base_animation else None)
@@ -4006,14 +4182,51 @@ class AnimationTag(AnimationGraphTag):
         if self.game == 'halo1' and tag_animation.animation_type == AnimationType.OVERLAY:
             from ..legacy.writers import halo1_overlay_pose
             native_pose = halo1_overlay_pose(native_pose)
+        elif self.game == 'halo1' and tag_animation.animation_type == AnimationType.REPLACEMENT:
+            native_pose['animated_node_flags'] = self._halo1_animation_channel_flags(index, len(defaults))
         animation_data = self._animation_data_from_native_pose(native_pose)
         if tag_animation.animation_type in (AnimationType.NONE, AnimationType.BASE):
-            append_final_frame(animation_data)
-            movement = (self._halo1_animation_movement(index) if self.game == 'halo1'
-                        else self._native_animation_movement(native_pose))
+            movement = None
+            if not getattr(self, '_no_root_movement', False):
+                movement = (self._halo1_animation_movement(index) if self.game == 'halo1'
+                            else self._native_animation_movement(native_pose))
+            layer_base = preview_frames in (_PreviewFrames.LAYER_BASE, _PreviewFrames.LOOPING_BASE)
+            if layer_base:
+                self._preview_base_period = animation_data.frame_count
+            include_endpoint = preview_frames in (None, _PreviewFrames.BASE_WITH_ENDPOINT)
+            if preview_frames == _PreviewFrames.LOOPING_BASE and movement and movement.translations:
+                # Evaluate the last movement delta using the pose at the start
+                # of the next cycle. This endpoint is used only for stride.
+                append_final_frame(animation_data, animation_data.first_frame())
+            elif include_endpoint:
+                append_final_frame(animation_data)
             if movement is not None:
+                if (include_endpoint and self.game in {'halo3', 'halo3odst'}
+                        and getattr(self, '_biped_controller_node', None) is None
+                        and movement.frame_info_type == FrameInfoType.DX_DY
+                        and movement.translations and animation_data.frame_count > 1
+                        and animation_data.node_count):
+                    # Tool derives XY motion from the source endpoints. Its
+                    # discarded final frame returns to the initial in-place XY;
+                    # copying the last retained residual would skew extraction.
+                    # Movement accumulation below adds the actual displacement.
+                    root_translations = animation_data.translations[0]
+                    root_translations[-1].x = root_translations[0].x
+                    root_translations[-1].y = root_translations[0].y
+                if getattr(self, '_biped_controller_node', None) is not None:
+                    from ..legacy.biped_controller import movement_matrices
+                    self._biped_controller_frames[id(animation_data)] = movement_matrices(
+                        movement, animation_data.frame_count,
+                        current_heading=self.game in {'halo2', 'halo3', 'halo3odst'},
+                        fixed_axes=self.game == 'halo1')
                 if getattr(self, '_reach_pedestal_node', None) is not None:
                     self._reach_unmoved_roots[id(animation_data)] = [
+                        Matrix.LocRotScale(translation, rotation, Vector.Fill(3, scale))
+                        for translation, rotation, scale in zip(
+                            animation_data.translations[0], animation_data.rotations[0], animation_data.scales[0])
+                    ]
+                if layer_base and self._biped_controller_node is None and animation_data.node_count:
+                    self._preview_base_roots = [
                         Matrix.LocRotScale(translation, rotation, Vector.Fill(3, scale))
                         for translation, rotation, scale in zip(
                             animation_data.translations[0], animation_data.rotations[0], animation_data.scales[0])
@@ -4022,7 +4235,31 @@ class AnimationTag(AnimationGraphTag):
                     animation_data,
                     self._movement_data_from_second_frame(
                         movement, animation_data.frame_count),
+                    # H1 Tool stores differences in the authored trajectory's
+                    # fixed axes. Rotating these deltas again changes turns.
+                    # Yaw still accumulates independently for root orientation.
+                    rotate_translation_deltas=self.game != 'halo1',
+                    # H2/H3/ODST Tool express translation deltas in the heading
+                    # after this step's yaw, rather than the previous heading.
+                    translation_uses_current_rotation=self.game in {'halo2', 'halo3', 'halo3odst'},
+                    yaw_uses_relative_pose=(self.game in {'halo3', 'halo3odst'}
+                                            and getattr(self, '_biped_controller_node', None) is None),
                 )
+        elif self.game == 'halo1' and tag_animation.animation_type == AnimationType.REPLACEMENT:
+            # H1 JMR keeps the first authored frame and drops the last one.
+            # A leading reference (as used by JMO) would shift playback and
+            # discard the source clip's final frame instead.
+            if preview_frames is None:
+                append_final_frame(animation_data)
+        elif preview_frames is not None:
+            if tag_animation.animation_type == AnimationType.OVERLAY and animation_data.frame_count:
+                reference = native_pose.get('leading_frame') or pose_defaults
+                if len(reference) != animation_data.node_count:
+                    raise ValueError('The overlay reference does not match the decoded skeleton')
+                self._preview_overlay_reference = self._native_frame_channels(reference)
+                if tag_animation.is_pose_overlay:
+                    self._apply_pose_overlay_blend_screen_control_basis(
+                        tag_animation, animation_data, self._preview_overlay_reference)
         elif tag_animation.animation_type in (AnimationType.OVERLAY, AnimationType.REPLACEMENT):
             self._prepend_native_leading_frame(animation_data, native_pose)
             self._debug_print_original_reference_pose_source(
@@ -4042,8 +4279,13 @@ class AnimationTag(AnimationGraphTag):
         animation_cache[index] = animation_data
         return animation_data
 
-    def _animation_transforms(self, tag_animation, defaults, overlay_defaults, nodes, graph, shared_static_codec, resource_cache, animation_cache, all_tag_animations):
-        animation_data = self._build_animation(tag_animation, defaults, overlay_defaults, graph, shared_static_codec, resource_cache, animation_cache, all_tag_animations)
+    def _animation_transforms(self, tag_animation, defaults, overlay_defaults, nodes, graph, shared_static_codec,
+                              resource_cache, animation_cache, all_tag_animations, *, preview_frames=None,
+                              restore_replacement_reference=False):
+        animation_data = self._build_animation(
+            tag_animation, defaults, overlay_defaults, graph, shared_static_codec, resource_cache,
+            animation_cache, all_tag_animations, preview_frames=preview_frames,
+            restore_replacement_reference=restore_replacement_reference)
         converter = getattr(self, '_legacy_converter', None)
         frames = converter.frames(tag_animation, animation_data) if converter else animation_data.frame_matrices()
         pedestal_node = getattr(self, '_reach_pedestal_node', None)
@@ -4076,6 +4318,16 @@ class AnimationTag(AnimationGraphTag):
             for node, matrix in zip(nodes, frame_matrices):
                 matrix = import_transform.armature_bone_matrix(matrix, root=node.parent is None)
                 frame_transforms[node] = matrix
+            controller_node = getattr(self, '_biped_controller_node', None)
+            if controller_node is not None:
+                controller_frames = self._biped_controller_frames.get(id(animation_data))
+                controller = (controller_frames[frame_index-1] if controller_frames
+                              else Matrix.Identity(4))
+                controller = import_transform.armature_bone_matrix(controller, root=True)
+                for node in nodes:
+                    if node.parent is None:
+                        frame_transforms[node] = controller.inverted_safe() @ frame_transforms[node]
+                frame_transforms[controller_node] = controller
             if pedestal_node is not None:
                 from ..tools.animation.legacy_import import split_root_movement
                 root = nodes[0]
@@ -4093,6 +4345,200 @@ class AnimationTag(AnimationGraphTag):
                         frame_transforms[root], unmoved, self._reach_pedestal_rest)
             transforms[frame_index] = frame_transforms
         return transforms
+
+    @staticmethod
+    def _preview_base_loops(name: utils.AnimationName) -> bool:
+        if name.type != utils.AnimationStateType.ACTION:
+            return False
+        state = name.state.casefold().replace('-', '_')
+        tokens = state.split('_')
+        return (state == 'airborne' or tokens[0] in PREVIEW_LOOP_STATES) and not any(
+            token in PREVIEW_ONE_SHOT_TOKENS for token in tokens)
+
+    def _bake_layer_replacement_corrections(self, pose, targets, base_motion, correction_nodes):
+        # Resolve each corrected boundary against the already-composed parent.
+        # Only the recorded components move into object space; other channels
+        # still follow the base pose through the normal hierarchy.
+        cache = {}
+        for node, translate, rotate, scale in correction_nodes:
+            parent = self._node_world_matrix(node.parent, pose, cache)
+            corrected = parent.inverted_safe() @ base_motion @ targets[node]
+            pose[node] = self._object_space_component_target_matrix(pose[node], corrected, translate, rotate, scale)
+
+    def _legacy_preview_correction_channels(self, records, nodes, layer_data):
+        # Halo 2 through ODST store an object-space reference on the parent. The sampler
+        # applies it only to the animated components of each immediate child.
+        references = {}
+        for index, translation, rotation, scale, use_t, use_r, use_s, _ in records:
+            if 0 <= index < len(nodes):
+                reference = Matrix.LocRotScale(translation, rotation, Vector.Fill(3, scale))
+                # The sampled pelvis already has the controller's scene
+                # rotation removed. Express the reference in that same space.
+                reference = import_transform.armature_bone_matrix(reference, root=self._biped_controller_node is None)
+                references[nodes[index]] = reference, (use_t, use_r, use_s)
+        corrections = {}
+        for child, animated_t, animated_r, animated_s in zip(
+                nodes, layer_data.translation_flags, layer_data.rotation_flags, layer_data.scale_flags):
+            if child.parent not in references:
+                continue
+            reference, (use_t, use_r, use_s) = references[child.parent]
+            components = use_t and animated_t, use_r and animated_r, use_s and animated_s
+            if any(components):
+                corrections[child] = reference, components
+        return corrections
+
+    def _apply_legacy_preview_corrections(self, pose, base_pose, corrections):
+        cache = {}
+        for child, (reference, (use_t, use_r, use_s)) in corrections.items():
+            parent = self._node_world_matrix(child.parent, base_pose, cache)
+            offset_t, offset_r, offset_s = (parent.inverted_safe() @ reference).decompose()
+            translation, rotation, scale = pose[child].decompose()
+            pose[child] = Matrix.LocRotScale(
+                offset_t + translation if use_t else translation,
+                offset_r @ rotation if use_r else rotation,
+                Vector(a * b for a, b in zip(offset_s, scale)) if use_s else scale,
+            )
+
+    def _preview_overlay_reference_pose(self, nodes, first_layer_pose):
+        source = self._preview_overlay_reference
+        controller = self._biped_controller_node
+        pose = {}
+        for i, node in enumerate(nodes):
+            matrix = Matrix.LocRotScale(source.translations[i], source.rotations[i],
+                                        Vector.Fill(3, source.scales[i]))
+            matrix = import_transform.armature_bone_matrix(matrix, root=node.parent is None)
+            if controller is not None and node.parent is None:
+                matrix = first_layer_pose[controller].inverted_safe() @ matrix
+            pose[node] = matrix
+        return pose
+
+    def _apply_preview_object_space_offsets(self, pose, base_pose, offsets, sample, root_motion=None):
+        base_cache = {}
+        pose_cache = {}
+        for node, samples in offsets:
+            translation, rotation = samples[sample]
+            base_matrix = self._node_world_matrix(node, base_pose, base_cache)
+            if root_motion is not None:
+                base_matrix = root_motion.inverted_safe() @ base_matrix
+            loc, rot, sca = base_matrix.decompose()
+            target = Matrix.LocRotScale(loc + translation, (rot @ rotation).normalized(), sca)
+            if root_motion is not None:
+                target = root_motion @ target
+            if node.parent is not None:
+                parent = self._node_world_matrix(node.parent, pose, pose_cache)
+                pose[node] = parent.inverted_safe() @ target
+            else:
+                pose[node] = target
+            pose_cache[node] = target
+
+    def _compose_preview_layers(self, layer, layer_data, base, nodes, *, overlay, loop_base,
+                                correction_nodes=(), legacy_corrections=None, object_space_offsets=()):
+        period = self._preview_base_period
+        if period < 1:
+            raise ValueError('The base animation has no decoded frames to preview')
+
+        controller = self._biped_controller_node
+        motion_node = controller or nodes[0]
+        cycle_motion = (base[period + 1][motion_node] @ base[1][motion_node].inverted_safe()
+                        if period + 1 in base else Matrix.Identity(4))
+        unmoved_roots = [import_transform.armature_bone_matrix(root, root=True)
+                         for root in self._preview_base_roots]
+        channels = [(node, translate, rotate, scale) for node, translate, rotate, scale in zip(
+            nodes, layer_data.translation_flags, layer_data.rotation_flags, layer_data.scale_flags)
+            if translate or rotate or scale]
+        first_layer_pose = layer[1]
+        correction_frames = {}
+        if correction_nodes:
+            for frame, pose in layer.items():
+                cache = {}
+                correction_frames[frame] = {node: self._node_world_matrix(node, pose, cache)
+                                            for node, *_ in correction_nodes}
+        reference = {}
+        if overlay:
+            reference = {node: matrix.decompose() for node, matrix in
+                         self._preview_overlay_reference_pose(nodes, first_layer_pose).items()}
+
+        layer_end = len(layer)
+        # Finish a full cycle for looping bases. Hold a one-shot base while the layer finishes.
+        frame_end = ((layer_end + period - 1) // period) * period if loop_base else max(period, layer_end)
+        # The next cycle's first pose supplies the return key outside playback.
+        return_frame = frame_end + 1 if loop_base and not overlay else None
+        first_channels = ({node: first_layer_pose[node].decompose() for node, *_ in channels}
+                          if return_frame is not None else {})
+        transforms = {}
+        motion = Matrix.Identity(4)
+        for frame in range(1, (return_frame or frame_end) + 1):
+            base_frame = (frame - 1) % period + 1 if loop_base else min(frame, period)
+            if base_frame == 1 and frame > 1 and loop_base:
+                motion = motion @ cycle_motion
+
+            pose = base[base_frame].copy()
+            root_motion = (pose[motion_node] @ unmoved_roots[base_frame - 1].inverted_safe()
+                           if unmoved_roots else None)
+            layer_pose = layer.get(frame, first_layer_pose)
+            blend = 0.0
+            if return_frame is not None and layer_end < frame < return_frame:
+                layer_pose = layer[layer_end]
+                blend = (frame - layer_end) / (return_frame - layer_end)
+            for node, translate, rotate, scale in channels:
+                layer_loc, layer_rot, layer_scale = layer_pose[node].decompose()
+                if blend:
+                    first_loc, first_rot, first_scale = first_channels[node]
+                    layer_loc = layer_loc.lerp(first_loc, blend)
+                    layer_rot = layer_rot.slerp(first_rot, blend)
+                    layer_scale = layer_scale.lerp(first_scale, blend)
+
+                if root_motion is not None and node is motion_node:
+                    unmoved = unmoved_roots[base_frame - 1]
+                    loc, rot, sca = unmoved.decompose()
+                else:
+                    loc, rot, sca = pose[node].decompose()
+                if overlay:
+                    ref_loc, ref_rot, ref_scale = reference[node]
+                    if translate:
+                        loc += layer_loc - ref_loc
+                    if rotate:
+                        rot = (rot @ ref_rot.inverted() @ layer_rot).normalized()
+                    if scale:
+                        sca = Vector(value * sample / ref if abs(ref) > tolerance else value
+                                     for value, sample, ref in zip(sca, layer_scale, ref_scale))
+                else:
+                    loc = layer_loc if translate else loc
+                    rot = layer_rot if rotate else rot
+                    sca = layer_scale if scale else sca
+                matrix = Matrix.LocRotScale(loc, rot, sca)
+                pose[node] = root_motion @ matrix if root_motion is not None and node is motion_node else matrix
+            if object_space_offsets:
+                sample = frame - 1 if frame <= layer_end else 0
+                self._apply_preview_object_space_offsets(
+                    pose, base[base_frame], object_space_offsets, sample, root_motion)
+            if correction_nodes:
+                targets = correction_frames.get(frame, correction_frames[1])
+                if blend:
+                    targets = {node: target.lerp(correction_frames[1][node], blend)
+                               for node, target in correction_frames[layer_end].items()}
+                self._bake_layer_replacement_corrections(
+                    pose, targets, root_motion if root_motion is not None else Matrix.Identity(4), correction_nodes)
+            if legacy_corrections:
+                correction_base = base[base_frame]
+                if unmoved_roots:
+                    correction_base = correction_base | {motion_node: unmoved_roots[base_frame - 1]}
+                self._apply_legacy_preview_corrections(pose, correction_base, legacy_corrections)
+            if loop_base and frame > period:
+                pose[motion_node] = motion @ pose[motion_node]
+            transforms[frame] = pose
+        return transforms, frame_end
+
+    @staticmethod
+    def _preview_clip(animations, name):
+        name_key = animation_name_key(name)
+        matches = [animation for animation in animations if animation_name_key(animation.name.tag_name) == name_key]
+        if len(matches) != 1:
+            raise ValueError(f'Choose a unique animation from the graph: {name}')
+        animation = matches[0]
+        if not animation.has_preview_frames:
+            raise ValueError(f'{name} has no standalone clip to preview')
+        return animation
         
     def _add_animation_settings(
         self,
@@ -4126,6 +4572,85 @@ class AnimationTag(AnimationGraphTag):
             case Compression.uncompressed:
                 blender_animation.compression = "Uncompressed"
         
+    def _set_imported_animation_type(self, tag_animation, blender_animation, node_names, target_game):
+        nodes_count = len(node_names)
+        match tag_animation.animation_type:
+            case AnimationType.NONE | AnimationType.BASE:
+                if tag_animation.world_relative:
+                    set_animation_enum(blender_animation, 'animation_type', 'world')
+                else:
+                    set_animation_enum(blender_animation, 'animation_type', 'base')
+                match tag_animation.frame_info_type:
+                    case FrameInfoType.NONE:
+                        set_animation_enum(blender_animation, 'animation_movement_data', 'none')
+                    case FrameInfoType.DX_DY:
+                        set_animation_enum(blender_animation, 'animation_movement_data', 'xy')
+                    case FrameInfoType.DX_DY_DYAW:
+                        set_animation_enum(blender_animation, 'animation_movement_data', 'xyyaw')
+                    case FrameInfoType.DX_DY_DZ_DYAW:
+                        set_animation_enum(blender_animation, 'animation_movement_data', 'xyzyaw')
+                    case _:
+                        set_animation_enum(blender_animation, 'animation_movement_data', 'full')
+
+            case AnimationType.OVERLAY:
+                set_animation_enum(blender_animation, 'animation_type', 'overlay')
+                blender_animation.pose_overlay = tag_animation.is_pose_overlay
+                offset_nodes = tag_animation.shared_element.SelectField("object space offset nodes")
+                if offset_nodes is not None:
+                    for node_element in offset_nodes.Elements:
+                        n_index = node_element.Fields[0].Value
+                        if n_index < 0 or n_index >= nodes_count:
+                            continue
+                        a_node = blender_animation.animation_nodes.add()
+                        a_node.name = node_names[n_index]
+                        a_node.node_type = "object_space_offset_node"
+                        blender_animation.active_animation_node_index = len(blender_animation.animation_nodes) - 1
+
+            case AnimationType.REPLACEMENT:
+                set_animation_enum(blender_animation, 'animation_type', 'replacement')
+                replacement_node_indices = set()
+                correction_nodes = tag_animation.shared_element.SelectField("object-space parent nodes")
+                if self.game in {'halo2', 'halo3', 'halo3odst'} and not self._reach_conversion:
+                    set_animation_enum(blender_animation, 'animation_space',
+                                       'local' if correction_nodes is not None and correction_nodes.Elements.Count else 'object')
+                elif self.game == 'reach' and target_game in {'', 'reach'} and not self._legacy_conversion:
+                    set_animation_enum(blender_animation, 'animation_space',
+                                       'local' if self.replacement_corrections_match_automatic(tag_animation.index) else 'object')
+                for node_element in correction_nodes.Elements if correction_nodes is not None else ():
+                    n_index = node_element.Fields[0].Value
+                    if n_index < 0 or n_index >= nodes_count or n_index in replacement_node_indices:
+                        continue
+                    replacement_node_indices.add(n_index)
+                    a_node = blender_animation.animation_nodes.add()
+                    a_node.name = node_names[n_index]
+                    a_node.node_type = "replacement_correction_node"
+                    blender_animation.active_animation_node_index = len(blender_animation.animation_nodes) - 1
+
+                offset_node_indices = set()
+                offset_nodes = tag_animation.shared_element.SelectField("object space offset nodes")
+                if offset_nodes is not None:
+                    for node_element in offset_nodes.Elements:
+                        n_index = node_element.Fields[0].Value
+                        if n_index < 0 or n_index >= nodes_count or n_index in offset_node_indices:
+                            continue
+                        offset_node_indices.add(n_index)
+                        a_node = blender_animation.animation_nodes.add()
+                        a_node.name = node_names[n_index]
+                        a_node.node_type = "object_space_offset_node"
+                        blender_animation.active_animation_node_index = len(blender_animation.animation_nodes) - 1
+
+        fik_anchor_nodes = tag_animation.shared_element.SelectField("forward-invert kinetic anchor nodes")
+        if fik_anchor_nodes is not None:
+            for node_element in fik_anchor_nodes.Elements:
+                n_index = node_element.Fields[0].Value
+                if n_index < 0 or n_index >= nodes_count:
+                    continue
+                a_node = blender_animation.animation_nodes.add()
+                a_node.name = node_names[n_index]
+                a_node.node_type = "fik_anchor_node"
+                blender_animation.active_animation_node_index = len(blender_animation.animation_nodes) - 1
+
+
     def to_blender(
         self,
         render_model: str,
@@ -4142,11 +4667,25 @@ class AnimationTag(AnimationGraphTag):
         convert_animation_names=False,
         target_game: str = '',
         additional_render_models=(),
+        cinematic=False,
+        *,
+        preview_name: str | None = None,
+        preview_base_name: str = '',
+        preview_skip_final_base_frame: bool = False,
+        preview_bake_replacement_corrections: bool = True,
+        preview_apply_object_space_offsets: bool = True,
+        no_root_movement: bool = False,
     ):
+        preview = preview_name is not None
+        preview_base = None
+        preview_frames = None
+        preview_corrections = ()
+        self._preview_correction_index = None
+        legacy_parent_corrections = self.game in {'halo2', 'halo3', 'halo3odst'}
         if metadata is None:
             raise ValueError('Native animation graph metadata is required')
         self._skeleton_decode_source = None
-        render_model_path = self._resolve_render_model_path(render_model, armature)
+        render_model_path = self._resolve_render_model_path(render_model, armature, preview=preview)
         if not metadata.nodes and self.block_animations.Elements.Count:
             if render_model_path is None:
                 raise ValueError('Animation graph has no skeleton nodes and no model tag was found')
@@ -4155,6 +4694,7 @@ class AnimationTag(AnimationGraphTag):
         self._native_node_usages = metadata.node_usages
         self._imported_authoring_metadata = {}
         self.scale_animations_to_skeleton = scale_animations_to_skeleton
+        self._no_root_movement = no_root_movement
         self._reach_conversion = convert_to_reach
         self._legacy_conversion = convert_to_legacy
         self._legacy_converter = None
@@ -4162,13 +4702,28 @@ class AnimationTag(AnimationGraphTag):
         self.reach_duplicate_frames = {}
         self._reach_pedestal_node = None
         self._reach_unmoved_roots = {}
+        self._biped_controller_node = None
+        self._biped_controller_frames = {}
         reach_bones = None
-        if convert_to_reach:
+        if preview:
+            if self.game in {'halo1', 'halo2', 'halo3', 'halo3odst'}:
+                from ..legacy.biped_controller import controller_bone
+                controller = controller_bone(armature)
+                if controller is not None:
+                    self._biped_controller_node = Node(controller.name)
+        elif convert_to_reach:
             from ..tools.animation.legacy_import import prepare_reach_skeleton
             reach_bones = prepare_reach_skeleton(armature)
-            if metadata.nodes and utils.remove_node_prefix(metadata.nodes[0].name).lower() != 'pedestal':
+            if metadata.nodes and metadata.nodes[0].name != reach_bones['pedestal']:
                 self._reach_pedestal_node = Node(reach_bones['pedestal'])
                 self._reach_pedestal_rest = armature.data.bones[reach_bones['pedestal']].matrix_local.copy()
+        elif (self.game in {'halo1', 'halo2', 'halo3', 'halo3odst'}
+              and not convert_to_legacy and target_game in {'', self.game}):
+            from ..legacy.biped_controller import ensure_controller
+            self._biped_controller_node = Node(ensure_controller(armature))
+        elif armature is not None:
+            from ..tools.rigging import ensure_imported_control_shapes
+            ensure_imported_control_shapes(armature)
         actions = []
         animations = []
         if self.block_animations.Elements.Count < 1:
@@ -4198,10 +4753,27 @@ class AnimationTag(AnimationGraphTag):
             
             self.nodes_count = nodes_count
 
-            if armature.animation_data is None:
+            if not preview and armature.animation_data is None:
                 armature.animation_data_create()
                 
             tag_animations = self.get_animations()
+            selected_animations = tag_animations
+            if preview:
+                selected = self._preview_clip(tag_animations, preview_name)
+                selected_animations = [selected]
+                if (preview_bake_replacement_corrections and self.game != 'halo1'
+                        and selected.animation_type == AnimationType.REPLACEMENT):
+                    preview_corrections = self._object_space_parent_transform_targets(selected)
+                    if preview_corrections and not legacy_parent_corrections:
+                        self._preview_correction_index = selected.index
+                preview_frames = _PreviewFrames.CLIP
+                if selected.animation_type in (AnimationType.NONE, AnimationType.BASE):
+                    if not preview_skip_final_base_frame:
+                        preview_frames = _PreviewFrames.BASE_WITH_ENDPOINT
+                elif preview_base_name.strip():
+                    preview_base = self._preview_clip(tag_animations, preview_base_name)
+                    if preview_base.animation_type not in (AnimationType.NONE, AnimationType.BASE):
+                        raise ValueError(f'Choose a base animation for the preview: {preview_base_name}')
             # Decode using source graph paths when converting back: H1 hyphens
             # and mode names must not interfere with Reach base-pose matching.
             defer_name_conversion = convert_to_legacy or target_game == 'halo1'
@@ -4227,12 +4799,12 @@ class AnimationTag(AnimationGraphTag):
             self._cached_graph_animation_rename_graph_id = id(graph)
             grounding_offset_cache = {}
 
-            for tag_animation in tag_animations:
+            for tag_animation in selected_animations:
                 source_name = getattr(tag_animation, 'source_name', tag_animation.name)
                 animation_name = tag_animation.name.data_name
                 if convert_animation_names and defer_name_conversion:
                     animation_name = convert_animation_name_for_project(animation_name, self.game, target_game)
-                if not (filter in tag_animation.name.tag_name or
+                if not preview and not (filter in tag_animation.name.tag_name or
                         filter.replace(" ", ":") in tag_animation.name.tag_name or
                         filter in source_name.tag_name or
                         filter.replace(" ", ":") in source_name.tag_name or
@@ -4247,114 +4819,89 @@ class AnimationTag(AnimationGraphTag):
                     continue
 
                 utils.print_step(animation_name)
-                blender_animation = self.scene_nwo.animations.add()
-                blender_animation.name = animation_name
-                if overlay and blend_screen_choices:
-                    blender_animation.blend_screen = blend_screen_choices.get(source_name.tag_name, '')
-                blender_animation.frame_start = 1
-                blender_animation.frame_end = imported_frame_count
-                if overlay:
-                    blender_animation.pose_overlay_source = 'pose' if tag_animation.is_pose_overlay else 'time'
-                animations.append(blender_animation.name)
-                
-                if tag_animation.composite_index > -1:
-                    set_animation_enum(blender_animation, 'animation_type', 'composite')
-                    blender_animation.overlay = overlay 
-                    self._import_composite(blender_animation, tag_animation.composite_index, tag_animations)
-                    continue
-                
-                action = bpy.data.actions.new(animation_name)
-                slot = action.slots.new("OBJECT", armature.name)
-                armature.animation_data.last_slot_identifier = slot.identifier
-                armature.animation_data.action = action
-                action.use_frame_range = True
-                
-                if tag_animation.contains_pca_data:
-                    pca_animations[source_name.tag_name] = animation_name
+                blender_animation = None
+                if not preview:
+                    blender_animation = self.scene_nwo.animations.add()
+                    blender_animation.name = animation_name
+                    if overlay and blend_screen_choices:
+                        blender_animation.blend_screen = blend_screen_choices.get(source_name.tag_name, '')
+                    blender_animation.frame_start = 1
+                    blender_animation.frame_end = imported_frame_count
+                    if overlay:
+                        blender_animation.pose_overlay_source = 'pose' if tag_animation.is_pose_overlay else 'time'
+                    animations.append(blender_animation.name)
 
-                match tag_animation.animation_type:
-                    case AnimationType.NONE | AnimationType.BASE:
-                        if tag_animation.world_relative:
-                            set_animation_enum(blender_animation, 'animation_type', 'world')
-                        else:
-                            set_animation_enum(blender_animation, 'animation_type', 'base')
-                        match tag_animation.frame_info_type:
-                            case FrameInfoType.NONE:
-                                set_animation_enum(blender_animation, 'animation_movement_data', 'none')
-                            case FrameInfoType.DX_DY:
-                                set_animation_enum(blender_animation, 'animation_movement_data', 'xy')
-                            case FrameInfoType.DX_DY_DYAW:
-                                set_animation_enum(blender_animation, 'animation_movement_data', 'xyyaw')
-                            case FrameInfoType.DX_DY_DZ_DYAW:
-                                set_animation_enum(blender_animation, 'animation_movement_data', 'xyzyaw')
-                            case _:
-                                set_animation_enum(blender_animation, 'animation_movement_data', 'full')
-                                
-                    case AnimationType.OVERLAY:
-                        set_animation_enum(blender_animation, 'animation_type', 'overlay')
-                        blender_animation.pose_overlay = tag_animation.is_pose_overlay
-                        offset_nodes = tag_animation.shared_element.SelectField("object space offset nodes")
-                        if offset_nodes is not None:
-                            for node_element in offset_nodes.Elements:
-                                n_index = node_element.Fields[0].Value
-                                if n_index < 0 or n_index >= nodes_count:
-                                    continue
-                                a_node = blender_animation.animation_nodes.add()
-                                a_node.name = node_names[n_index]
-                                a_node.node_type = "object_space_offset_node"
-                                blender_animation.active_animation_node_index = len(blender_animation.animation_nodes) - 1
-                            
-                    case AnimationType.REPLACEMENT:
-                        set_animation_enum(blender_animation, 'animation_type', 'replacement')
-                        replacement_node_indices = set()
-                        correction_nodes = tag_animation.shared_element.SelectField("object-space parent nodes")
-                        for node_element in correction_nodes.Elements if correction_nodes is not None else ():
-                            n_index = node_element.Fields[0].Value
-                            if n_index < 0 or n_index >= nodes_count or n_index in replacement_node_indices:
-                                continue
-                            replacement_node_indices.add(n_index)
-                            a_node = blender_animation.animation_nodes.add()
-                            a_node.name = node_names[n_index]
-                            a_node.node_type = "replacement_correction_node"
-                            blender_animation.active_animation_node_index = len(blender_animation.animation_nodes) - 1
+                    if tag_animation.composite_index > -1:
+                        set_animation_enum(blender_animation, 'animation_type', 'composite')
+                        blender_animation.overlay = overlay
+                        self._import_composite(blender_animation, tag_animation.composite_index, tag_animations)
+                        continue
 
-                        offset_node_indices = set()
-                        offset_nodes = tag_animation.shared_element.SelectField("object space offset nodes")
-                        if offset_nodes is not None:
-                            for node_element in offset_nodes.Elements:
-                                n_index = node_element.Fields[0].Value
-                                if n_index < 0 or n_index >= nodes_count or n_index in offset_node_indices:
-                                    continue
-                                offset_node_indices.add(n_index)
-                                a_node = blender_animation.animation_nodes.add()
-                                a_node.name = node_names[n_index]
-                                a_node.node_type = "object_space_offset_node"
-                                blender_animation.active_animation_node_index = len(blender_animation.animation_nodes) - 1
+                    if tag_animation.contains_pca_data:
+                        pca_animations[source_name.tag_name] = animation_name
 
-                fik_anchor_nodes = tag_animation.shared_element.SelectField("forward-invert kinetic anchor nodes")
-                if fik_anchor_nodes is not None:
-                    for node_element in fik_anchor_nodes.Elements:
-                        n_index = node_element.Fields[0].Value
-                        if n_index < 0 or n_index >= nodes_count:
-                            continue
-                        a_node = blender_animation.animation_nodes.add()
-                        a_node.name = node_names[n_index]
-                        a_node.node_type = "fik_anchor_node"
-                        blender_animation.active_animation_node_index = len(blender_animation.animation_nodes) - 1
+                    self._set_imported_animation_type(tag_animation, blender_animation, node_names, target_game)
 
-                track = blender_animation.action_tracks.add()
-                track.object = armature
-                track.action = action
-                transforms = self._animation_transforms(tag_animation, defaults, overlay_defaults, native_nodes, graph, shared_static_codec, native_resource_cache,native_animation_cache, tag_animations)
+                transforms = self._animation_transforms(
+                    tag_animation, defaults, overlay_defaults, native_nodes, graph, shared_static_codec,
+                    native_resource_cache, native_animation_cache, tag_animations, preview_frames=preview_frames,
+                    restore_replacement_reference=(legacy_parent_corrections and bool(preview_corrections)
+                                                   and preview_base is None))
+                if preview and not transforms:
+                    raise ValueError(f'{animation_name} has no decoded frames to preview')
+                frame_end = max(transforms, default=imported_frame_count)
+                object_space_offsets = []
+                if preview and overlay and preview_apply_object_space_offsets:
+                    resource = native_resource_cache.get(tag_animation.index)
+                    if resource is not None:
+                        for index in sorted(resource.offsets,
+                                            key=lambda i: self._object_space_node_depth(i, defaults)):
+                            samples = []
+                            # These tracks supply position and rotation deltas.
+                            # The stored scale slot is zero in stock Reach tracks.
+                            for x, y, z, qx, qy, qz, qw, _ in resource.offsets[index]:
+                                matrix = import_transform.armature_bone_matrix(
+                                    Matrix.Translation(Vector((x, y, z)) * 100.0), root=True)
+                                samples.append((matrix.translation, Quaternion((qw, qx, qy, qz)).normalized()))
+                            object_space_offsets.append((native_nodes[index], samples))
+                if preview_base is not None:
+                    layer_data = native_animation_cache[tag_animation.index]
+                    legacy_corrections = None
+                    if preview_corrections and legacy_parent_corrections:
+                        legacy_corrections = self._legacy_preview_correction_channels(
+                            preview_corrections, native_nodes, layer_data)
+                    self._preview_base_roots = []
+                    loop_base = self._preview_base_loops(preview_base.name)
+                    needs_cycle_endpoint = loop_base and (replacement or frame_end > preview_base.frame_count)
+                    base_frames = _PreviewFrames.LOOPING_BASE if needs_cycle_endpoint else _PreviewFrames.LAYER_BASE
+                    base_transforms = self._animation_transforms(
+                        preview_base, defaults, overlay_defaults, native_nodes, graph, shared_static_codec,
+                        native_resource_cache, {}, tag_animations, preview_frames=base_frames)
+                    correction_nodes = []
+                    for index, _, _, _, translate, rotate, scale, _ in sorted(
+                            preview_corrections if not legacy_parent_corrections else (),
+                            key=lambda record: self._object_space_node_depth(record[0], defaults)):
+                        if native_nodes[index].parent is not None and (translate or rotate or scale):
+                            correction_nodes.append((native_nodes[index], translate, rotate, scale))
+                    transforms, frame_end = self._compose_preview_layers(
+                        transforms, layer_data, base_transforms, native_nodes,
+                        overlay=overlay, loop_base=loop_base, correction_nodes=correction_nodes,
+                        legacy_corrections=legacy_corrections, object_space_offsets=object_space_offsets)
+                elif object_space_offsets:
+                    reference = self._preview_overlay_reference_pose(native_nodes, transforms[1])
+                    for frame, pose in transforms.items():
+                        self._apply_preview_object_space_offsets(pose, reference, object_space_offsets, frame - 1)
                 source_authoring = self._imported_authoring_metadata.get(tag_animation.index)
-                if source_authoring is not None:
+                if blender_animation is not None and source_authoring is not None:
                     blender_animation.source_authoring_data = json.dumps(source_authoring, separators=(',', ':'))
                 converted_screen = (self._legacy_converter is not None
                                     and tag_animation.index in self._legacy_converter.frame_maps)
-                if transforms:
-                    blender_animation.frame_end = (max(transforms) if converted_screen else
-                                                   max(blender_animation.frame_end, max(transforms)))
-                if converted_screen:
+                if not preview and not converted_screen:
+                    frame_end = max(imported_frame_count, frame_end)
+                if blender_animation is not None:
+                    blender_animation.frame_end = frame_end
+                pose_overlay = overlay and tag_animation.is_pose_overlay and not converted_screen
+                if converted_screen and blender_animation is not None:
                     blender_animation.pose_overlay = False
                     blender_animation.pose_overlay_source = 'time'
                     self.legacy_frame_maps[animation_name] = self._legacy_converter.frame_maps[tag_animation.index]
@@ -4384,26 +4931,46 @@ class AnimationTag(AnimationGraphTag):
                             "node_usages": node_usages,
                         }
 
-                self._to_armature_action(
-                    transforms,
-                    armature,
-                    action,
-                    [*native_nodes, self._reach_pedestal_node] if self._reach_pedestal_node else native_nodes,
-                    overlay_defaults,
-                    defaults if model is not None else None,
-                    {},
-                    set(),
-                    blender_animation.pose_overlay,
-                    scale_animations_to_skeleton,
-                    node_usages,
-                    grounding_context,
-                    native_animation_cache.get(tag_animation.index),
-                )
+                action = bpy.data.actions.new(animation_name)
+                try:
+                    slot = action.slots.new("OBJECT", armature.name)
+                    if blender_animation is not None:
+                        armature.animation_data.last_slot_identifier = slot.identifier
+                        armature.animation_data.action = action
+                        track = blender_animation.action_tracks.add()
+                        track.object = armature
+                        track.action = action
+                    action.use_frame_range = True
+                    self._to_armature_action(
+                        transforms,
+                        armature,
+                        action,
+                        [*native_nodes, self._reach_pedestal_node or self._biped_controller_node]
+                        if self._reach_pedestal_node or self._biped_controller_node else native_nodes,
+                        overlay_defaults,
+                        defaults if model is not None else None,
+                        {},
+                        set(),
+                        pose_overlay,
+                        scale_animations_to_skeleton,
+                        node_usages,
+                        grounding_context,
+                        native_animation_cache.get(tag_animation.index),
+                        preview_slot=slot if preview else None,
+                    )
+                except Exception:
+                    if preview:
+                        bpy.data.actions.remove(action)
+                    raise
                 actions.append(action)
-                action.frame_end = blender_animation.frame_end
+                action.frame_end = frame_end
+                if blender_animation is None:
+                    action.frame_start = 1
+                    continue
                 preserved_curves = ({curve.as_pointer() for curve in utils.get_fcurves(action, armature) or ()}
                                     if converted_screen else set())
-                self._apply_regular_animation_events(tag_animation, blender_animation, armature, actions)
+                self._apply_regular_animation_events(tag_animation, blender_animation, armature, actions,
+                                                     scalar_events=not cinematic)
                 if converted_screen:
                     from ..tools.animation.reach_import import resample_screen_event_curves
                     resample_screen_event_curves(blender_animation,
@@ -4437,7 +5004,13 @@ class AnimationTag(AnimationGraphTag):
             pca_groups = {}
             pca_path = None
             if pca_animations and self.path_exists(metadata.pca.path):
-                pca_groups = metadata.pca.groups
+                # A short group can compile fewer shapes than requested.
+                # Prefer the graph clip's group over offsets inferred from
+                # the authored group sizes.
+                pca_groups = metadata.pca.groups | {
+                    name: metadata.settings[name].pca_group_name
+                    for name in pca_animations if metadata.settings[name].pca_group_name
+                }
                 pca_path = metadata.pca.path
                     
             return actions, animations, pca_animations, pca_groups, pca_path
@@ -4481,8 +5054,11 @@ class AnimationTag(AnimationGraphTag):
         node_usages: dict | None = None,
         grounding_context: dict | None = None,
         animation_data: AnimationData | None = None,
+        *,
+        preview_slot: bpy.types.ActionSlot | None = None,
     ):
-        fcurves = utils.get_fcurves(action, armature.animation_data.last_slot_identifier)
+        slot = preview_slot if preview_slot is not None else armature.animation_data.last_slot_identifier
+        fcurves = utils.get_fcurves(action, slot)
         fcurves.clear()
         
         self._match_animation_nodes_to_pose_bones(nodes, armature.pose.bones)
@@ -4508,6 +5084,8 @@ class AnimationTag(AnimationGraphTag):
             if node.pose_bone is None:
                 continue
             valid_nodes.append(node)
+        if preview_slot is not None and not valid_nodes:
+            raise ValueError('The armature has no bones matching the animation graph')
             
         bone_dict = {}
         bones_ordered = [node.pose_bone for node in valid_nodes]
@@ -4525,7 +5103,9 @@ class AnimationTag(AnimationGraphTag):
         
         bone_base_matrices = {}
         for bone in bones_ordered:
-            if legacy_conversion or getattr(self, '_reach_conversion', False) or getattr(self, '_reach_pedestal_node', None) is not None:
+            if (preview_slot is not None or legacy_conversion or getattr(self, '_reach_conversion', False)
+                    or getattr(self, '_reach_pedestal_node', None) is not None
+                    or getattr(self, '_biped_controller_node', None) is not None):
                 rest = bone.bone.matrix_local
                 bone_base_matrices[bone] = (bone.parent.bone.matrix_local.inverted_safe() @ rest
                                             if bone.parent else rest.copy())
@@ -4540,6 +5120,9 @@ class AnimationTag(AnimationGraphTag):
         reach_pedestal = getattr(self, '_reach_pedestal_node', None)
         if reach_pedestal in node_indices:
             root_motion_node_indices.add(node_indices[reach_pedestal])
+        controller = getattr(self, '_biped_controller_node', None)
+        if controller in node_indices:
+            root_motion_node_indices.add(node_indices[controller])
         pedestal_index = node_usages.get("pedestal")
         if pedestal_index is not None:
             root_motion_node_indices.add(pedestal_index)
@@ -4680,7 +5263,10 @@ class AnimationTag(AnimationGraphTag):
                     local_offset_matrix = parent_world_matrix.inverted_safe() @ Matrix.Translation(Vector((0.0, 0.0, grounding_offset))) @ parent_world_matrix
                     loc, rot, sca = (bind_inv @ (local_offset_matrix @ local_matrix)).decompose()
 
-                bone_samples[node].append((frame_idx, (*loc, *rot, *sca)))
+                samples = bone_samples[node]
+                if preview_slot is not None and samples:
+                    rot.make_compatible(Quaternion(samples[-1][1][3:7]))
+                samples.append((frame_idx, (*loc, *rot, *sca)))
 
         for node in valid_nodes:
             samples = bone_samples.pop(node)
@@ -4690,10 +5276,11 @@ class AnimationTag(AnimationGraphTag):
                 animated_channels = (animation_data.translation_flags[node_index],
                                      animation_data.rotation_flags[node_index],
                                      animation_data.scale_flags[node_index])
-            self._write_animation_bone_curves(fcurves, node, samples, animated_channels)
+            self._write_animation_bone_curves(fcurves, node, samples, animated_channels,
+                                              key_rest=preview_slot is not None)
 
     @classmethod
-    def _write_animation_bone_curves(cls, fcurves, node, samples, animated_channels=None):
+    def _write_animation_bone_curves(cls, fcurves, node, samples, animated_channels=None, *, key_rest=False):
         if not samples:
             return
 
@@ -4719,8 +5306,10 @@ class AnimationTag(AnimationGraphTag):
                 values[:3] == first[:3] and values[7:] == first[7:]
                 and values[3:7] in (first[3:7], opposite_rotation)
                 for _, values in samples[1:])):
-            node.pose_bone.matrix_basis = Matrix.Identity(4)
-            return
+            if not key_rest:
+                node.pose_bone.matrix_basis = Matrix.Identity(4)
+                return
+            static = True
         if static:
             samples = samples[:1]
 

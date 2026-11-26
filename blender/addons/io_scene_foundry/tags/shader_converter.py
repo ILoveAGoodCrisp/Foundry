@@ -9,7 +9,7 @@ import subprocess
 import time
 from mathutils import Vector
 
-from .connected_material import Function, AnimatedParameterType, FunctionEditorColorGraphType, FunctionEditorMasterType, RotateNodeInputs, TilingNodeInputs, game_functions
+from .connected_material import Function, AnimatedParameterType, FunctionEditorColorGraphType, FunctionEditorMasterType, RotateNodeInputs, TilingNodeInputs, function_attributes, game_functions
 
 from .render_method_option import OptionParameter
 
@@ -1707,7 +1707,7 @@ class ShaderTag(BlenderTag, TagDocument):
             utils.update_classic_emissive_material(blender_material, self.game, arrange_nodes=False)
 
     def _setup_sequence_driver(self, tree, image_node, sequence_length, function=None):
-        from .function_driver import set_scalar_driver_expression
+        from .function_driver import object_function_expression, set_scalar_driver_expression
         if sequence_length <= 1 or image_node.image is None or image_node.image.source != 'SEQUENCE':
             return
         # Eevee versions with a per-image GPU cache cannot display independent
@@ -1724,38 +1724,26 @@ class ShaderTag(BlenderTag, TagDocument):
         driver.type = 'SCRIPTED'
         while driver.variables:
             driver.variables.remove(driver.variables[0])
-        variables = {}
-
-        def variable(name):
-            if name in {'one', 'zero', 'none', ''}:
-                return '1.0' if name == 'one' else '0.0'
-            if name not in variables:
-                var = driver.variables.new()
-                var.name = f'v{len(variables)}'
-                var.type = 'SINGLE_PROP'
-                var.targets[0].data_path = f'["{bpy.utils.escape_identifier(name)}"]'
-                if name != FORCED_SHADER_PERMUTATION:
-                    self.game_functions.add(name)
-                    if name not in game_functions:
-                        self.object_functions.add(name)
-                variables[name] = var.name
-                self.sequence_drivers.setdefault((name, tree), []).append((driver, sequence_length))
-            return variables[name]
-
-        scene = bpy.context.scene
-        fps = scene.render.fps / scene.render.fps_base
         if function is None:
             if self.game == 'halo1':
-                value = variable(FORCED_SHADER_PERMUTATION)
-                index = f'min(max(floor({value}),0),{sequence_length-1})'
+                variables = {'v0': FORCED_SHADER_PERMUTATION}
+                index = f'min(max(floor(v0),0),{sequence_length-1})'
             else:
-                value = variable('variant')
-                index = f'floor(min(max({value},0),1)*{sequence_length-1}+0.500001)'
+                variables = {'v0': 'variant'}
+                index = f'floor(min(max(v0,0),1)*{sequence_length-1}+0.500001)'
         else:
             # Authored bitmap-index functions output zero-based frame numbers,
             # e.g. the weapon digit mapping scales a 0..0.9 input by ten.
-            value = function.driver_expression(variable, f'frame/{fps:.9g}')
+            scene = bpy.context.scene
+            value, variables, _ = object_function_expression(function, scene.render.fps / scene.render.fps_base)
             index = f'floor(min(max({value},0),{sequence_length-1})+0.000001)'
+        for token, name in variables.items():
+            var = driver.variables.new()
+            var.name = token
+            var.type = 'SINGLE_PROP'
+            var.targets[0].data_path = f'["{bpy.utils.escape_identifier(name)}"]'
+            (self.game_functions if name in game_functions else self.object_functions).add(name)
+            self.sequence_drivers.setdefault((name, tree), []).append((driver, sequence_length))
         # Blender clamps the scene frame to 0..duration BEFORE applying the
         # offset. Cancel that clamped contribution, including past the sequence.
         expression = f'{index}+1-min(max(floor(frame),0),{sequence_length})'
@@ -3949,7 +3937,7 @@ class ShaderTag(BlenderTag, TagDocument):
                         
             return
         
-        if data.master_type == FunctionEditorMasterType.Basic and not data.is_ranged:
+        if data.master_type == FunctionEditorMasterType.Basic and not data.is_ranged and not data.output_modifier:
             if data.color_type != FunctionEditorColorGraphType.Scalar and end_input.type == 'RGBA':
                 end_input.default_value = data.colors[0]
             elif data.color_type == FunctionEditorColorGraphType.Scalar and end_input.type in {'VALUE', 'INT', 'BOOLEAN', 'ROTATION'}:
@@ -3976,16 +3964,8 @@ class ShaderTag(BlenderTag, TagDocument):
         function.node_tree = group
         function.label = end_input.name + ' function'
         tree.links.new(function.outputs[0], end_input)
-        if data.input.strip():
-            if data.input_uses_group_node:
-                self.object_functions.add(data.input)
-            else:
-                self.game_functions.add(data.input)
-        if data.is_ranged and data.range.strip():
-            if data.range_uses_group_node:
-                self.object_functions.add(data.range)
-            else:
-                self.game_functions.add(data.range)
+        for name in function_attributes(group):
+            (self.game_functions if name in game_functions else self.object_functions).add(name)
     
     def populate_chiefster_node(self, tree: bpy.types.NodeTree, node: bpy.types.Node, start_input=0, excluded_parameters=frozenset()):
         last_parameter_name = None

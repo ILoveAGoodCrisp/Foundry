@@ -22,6 +22,30 @@ def cinematic_animation_shots(animations, identifier, active_shots):
     return matches
 
 
+def apply_cinematic_actor_settings(camera, actors, all_actors, shadow_choices=None, high_res_choices=None):
+    """Import visibility and known actor choices into editable camera controls."""
+    actors = set(actors)
+    choices = {actor: enabled for actor, enabled in (shadow_choices or {}).items()
+               if actor in actors and enabled is not None}
+    uniform = bool(actors) and len(choices) == len(actors) and len(set(choices.values())) == 1
+    settings = camera.nwo
+    settings.actors.clear()
+    if actors == set(all_actors) and (not choices or uniform) and not high_res_choices:
+        settings.actors_type = 'exclude'
+        if uniform:
+            settings.use_lightmap = next(iter(choices.values()))
+    else:
+        # Exclusion entries cannot override visible actors individually.
+        settings.actors_type = 'include'
+        for actor in sorted(actors, key=lambda item: item.name):
+            entry = settings.actors.add()
+            entry.actor = actor
+            if actor in choices:
+                entry.lightmap_shadow = 'ON' if choices[actor] else 'OFF'
+            if high_res_choices and actor in high_res_choices:
+                entry.high_res = 'ON' if high_res_choices[actor] else 'OFF'
+
+
 @dataclass(frozen=True)
 class CinematicEnvironment:
     scenario: str | None

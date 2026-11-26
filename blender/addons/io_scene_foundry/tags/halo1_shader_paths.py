@@ -9,7 +9,7 @@ from blam_tags import RealArgbColor, RealRgbColor
 from .backend import TagDocument
 
 
-INVALID_SHADER_PATH = Path('shaders/invalid.shader_transparent_generic')
+INVALID_SHADER_PATH = Path('shaders/invalid_foundry.shader_transparent_generic')
 
 
 def ensure_invalid_shader(tags_root):
@@ -39,17 +39,6 @@ def ensure_invalid_shader(tags_root):
             shader.required_field(stage, 'output ab').set(1)
             shader.required_field(stage, 'output ab alpha').set(1)
             shader.tag_has_changes = True
-    # Retire old shared fallbacks without destroying their saved contents.
-    # Their common basename would let Tool select the wrong shader class.
-    for extension in ('.shader_environment', '.shader_model'):
-        old = path.with_suffix(extension)
-        if old.is_file():
-            backup = old.with_name(old.name + '.foundry-backup')
-            index = 1
-            while backup.exists():
-                backup = old.with_name(old.name + f'.foundry-backup-{index}')
-                index += 1
-            old.rename(backup)
     return path
 
 

@@ -157,6 +157,10 @@ def to_nodes(shader,material):
     if family in {'shader_cortana','shader_water'} or selected.get('blend_mode','opaque')!='opaque' or selected.get('alpha_test','none') not in {'none','off'}:
         material.surface_render_method='BLENDED'
         if node.inputs.get('material is two-sided'):node.inputs['material is two-sided'].default_value=True
+    if (shader.game == 'halo3' and selected.get('albedo') == 'texture_from_misc'
+            and getattr(shader, '_mcc_external_textures', None)):
+        from .halo3_projected import setup
+        setup(shader, tree, node, selected)
     out=tree.nodes.new('ShaderNodeOutputMaterial');tree.links.new(node.outputs['Shader'],out.inputs['Surface'])
     from .connected_material import add_change_color_attributes
     add_change_color_attributes(shader,tree,node,decal=family=='shader_decal')

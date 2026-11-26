@@ -9,6 +9,8 @@ class SeamGeometry:
     index: int
     vertices: tuple
     triangles: tuple
+    identifier: tuple = ()
+    edges: tuple = ()
 
 
 class StructureSeamsDocument(TagDocument):
@@ -46,7 +48,7 @@ class StructureSeamsDocument(TagDocument):
                     for seam in self.read_geometry() for triangle in seam.triangles]
         return seam_surface(triangles) == seam_surface(compiled, original_points)
 
-    def read_geometry(self):
+    def read_geometry(self, *, topology=False):
         result = []
         for index, element in enumerate(self.block(self.tag.root(), 'seams')):
             final = self.required_field(element, 'final').as_struct()
@@ -60,5 +62,17 @@ class StructureSeamsDocument(TagDocument):
                 raise ValueError(f'Seam {index} has an invalid triangle point index')
             if any(len(set(triangle)) != 3 for triangle in triangles):
                 raise ValueError(f'Seam {index} has a degenerate triangle')
-            result.append(SeamGeometry(index, vertices, triangles))
+            identifier, edges = (), ()
+            if topology:
+                identifier = seam_identifier(self, element, 'identifier')
+                edges = tuple(tuple(self.value(e, f'final point{i}') for i in range(2))
+                              for e in self.block(final, 'edges'))
+                if any(v < 0 or v >= len(vertices) for edge in edges for v in edge):
+                    raise ValueError(f'Seam {index} has an invalid edge point index')
+            result.append(SeamGeometry(index, vertices, triangles, identifier, edges))
         return result
+
+
+def seam_identifier(document, row, field):
+    identifier = document.required_field(row, field).as_struct()
+    return tuple(document.value(identifier, f'seam_id{i}') for i in range(4))

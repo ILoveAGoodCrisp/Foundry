@@ -221,6 +221,13 @@ class MaterialTag(ShaderTag):
             if parameter_name:
                 name_type_node_dict[parameter_name] = [value.type_name, self._source_from_input_and_parameter_type(i, value.type_name, self.group_node)]
 
+        blend_input = inputs.get('blend mode')
+        if blend_input is None or (blend_input.type == 'MENU' and not blend_input.default_value):
+            mode = self.group_node.get('foundry_material_blend_mode')
+            blend_modes = [item.EnumName for item in self.alpha_blend_mode.Items]
+            if mode in blend_modes:
+                self.alpha_blend_mode.Value = blend_modes.index(mode)
+
         for upstream_node in self._iter_upstream_group_nodes(self.group_node):
             for i in upstream_node.inputs:
                 ignored_parameters = {
@@ -233,9 +240,14 @@ class MaterialTag(ShaderTag):
 
         if self.group_node.node_tree.get('foundry_source_compiled'):
             from .material_source_io import textures
+            # Source declarations can differ in case from the kit metadata
+            # (control_map_SpGlRf versus control_map_spglrf). Serialize the
+            # metadata spelling, as we already do for exposed group sockets.
+            parameter_names = {parameter_key(name): name for name in parameters}
             for name, source in textures(self.group_node).items():
-                if name in parameters:
-                    name_type_node_dict[name] = ['bitmap', source]
+                parameter_name = parameter_names.get(parameter_key(name))
+                if parameter_name is not None:
+                    name_type_node_dict[parameter_name] = ['bitmap', source]
 
         for name, value in name_type_node_dict.items():
             param_type, source = value
@@ -618,8 +630,22 @@ class MaterialTag(ShaderTag):
     def populate_chiefster_node(self, tree: bpy.types.NodeTree, node: bpy.types.Node, material_parameters: dict[MaterialParameter], material_parameters_true: dict[MaterialParameter]):
         parameters = {parameter_key(p.name): p for p in material_parameters_true.values()}
         display_parameters = {parameter_key(p.ui_name): p for p in material_parameters.values()}
+        shader_name = self.reference_material_shader.Path.ShortName.casefold()
+        # The multiplayer visor .fx overrides these authored constants with
+        # object channels 2/3. Older resource groups expose the constant names
+        # rather than dedicated Change Color sockets. Campaign visors retain
+        # their authored tints; PBR visors only override front/rim, not specular.
+        visor_colors = ({'frontcolor': 'Tertiary Color', 'frontcolortint': 'Tertiary Color',
+                         'rimcolor': 'Quaternary Color', 'rimcolortint': 'Quaternary Color'}
+                        if shader_name in {'srf_char_visor_mp', 'srf_pbr_visor'} else {})
+        if shader_name == 'srf_char_visor_mp':
+            visor_colors['specularcolor'] = 'Tertiary Color'
         populated_bitmaps = set()
         for input in cast(list[bpy.types.NodeSocket], node.inputs):
+            visor_color = visor_colors.get(parameter_key(input.name))
+            if visor_color:
+                link_change_color(tree, input, visor_color)
+                continue
             match input.name:
                 case 'blend mode':
                     if input.type != 'MENU':

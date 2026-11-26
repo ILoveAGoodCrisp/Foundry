@@ -38,7 +38,7 @@ def _loses_solid_portal_contact(mesh, before, after, is_solid):
         for a, b in zip(indices, indices[1:]+indices[:1]):
             if np.array_equal(before[[a, b]], after[[a, b]]):
                 continue
-            enclosed = []
+            ribbons = []
             for points, normal in zip((before, after), normals):
                 p, q = points[a], points[b]
                 inward = np.cross(normal, q-p)
@@ -46,9 +46,9 @@ def _loses_solid_portal_contact(mesh, before, after, is_solid):
                 if length <= 1e-16:
                     return True
                 inward *= clearance/length
-                ribbon = np.asarray((p-inward, q-inward, q+inward, p+inward))
-                enclosed.append(is_solid.contains_prism(ribbon, normal, clearance))
-            if enclosed[0] and not enclosed[1]:
+                ribbons.append(np.asarray((p-inward, q-inward, q+inward, p+inward)))
+            if (is_solid.contains_prism(ribbons[0], normals[0], clearance)
+                    and not is_solid.contains_prism(ribbons[1], normals[1], clearance)):
                 return True
     return False
 
@@ -179,7 +179,8 @@ def restore_halo1_portal_junctions(portals, source_records, scale, rotation,
     return changed
 
 
-def snap_portal_vertices(portals, structures, tolerance, *, is_solid=None, scale=1., rotation=None):
+def snap_portal_vertices(portals, structures, tolerance, *, is_solid=None, scale=1., rotation=None,
+                         loses_aperture=None):
     """Align nearby portal corners to the finished physical structure mesh.
 
     Call after portal outline recovery, using objects from the same BSP. Keep
@@ -189,8 +190,8 @@ def snap_portal_vertices(portals, structures, tolerance, *, is_solid=None, scale
     is eligible: compiled fragment boundaries are collision cuts, not source
     portal corners, and moving them independently can open a new leak. Interior
     triangulation vertices stay untouched. No reconstruction data survives import.
-    The optional solid query uses tag coordinates: scale and rotation describe
-    the tag-to-scene conversion, independent of each object's local transform.
+    The solid contact and aperture checks use tag coordinates. Scale and
+    rotation describe the tag-to-scene conversion.
     """
     if not np.isfinite(tolerance) or tolerance <= 0:
         return 0
@@ -268,7 +269,8 @@ def snap_portal_vertices(portals, structures, tolerance, *, is_solid=None, scale
         if not proposals:
             continue
         check_wall_contact = hasattr(is_solid, 'contains_prism')
-        if check_wall_contact:
+        check_aperture = loses_aperture is not None and len(mesh.polygons) == 1
+        if check_wall_contact or check_aperture:
             tag_transform = rotation.inverted_safe() @ ob.matrix_world if rotation is not None else ob.matrix_world
             tag_matrix = np.asarray(tag_transform.to_3x3(), dtype=np.float64)
             tag_offset = np.asarray(tag_transform.translation, dtype=np.float64)
@@ -279,10 +281,10 @@ def snap_portal_vertices(portals, structures, tolerance, *, is_solid=None, scale
             new = old.copy()
             for index, local in proposals.items():
                 new[index] = ob.matrix_world @ local
-            if check_wall_contact:
+            if check_wall_contact or check_aperture:
                 local_after = np.asarray([proposals.get(v.index, v.co)[:] for v in mesh.vertices])
                 new_tag = (local_after @ tag_matrix.T + tag_offset) / scale
-                if _loses_solid_portal_contact(mesh, old_tag, new_tag, is_solid):
+                if check_wall_contact and _loses_solid_portal_contact(mesh, old_tag, new_tag, is_solid):
                     break
             invalid = set()
             for face in mesh.polygons:
@@ -312,6 +314,10 @@ def snap_portal_vertices(portals, structures, tolerance, *, is_solid=None, scale
                         or error1 > max(tolerance*.05, error0 + epsilon)):
                     break
             if not invalid:
+                if check_aperture:
+                    corners = list(mesh.polygons[0].vertices)
+                    if loses_aperture(ob, old_tag[corners], new_tag[corners]):
+                        break
                 for index, local in proposals.items():
                     mesh.vertices[index].co = local
                 mesh.update()
