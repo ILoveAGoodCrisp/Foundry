@@ -46,10 +46,10 @@ int main() {
     const float h1[]={0,-1.40995f,0,0, 0,0,2.50657f,0, -9.53675e-7f,0,0,.00390625f, 1,0,0,0, 0,0,0,2, 1,0,0,.5f, 0,0,0,0, 0,0,0,0};
     check(8,h1);
     check(4,h3);check(5,odst);check(6,h2);check(7,h2);
-    for(uint32_t id:{1,2,3}) {
+    for(uint32_t id:{1,2,3,9}) {
         float out[32];captureCamera(*captureProfile(id),h3,out);
         assert(memcmp(h3,out,sizeof(out))==0); // Existing profiles stay byte-exact.
     }
-    assert(!captureProfile(0) && !captureProfile(9));
+    assert(!captureProfile(0) && !captureProfile(10));
     puts("CAPTURE_CAMERA_PROFILES_OK");
 }

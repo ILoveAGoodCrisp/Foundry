@@ -11,7 +11,8 @@ inline const CaptureProfile* captureProfile(uint32_t id) {
     static const CaptureProfile profiles[]={{1,144,-1,0x882b90},{2,240,0,0},{3,240,0,0},
                                             {4,208,0,0,true},{5,192,0,0,true},
                                             {6,4096,0,0,false,true},{7,4096,0,0,false,true},
-                                            {8,3488,0,0,false,true}};
+                                            {8,3488,0,0,false,true},
+                                            {9,144,-1,0}}; // Reach Sapien: same ViewVS, no object-mask hook.
     for(auto& p:profiles) if(p.id==id) return &p;
     return nullptr;
 }

@@ -24,12 +24,27 @@ static int load_bridge(DWORD pid, const wchar_t* path) {
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,(LPCWSTR)local,&module);
     wchar_t name[MAX_PATH];GetModuleFileNameW(module,name,MAX_PATH);
     const wchar_t* basename=wcsrchr(name,L'\\');basename=basename?basename+1:name;
-    HANDLE snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPMODULE,pid);
-    MODULEENTRY32W row{};row.dwSize=sizeof(row);void* target=nullptr;
-    if(Module32FirstW(snapshot,&row)) do {
-        if(_wcsicmp(basename,row.szModule)==0) target=row.modBaseAddr+((uint8_t*)local-(uint8_t*)module);
-    } while(Module32NextW(snapshot,&row));
-    CloseHandle(snapshot);
+    void* target=nullptr;DWORD moduleError=ERROR_MOD_NOT_FOUND;
+    // The engine is still loading DLLs when its game child window appears.
+    // ToolHelp explicitly requires retrying ERROR_BAD_LENGTH snapshots. Retry
+    // only this read-only lookup, never an uncertain LoadLibrary invocation.
+    for(int attempt=0;attempt<100 && !target;++attempt) {
+        HANDLE snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPMODULE,pid);
+        if(snapshot!=INVALID_HANDLE_VALUE) {
+            MODULEENTRY32W row{};row.dwSize=sizeof(row);
+            if(Module32FirstW(snapshot,&row)) do {
+                if(_wcsicmp(basename,row.szModule)==0)
+                    target=row.modBaseAddr+((uint8_t*)local-(uint8_t*)module);
+            } while(!target && Module32NextW(snapshot,&row));
+            moduleError=GetLastError();CloseHandle(snapshot);
+        } else moduleError=GetLastError();
+        if(target || moduleError!=ERROR_BAD_LENGTH) break;
+        Sleep(10);
+    }
+    if(!target) {
+        fwprintf(stderr,L"Capture loader: module lookup failed (%lu)\n",moduleError);
+        CloseHandle(process);return 4;
+    }
     size_t length=(wcslen(path)+1)*sizeof(wchar_t);
     void* remote=VirtualAllocEx(process,nullptr,length,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE);
     SIZE_T written=0;int result=4;
@@ -40,8 +55,8 @@ static int load_bridge(DWORD pid, const wchar_t* path) {
                 DWORD code=0;GetExitCodeThread(thread,&code);result=code?0:5;
             } else {remote=nullptr;result=6;} // Loader may still use the allocation.
             CloseHandle(thread);
-        }
-    }
+        } else fwprintf(stderr,L"Capture loader: thread creation failed (%lu)\n",GetLastError());
+    } else fwprintf(stderr,L"Capture loader: path transfer failed (%lu)\n",GetLastError());
     if(remote) VirtualFreeEx(process,remote,0,MEM_RELEASE);
     CloseHandle(process);return result;
 }

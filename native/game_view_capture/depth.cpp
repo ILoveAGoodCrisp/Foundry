@@ -12,12 +12,15 @@
 #include <mutex>
 #include <map>
 #include <chrono>
+#include <cmath>
 #include "vendor/minhook/include/MinHook.h"
 using Microsoft::WRL::ComPtr;
 #include "object_masks.h"
 #include "gpu_producer.h"
 #include "capture_profile.h"
 #include "capture_probe.h"
+#include "capture_scale.h"
+static CaptureScale captureScale;
 static const CaptureProfile* profile=nullptr;
 static GpuProducer gpuProducer;
 constexpr size_t CAPACITY = 4096ull*4096*4;
@@ -28,8 +31,10 @@ struct Header {
     uint8_t reserved[56];
     uint32_t request_loading;
     uint32_t capture_profile;
+    uint32_t source_width, source_height;
+    volatile LONG viewport; // width in the low word, height in the high word
 };
-static_assert(sizeof(Header)==256);
+static_assert(sizeof(Header)==268);
 static uint8_t* memory=nullptr;
 static HANDLE mapping=nullptr, mutex=nullptr;
 static UINT width=0,height=0;
@@ -42,11 +47,18 @@ struct Frame {
     ComPtr<ID3D11Buffer> camera;
     ComPtr<ID3D11Query> ready;
     UINT width=0,height=0,draws=0,objectDraws=0,maskDraws=0;
+    UINT sourceWidth=0,sourceHeight=0;
     bool maskValid=false,loading=false;
     DXGI_FORMAT colourFormat=DXGI_FORMAT_UNKNOWN,depthFormat=DXGI_FORMAT_UNKNOWN;
     uint64_t order=0;
     bool pending=false;
     int gpuSlot=-1;
+    bool scaled() const { return width!=sourceWidth || height!=sourceHeight; }
+#ifdef FOUNDRY_CAPTURE_PROFILE
+    bool validateScale=false;
+    ComPtr<ID3D11Texture2D> originalColour,originalDepth;
+    DXGI_FORMAT originalColourFormat=DXGI_FORMAT_UNKNOWN,originalDepthFormat=DXGI_FORMAT_UNKNOWN;
+#endif
 };
 static Frame frames[3];
 static Frame* writing=nullptr;
@@ -115,9 +127,12 @@ static double seconds() {
 // reserved transport header; production builds incur no per-draw clock reads.
 struct NativeProfile {
     uint32_t request,copies;
-    double publish_ms,submit_ms,observe_ms,present_ms,hook_ms,copy_latency_ms;
+    double publish_ms,submit_ms,observe_ms,present_ms,hook_ms;
+    uint32_t divisor,submitted;
 };
 static_assert(sizeof(NativeProfile)<=sizeof(Header::reserved));
+constexpr uint32_t ValidateScale=0x80000000, ScaleMismatch=0x40000000, ScaleVerified=0x20000000;
+constexpr uint32_t LimitCaptureTo60=0x10000000;
 struct ProfileScope {
     NativeProfile* p=nullptr;double NativeProfile::*field;double start=0;
     ProfileScope(double NativeProfile::*f):field(f) {
@@ -155,7 +170,7 @@ static bool connect() {
         }
     }
     auto h=(Header*)memory;
-    if(h->magic!=0x32444746 || h->version!=7 || h->active!=1) return false;
+    if(h->magic!=0x32444746 || h->version!=8 || h->active!=1) return false;
     if(!profile) profile=captureProfile(h->capture_profile);
     if(!profile || profile->id!=h->capture_profile) return false;
     if(readerPid!=h->owner || !reader) {
@@ -192,17 +207,82 @@ static void snapshot(Candidate& c) {
         if(!gpuProducer.depth(writing->gpuSlot,device.Get(),context.Get(),texture.Get())) {
             gpuProducer.fail(writing->gpuSlot);writing->gpuSlot=-1;writing->draws=0;return;
         }
-    } else if(!textureCopy(texture.Get(),writing->depth)) return;
+    } else {
+        ID3D11Texture2D* input = texture.Get();
+        if (writing->scaled()) {
+            input = captureScale.depth(device.Get(), context.Get(), input, writing->width, writing->height);
+            if (!input) {
+                writing->width=writing->sourceWidth;
+                writing->height=writing->sourceHeight;
+                writing->draws=0;
+                input=texture.Get();
+#ifdef FOUNDRY_CAPTURE_PROFILE
+                writing->validateScale=false;
+#endif
+            }
+        }
+#ifdef FOUNDRY_CAPTURE_PROFILE
+        if (writing->validateScale) {
+            if (!textureCopy(texture.Get(), writing->originalDepth)) return;
+            writing->originalDepthFormat=d.Format;
+        }
+#endif
+        if (!textureCopy(input, writing->depth)) return;
+    }
     D3D11_BUFFER_DESC desc{}; c.camera->GetDesc(&desc);
     if(!writing->camera) {
         desc.Usage=D3D11_USAGE_STAGING;desc.BindFlags=0;desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;desc.MiscFlags=0;
         if(FAILED(device->CreateBuffer(&desc,nullptr,&writing->camera))) return;
     }
     context->CopyResource(writing->camera.Get(),c.camera.Get());
-    writing->depthFormat=d.Format;writing->draws=c.draws;c.dirty=false;
+    // The scaled depth plane contains the same float32 wire layout as R32_TYPELESS.
+    writing->depthFormat=writing->scaled() ? DXGI_FORMAT_R32_TYPELESS : d.Format;
+    writing->draws=c.draws;c.dirty=false;
     writing->maskValid=c.maskValid && c.mask && textureCopy(c.mask->texture.Get(),writing->masks);
     writing->objectDraws=c.objectDraws;writing->maskDraws=c.maskDraws;
 }
+
+#ifdef FOUNDRY_CAPTURE_PROFILE
+static void verifyScaledFrame(const Frame& frame, const D3D11_MAPPED_SUBRESOURCE& rgb,
+                              const D3D11_MAPPED_SUBRESOURCE& depth, NativeProfile& timing) {
+    if (!(timing.divisor & ValidateScale) || !frame.validateScale ||
+        !frame.originalColour || !frame.originalDepth) return;
+    D3D11_MAPPED_SUBRESOURCE fullRgb{},fullDepth{};
+    if (FAILED(context->Map(frame.originalColour.Get(),0,D3D11_MAP_READ,D3D11_MAP_FLAG_DO_NOT_WAIT,&fullRgb))) return;
+    if (SUCCEEDED(context->Map(frame.originalDepth.Get(),0,D3D11_MAP_READ,D3D11_MAP_FLAG_DO_NOT_WAIT,&fullDepth))) {
+        const bool bgra=frame.originalColourFormat==DXGI_FORMAT_B8G8R8A8_UNORM ||
+                        frame.originalColourFormat==DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+        const bool packed=frame.originalDepthFormat==DXGI_FORMAT_R24G8_TYPELESS ||
+                          frame.originalDepthFormat==DXGI_FORMAT_D24_UNORM_S8_UINT;
+        const UINT stride=frame.originalDepthFormat==DXGI_FORMAT_R32G8X24_TYPELESS ||
+                          frame.originalDepthFormat==DXGI_FORMAT_D32_FLOAT_S8X24_UINT ? 8 : 4;
+        bool match=true;
+        for (UINT y=0; y<frame.height && match; ++y) for (UINT x=0; x<frame.width; ++x) {
+            UINT sy=(2*y+1)*frame.sourceHeight/(2*frame.height);
+            UINT sx=(2*x+1)*frame.sourceWidth/(2*frame.width);
+            auto source=static_cast<const uint8_t*>(fullRgb.pData)+size_t(sy)*fullRgb.RowPitch+sx*4;
+            auto output=static_cast<const uint8_t*>(rgb.pData)+size_t(y)*rgb.RowPitch+x*4;
+            auto sourceDepth=static_cast<const uint8_t*>(fullDepth.pData)+size_t(sy)*fullDepth.RowPitch+sx*stride;
+            auto outputDepth=static_cast<const uint8_t*>(depth.pData)+size_t(y)*depth.RowPitch+x*4;
+            float expected,actual;
+            memcpy(&actual,outputDepth,4);
+            if (packed) {
+                uint32_t value;
+                memcpy(&value,sourceDepth,4);
+                expected=(value & 0xffffff)/16777215.f;
+            } else memcpy(&expected,sourceDepth,4);
+            if (output[0]!=source[bgra?2:0] || output[1]!=source[1] || output[2]!=source[bgra?0:2] ||
+                output[3]!=source[3] || (packed ? std::abs(expected-actual)>1e-7f : memcmp(sourceDepth,outputDepth,4)!=0)) {
+                match=false;
+                break;
+            }
+        }
+        context->Unmap(frame.originalDepth.Get(),0);
+        timing.divisor=(timing.divisor & (0xff|LimitCaptureTo60)) | ScaleVerified | (match?0:ScaleMismatch);
+    }
+    context->Unmap(frame.originalColour.Get(),0);
+}
+#endif
 
 static void publish() {
     PROFILE_SCOPE(publish_ms);
@@ -234,8 +314,9 @@ static void publish() {
             auto h=(Header*)memory;
             if(h->active==1 && h->owner==readerPid && h->request_loading && f.width==width && f.height==height) {
                 for(UINT row=0;row<f.height;++row)
-                    memcpy(memory+256+size_t(row)*f.width*4,(uint8_t*)rgb.pData+size_t(row)*rgb.RowPitch,f.width*4);
+                    memcpy(memory+sizeof(Header)+size_t(row)*f.width*4,(uint8_t*)rgb.pData+size_t(row)*rgb.RowPitch,f.width*4);
                 h->width=f.width;h->height=f.height;h->format=f.colourFormat;h->depth_format=0;
+                h->source_width=f.sourceWidth;h->source_height=f.sourceHeight;
                 memset(h->camera,0,sizeof(h->camera));h->draws=0;
                 h->mask_status=h->object_draws=h->mask_draws=0;
                 h->status=1;h->sequence=++sequence;
@@ -248,23 +329,27 @@ static void publish() {
             DWORD result=WaitForSingleObject(mutex,0);
             if(result==WAIT_OBJECT_0 || result==WAIT_ABANDONED) {
                 auto h=(Header*)memory;
-                if(h->active==1 && h->owner==readerPid && f.width==width && f.height==height) {
+                if(h->active==1 && h->owner==readerPid && f.sourceWidth==width && f.sourceHeight==height) {
                     for(UINT row=0;row<f.height;++row) {
-                        memcpy(memory+256+size_t(row)*f.width*4,(uint8_t*)rgb.pData+size_t(row)*rgb.RowPitch,f.width*4);
-                        auto destination=memory+256+CAPACITY+size_t(row)*f.width*4;
+                        memcpy(memory+sizeof(Header)+size_t(row)*f.width*4,(uint8_t*)rgb.pData+size_t(row)*rgb.RowPitch,f.width*4);
+                        auto destination=memory+sizeof(Header)+CAPACITY+size_t(row)*f.width*4;
                         auto source=(uint8_t*)z.pData+size_t(row)*z.RowPitch;
                         if(f.depthFormat==DXGI_FORMAT_R32G8X24_TYPELESS || f.depthFormat==DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
                             for(UINT x=0;x<f.width;++x) memcpy(destination+x*4,source+x*8,4);
                         else memcpy(destination,source,f.width*4);
-                        if(maskReady) memcpy(memory+256+2*CAPACITY+size_t(row)*f.width*4,
+                        if(maskReady) memcpy(memory+sizeof(Header)+2*CAPACITY+size_t(row)*f.width*4,
                             (uint8_t*)ids.pData+size_t(row)*ids.RowPitch,f.width*4);
                     }
                     h->width=f.width;h->height=f.height;h->format=f.colourFormat;h->depth_format=f.depthFormat;
+                    h->source_width=f.sourceWidth;h->source_height=f.sourceHeight;
                     captureCamera(*profile,cam.pData,h->camera);h->draws=f.draws;h->status=1;h->sequence=++sequence;
                     h->mask_status=maskReady ? 1 : 0;h->object_draws=f.objectDraws;h->mask_draws=f.maskDraws;
 #ifdef FOUNDRY_CAPTURE_PROFILE
                     auto p=reinterpret_cast<NativeProfile*>(h->reserved);
-                    if(p->request==0x46505231) ++p->copies;
+                    if(p->request==0x46505231) {
+                        ++p->copies;
+                        verifyScaledFrame(f,rgb,z,*p);
+                    }
 #endif
                 }
                 ReleaseMutex(mutex);
@@ -423,9 +508,20 @@ static HRESULT STDMETHODCALLTYPE presentHook(IDXGISwapChain* swap,UINT interval,
                         if(writing && writing->loading) {
                             copied=textureCopy(colour.Get(),writing->colour);
                         } else if(writing && writing->draws && writing->camera) {
-                            copied=writing->gpuSlot>=0
-                                ? gpuProducer.colour(writing->gpuSlot,device.Get(),context.Get(),colour.Get())
-                                : writing->depth && textureCopy(colour.Get(),writing->colour);
+                            if (writing->gpuSlot>=0) {
+                                copied=gpuProducer.colour(writing->gpuSlot,device.Get(),context.Get(),colour.Get());
+                            } else {
+                                ID3D11Texture2D* input = colour.Get();
+                                if (writing->scaled())
+                                    input = captureScale.colour(device.Get(), context.Get(), input, writing->width, writing->height);
+                                copied=input && writing->depth && textureCopy(input,writing->colour);
+#ifdef FOUNDRY_CAPTURE_PROFILE
+                                if (copied && writing->validateScale) {
+                                    copied=textureCopy(colour.Get(),writing->originalColour);
+                                    writing->originalColourFormat=desc.Format;
+                                }
+#endif
+                            }
                             if(!copied && writing->gpuSlot>=0) gpuProducer.fail(writing->gpuSlot);
                         }
                         if(copied) {
@@ -434,9 +530,13 @@ static HRESULT STDMETHODCALLTYPE presentHook(IDXGISwapChain* swap,UINT interval,
                                 device->CreateQuery(&q,&writing->ready);
                             }
                             if(writing->ready) {
-                                writing->width=width;writing->height=height;writing->colourFormat=desc.Format;
+                                writing->colourFormat=writing->scaled() ? DXGI_FORMAT_R8G8B8A8_UNORM : desc.Format;
                                 writing->order=++submitted;writing->pending=true;
                                 context->End(writing->ready.Get());
+#ifdef FOUNDRY_CAPTURE_PROFILE
+                                auto timing=reinterpret_cast<NativeProfile*>(((Header*)memory)->reserved);
+                                if(timing->request==0x46505231) ++timing->submitted;
+#endif
                             }
                         }
                         if(writing && !writing->pending) {gpuProducer.discard(writing->gpuSlot);writing->gpuSlot=-1;}
@@ -451,8 +551,40 @@ static HRESULT STDMETHODCALLTYPE presentHook(IDXGISwapChain* swap,UINT interval,
                                 writing=&f;f.draws=0;f.maskValid=false;f.loading=loading;break;
                             }
                             if(writing) {
+                                auto header=(Header*)memory;
+                                writing->sourceWidth=writing->width=width;
+                                writing->sourceHeight=writing->height=height;
+                                if (!loading && !shared && !header->request_masks && captureScale.available()) {
+                                    auto viewport=uint32_t(InterlockedCompareExchange(&header->viewport,0,0));
+                                    UINT vw=viewport & 0xffff, vh=viewport >> 16;
+                                    double ratio=std::max(double(vw)/width,double(vh)/height);
+                                    // Avoid the extra GPU pass when it saves little readback bandwidth.
+                                    if (vw && vh && ratio<=.9) {
+                                        writing->width=UINT(std::ceil(width*ratio));
+                                        writing->height=UINT(std::ceil(height*ratio));
+                                    }
+                                }
+                                bool fasterCapture=writing->scaled();
+#ifdef FOUNDRY_CAPTURE_PROFILE
+                                auto timing=reinterpret_cast<NativeProfile*>(header->reserved);
+                                constexpr UINT factor=3;
+                                if(!loading && !shared && !header->request_masks && captureScale.available() &&
+                                   timing->request==0x46505231 && (timing->divisor & 0xff)==factor &&
+                                   width%factor==0 && height%factor==0) {
+                                    writing->width=width/factor;
+                                    writing->height=height/factor;
+                                }
+                                writing->validateScale=writing->scaled() && timing->request==0x46505231 &&
+                                                       (timing->divisor & ValidateScale)!=0;
+                                fasterCapture=writing->scaled() && !(timing->request==0x46505231 &&
+                                                                    (timing->divisor & LimitCaptureTo60));
+                                if (!writing->validateScale) {
+                                    writing->originalColour.Reset();
+                                    writing->originalDepth.Reset();
+                                }
+#endif
                                 enabled=!loading;
-                                nextCapture=std::max(nextCapture+1.0/60.0,now);
+                                nextCapture=std::max(nextCapture+1.0/(fasterCapture ? 90.0 : 60.0),now);
                             }
                         }
                     }
