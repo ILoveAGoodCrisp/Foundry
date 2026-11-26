@@ -94,7 +94,7 @@ def command(game, action, *, device='', group='', track='', value=1, seconds=0,
     return expression
 
 
-def start(session, action, *, use_dropped=True, device_name='', timeout=5, **settings):
+def start(session, action, *, use_dropped=True, device_name='', timeout=5, reference=None, **settings):
     if session.info().state != 'connected':
         raise ConnectionError('Wait for the selected tool to connect')
     if not available(session.protocol.game, action):
@@ -102,7 +102,9 @@ def start(session, action, *, use_dropped=True, device_name='', timeout=5, **set
     target = None
     device = ''
     if 'device' in COMMANDS[action].parameters:
-        if use_dropped:
+        if reference is not None:
+            device = '$'
+        elif use_dropped:
             target = dropped_target(session)
             device = target.expression
         else:
@@ -112,7 +114,7 @@ def start(session, action, *, use_dropped=True, device_name='', timeout=5, **set
     # The real-valued branch keeps queries and boolean results intact while
     # checking existence in the same request as the command.
     spec = COMMANDS[action]
-    if target is not None:
+    if target is not None or reference is not None:
         exists = f'(>= (object_get_health {device}) 0)'
         if spec.result == 'void':
             result = f'(begin {expression} (+ 0.0 1.0))'
@@ -124,12 +126,19 @@ def start(session, action, *, use_dropped=True, device_name='', timeout=5, **set
         encode_expression(expression, session.protocol)
 
     def operation(client, deadline):
+        request, bound = expression, target
+        if reference is not None:
+            from .remote_custom import substitute
+            bound = reference.resolve(client, deadline)
+            request = substitute(expression, reach_model._object_arguments(session.protocol.game, bound)[0])
         if target is not None:
             reach_model.validate_target(session, client, deadline, target, check_health=False)
-        reply = reach_model._request(client, deadline, expression)
-        if target is not None:
+        datum = reach_model._object_arguments(session.protocol.game, bound)[1] if bound is not None else None
+        reply = reach_model._request(client, deadline, request, object_datum=datum,
+            object_epoch=bound.context[-1] if bound is not None and bound.context is not None else None)
+        if bound is not None:
             if reply.type_id != 6 or reply.value < 0:
-                raise reach_model.ModelCommandError('The dropped device was removed; drop it again')
+                raise reach_model.ModelCommandError('The device was removed; choose a device again')
             return None if spec.result == 'void' else bool(reply.value) if spec.result == 'boolean' else reply.value
         expected = {'void': 4, 'boolean': 5, 'real': 6}[spec.result]
         if reply.type_id != expected:

@@ -157,28 +157,35 @@ def command(game, *, target=None, screen='', horizontal=0, vertical=0, view=1, c
     return expression
 
 
-def start(session, *, screen='', horizontal=0, vertical=0, view=1, clear=False, expected_target=None):
+def start(session, *, screen='', horizontal=0, vertical=0, view=1, clear=False, expected_target=None,
+          reference=None, latest_key=None):
     if session.info().state != 'connected':
         raise ConnectionError('Wait for the selected tool to connect')
-    target = None if clear else target_for(session)
+    target = None if clear or reference is not None else target_for(session)
     if expected_target is not None and target is not expected_target:
         raise reach_model.ModelCommandError('The dropped object changed; reopen the blend graph')
     generation = session.info().connections
-    expression = command(session.protocol.game, target=target, screen=screen,
-                         horizontal=horizontal, vertical=vertical, view=view, clear=clear)
+    if reference is None:
+        command(session.protocol.game, target=target, screen=screen,
+                horizontal=horizontal, vertical=vertical, view=view, clear=clear)
 
     def operation(client, deadline):
         if session.info().connections != generation:
             raise ConnectionError('The connection changed; apply the blend settings again')
+        bound = reference.resolve(client, deadline) if reference is not None else target
         if target is not None:
             reach_model.validate_target(session, client, deadline, target, check_health=False)
+        expression = command(session.protocol.game, target=bound, screen=screen,
+            horizontal=horizontal, vertical=vertical, view=view, clear=clear)
         result = reach_model._request(client, deadline, expression)
         if not clear and (result.type_id != 5 or not result.value):
-            raise reach_model.ModelCommandError('The dropped object no longer exists; drop it again')
+            raise reach_model.ModelCommandError('The animation target no longer exists; choose an object again')
         if clear and (result.type_id != 5 or not result.value):
             raise RuntimeError('The blend debugger did not clear its override')
-        return 'Blend debugger cleared' if clear else f'Blend screen {screen} applied to {Path(target.tag).name}'
+        return 'Blend debugger cleared' if clear else f'Blend screen {screen} applied to {Path(bound.tag).name}'
 
+    if latest_key is not None:
+        return session._submit_latest_operation(latest_key, operation, 5)
     return session._submit_operation(operation, 5)
 
 
@@ -193,7 +200,8 @@ class BlendStream:
         info = self.session.info()
         if info.state != 'connected' or info.connections != self.connections:
             raise ConnectionError('The connection changed; reopen the blend graph')
-        if self.session.model_target is not self.target:
+        reference = self.target if callable(getattr(self.target, 'resolve', None)) else None
+        if reference is None and self.session.model_target is not self.target:
             raise reach_model.ModelCommandError('The dropped object changed; reopen the blend graph')
         if self.future is not None:
             if not self.future.done():
@@ -206,7 +214,8 @@ class BlendStream:
         if blocked or now < self.next_send:
             return False
         self.future = start(self.session, screen=self.screen, horizontal=point[0], vertical=point[1],
-                            view=self.view, expected_target=self.target)
+                            view=self.view, expected_target=self.target if reference is None else None,
+                            reference=reference)
         self.sent = point
         self.next_send = now + STREAM_INTERVAL
         return False

@@ -1,4 +1,4 @@
-"""Hash-verified TagTest input layouts. All addresses are image-relative RVAs.
+"""Hash-verified game-tool input layouts. All addresses are image-relative RVAs.
 
 H2 stores Windows virtual keys in separate frame/time arrays. Later games use
 their own keyboard enum and a native DirectInput mouse converter. Keep the
@@ -6,6 +6,20 @@ wire protocol fixed while translating through each build's keyboard table.
 """
 
 PROFILES = {
+    # Reach Sapien: player simulation (Ctrl+Q), not its editor key messages.
+    'c3c9521c7f5ee6669807072e97f5298a26b84de84153c11605baff9958fc1718': dict(
+        game='reach', bits=64, tool='sapien', update=0x41d470,
+        pad_converter=0x746ad0, pad_aux=0x4667100, pad_aux_site=0x41d7de,
+        sites=(0x40821f, 0x4b5b28, 0x71afb9),
+        tick_count=0x17d0480, foreground=0x17d0e58,
+        keys=0x466713c, key_times=0, blocked=0x4667134,
+        mouse=0x4667470, converter=0x41d190, device_mask=0x46674d0, device_type=0x4667124,
+        key_count=104, table_rva=0x18989f0,
+        key_table=bytes.fromhex(
+            '1b707172737475767778797a7b7c917ec031323334353637383930bdbb080951574552545955494f'
+            '50dbdddc144153444647484a4b4cbade0da05a584356424e4dbcbebfa1a25ba420a55c5da3262825'
+            '272d24212e2322906f6a606162636465666768696d6b6c6e'
+        )),
     # halo2: x86
     'd0b71186d3948c48ddd02e2ccb88fa13e77e25a3d8f7fa60922f23a2a0073e36': dict(
         game='halo2', bits=32, update=0x9ff10,

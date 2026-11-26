@@ -14,6 +14,7 @@ class Hit:
 class Surfaces:
     def __init__(self, frame):
         self.width, self.height = frame[:2]
+        self.source_size = geometry.source_size(frame)
         if min(self.width, self.height) < 3 or frame[3] is None:
             raise ValueError('Wait for a game depth frame')
         if len(frame[3]) != self.width*self.height*4:
@@ -24,7 +25,8 @@ class Surfaces:
 
     def points(self, x, y):
         z = self.z[y, x]
-        clip = np.stack((2*(x+.5)/self.width-1, 1-2*(y+.5)/self.height, z, np.ones_like(z)), axis=-1)
+        u, v = geometry.depth_sample_uv(x, y, (self.width, self.height), self.source_size)
+        clip = np.stack((2*u-1, 1-2*v, z, np.ones_like(z)), axis=-1)
         world = clip @ self.inverse.T
         valid = np.isfinite(z) & (z > 0) & (z < 1) & (np.abs(world[..., 3]) > 1e-12)
         with np.errstate(divide='ignore', invalid='ignore'):

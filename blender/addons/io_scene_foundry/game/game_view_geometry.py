@@ -3,6 +3,17 @@ import numpy as np
 import struct
 
 
+def source_size(frame):
+    return getattr(frame, 'source_size', frame[:2])
+
+
+def depth_sample_uv(x, y, size, source):
+    # Match the integer centre-sampling rule used by the capture shader.
+    width, height = size
+    sw, sh = source
+    return (((2*x+1)*sw//(2*width)+.5)/sw, ((2*y+1)*sh//(2*height)+.5)/sh)
+
+
 def matrices(values):
     values = np.asarray(values, dtype=np.float64)
     if values.shape != (32,) or not np.isfinite(values).all():
@@ -52,6 +63,25 @@ def ray(values, uv):
     return tuple(map(float, origin)), tuple(map(float, direction/length))
 
 
+def view_plane_point(values, uv, distance):
+    """Intersect the captured ray with a fixed plane ahead of its camera.
+
+    Distance measures camera-forward depth, not distance along the oblique ray.
+    This is an explicit free-space authoring plane, independent of scene depth.
+    """
+    if not np.isfinite(distance) or not 0 < distance <= 10000:
+        raise ValueError('Use a positive floating brush depth, up to 10,000 world units')
+    origin, direction = ray(values, uv)
+    _, camera, _ = matrices(values)
+    forward = -camera[:3, 2]
+    length = np.linalg.norm(forward)
+    if not np.isfinite(length) or length < 1e-9:raise ValueError('Invalid engine camera direction')
+    alignment = np.dot(direction, forward/length)
+    if not np.isfinite(alignment) or alignment < 1e-8:raise ValueError('The floating brush plane is behind the camera')
+    point = np.asarray(origin)+np.asarray(direction)*(distance/alignment)
+    return tuple(map(float, point))
+
+
 def depth_values(raw, format):
     if format in (44, 45):
         return (np.frombuffer(raw, dtype='<u4') & 0xffffff).astype(np.float32) / 0xffffff
@@ -81,6 +111,9 @@ def visible(frame, point, uv):
          else struct.unpack_from('<f', raw, offset)[0])
     if not np.isfinite(z): return False
     if z <= 0: return True  # Reach's reversed-depth clear value.
+    original = source_size(frame)
+    if original != (width, height):
+        u, v = depth_sample_uv(int(u*width), int(v*height), (width, height), original)
     projection, camera, inverse = matrices(values)
     surface = inverse @ np.array((2*u-1, 1-2*v, z, 1))
     if abs(surface[3]) < 1e-12: return True

@@ -6,6 +6,18 @@ from .object_transform import key
 RETRY_INTERVAL = 1.0
 
 
+def model_context(session):
+    process=session.process
+    profile=getattr(getattr(process,'image',None),'profile',None)
+    if getattr(profile,'tool',None)=='sapien':
+        # Sapien's tag-name allocator can change while adding a preview player
+        # or publishing edited blocks. Retry only torn read-only snapshots; a
+        # successfully observed new map/epoch still fails the owner's guard.
+        from .sapien_sync_native import model_context as stable_context
+        return stable_context(process)
+    return process.model_context()
+
+
 def error_state(message):
     text = message.casefold()
     if any(word in text for word in ('not currently present', 'no longer exists', 'not found', 'invalid object')):
@@ -31,7 +43,7 @@ class Reconnect:
             info = session.info()
             if info.state != 'connected':
                 return self.pause('Waiting for game connection')
-            context = session.process.model_context()
+            context = model_context(session)
             if not context[0]: return self.pause('Waiting for scenario to load')
             if not self.follow_scenario and key(context[0]).removesuffix('.scenario') != self.scenario:
                 return self.pause('Waiting for the original scenario to load')

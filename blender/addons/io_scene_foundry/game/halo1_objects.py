@@ -39,7 +39,7 @@ def binding(session):
     if session.protocol.game != 'halo1' or session.info().state != 'connected':
         raise ConnectionError('Connect Halo 1 TagTest first')
     if not getattr(session.process, 'h1_objects', None):
-        raise ConnectionError('Relaunch Halo 1 TagTest through Foundry to enable object drops')
+        raise ConnectionError('Relaunch TagTest from Foundry')
     return (session.info().connections, session.process.model_context())
 
 

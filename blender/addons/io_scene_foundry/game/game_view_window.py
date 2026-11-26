@@ -16,6 +16,23 @@ from .game_view_capture import windows_api,find_window
 HEADER=struct.Struct('<5IiQ')
 MAGIC=0x57474e46
 
+
+def request_tool_close(pid):
+    """Ask the selected tool to close through its normal window procedure."""
+    _, user = windows_api()
+    try:
+        hwnd = find_window(pid, include_minimized=True, include_hidden=True)
+    except ValueError as exc:
+        raise ValueError('The selected tool has no window to close yet') from exc
+    owner = W.DWORD()
+    if not user.GetWindowThreadProcessId(hwnd, C.byref(owner)) or owner.value != pid:
+        raise ValueError('The selected tool window has closed')
+    user.PostMessageW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM]
+    user.PostMessageW.restype = W.BOOL
+    if not user.PostMessageW(hwnd, 0x0010, 0, 0):  # WM_CLOSE
+        raise C.WinError(C.get_last_error())
+
+
 def synchronized(method):
     @wraps(method)
     def call(self,*args,**kwargs):
@@ -28,6 +45,7 @@ class Visibility:
         self.game=process;self.pid=process.pid;self.closed=False
         self.lock=threading.RLock()
         self.mapping=self.event=self.process=None;self.serial=0;self.requested_hidden=False
+        self.has_been_revealed = False
         self.kernel,self.user=windows_api()
         self.user.ShowWindowAsync.argtypes=[W.HWND,C.c_int];self.user.ShowWindowAsync.restype=W.BOOL
         folder=Path(helper_folder) if helper_folder else Path(__file__).resolve().parents[1]/'native'
@@ -76,10 +94,13 @@ class Visibility:
     def set_hidden(self,hidden):
         self.request(1 if hidden else 2)
         self.requested_hidden=bool(hidden)
+        if not hidden:
+            self.has_been_revealed = True
 
     @synchronized
     def reveal(self):
         self.request(3 if self.requested_hidden else 2)
+        self.has_been_revealed = True
         # Foreground activation must wait until the game thread has shown it.
         end=time.monotonic()+1
         dwm=C.WinDLL('dwmapi')

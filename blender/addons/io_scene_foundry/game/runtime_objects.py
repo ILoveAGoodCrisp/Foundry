@@ -31,9 +31,13 @@ class Snapshot:
     ai_detail: str = ''
 
 
+def supported(session):
+    return getattr(getattr(session, 'process', None), 'runtime_snapshot_version', 0) in (1, 2)
+
+
 def binding(session):
     if session.info().state!='connected':raise ConnectionError('Wait for TagTest to connect')
-    if getattr(session.process,'runtime_snapshot_version',0) not in (1,2):
+    if not supported(session):
         raise ValueError('Relaunch TagTest through Foundry to enable runtime tracking')
     return session.info().connections,session.process.model_context()
 

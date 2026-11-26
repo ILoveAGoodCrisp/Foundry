@@ -204,7 +204,7 @@ class _Code:
 
 
 def bootstrap(profile, base, memory, register_unwind, *, unwind_table=0x1100, unwind_count=2,
-              owned_endpoint=None, model_update=0):
+              owned_endpoint=None, model_update=0, editor_update=0):
     """Poll an async connect on the engine thread, then run the original update.
 
     Control DWORD: bit 31 enables connection, low bits are a request generation.
@@ -284,6 +284,8 @@ def bootstrap(profile, base, memory, register_unwind, *, unwind_table=0x1100, un
     c.label('update')
     if model_update:
         c.call(model_update)
+    if editor_update:
+        c.call(editor_update)
     c.call(base + p.update)
     c.emit(b'\x48\x83\xc4\x28\xc3')
     code = c.finish()
@@ -316,6 +318,7 @@ class ReachProcess:
         self.mouse_capture = None
         self.crash_monitor = None
         self._game_view_visibility = None
+        self._release_parent_lifetime = None
         self._control_lock = threading.Lock()
         self._generation = 1
         self._request_id = 0
@@ -328,6 +331,7 @@ class ReachProcess:
             ('ReadProcessMemory', [W.HANDLE, C.c_void_p, C.c_void_p, C.c_size_t, C.POINTER(C.c_size_t)], W.BOOL),
             ('WriteProcessMemory', [W.HANDLE, C.c_void_p, C.c_void_p, C.c_size_t, C.POINTER(C.c_size_t)], W.BOOL),
             ('VirtualAllocEx', [W.HANDLE, C.c_void_p, C.c_size_t, W.DWORD, W.DWORD], C.c_void_p),
+            ('VirtualFreeEx', [W.HANDLE, C.c_void_p, C.c_size_t, W.DWORD], W.BOOL),
             ('VirtualProtectEx', [W.HANDLE, C.c_void_p, C.c_size_t, W.DWORD, C.POINTER(W.DWORD)], W.BOOL),
             ('FlushInstructionCache', [W.HANDLE, C.c_void_p, C.c_size_t], W.BOOL),
             ('ResumeThread', [W.HANDLE], W.DWORD),
@@ -344,13 +348,15 @@ class ReachProcess:
         try:
             if close_with_parent:
                 from .game_view_lifetime import bind
-                bind(self.h)
+                self._release_parent_lifetime = bind(self.h)
             query = C.WinDLL('ntdll').NtQueryInformationProcess
             query.argtypes = [W.HANDLE, W.ULONG, C.c_void_p, W.ULONG, C.POINTER(W.ULONG)]
             query.restype = C.c_long
             self.base = process_image_base(query, self.h, self.read, self.image.bits)
             from . import dropped_object_native
             dropped_object_native.install(self)
+            from . import reach_unit_seats
+            reach_unit_seats.install(self)
             self.install(port)
             from . import camera_sync_native
             camera_sync_native.install(self)
@@ -368,6 +374,9 @@ class ReachProcess:
                 from .sapien_launch import install
                 install(self.h, self.base, sapien_plan)
             if start_hidden:
+                if self.image.profile.tool == 'tag_test':
+                    from .game_runtime_patches import keep_tagtest_window_hidden
+                    keep_tagtest_window_hidden(self)
                 from .game_view_window import Visibility
                 Visibility(self, hidden=True)
             from .. import crash_report, foundry_output
@@ -456,10 +465,13 @@ class ReachProcess:
         extra_callbacks = snapshot_callback or movement_callback or camera_callback
         unwind_count = 6 if movement_callback else 4 if snapshot_callback else 2
         own_unwind_count = unwind_count + int(camera_callback) + int(capture_callback)
+        from . import sapien_sync_native
+        sapien_sync_native.install(self)
         extra_records = getattr(self, '_object_unwind_records', ())
         code = bootstrap(p, base, memory, rtl, unwind_table=0x1a00,
                          unwind_count=own_unwind_count + len(extra_records) + int(movement_callback),
-                         model_update=getattr(self, '_object_update_callback', 0))
+                         model_update=getattr(self, '_object_update_callback', 0),
+                         editor_update=getattr(self, 'sapien_sync_callback', 0))
         self.write(memory, code)
         rel = memory - base
         bootstrap_unwind = 0x1160 if extra_callbacks else 0x1120
@@ -536,9 +548,9 @@ class ReachProcess:
             raise RuntimeError('HaloScript request IDs exhausted; relaunch the tool')
         return self._request_id
 
-    def script_reply(self):
+    def script_reply(self, *, accept_started=False):
         from .halo3_remote_command import read_reply
-        return read_reply(self.read, self.state + 0x800)
+        return read_reply(self.read, self.state + 0x800, accept_started=accept_started)
 
     def dropped_objects(self):
         if self.image.profile.game != 'reach':
@@ -590,9 +602,14 @@ class ReachProcess:
         return None if code == 259 else code
 
     def terminate(self):
-        """Only for failed startup and explicit test cleanup, never disconnect."""
+        """Owned-child cleanup/replacement only; never ordinary disconnect."""
         if self.h and self.poll() is None:
             self.api.TerminateProcess(self.h, 1)
+
+    def release_parent_lifetime(self):
+        if self._release_parent_lifetime is not None:
+            self._release_parent_lifetime()
+            self._release_parent_lifetime = None
 
     def close(self):
         if getattr(self,'_game_view_visibility',None) is not None:self._game_view_visibility.close()

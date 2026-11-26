@@ -16,6 +16,7 @@ TARGET_ITEMS = (
     ('DROPPED', 'Last Dropped Object', 'Replace $ with the last object dropped from this panel in the selected tool'),
     ('NAMED', 'Named Scenario Object', 'Replace $ with a name from the loaded scenario'),
     ('CUSTOM', 'Custom Expression', 'Replace $ with an expression that returns an object'),
+    ('SELECTED', 'Selected Blender Object', 'Use the active scenario object, linked drop or tracked runtime object'),
 )
 
 
@@ -105,7 +106,7 @@ def read_object_names(tags_root, scenario, game):
 
 
 def submit(session, expression, *, mode='NONE', custom='', name='', catalog=None, map_context=None,
-           loop=False, loop_time=1, from_text=False):
+           loop=False, loop_time=1, from_text=False, object_target=None):
     """Resolve placeholders at Run time, retaining the stored source verbatim."""
     tokens = tuple(code_tokens(expression))
     if mode == 'NONE' or not any(token == OBJECT_PLACEHOLDER for _, _, token in tokens):
@@ -129,15 +130,20 @@ def submit(session, expression, *, mode='NONE', custom='', name='', catalog=None
         if target is None:
             raise ValueError('Drop an object from this panel in the selected tool first')
         replacement, datum = reach_model._object_arguments(game, target)
-        if datum is not None:
-            # The legacy request binder replaces typed NONE literals in its
-            # compiled syntax. loop_it compiles a separate script later.
-            if loop or any(token.casefold() == 'loop_it' for _, _, token in tokens):
-                raise ValueError('Last Dropped Object supports one-shot commands in H2/H3/ODST; turn Loop off or choose another target')
-            if any(token.strip('"').casefold() == 'none' for _, _, token in code_tokens(expression, include_strings=True)):
-                raise ValueError('H2/H3/ODST cannot mix Last Dropped Object with explicit NONE literals in the same command')
+    elif mode == 'SELECTED':
+        if object_target is None or object_target.session is not session:
+            raise ValueError('Select a Blender object linked to the selected game tool')
+        replacement = 'NONE'  # The exact handle is resolved on the session worker.
     else:
         raise ValueError('Choose a valid object target')
+    if mode in {'DROPPED', 'SELECTED'} and game in reach_model.BOUND_OBJECT_GAMES:
+        # The legacy binder patches typed NONE literals in this compilation.
+        # loop_it compiles a separate script later, outside that binding.
+        if loop or any(token.casefold() == 'loop_it' for _, _, token in tokens):
+            raise ValueError('This object target supports one-shot commands in H2/H3/ODST. Turn Loop off')
+        if any(token.strip('"').casefold() == 'none' for _, _, token in code_tokens(expression, include_strings=True)):
+            raise ValueError('H2/H3/ODST cannot mix this object target with explicit NONE literals in the same command')
+    source = expression
     expression = command(game, substitute(expression, replacement), loop=loop, loop_time=loop_time, from_text=from_text)
     connections = session.info().connections
 
@@ -152,11 +158,17 @@ def submit(session, expression, *, mode='NONE', custom='', name='', catalog=None
 
     def operation(client, deadline):
         check()
+        bound, command_text, object_datum = target, expression, datum
+        if object_target is not None:
+            bound = object_target.resolve(client, deadline)
+            replacement, object_datum = reach_model._object_arguments(game, bound)
+            command_text = command(game, substitute(source, replacement), loop=loop,
+                loop_time=loop_time, from_text=from_text)
         if target is not None:
             reach_model.validate_target(session, client, deadline, target)
             check()
-        return reach_model._request(client, deadline, expression, object_datum=datum,
-            object_epoch=target.context[-1] if target is not None and target.context is not None else None)
+        return reach_model._request(client, deadline, command_text, object_datum=object_datum,
+            object_epoch=bound.context[-1] if bound is not None and bound.context is not None else None)
 
     check()
     return session._submit_operation(operation, 10)

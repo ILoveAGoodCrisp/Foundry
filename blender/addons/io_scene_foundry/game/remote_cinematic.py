@@ -7,6 +7,7 @@ import time
 
 from .reach_remote_command import encode_expression
 
+CLASSIC_GAMES = frozenset({'halo1', 'halo2'})
 SUPPORTED_GAMES = frozenset({'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'})
 NATIVE_GAMES = frozenset({'halo4', 'halo2a'})
 H3_GAMES = frozenset({'halo3', 'halo3odst'})
@@ -18,6 +19,13 @@ UTILITY_COMMANDS = {
 
 class CinematicError(RuntimeError):
     pass
+
+
+def playback_available(session):
+    if not getattr(session, 'live_view', False):
+        return True
+    image = getattr(getattr(session, 'process', None), 'image', None)
+    return getattr(getattr(image, 'profile', None), 'tool', None) != 'sapien'
 
 
 @dataclass(frozen=True)
@@ -42,9 +50,15 @@ class CinematicInfo:
     fade: tuple = (0, 0, 0, 0)
 
 
+@dataclass(frozen=True)
+class PreviewCheckpoint:
+    context: tuple
+    tick: int
+
+
 @dataclass
 class PlaybackState:
-    cinematic: CinematicInfo | None = None
+    checkpoint: PreviewCheckpoint | None = None
     resume_speed: float | None = None
 
 
@@ -53,6 +67,162 @@ def _state(session):
     if state is None:
         state = session.cinematic_state = PlaybackState()
     return state
+
+
+def _core_slot(session):
+    slot = f'foundry_cinematic_{session.pid}'
+    # Halo 1 saves under the current profile and takes the extension literally.
+    if session.protocol.game == 'halo1':
+        return slot + '.bin', None
+    return slot, Path(session.project_path, 'core', slot + '.bin')
+
+
+def _core_info(path):
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_mtime_ns, info.st_size
+
+
+def _save_core(request, slot, path, deadline):
+    previous = _core_info(path) if path is not None else None
+    # Saving inside the playback expression also saves its running thread.
+    saved = request(f'(core_save_name "{slot}")')
+    if path is None:
+        if saved.value is not True:
+            raise CinematicError('Halo 1 could not save the cinematic preview checkpoint')
+        return
+    while time.monotonic() < deadline:
+        stamp = _core_info(path)
+        if stamp is not None and stamp != previous and stamp[1] > 0:
+            return
+        time.sleep(.05)
+    raise CinematicError('The tool could not save the cinematic preview checkpoint')
+
+
+def _require_core(path):
+    if path is not None and not path.is_file():
+        raise CinematicError('The cinematic preview checkpoint is missing')
+
+
+def start_classic_preview(session, scenario, entry=None):
+    """Save a dedicated core before launching the preview, or restore it on Stop."""
+    slot, core = _core_slot(session)
+    expected_map = Path(scenario).with_suffix('').as_posix().replace('/', '\\').casefold()
+    if entry is not None:
+        entry = _identifier(entry)
+
+    def context():
+        current = session.process.model_context()
+        if current[0].replace('/', '\\').casefold() != expected_map:
+            raise CinematicError('Load the linked scenario before using cinematic playback controls')
+        return current
+
+    def operation(client, deadline):
+        def request(expression, *, wait=True):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise CinematicError('Cinematic operation timed out')
+            return client.request(expression, remaining, wait_for_completion=wait)
+
+        current = context()
+        checkpoint = getattr(session, 'classic_checkpoint', None)
+        if entry is None:
+            if checkpoint != current:
+                raise CinematicError('Play a cinematic preview on this map before using Stop')
+            _require_core(core)
+            request(f'(core_load_name "{slot}")')
+            session.classic_checkpoint = None
+            return 'Cinematic preview checkpoint restored'
+
+        if checkpoint == current and request('(camera_time)').value > 0:
+            raise CinematicError('Stop the current cinematic preview before starting another')
+        session.classic_checkpoint = None
+        _save_core(request, slot, core, deadline)
+        if context() != current:
+            raise CinematicError('The linked scenario changed while saving the cinematic preview checkpoint')
+        session.classic_checkpoint = current
+        request(f'({entry})', wait=False)
+        return 'Cinematic playback requested'
+
+    return session._submit_operation(operation, 30)
+
+
+def refresh_classic_tag_tests(project_path, tags_root, game, scenario, revision_script, revision):
+    from . import reach_remote
+    from .halo3_remote_command import ScriptExecutionError
+    from .reach_model import quote
+    from .remote_quick import loaded_scenario
+
+    timeout = 100.0
+    map_name = quote(Path(scenario).with_suffix('').as_posix()).replace('/', '\\')
+    reload_command = f'({"map_name" if game == "halo1" else "game_start"} {map_name})'
+    revision_command = f'({_identifier(revision_script)})'
+
+    def matches(session):
+        try:
+            return loaded_scenario(tags_root, session).casefold() == scenario.casefold()
+        except (OSError, ValueError):
+            return False
+
+    def queue(session):
+        token = object()
+        session.classic_refresh_token = token
+
+        def operation(client, deadline):
+            def current():
+                return session.classic_refresh_token is token
+
+            def updated():
+                try:
+                    reply = client.request(revision_command, max(.001, deadline - time.monotonic()))
+                except ScriptExecutionError:
+                    return False
+                return reply.type_id == 8 and reply.value == revision
+
+            if not current() or not matches(session) or updated():
+                return False
+            if not current() or not matches(session):
+                return False
+            # Map Reset reuses the loaded tags and script source. Reload the
+            # linked scenario from disk so the engine compiles the new export.
+            session.classic_checkpoint = None
+            client.request(reload_command, max(.001, deadline - time.monotonic()))
+            while current() and time.monotonic() < deadline:
+                if matches(session) and updated():
+                    return True
+                time.sleep(.15)
+            if current():
+                raise CinematicError('Tag Test did not load the cinematic export')
+            return False
+
+        future = session._submit_latest_operation(('cinematic_export_refresh', scenario.casefold()), operation, timeout)
+        session.classic_refresh = future
+
+        def finished(result):
+            if result.cancelled() or session.classic_refresh_token is not token:
+                return
+            try:
+                if result.result():
+                    print(f'--- Tag Test ({session.pid}) reloaded {scenario} with the updated cinematic data')
+            except Exception as error:
+                print(f'Warning: Tag Test ({session.pid}) did not refresh {scenario}: {error}')
+
+        future.add_done_callback(finished)
+        if session.live_view:
+            from ..tools.game_view import expect_frame_pause
+            expect_frame_pause(session, future, timeout=timeout)
+
+    for info in reach_remote.sessions(project_path):
+        if info.game != game or info.state != 'connected':
+            continue
+        try:
+            session = reach_remote.get_session(info.pid, project_path=project_path)
+            if session.process.image.profile.tool == 'tag_test' and matches(session):
+                queue(session)
+        except (OSError, RuntimeError, ValueError) as error:
+            print(f'Warning: Could not queue the Tag Test refresh: {error}')
 
 
 def _identifier(name):
@@ -159,19 +329,6 @@ def _h3_cleanup(cinematic_index):
         '(fade_in 0 0 0 0) (cinematic_show_letterbox_immediate 0))')
 
 
-def stop_command(game, info=None):
-    if game in NATIVE_GAMES:
-        return '(cinematic_debug_stop)'
-    if game in H3_GAMES | {'reach'}:
-        if info is None:
-            return '(loop_clear)'
-        if game == 'halo3':
-            return f'(begin (loop_clear) {_h3_cleanup(info.cinematic_index)})'
-        lights = '(cinematic_lights_destroy) (cinematic_clips_destroy) ' if game == 'halo3odst' else ''
-        return f'(begin (loop_clear) {lights}(end_{_identifier(info.name)}_debug) (cinematic_reset) (fade_in 0 0 0 0))'
-    raise CinematicError('Select a cinematic to stop')
-
-
 def play_command(info, *, checked=None, loop=False):
     name, game = _identifier(info.name), info.game
     rows = selection(info, checked) if checked is not None else None
@@ -248,6 +405,8 @@ def play_command(info, *, checked=None, loop=False):
 
 def start(session, action, info=None, *, checked=None, loop=False, prune=False, reset=False,
           game_camera=False, before_play=None):
+    if not playback_available(session):
+        raise CinematicError('Cinematic controls are unavailable in Sapien Live View.')
     game = session.protocol.game
     if game not in SUPPORTED_GAMES or (info is not None and info.game != game):
         raise CinematicError('Select a cinematic from the connected tool project')
@@ -276,13 +435,6 @@ def start(session, action, info=None, *, checked=None, loop=False, prune=False, 
         before_play()
 
     def operation(client, deadline):
-        # Resolve the previous target on the serialized worker: an earlier queued
-        # Play may have changed it since this operation was submitted. Playback
-        # ownership lives in this session, never in borrowed engine globals.
-        stop_info = state.cinematic or (info if action == 'STOP' and game == 'reach' else None)
-        stop = stop_command(game, stop_info) if playing or action == 'STOP' else None
-        validate(stop)  # Validate before stopping playback or resetting a map.
-
         def request(expression):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -298,8 +450,29 @@ def start(session, action, info=None, *, checked=None, loop=False, prune=False, 
         def ticks():
             result = request('(game_tick_get)')
             if result.type_id != 8 or type(result.value) is not int or result.value < 0:
-                raise CinematicError('The tool returned an invalid simulation tick; disable Reset and play when the map is ready')
+                raise CinematicError('The tool returned an invalid simulation tick')
             return result.value
+
+        def reload_map(expression, current, failure, *, minimum_tick=1):
+            before = ticks() if not current[3] else None
+            request(expression)
+            # HaloScript acknowledges these commands before the engine reloads.
+            while time.monotonic() < deadline:
+                try:
+                    loaded = session.process.model_context()
+                except (OSError, RuntimeError, ValueError):
+                    pass  # The map tables may temporarily be unavailable.
+                else:
+                    if loaded[0] != current[0]:
+                        raise CinematicError('The loaded scenario changed during the cinematic preview operation')
+                    if loaded != current or before is not None:
+                        tick = ticks()
+                        # Some engines publish the new map epoch before restoring
+                        # its simulation clock from the core.
+                        if tick >= minimum_tick and (loaded != current or tick < before):
+                            return loaded
+                time.sleep(.05)
+            raise CinematicError(failure)
 
         def check_cinematic():
             check = request(f'(cinematic_check_scenario_pruning "{info.name}")')
@@ -336,37 +509,43 @@ def start(session, action, info=None, *, checked=None, loop=False, prune=False, 
         if action == 'STEP':
             request('(cinematic_step_one_frame)')
             return 'Cinematic step command completed'
-        if playing and not resetting and game in NATIVE_GAMES:
-            check_cinematic()
+        slot, core = _core_slot(session)
+        current = session.process.model_context()
+        if state.checkpoint is not None and state.checkpoint.context != current:
+            state.checkpoint = None
+            state.resume_speed = None
+        if action == 'STOP' and state.checkpoint is None:
+            raise CinematicError('Play a cinematic preview on this map before using Stop')
+        if playing and game in H3_GAMES and info.scenario:
+            expected = Path(info.scenario.replace('\\', '/')).with_suffix('').as_posix()
+            if current[0].replace('\\', '/').casefold() != expected.casefold():
+                raise CinematicError('Load the linked scenario before playing this cinematic')
+        if state.checkpoint is not None:
+            _require_core(core)
         resume_owned_pause()
-        request(stop)
-        state.cinematic = None
-        if action == 'STOP':
-            return 'Cinematic stop command completed'
+        if state.checkpoint is not None:
+            if game not in NATIVE_GAMES:
+                # The loop scheduler survives a core load and can start its script again.
+                request('(loop_clear)')
+            current = reload_map(f'(core_load_name "{slot}")', current,
+                                 'The tool did not restore the cinematic preview checkpoint',
+                                 minimum_tick=state.checkpoint.tick)
+            state.checkpoint = None
+            if action == 'STOP':
+                return 'Cinematic preview checkpoint restored'
         if resetting:
-            before = ticks()
-            request('(map_reset)')
-            reset_tick = None
-            while time.monotonic() < deadline:
-                current = ticks()
-                if current < before:
-                    reset_tick = current
-                elif reset_tick is not None and current > reset_tick:
-                    break
-                before = current
-                time.sleep(min(0.1, max(0, deadline - time.monotonic())))
-            else:
-                raise CinematicError('Could not confirm the map reset; disable Reset and play when the map is ready')
+            current = reload_map('(map_reset)', current, 'Could not confirm the map reset before preview playback')
         if game in NATIVE_GAMES:
-            if resetting:
-                check_cinematic()
+            check_cinematic()
+        saved_tick = ticks()
+        _save_core(request, slot, core, deadline)
+        if session.process.model_context() != current:
+            raise CinematicError('The linked scenario changed while saving the cinematic preview checkpoint')
+        state.checkpoint = PreviewCheckpoint(current, saved_tick)
+        if game in NATIVE_GAMES:
             request(f'(set prune_cinematic_header_footer_scripts {str(bool(prune)).lower()})')
         if game_camera:
-            # All supported cinematic engines have this director override.
-            # Release it after cleanup/reset, immediately before playback;
-            # the cinematic's own scripts choose the actual camera.
             request('(director_debug_camera false)')
-        state.cinematic = info  # Stop still knows the target if the reply is lost.
         result = request(command)
         if game in NATIVE_GAMES:
             if result.type_id != 5:
@@ -375,4 +554,4 @@ def start(session, action, info=None, *, checked=None, loop=False, prune=False, 
                 raise CinematicError('The tool could not start this cinematic; check its console')
         return 'Cinematic playback requested' if not loop else 'Looping cinematic playback requested'
 
-    return session._submit_operation(operation, 45.0 if resetting else 10.0)
+    return session._submit_operation(operation, 45.0 if resetting else 30.0)

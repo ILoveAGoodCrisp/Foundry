@@ -1,4 +1,5 @@
 """Render-thread frame transport for verified H1 through H4/H2AMP builds."""
+from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 import mmap
@@ -9,13 +10,15 @@ import subprocess
 
 from .game_view_capture import CAPACITY, windows_api, find_window
 
-HEADER = struct.Struct('<12I32f4I64x')
+HEADER = struct.Struct('<12I32f4I64x3I')
 MAGIC = 0x32444746
-VERSION = 7
-LIBRARY = 'foundry_game_depth_v7.dll'
+VERSION = 8
+LIBRARY = 'foundry_game_depth_v8.dll'
+VIEWPORT_OFFSET = 264
 PROFILES = {
     'fc9e2b6193c6f6d9ff988278b0d39a983747f3fdbdeca7cafadd28f1f0c53e73': ('halo1', 8),
     'cbdd8448a87a433b0dffc0de47d06db7a18b4bf868b96b057135daa86790aba8': ('reach', 1),
+    'c3c9521c7f5ee6669807072e97f5298a26b84de84153c11605baff9958fc1718': ('reach', 9),
     'b7468db9fd160b035c329540ee0b0d47bcf609e1ba6e85ae4f204b70661113a6': ('halo4', 2),
     'dfb6c46be223bb13bc7daaf294c2063bf240c8200d7c4f59d6f9e7a67a204a47': ('halo2a', 3),
     '59a78f2c96034d7ceb5d710505b2b36813aa141fc81a083e3f952973dbce4602': ('halo3', 4),
@@ -25,17 +28,33 @@ PROFILES = {
 }
 
 
+class DepthFrame(tuple):
+    """Keep the existing frame layout while carrying its source sample grid."""
+    def __new__(cls, values, source_size):
+        frame = super().__new__(cls, values)
+        frame.source_size = source_size
+        return frame
+
+
+def render_window(session):
+    if session.process.image.profile.tool == 'sapien':
+        from .sapien_editor import render_window as sapien_window
+        return sapien_window(session)
+    return find_window(session.pid, include_hidden=True)
+
+
 class DepthCapture:
     def __init__(self, session, *, helper_folder=None, object_masks=False, loading=False, hwnd=None):
         image = session.process.image
         profile = PROFILES.get(image.build.sha256)
-        if not profile or profile[0] != session.protocol.game or image.profile.tool != 'tag_test':
-            raise ValueError('Live view requires a verified H1, H2, H3, ODST, Reach, H4 or H2AMP TagTest build')
+        if (not profile or profile[0] != session.protocol.game
+                or image.profile.tool != ('sapien' if profile[1] == 9 else 'tag_test')):
+            raise ValueError('Live view requires a verified TagTest build or Reach Sapien')
         self.kernel, self.user = windows_api()
         self.process = session.process
         if getattr(self.process, '_game_depth_loaded', False) and getattr(self.process, '_game_depth_version', 2) != VERSION:
             raise ValueError('Relaunch TagTest through Foundry to enable the updated live view')
-        self.hwnd = hwnd if hwnd is not None else find_window(session.pid, include_hidden=True)
+        self.hwnd = hwnd if hwnd is not None else render_window(session)
         rect = wintypes.RECT()
         if not self.user.GetClientRect(self.hwnd, ctypes.byref(rect)):
             raise ctypes.WinError(ctypes.get_last_error())
@@ -46,6 +65,9 @@ class DepthCapture:
         self.sequence = None
         self.loading = loading
         self.resume_shared = False
+        self.viewport_size = None
+        self.viewport_candidate = None
+        self.viewport_changed_at = 0.0
         folder = Path(helper_folder) if helper_folder else Path(__file__).resolve().parents[1]/'native'
         self.helper_folder = folder
         suffix = '_x86' if session.protocol.game in {'halo1', 'halo2'} else ''
@@ -76,7 +98,7 @@ class DepthCapture:
                             raise RuntimeError('Cannot verify the previous live view reader')
                     finally:
                         if reader: self.kernel.CloseHandle(reader)
-                self.mapping[:HEADER.size] = HEADER.pack(MAGIC,VERSION,0,0,0,0,0,1,os.getpid(),0,0,0,*([0.0]*32),int(object_masks),0,0,0)
+                self.mapping[:HEADER.size] = HEADER.pack(MAGIC,VERSION,0,0,0,0,0,1,os.getpid(),0,0,0,*([0.0]*32),int(object_masks),0,0,0,0,0,0)
                 self.mapping[252:256] = struct.pack('<I',profile[1])
                 self.mapping[248:252] = struct.pack('<I',int(loading))
                 self.owned=True
@@ -89,6 +111,39 @@ class DepthCapture:
         except Exception:
             self.close()
             raise
+
+    def fit_viewport(self, size, now):
+        if self.mapping is None or min(size) <= 0:
+            return
+        target = tuple(min(4096, ((dimension + 63) // 64) * 64) for dimension in size)
+        if target == self.viewport_size:
+            self.viewport_candidate = None
+            return
+        if target != self.viewport_candidate:
+            self.viewport_candidate = target
+            self.viewport_changed_at = now
+        if self.viewport_size is not None and now - self.viewport_changed_at < .2:
+            return
+        struct.pack_into('<I', self.mapping, VIEWPORT_OFFSET, target[0] | (target[1] << 16))
+        self.viewport_size = target
+
+    @contextmanager
+    def full_resolution(self):
+        """Read full-size CPU frames for a still, then restore viewport transport."""
+        target, = struct.unpack_from('<I', self.mapping, VIEWPORT_OFFSET)
+        shared = self.shared is not None
+        if shared:
+            self.shared.close()
+            self.shared = None
+        self.sequence, = struct.unpack_from('<I', self.mapping, 8)
+        struct.pack_into('<I', self.mapping, VIEWPORT_OFFSET, 0)
+        try:
+            yield
+        finally:
+            if self.mapping is not None:
+                struct.pack_into('<I', self.mapping, VIEWPORT_OFFSET, target)
+                if shared and not self.loading:
+                    self.enable_shared()
 
     def read(self):
         if self.process.poll() is not None: raise RuntimeError('TagTest closed')
@@ -114,14 +169,18 @@ class DepthCapture:
             # Loading screens have neither a world camera nor scene depth.
             # Never let their pixels reach the editor's picking/camera path.
             if (depth==0)!=self.loading:return None
+            source_size = h[-3:-1]
+            if not (w <= source_size[0] <= 4096 and hgt <= source_size[1] <= 4096):
+                raise ValueError('Invalid source dimensions for the captured frame')
             length=w*hgt*4
-            pixels=self.mapping[256:256+length]
+            offset = HEADER.size
+            pixels=self.mapping[offset:offset+length]
             if depth==0:return w,hgt,pixels,None,colour,0,(),0
-            z=self.mapping[256+CAPACITY:256+CAPACITY+length]
+            z=self.mapping[offset+CAPACITY:offset+CAPACITY+length]
             frame=w,hgt,pixels,z,colour,depth,h[12:44],h[10]
             if h[45]==1:
-                frame=(*frame,self.mapping[256+2*CAPACITY:256+2*CAPACITY+length])
-            return frame
+                frame=(*frame,self.mapping[offset+2*CAPACITY:offset+2*CAPACITY+length])
+            return DepthFrame(frame, source_size) if source_size != (w, hgt) else frame
         finally: self.kernel.ReleaseMutex(self.mutex)
 
     def loading_mode(self, enabled):

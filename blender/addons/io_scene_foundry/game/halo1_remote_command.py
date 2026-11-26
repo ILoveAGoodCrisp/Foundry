@@ -33,7 +33,7 @@ class MailboxConnection:
         if time.monotonic() >= deadline:
             raise TimeoutError('Halo 1 command timed out; it may still execute and was not replayed')
 
-    def request(self, expression, timeout):
+    def request(self, expression, timeout, *, wait_for_completion=True):
         encode_expression(expression, self.protocol)
         p, s = self.process, self.process.state
         deadline = time.monotonic() + timeout
@@ -53,10 +53,18 @@ class MailboxConnection:
             p.write(s + COMMAND, struct.pack('<I', 1))
             while True:
                 self._check(deadline)
+                # Once the engine releases the command slot, subsequent commands
+                # can run while this void script sleeps in its own native thread.
+                if p.read(s + COMMAND, 4) != bytes(4):
+                    self.poll_camera(deadline)
+                    self._closed.wait(CAMERA_POLL_INTERVAL)
+                    continue
                 reply = p.read(s + REPLY, 32)
-                identity, status, kind, value, *_ = struct.unpack('<Q6I', reply)
+                identity, status, kind, value, thread, _, _ = struct.unpack('<Q6I', reply)
                 if identity != request_id:
                     raise ConnectionError('Halo 1 command ownership changed')
+                if not wait_for_completion and status == 1 and kind == 4 and thread != 0xffffffff:
+                    return ScriptResult(4, 0)
                 if status == 2:
                     # H1 type IDs share the scalar range with the later engines.
                     # Type 37 is an object datum (list_get), not a pointer.

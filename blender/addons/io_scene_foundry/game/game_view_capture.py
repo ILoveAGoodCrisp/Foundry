@@ -119,10 +119,17 @@ class WindowSize:
 
     def restore(self):
         if self.changed and self.same_window():
-            self.user.SetWindowLongW(self.hwnd, -16, self.style)
+            visible = self.user.GetWindowLongW(self.hwnd, -16) & 0x10000000
+            self.user.SetWindowLongW(self.hwnd, -16, (self.style & ~0x10000000) | visible)
             self.user.SetWindowLongW(self.hwnd, -20, self.exstyle)
             self.user.SetWindowPos(self.hwnd, None, 0, 0, 0, 0, 0x0037)
-            if not self.user.SetWindowPlacement(self.hwnd, C.byref(self.placement)):
+            placement = type(self.placement).from_buffer_copy(self.placement)
+            if not visible:
+                # GetWindowPlacement reports SHOWNORMAL for a hidden window.
+                placement.showCmd = 0
+            elif placement.showCmd == 1:
+                placement.showCmd = 4  # SHOWNOACTIVATE
+            if not self.user.SetWindowPlacement(self.hwnd, C.byref(placement)):
                 raise C.WinError(C.get_last_error())
         self.changed = False
 

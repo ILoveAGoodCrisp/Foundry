@@ -7,6 +7,7 @@ Connections reconnect automatically. Requests are never replayed.
 """
 from collections import deque
 from concurrent.futures import Future
+from contextlib import contextmanager
 from dataclasses import dataclass
 import math
 import os
@@ -77,6 +78,7 @@ class RemoteSession:
         self._connections = 0
         self.model_target = None
         self.live_view = False  # Explicit launch intent; ordinary TagTest stays separate.
+        self.script_compiler = False  # Private temporary host, not a selectable editor.
         self._model_check_at = 0.0
         self._on_closed = on_closed
         self._thread = threading.Thread(target=self._run, name=f'Foundry HaloScript {self.pid}', daemon=True)
@@ -90,6 +92,15 @@ class RemoteSession:
             return SessionInfo(self.pid, self.executable, self.project_path, self._state,
                                self._detail, self.port, self._connections, self.protocol.game,self.live_view)
 
+    @contextmanager
+    def current_connection(self, generation):
+        """Keep disconnect and reconnect from interrupting a request publication."""
+        with self._lock:
+            if (self._connections != generation or self._state != 'connected' or not self._enabled
+                    or self._change.is_set() or self._stop.is_set() or self._client is None or self._client.closed):
+                raise ConnectionError('The Sapien connection changed. Reopen Live View to keep editing.')
+            yield
+
     def _status(self, state, detail):
         with self._lock:
             self._state, self._detail = state, detail
@@ -97,6 +108,15 @@ class RemoteSession:
     def submit(self, expression, timeout=5.0):
         encode_expression(expression, self.protocol)  # Validate before queuing anything.
         return self._enqueue(expression, timeout)
+
+    def _submit_latest(self, key, expression, timeout=5.0):
+        """Replace an unsent slider update and queue the new value in order."""
+        encode_expression(expression, self.protocol)
+        return self._enqueue(expression, timeout, key=key)
+
+    def _submit_latest_operation(self, key, operation, timeout=5.0):
+        """Coalesce a live edit whose target must be checked on the worker."""
+        return self._enqueue(operation, timeout, key=key)
 
     def _submit_operation(self, operation, timeout=30.0):
         """Serialize a bounded compound operation with ordinary script requests.
@@ -106,18 +126,27 @@ class RemoteSession:
         """
         return self._enqueue(operation, timeout)
 
-    def _enqueue(self, work, timeout):
+    def _enqueue(self, work, timeout, *, key=None):
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError('HaloScript timeout must be finite and positive')
         future = Future()
+        previous = None
         with self._lock:
             if self._stop.is_set() or self._state in {'closed', 'exited', 'error'}:
                 raise ConnectionError('This HaloScript session has ended; launch the tool again')
             if not self._enabled:
                 raise ConnectionError('HaloScript is disconnected; reconnect first')
+            if key is not None:
+                if self._change.is_set() or self._state != 'connected':
+                    raise ConnectionError('Live settings require a connected tool')
+                previous = next((item for item in self._pending if item[3] == key), None)
+                if previous is not None:
+                    self._pending.remove(previous)
             if len(self._pending) >= self.MAX_QUEUED:
                 raise RuntimeError('The HaloScript request queue is full')
-            self._pending.append((future, work, time.monotonic() + timeout))
+            self._pending.append((future, work, time.monotonic() + timeout, key))
+        if previous is not None:
+            previous[0].cancel()
         return future
 
     def execute(self, expression, timeout=5.0):
@@ -193,11 +222,16 @@ class RemoteSession:
             if self._camera_pending is not None:
                 self._camera_pending[0].cancel()
                 self._camera_pending = None
+            # Slider updates are tied to the connection where they were made.
+            slider_updates = [item[0] for item in self._pending if item[3] is not None]
+            self._pending = deque(item for item in self._pending if item[3] is None)
             self.model_target = None
             if self._client:
                 _close_client(self._client)
                 self._client = None
             self._status('reconnecting', detail)
+        for future in slider_updates:
+            future.cancel()
 
     def _expire(self, *, all_requests=False):
         expired = []
@@ -292,7 +326,7 @@ class RemoteSession:
                 with self._lock:
                     item = self._pending.popleft() if self._pending else None
                 if item:
-                    future, expression, deadline = item
+                    future, expression, deadline, _ = item
                     if not future.set_running_or_notify_cancel():
                         continue
                     remaining = deadline - time.monotonic()
@@ -359,7 +393,7 @@ def _remove(session):
             del _sessions[session.pid]
 
 
-def launch(command, cwd, *, memory_patches=(), game=None, mouse_plan=None, version_plan=None, sapien_plan=None, start_hidden=False, close_with_parent=False):
+def launch(command, cwd, *, memory_patches=(), game=None, mouse_plan=None, version_plan=None, sapien_plan=None, start_hidden=False, close_with_parent=False, script_compiler=False):
     """Launch a verified tool with remote commands; apply loop_it fixes to Reach."""
     from .reach_remote_patch import Image, ReachProcess
     image = Image(Path(command[0]).read_bytes())
@@ -384,6 +418,7 @@ def launch(command, cwd, *, memory_patches=(), game=None, mouse_plan=None, versi
                                memory_patches=memory_patches, **runtime_options)
         session = RemoteSession(process, listener, cwd, on_closed=_remove,
                                 protocol=PROTOCOLS[image.profile.game])
+        session.script_compiler = bool(script_compiler)
         with _sessions_lock:
             _sessions[session.pid] = session
         return session.start()
@@ -401,13 +436,14 @@ def launch(command, cwd, *, memory_patches=(), game=None, mouse_plan=None, versi
 def sessions(project_path=None):
     key = _project_key(project_path) if project_path is not None else None
     with _sessions_lock:
-        return [s.info() for s in _sessions.values() if key is None or s.project_path == key]
+        return [s.info() for s in _sessions.values() if not getattr(s, 'script_compiler', False) and (key is None or s.project_path == key)]
 
 
 def get_session(pid=None, *, project_path=None):
     key = _project_key(project_path) if project_path is not None else None
     with _sessions_lock:
-        matches = [s for s in _sessions.values() if (pid is None or s.pid == int(pid))
+        matches = [s for s in _sessions.values() if (pid is not None or not getattr(s, 'script_compiler', False))
+                   and (pid is None or s.pid == int(pid))
                    and (key is None or s.project_path == key)]
     if not matches:
         raise ConnectionError('Launch a supported tool from Foundry with HaloScript Connection enabled')
@@ -428,4 +464,6 @@ def shutdown():
     with _sessions_lock:
         active = list(_sessions.values())
     for session in active:
+        if getattr(session, 'script_compiler', False) and session.process.h:
+            session.process.terminate()
         session.close()

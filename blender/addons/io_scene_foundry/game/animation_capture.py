@@ -15,6 +15,8 @@ ORIGIN_ITEMS = (
     ('DROPPED', 'Last Dropped Object', 'Use the last object dropped from this panel in the selected tool'),
     ('NAMED', 'Named Scenario Object', 'Choose an origin object from the loaded scenario'),
     ('CUSTOM', 'Custom Expression', 'Use a HaloScript expression that returns the origin object'),
+    ('NONE', 'None', 'Record in world space without an origin object'),
+    ('SELECTED', 'Selected Blender Object', 'Use the active scenario object, linked drop or tracked runtime object'),
 )
 
 
@@ -117,7 +119,7 @@ class Recorder:
         self.captures.clear()
 
     def start(self, session, name, origin='', timeout=10, *, origin_binding=None,
-              origin_mode=None, origin_expression='', origin_catalog=None):
+              origin_mode=None, origin_expression='', origin_catalog=None, object_target=None):
         if not supported(session):
             raise ValueError('Recording requires Reach or a verified H4 / 2AMP TagTest launched with HaloScript enabled')
         previous = self.get(session)
@@ -135,7 +137,8 @@ class Recorder:
             raise ValueError('Load a scenario and enter the game first')
         path = capture_path(session.project_path, name)
         capture = Capture(session, session.info().connections, context, path, file_stamp(path))
-        mode = origin_mode or ('NAMED' if origin.strip() else 'PLAYER')
+        mode = origin_mode or ('NAMED' if origin.strip() else 'NONE')
+        expression = None
         target = None
         if mode == 'PLAYER':
             expression = '(player_get 0)'
@@ -154,11 +157,14 @@ class Recorder:
                 raise ValueError('The origin expression cannot contain $')
             if not expression.startswith(('(', '"')) and any(c.isspace() for c in expression):
                 expression = f'({expression})'
-        else:
+        elif mode == 'SELECTED':
+            if object_target is None or object_target.session is not session:
+                raise ValueError('Select a Blender object linked to this game tool')
+        elif mode != 'NONE':
             raise ValueError('Choose a capture origin type')
         # list_get evaluates object expressions once. A tracked drop already
         # has its datum: numeric object literals cannot be parsed as object_list.
-        resolve = f'(list_get {expression} 0)' if target is None else None
+        resolve = f'(list_get {expression} 0)' if expression is not None and target is None else None
         if resolve is not None:
             encode_expression(resolve, session.protocol)
         capture_spec = animation_capture_origin.require_idle(session.process)
@@ -183,25 +189,30 @@ class Recorder:
                 capture.validate()
                 if origin_catalog is not None and not origin_catalog.current():
                     raise ValueError('Scenario object names changed; select the origin again')
-                if target is not None:
-                    reach_model.validate_target(session, client, deadline, target)
-                    datum = target.entry[1]
-                else:
-                    result = reach_model._request(client, deadline, resolve)
-                    datum = result.raw_value if result.type_id > 11 else None
-                if type(datum) is not int or not 0 <= datum < 0xffffffff:
-                    raise ValueError('The selected capture origin does not exist in game')
-                handle = datum if datum < 0x80000000 else datum - 0x100000000
-                health = reach_model._request(client, deadline, f'(object_get_health {handle})')
-                if health.type_id != 6 or health.value < 0:
-                    raise ValueError('The selected capture origin no longer exists in game')
+                if mode != 'NONE':
+                    if object_target is not None:
+                        datum = object_target.resolve(client, deadline).entry[1]
+                    elif target is not None:
+                        reach_model.validate_target(session, client, deadline, target)
+                        datum = target.entry[1]
+                    else:
+                        result = reach_model._request(client, deadline, resolve)
+                        datum = result.raw_value if result.type_id > 11 else None
+                    if type(datum) is not int or not 0 <= datum < 0xffffffff:
+                        raise ValueError('The selected capture origin does not exist in game')
+                    handle = datum if datum < 0x80000000 else datum - 0x100000000
+                    health = reach_model._request(client, deadline, f'(object_get_health {handle})')
+                    if health.type_id != 6 or health.value < 0:
+                        raise ValueError('The selected capture origin no longer exists in game')
                 animation_capture_origin.require_idle(session.process)
                 # Capture configuration/start are console commands. Keep each
                 # top-level, serialized in one operation on the selected tool.
                 for command in commands:
                     capture.validate()
-                    if command == commands[-1] and mode != 'NAMED':
-                        if target is not None:
+                    if command == commands[-1] and mode not in {'NAMED', 'NONE'}:
+                        if object_target is not None:
+                            object_target.resolve(client, deadline)
+                        elif target is not None:
                             reach_model.validate_target(session, client, deadline, target)
                             capture.validate()
                         if time.monotonic() >= deadline:

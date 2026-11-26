@@ -18,6 +18,14 @@ QUERY_ACTIONS = frozenset({'CURRENT_ZONE', 'SAFE_TO_SAVE', 'SAVE_IN_PROGRESS', '
 CAMERA_MODE_ACTIONS = ('CAMERA_ON', 'CAMERA_OFF', 'CAMERA_THIRD_PERSON')
 
 
+def difficulty_command(game, difficulty):
+    """Return the console command that sets the next map's difficulty."""
+    if game == 'halo1':
+        difficulty = {'heroic': 'hard', 'legendary': 'impossible'}.get(difficulty, difficulty)
+        return f'game_difficulty_set {difficulty}'
+    return f'game_difficulty {difficulty}'
+
+
 def gameplay_camera_command(game):
     """Restore the gameplay director, including while the player is respawning.
 
@@ -119,7 +127,40 @@ for _key, _label, _variable, _master in (
 ):
     _toggle(_key, _label, _variable, master=_master)
 _toggle('FIRST_PERSON', 'First-Person Model', 'render_first_person', games=LATER)
+_toggle('RUN_GAME_SCRIPTS', 'Run Game Scripts', 'run_game_scripts', games=SUPPORTED_GAMES, group='SCENARIO')
 _toggle('CHEAT_AI_IGNORE', 'AI Ignore Player', 'ai_debug_invisible_player', group='CHEATS')
+
+_set_dressing_debug = (
+    ('RENDER_DECALS', 'Decal Rendering', 'render_decals'),
+    ('RENDER_EMITTERS', 'Particle Emitter Rendering', 'neuticle_render'),
+    ('RENDER_DECORATORS', 'Decorator Rendering', 'render_decorators'),
+    ('INFINITE_DECORATORS', 'Infinite Decorators', 'render_infinite_decorators'),
+    ('LIGHT_DECORATORS', 'Decorator Lighting', 'light_decorators'),
+    ('DECORATOR_BOUNDS', 'Decorator Bounds', 'render_decorator_bounds'),
+    ('DECORATOR_SPHERES', 'Decorator Spheres', 'render_decorator_spheres'),
+    ('DECORATOR_DESCRIPTIONS', 'Decorator Descriptions', 'render_decorator_descriptions'),
+)
+SET_DRESSING_DIAGNOSTICS = tuple(action for action, _, _ in _set_dressing_debug)
+for _key, _label, _variable in _set_dressing_debug:
+    _toggle(_key, _label, _variable, games=frozenset({'reach'}))
+
+
+# Animation globals from the installed kits' hs_doc.txt files.
+for _key, _label, _variable, _games in (
+    ('ANIM_PARENT_RELATIVE', 'Parent-Relative Blend Input', 'debug_animation_blend_test_parent_relative', REACH_PLUS),
+    ('ANIM_SNAP_POSE', 'Snap to Nearest Blend Pose', 'debug_animation_snap_nearest_pose_blend', REACH_PLUS),
+    ('ANIM_OBJECT_OFFSET', 'Draw Object-Space Offset', 'debug_animation_object_space_offset_draw', REACH_PLUS),
+    ('ANIM_COMPOSITE_GRAPH', 'Draw Composite Graph', 'debug_animation_composite_draw_graph', CORINTH),
+    ('ANIM_TURN_RADIUS', 'Draw Turn Radius', 'debug_animation_turn_radius_draw', REACH_PLUS),
+    ('ANIM_FOOTLOCK_DRAW', 'Draw Foot Lock', 'debug_animation_footlock_draw', REACH_PLUS),
+    ('ANIM_FOOTLOCK_DISABLE', 'Disable Foot Lock', 'debug_animation_footlock_disable', REACH_PLUS),
+    ('ANIM_IK_CHAINS_DISABLE', 'Disable IK Chains', 'debug_animation_ik_chains_disable', REACH_PLUS),
+    ('ANIM_FP_SKELETON', 'Draw First-Person Skeleton', 'debug_first_person_skeleton', CORINTH),
+    ('ANIM_FP_HIDE_OVERLAY', 'Hide First-Person Overlay', 'debug_first_person_hide_overlay', GAMES),
+    ('ANIM_FP_HIDE_IK', 'Hide First-Person IK', 'debug_first_person_hide_ik', LATER),
+):
+    _toggle(_key, _label, _variable, games=_games, group='ANIMATION')
+
 for _key, _label, _variable, _group, _games, _master in (
     ('SCENARIO_CONTENT_DEBUG', 'Content Status', 'debug_scenario_content_status', 'SCENARIO', REACH_PLUS, None),
     ('SCRIPT_DEBUG', 'Script Debugging', 'debug_scripting', 'SCENARIO', frozenset({'halo2'}), None),
@@ -380,6 +421,7 @@ SPECIAL = {
     'LOAD_SCENARIO': ('Load Scenario', 'SCENARIO', 'Launch the chosen scenario with the selected difficulty and player count', GAMES),
     'INSERTION_POINT': ('Set Insertion Point', 'SCENARIO', 'Set the game insertion point index', LATER),
     'AI_SELECT': ('Select Squad', 'GAMEPLAY', 'Select a squad from the loaded scenario for AI diagnostics; turns off All Actors', GAMES),
+    'AI_SQUAD_ROUTE': ('Show Squad Route', '', 'Show the selected squad’s current and failed paths and destinations', frozenset({'reach'})),
     'SCREENSHOT': ('Take Screenshot', '', 'Save a screenshot, optionally importing an image reference into Blender', GAMES),
     'CHEAT_PLAYER_CAMOUFLAGE_ON': ('Enable Active Camouflage (Player 1)', 'CHEATS',
                                   'Give the first player active camouflage', GAMES),
@@ -454,11 +496,14 @@ def command(game, action, *, factor=1.0, slot='1', pid=0, destination='', scenar
         if prerequisites:
             setters = ' '.join(f'(set {variable} true)' for variable in prerequisites)
             expression = f'(begin {expression} (if {state} (begin {setters})))'
-    elif action == 'AI_SELECT':
+    elif action in {'AI_SELECT', 'AI_SQUAD_ROUTE'}:
         from .reach_model import quote
         if not squad.strip() or squad.casefold() == 'none':
             raise ValueError('Choose a squad from the loaded scenario')
-        expression = f'(begin (ai_select {quote(squad)}) (set ai_render true) (set ai_render_all_actors false))'
+        commands = [f'(ai_select {quote(squad)})', '(set ai_render true)', '(set ai_render_all_actors false)']
+        if action == 'AI_SQUAD_ROUTE':
+            commands.extend(f'(set ai_render_paths{suffix} true)' for suffix in ('', '_current', '_failed', '_destination', '_selected_only'))
+        expression = '(begin ' + ' '.join(commands) + ')'
     elif action in {'CAMERA_OFF', 'CAMERA_THIRD_PERSON'}:
         third_person = action == 'CAMERA_THIRD_PERSON'
         if game == 'halo1':
@@ -503,15 +548,14 @@ def command(game, action, *, factor=1.0, slot='1', pid=0, destination='', scenar
                 or path.suffix.lower() != '.scenario'):
             raise ValueError('Choose a scenario tag relative to the project tags folder')
         source = path.with_suffix('').as_posix()
-        expression = f'(begin (game_difficulty {difficulty}) (game_coop_players {players}) (game_start {quote(source)}))'
+        set_difficulty = difficulty_command(game, difficulty)
+        expression = f'(begin ({set_difficulty}) (game_coop_players {players}) (game_start {quote(source)}))'
         if game in LATER and insertion_point is not None:
             expression = expression.replace('(game_start ', insertion_command(insertion_point) + ' (game_start ', 1)
         if game == 'halo1':
-            # H1 uses the original difficulty enum and requires backslashes in
-            # tag paths. Validate the string before introducing its separators.
-            h1_difficulty = {'easy': 'easy', 'normal': 'normal', 'heroic': 'hard', 'legendary': 'impossible'}[difficulty]
+            # H1 requires backslashes in tag paths. Validate before introducing them.
             h1_scenario = quote(source).replace('/', '\\')
-            expression = f'(begin (game_difficulty_set {h1_difficulty}) (map_name {h1_scenario}))'
+            expression = f'(begin ({set_difficulty}) (map_name {h1_scenario}))'
     elif action == 'DEBUGGING':
         # Use the tool's current terminal state, so launch settings, console
         # changes and switching between sessions cannot stale a Blender flag.
@@ -634,8 +678,12 @@ def action_changes(action):
     """Known boolean effects of successful one-shot actions, without readback."""
     if action in {'LIGHTS_ON', 'LIGHTS_OFF'}:
         return {'render_lights': action == 'LIGHTS_ON'}
-    if action == 'AI_SELECT':
-        return {'ai_render': True, 'ai_render_all_actors': False}
+    if action in {'AI_SELECT', 'AI_SQUAD_ROUTE'}:
+        changes = {'ai_render': True, 'ai_render_all_actors': False}
+        if action == 'AI_SQUAD_ROUTE':
+            changes.update(dict.fromkeys(('ai_render_paths', 'ai_render_paths_current', 'ai_render_paths_failed',
+                                          'ai_render_paths_destination', 'ai_render_paths_selected_only'), True))
+        return changes
     if action == 'AI_PATHS_ALL':
         return dict.fromkeys(('ai_render', 'ai_render_paths', 'ai_render_paths_current',
             'ai_render_paths_raw', 'ai_render_paths_smoothed', 'ai_render_paths_avoided',
@@ -696,12 +744,18 @@ def _tiff_complete(path):
         return bool(visited)
 
 
-def screenshot(session, timeout=30.0):
-    if session.protocol.game not in GAMES:
+def screenshot(session, timeout=30.0, *, size=None):
+    game = session.protocol.game
+    if game not in GAMES:
         raise ValueError('Screenshots require a supported H2+ connection')
     root = Path(session.project_path).resolve()
     name = f'foundry_screenshot_{session.pid}_{uuid.uuid4().hex}'
     expression = f'(screenshot "{name}")'
+    if size is not None and game in LATER:
+        width, height = size
+        if any(type(side) is not int or not 1 <= side <= 32767 for side in (width, height)):
+            raise ValueError('Halo screenshots need dimensions between 1 and 32767 pixels')
+        expression = f'(screenshot_size {width} {height} "{name}")'
     encode_expression(expression, session.protocol)
     # Native kits save in the working directory or its screenshots directory.
     paths = tuple(folder / (name + extension) for folder in (root, root / 'screenshots')

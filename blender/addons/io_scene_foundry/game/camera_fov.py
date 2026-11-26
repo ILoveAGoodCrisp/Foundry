@@ -1,4 +1,6 @@
-"""Halo 3/ODST observer and cinematic projection, with angles in radians.
+"""Halo observer and cinematic projection, with angles in radians.
+
+Halo 3/ODST projection uses a separate path from Halo 1 and Halo 2.
 
 The observer uses 4:3, then render_camera_build scales the vertical angle by
 0.785. Cinematic widescreen correction restores the 4:3 horizontal extent;
@@ -13,11 +15,56 @@ RENDER_FOV_SCALE = 0.785
 MIN_OBSERVER_HFOV = radians(1.0)
 MAX_OBSERVER_HFOV = radians(150.0)
 H3_CINEMATIC_FILM_APERTURE = 76.0
+HALO1_CINEMATIC_OBSERVER_HFOV = radians(70.0)
+HALO2_CINEMATIC_ASPECT = 16.0 / 9.0
+HALO2_CINEMATIC_FOV_SCALE = 0.895
+HALO2_SCRIPT_FOV_RANGE = radians(1.0), radians(120.0)
 
 
 def _positive(*values):
     if not all(isfinite(value) and value > 0 for value in values):
         raise ValueError('Camera lens, film aperture and aspect must be finite and positive')
+
+
+def cinematic_render_aspect(width: float, height: float, pixel_x: float = 1, pixel_y: float = 1) -> float:
+    _positive(width, height, pixel_x, pixel_y)
+    return width * pixel_x / (height * pixel_y)
+
+
+def halo1_cinematic_render_hfov(aspect: float) -> float:
+    """The animated camera's 70-degree observer angle is based on a 4:3 frame."""
+    _positive(aspect)
+    return 2 * atan(tan(HALO1_CINEMATIC_OBSERVER_HFOV / 2) * aspect / OBSERVER_ASPECT)
+
+
+def halo1_camera_point_hfov(render_hfov: float, aspect: float) -> float:
+    """Convert authored horizontal framing to Halo 1's 4:3 observer angle."""
+    _positive(aspect)
+    if not isfinite(render_hfov) or not 0 < render_hfov < pi:
+        raise ValueError('Camera field of view must be between 0 and 180 degrees')
+    return 2 * atan(tan(render_hfov / 2) * OBSERVER_ASPECT / aspect)
+
+
+def halo2_cinematic_render_hfov(script_hfov: float, aspect: float) -> float:
+    """Tag Test cinematic projection for a full-screen camera."""
+    _positive(aspect)
+    reference_aspect = min(aspect, HALO2_CINEMATIC_ASPECT)
+    half_vertical = atan(tan(script_hfov / 2) / reference_aspect) * HALO2_CINEMATIC_FOV_SCALE
+    return 2 * atan(tan(half_vertical) * aspect)
+
+
+def halo2_cinematic_script_hfov(render_hfov: float, aspect: float) -> float:
+    """Invert the cinematic projection within the script command's range."""
+    _positive(aspect)
+    if not isfinite(render_hfov) or not 0 < render_hfov < pi:
+        raise ValueError('Camera field of view must be between 0 and 180 degrees')
+    minimum, maximum = HALO2_SCRIPT_FOV_RANGE
+    if render_hfov <= halo2_cinematic_render_hfov(minimum, aspect):
+        return minimum
+    if render_hfov >= halo2_cinematic_render_hfov(maximum, aspect):
+        return maximum
+    half_vertical = atan(tan(render_hfov / 2) / aspect) / HALO2_CINEMATIC_FOV_SCALE
+    return 2 * atan(tan(half_vertical) * min(aspect, HALO2_CINEMATIC_ASPECT))
 
 
 def render_hfov_from_observer_hfov(hfov: float, aspect: float) -> float:
@@ -81,6 +128,8 @@ def read_cinematic_film_aperture(game: str, globals_path, tag_factory, warn) -> 
 
 The supplied tag factory keeps this module independent of Blender/tag handles.
 """
+    if game in {'halo1', 'halo2'}:
+        return default_cinematic_film_aperture(game)
     aperture = None
     try:
         if Path(globals_path).is_file():

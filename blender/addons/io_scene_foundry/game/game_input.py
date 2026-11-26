@@ -4,6 +4,7 @@ from ctypes import wintypes as W
 import os,struct
 from functools import lru_cache
 from . import game_input_native as native
+from .scenario_sync_state import model_context
 
 _VK={**{chr(i):i for i in range(65,91)},**{name:ord(str(i)) for i,name in enumerate(
     ('ZERO','ONE','TWO','THREE','FOUR','FIVE','SIX','SEVEN','EIGHT','NINE'))},
@@ -61,14 +62,14 @@ def foreground():
 
 class Input:
     def __init__(self,session):
-        if not available(session):raise ValueError('Play Game requires a supported TagTest relaunched through Foundry')
+        if not available(session):raise ValueError('Play Game requires a supported tool relaunched through Foundry')
         self.session,self.process=session,session.process
         previous=getattr(self.process,'_game_input_owner',None)
-        if previous is not None:raise ValueError('This TagTest already has a player input owner')
+        if previous is not None:raise ValueError('This tool already has a player input owner')
         self.address=self.process.game_input
         table=getattr(self.process,'game_input_key_table',native.KEY_TABLE)
         self.keys={name:table.index(vk) for name,vk in _VK.items() if vk in table}
-        self.context=self.process.model_context();self.connections=session.info().connections
+        self.context=model_context(session);self.connections=session.info().connections
         self.kernel,self.user=windows_api()
         self.held=bytearray(native.DEVICE_COUNT);self.presses=bytearray(native.DEVICE_COUNT)
         self.motion=[0,0,0];self.sequence=0;self.started=False;self.closed=False
@@ -107,7 +108,7 @@ class Input:
     def check_context(self):
         info=self.session.info()
         if (self.closed or info.state!='connected' or info.connections!=self.connections
-                or self.process.model_context()!=self.context):
+                or model_context(self.session)!=self.context):
             raise ConnectionError(REASONS[native.CONTEXT_CHANGED])
 
     def check(self):
