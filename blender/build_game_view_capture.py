@@ -36,7 +36,7 @@ def build(output=None, *, test=False, profile=False, probe=False, arch='all'):
             '/link d3d11.lib dxgi.lib dwmapi.lib windowsapp.lib user32.lib\n'
             'if errorlevel 1 exit /b 1\n'
             f'cl /nologo /std:c++20 /EHsc /O2 /MT /W4 /LD {"/DFOUNDRY_CAPTURE_PROFILE=1" if profile else ""} {"/DFOUNDRY_CAPTURE_PROBE=1" if probe else ""} "{root / "native/game_view_capture/depth.cpp"}" {hook_sources} '
-            f'/Fe:"{output / ("foundry_game_depth_v7"+suffix+".dll")}" /link d3d11.lib d3dcompiler.lib dxgi.lib user32.lib\n'
+            f'/Fe:"{output / ("foundry_game_depth_v8"+suffix+".dll")}" /link d3d11.lib d3dcompiler.lib dxgi.lib user32.lib\n'
             + ('if errorlevel 1 exit /b 1\n'
             f'cl /nologo /std:c++20 /EHsc /O2 /MT /W4 /LD "{root / "native/game_view_capture/gpu_reader.cpp"}" '
             f'/Fe:"{output / "foundry_game_gpu.dll"}" /link /IMPLIB:"{Path(temp) / "foundry_game_gpu.lib"}" d3d11.lib dxgi.lib opengl32.lib user32.lib\n' if arch=='x64' else '')
@@ -46,6 +46,9 @@ def build(output=None, *, test=False, profile=False, probe=False, arch='all'):
                f'if errorlevel 1 exit /b 1\ncl /nologo /std:c++20 /EHsc /O2 /MT /W4 "{root / "native/game_view_capture/masks_test.cpp"}" '
                f'/Fe:"{output / ("masks_test"+suffix+".exe")}" /link d3d11.lib d3dcompiler.lib\n'
                f'if errorlevel 1 exit /b 1\n"{output / ("masks_test"+suffix+".exe")}"\n'
+               f'if errorlevel 1 exit /b 1\ncl /nologo /std:c++20 /EHsc /O2 /MT /W4 "{root / "native/game_view_capture/scale_test.cpp"}" '
+               f'/Fe:"{output / ("scale_test"+suffix+".exe")}" /link d3d11.lib d3dcompiler.lib\n'
+               f'if errorlevel 1 exit /b 1\n"{output / ("scale_test"+suffix+".exe")}"\n'
                f'if errorlevel 1 exit /b 1\ncl /nologo /std:c++20 /EHsc /O2 /MT /W4 /LD "{root / "native/game_view_capture/gpu_fixture.cpp"}" '
                f'/Fe:"{output / ("gpu_fixture"+suffix+".dll")}" /link /IMPLIB:"{Path(temp) / "gpu_fixture.lib"}" d3d11.lib d3dcompiler.lib dxgi.lib\n' if test else ''), encoding='utf-8')
         subprocess.run(['cmd.exe', '/d', '/c', str(script)], cwd=temp, check=True)
