@@ -37,7 +37,13 @@ def enum_callback(field):
 def variant_callback(field):
     def update(self, context):
         self.marker_game_instance_tag_variant_name = getattr(self, field.property_name())
+        placement_changed(self, context)
     return update
+
+
+def placement_changed(self=None, context=None):
+    from ..tools.game_view_sapien_objects import changed
+    changed(self, context)
 
 
 def expansion_property(path):
@@ -56,7 +62,7 @@ def add_object_properties(cls):
                     expansion_key = expansion_property(path)
                     if expansion_key not in annotations:
                         annotations[expansion_key] = bpy.props.BoolProperty(default=True, options=set())
-                base = dict(name=field.path[-1].split('{')[0].title(), options=set())
+                base = dict(name=field.path[-1].split('{')[0].title(), options=set(), update=placement_changed)
                 key = field.property_name()
                 if field.kind.endswith('_flags'):
                     for name in field.options:
@@ -64,7 +70,7 @@ def add_object_properties(cls):
                             continue
                         flag_key = field.property_name(name)
                         if flag_key not in annotations:
-                            annotations[flag_key] = bpy.props.BoolProperty(name=name.split('{')[0].title(), options=set())
+                            annotations[flag_key] = bpy.props.BoolProperty(name=name.split('{')[0].title(), options=set(), update=placement_changed)
                     continue
                 if key in annotations:
                     continue
