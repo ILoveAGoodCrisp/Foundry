@@ -114,6 +114,11 @@ result to select each renderer's shader (or bundle).
         value = input.links[0].from_socket if input.is_linked else getattr(input, 'default_value', None)
         choices.append(changes.get(index, (value, value)))
     targets = [link.to_socket for link in node.outputs[0].links]
+    # Menu switches also expose a boolean output for each choice. These can
+    # control glass composition, culling, etc. independently of the main
+    # shader/bundle output and must survive retiring the original switch.
+    choice_targets = [(output.identifier, link.to_socket)
+                      for output in list(node.outputs)[1:] for link in output.links]
     # Isolate the integer selector before wiring it. Changing the original
     # output type in place invalidates downstream reroute sockets mid-update.
     selector = copy_node(tree, node, input_links=False)
@@ -126,6 +131,9 @@ result to select each renderer's shader (or bundle).
         tree.links.remove(link)
     if control is not None:
         tree.links.new(control, selector.inputs[0])
+    selector_outputs = {output.identifier: output for output in selector.outputs}
+    for identifier, target in choice_targets:
+        tree.links.new(selector_outputs[identifier], target)
     switches = []
     for branch, label in enumerate(('EEVEE', 'Cycles')):
         switch = tree.nodes.new('GeometryNodeIndexSwitch')

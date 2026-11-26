@@ -66,15 +66,19 @@ def _value(socket, fallback, visited=None):
     return tuple(value) if socket.type in {'RGBA', 'VECTOR'} else float(value)
 
 
+def property_profile(prop, game):
+    return dict(color=tuple(prop.material_lighting_emissive_color) if prop else (0., 0., 0.),
+                power=prop.material_lighting_emissive_power if prop else 0.,
+                per_unit=float(prop.material_lighting_emissive_per_unit) if prop else 1.,
+                area=1., blend=prop.material_lighting_frustum_blend if prop else 0., game=game,
+                invisible=False)
+
+
 def _profile(material, game):
     if material is None or material.get(SIMPLE_MATERIAL):
         return None
     prop = next((p for p in material.nwo.material_props if p.type == 'emissive'), None)
-    profile = dict(color=tuple(prop.material_lighting_emissive_color) if prop else (0., 0., 0.),
-                   power=prop.material_lighting_emissive_power if prop else 0.,
-                   per_unit=float(prop.material_lighting_emissive_per_unit) if prop else 1.,
-                   area=1., blend=prop.material_lighting_frustum_blend if prop else 0., game=game,
-                   invisible=False)
+    profile = property_profile(prop, game)
     if material.node_tree is None:
         return profile
     pending, visited = [(material.node_tree, 'OUTPUT_MATERIAL')], set()
@@ -130,14 +134,14 @@ def _attribute(mesh, name, width=1):
     return None
 
 
-def _signature(profile, face=None):
+def _signature(profile, face=None, *, patch_area=None):
     if profile is None or profile['invisible']:
         return None
     color, power = profile['color'], profile['power']
     per_unit, area, blend = profile['per_unit'], profile['area'], profile['blend']
     game = profile['game']
     if face is not None and game != 'halo1':
-        mask, face_color, face_power, settings, patch_area = face
+        mask, face_color, face_power, settings, face_area = face
         if game == 'halo2':
             scale = face_power[0] if mask > 1.5 or (mask < .5 and face_power[0] > 0) else 1.
             power *= scale
@@ -148,8 +152,10 @@ def _signature(profile, face=None):
         elif mask < .5:
             color = tuple(max(a, b) for a, b in zip(color, face_color))
             power = max(power, face_power[0])
-        if patch_area > 0:
-            area = patch_area
+        if face_area > 0:
+            area = face_area
+    if patch_area is not None:
+        area = patch_area
     if game in {'halo3', 'halo3odst'}:
         power *= (1. if per_unit else .3 / max(area, 1e-8)) * (1 - blend)
     elif game == 'halo2':

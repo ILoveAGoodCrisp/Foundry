@@ -1,12 +1,15 @@
-"""Replace Foundry surface illumination with a compact, reversible area-light rig."""
+"""Replace surface illumination with a compact, reversible area-light rig."""
 from dataclasses import dataclass
 from math import cos, sin, pi, radians, isfinite
 
 import bpy
+import numpy as np
 from mathutils import Vector, Matrix
 from mathutils.geometry import box_fit_2d
 
+from .. import face_attributes
 from . import emissive_conversion as emission
+from .lighting_preview import patch_areas
 
 STATE = 'foundry_area_light_source_slots'
 SOURCE = 'foundry_area_light_source_object'
@@ -130,32 +133,128 @@ def cluster_faces(faces, *, coverage=.65, angle=radians(5), plane_distance=.01, 
     return [patch for patch in patches if patch is not None]
 
 
-def _simple_signature(material):
-    if material is None or not material.get(emission.SIMPLE_MATERIAL):
+def _native_emission(tree, target):
+    """Return the constant emission and its strength input on the active surface."""
+    output = tree.get_output_node(target) if tree is not None else None
+    if output is None:
         return None
-    node = next((n for n in material.node_tree.nodes if n.type == 'EMISSION'), None)
-    if node is None:
+    surface = output.inputs['Surface']
+    while surface.is_linked:
+        link = surface.links[0]
+        if not link.is_valid or link.is_muted:
+            return None
+        node = link.from_node
+        if node.type != 'REROUTE':
+            break
+        surface = node.inputs[0]
+    else:
         return None
-    color = emission._value(node.inputs['Color'], material.diffuse_color)[:3]
-    power = emission._value(node.inputs['Strength'], 0.)
-    return (*color, power) if power > 0 and max(color) > 0 and all(isfinite(v) for v in (*color, power)) else None
+    if node.mute:
+        return None
+    if node.type == 'EMISSION':
+        color_input, strength = node.inputs['Color'], node.inputs['Strength']
+    elif node.type == 'BSDF_PRINCIPLED':
+        color_input, strength = node.inputs['Emission Color'], node.inputs['Emission Strength']
+    else:
+        return None
+    color = emission._value(color_input, None)
+    power = emission._value(strength, None)
+    if not isinstance(color, tuple) or not isinstance(power, float):
+        return None
+    color = color[:3]
+    if power <= 0 or max(color) <= 0 or not all(isfinite(v) for v in (*color, power)):
+        return None
+    return (*color, power), strength
 
 
-def emitting_faces(ob, depsgraph, game):
+def _material_profile(material, game):
+    legacy = emission._profile(material, game)
+    if material is None:
+        return legacy, False
+    # Editing a Foundry property need not invalidate Blender's evaluated material.
+    original = material.original
+    source = original.get(emission.SOURCE_MATERIAL) or original
+    prop = next((p for p in reversed(source.nwo.material_props) if p.type == 'emissive'), None)
+    if prop is None:
+        return legacy, False
+    profile = emission.property_profile(prop, game)
+    if legacy is not None:
+        profile['invisible'] = legacy['invisible']
+    return profile, True
+
+
+def _face_signatures(source, mesh, materials, game, target, wu_per_scene_unit):
+    profiles = [_material_profile(mat, game) for mat in materials]
+    native_signatures = []
+    for material in materials:
+        native = _native_emission(material.node_tree, target) if material is not None else None
+        native_signatures.append(native[0] if native is not None else None)
+
+    # Read the source records against the evaluated mesh's assignment channels.
+    # This also supports legacy masks and modifiers that duplicate faces.
+    face_props = [prop for prop in source.nwo.face_props if prop.type == 'emissive']
+    face_profiles = [emission.property_profile(prop, game) for prop in face_props]
+    assignments = None
+    if face_props:
+        assignments = np.zeros(len(mesh.polygons), dtype=np.int32)
+        for index, prop in enumerate(face_props, 1):
+            if prop.attribute_name in mesh.attributes:
+                assignments[face_attributes.mask(mesh, prop)] = index
+
+    # Older files may carry the preview attributes without face records.
+    attributes = {} if face_props else {name: emission._attribute(mesh, name, width) for name, width in (
+        ('foundry_emissive', 1), ('foundry_color', 3), ('foundry_power', 3),
+        ('foundry_emissive_settings', 3), ('foundry_emissive_area', 1))}
+    invisible = emission._attribute(mesh, 'foundry_invisible')
+
+    def attr(name, index, default):
+        values = attributes.get(name)
+        return values[index] if values is not None else default
+
+    legacy_power = attributes.get('foundry_power')
+    areas = None
+    if game in {'halo3', 'halo3odst'} and (legacy_power is None or attributes.get('foundry_emissive_area') is None):
+        if (any(not p['per_unit'] for p in face_profiles)
+                or any(authored and not p['per_unit'] for p, authored in profiles)):
+            values = {'foundry_emissive': assignments} if assignments is not None else {}
+            areas = patch_areas(mesh, values, wu_per_scene_unit)
+
+    for face in mesh.polygons:
+        index, slot = face.index, face.material_index
+        profile, authored = profiles[slot] if slot < len(profiles) else (None, False)
+        if (invisible is not None and invisible[index]) or (profile is not None and profile['invisible']):
+            continue
+        assignment = assignments[index] if assignments is not None else 0
+        values = None
+        if assignment:
+            authored = True
+            if game == 'halo2':
+                if profile is None:
+                    continue
+                scale = face_props[assignment - 1].material_lighting_emissive_power_scale
+                profile = {**profile, 'power': profile['power'] * scale}
+            else:
+                profile = face_profiles[assignment - 1]
+        elif legacy_power is not None:
+            values = (attr('foundry_emissive', index, 0), attr('foundry_color', index, (0, 0, 0)),
+                      legacy_power[index], attr('foundry_emissive_settings', index, (0, 0, 0)),
+                      attr('foundry_emissive_area', index, 0))
+
+        area = areas[index] if areas is not None and areas[index] > 0 else None
+        signature = emission._signature(profile, values, patch_area=area)
+        if signature is None and not authored and slot < len(native_signatures):
+            signature = native_signatures[slot]
+        if signature is not None and signature[3] > 0:
+            yield face, signature
+
+
+def emitting_faces(ob, depsgraph, game, target, wu_per_scene_unit):
     evaluated = ob.evaluated_get(depsgraph)
     mesh = evaluated.to_mesh(preserve_all_data_layers=True, depsgraph=depsgraph)
     if mesh is None:
         return [], set(), False
     try:
         materials = [slot.material for slot in evaluated.material_slots]
-        profiles = [emission._profile(mat, game) for mat in materials]
-        simple = [_simple_signature(mat) for mat in materials]
-        attributes = {name: emission._attribute(mesh, name, width) for name, width in (
-            ('foundry_emissive', 1), ('foundry_color', 3), ('foundry_power', 3),
-            ('foundry_emissive_settings', 3), ('foundry_emissive_area', 1), ('foundry_invisible', 1))}
-        def attr(name, index, default):
-            values = attributes[name]
-            return values[index] if values is not None else default
         matrix = evaluated.matrix_world
         if abs(matrix.determinant()) < 1e-12:
             return [], set(), False
@@ -167,19 +266,13 @@ def emitting_faces(ob, depsgraph, game):
             a, b, c = (points[index] for index in triangle.vertices)
             areas[triangle.polygon_index] += (b - a).cross(c - a).length * .5
         faces, slots = [], set()
-        for face in mesh.polygons:
+        for face, signature in _face_signatures(ob.data, mesh, materials, game, target, wu_per_scene_unit):
             index, slot = face.index, face.material_index
-            if slot >= len(materials) or areas[index] <= 1e-12 or attr('foundry_invisible', index, 0):
+            if areas[index] <= 1e-12:
                 continue
-            values = None
-            if attributes['foundry_power'] is not None:
-                values = (attr('foundry_emissive', index, 0), attr('foundry_color', index, (0, 0, 0)),
-                          attr('foundry_power', index, (0, 0, 0)), attr('foundry_emissive_settings', index, (0, 0, 0)),
-                          attr('foundry_emissive_area', index, 0))
-            signature = simple[slot] or emission._signature(profiles[slot], values)
-            if signature is not None and signature[3] > 0:
-                faces.append(Face(index, tuple(face.vertices), tuple(points[i] for i in face.vertices),
-                                  (normal_matrix @ face.normal).normalized(), areas[index], signature))
+            faces.append(Face(index, tuple(face.vertices), tuple(points[i] for i in face.vertices),
+                              (normal_matrix @ face.normal).normalized(), areas[index], signature))
+            if slot < len(materials) and materials[slot] is not None:
                 slots.add(slot)
         unsupported_slots = any(index >= len(ob.material_slots) or ob.material_slots[index].material != materials[index].original
                                 for index in slots)
@@ -188,24 +281,22 @@ def emitting_faces(ob, depsgraph, game):
         evaluated.to_mesh_clear()
 
 
-def _camera_emission(tree):
+def _camera_only(strength):
     """Gate emission only; preserve the underlying surface and visible glow."""
-    for node in list(tree.nodes):
-        if node.type == 'EMISSION':
-            strength = node.inputs['Strength']
-            path = tree.nodes.new('ShaderNodeLightPath')
-            multiply = tree.nodes.new('ShaderNodeMath')
-            multiply.operation = 'MULTIPLY'
-            multiply.label = 'Area lights supply illumination'
-            if strength.is_linked:
-                tree.links.new(strength.links[0].from_socket, multiply.inputs[0])
-            else:
-                multiply.inputs[0].default_value = strength.default_value
-            tree.links.new(path.outputs['Is Camera Ray'], multiply.inputs[1])
-            tree.links.new(multiply.outputs[0], strength)
+    tree = strength.id_data
+    path = tree.nodes.new('ShaderNodeLightPath')
+    multiply = tree.nodes.new('ShaderNodeMath')
+    multiply.operation = 'MULTIPLY'
+    multiply.label = 'Area lights supply illumination'
+    if strength.is_linked:
+        tree.links.new(strength.links[0].from_socket, multiply.inputs[0])
+    else:
+        multiply.inputs[0].default_value = strength.default_value
+    tree.links.new(path.outputs['Is Camera Ray'], multiply.inputs[1])
+    tree.links.new(multiply.outputs[0], strength)
 
 
-def _appearance(source, cache):
+def _appearance(source, cache, target):
     if source in cache:
         return cache[source]
     result = source.copy()
@@ -226,10 +317,13 @@ def _appearance(source, cache):
         for node in clone.nodes:
             if node.type == 'GROUP' and node.node_tree:
                 node.node_tree = copy_group(node.node_tree)
-        _camera_emission(clone)
+        for node in list(clone.nodes):
+            if node.type == 'EMISSION':
+                _camera_only(node.inputs['Strength'])
         return clone
-    if source.get(emission.SIMPLE_MATERIAL):
-        _camera_emission(result.node_tree)
+    native = _native_emission(result.node_tree, target)
+    if native is not None:
+        _camera_only(native[1])
     else:
         # Foundry emission lives in these wrappers; the imported surface shader
         # feeding their Shader input stays intact.
@@ -302,12 +396,17 @@ def convert_to_area_lights(context, objects, *, coverage=.65, merge_gap=.1, plan
     restore_area_lights(objects)
     context.view_layer.update()
     depsgraph = context.evaluated_depsgraph_get()
+    game = utils.get_game()
+    wu_per_scene_unit = utils.WU_SCALAR * utils.get_unit_conversion_factor(context)
+    target = 'CYCLES' if context.scene.render.engine == 'CYCLES' else 'EEVEE'
     cache, created, converted, skipped = {}, 0, 0, 0
     for ob in objects:
-        if not ob.is_editable or ob.hide_render or not ob.material_slots:
+        if not ob.is_editable or ob.hide_render:
             skipped += int(not ob.is_editable)
             continue
-        faces, slots, unsupported_slots = emitting_faces(ob, depsgraph, utils.get_game())
+        if not ob.material_slots and not any(prop.type == 'emissive' for prop in ob.data.nwo.face_props):
+            continue
+        faces, slots, unsupported_slots = emitting_faces(ob, depsgraph, game, target, wu_per_scene_unit)
         if not faces:
             continue
         # Modifier-created material slots cannot be overridden on the source.
@@ -323,7 +422,7 @@ def convert_to_area_lights(context, objects, *, coverage=.65, merge_gap=.1, plan
                 slot = ob.material_slots[slot_index]
                 original = slot.material
                 slot.link = 'OBJECT'
-                slot.material = _appearance(original, cache)
+                slot.material = _appearance(original, cache, target)
             for patch_index, patch in enumerate(patches):
                 color, strength = patch.faces[0].signature[:3], patch.faces[0].signature[3]
                 peak = max(color)
