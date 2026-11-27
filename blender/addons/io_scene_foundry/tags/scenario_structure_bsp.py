@@ -1219,6 +1219,16 @@ class ScenarioStructureBspTag(ScenarioStructureBspMetadataTag):
             if main_structure_ob is not None:
                 add_structure_object(main_structure_ob, f"{self.tag_path.ShortName}_seams", merged_collision_geometry)
         
+            if native_portals:
+                # Water is stored per cluster. Rejoin pieces that portals split
+                # apart; the exact weld below reconnects their shared edges.
+                from .bsp_portal_cuts import rejoin_portal_split_water
+                objects, joined = rejoin_portal_split_water(
+                    objects, native_portals, import_transform.distance(1),
+                    import_transform.rotation_matrix().to_3x3())
+                if joined:
+                    utils.print_step(f'Rejoined {joined} portal-split water piece(s)')
+
         utils.print_step("Removing Duplicate Material Slots")
         if collision is not None and any(material.is_seam for material in collision_materials):
             from .collision_outline import reconstruct_collision_outline
@@ -1516,6 +1526,14 @@ class ScenarioStructureBspTag(ScenarioStructureBspMetadataTag):
             count = repair_collision_triangulation(compiled_shell.data, 0.025 * import_transform.scale_factor())
             if count:
                 utils.print_step(f'Repaired {count} narrow compiled collision triangulation(s)')
+        if native_portals:
+            # Tool clips structure and water along every portal, and clips them
+            # again on export. Remove the clip vertices that can go unnoticed.
+            from .bsp_portal_cuts import dissolve_portal_cuts
+            count = dissolve_portal_cuts(objects, native_portals, import_transform.distance(1),
+                                         import_transform.rotation_matrix().to_3x3())
+            if count:
+                utils.print_step(f'Removed {count} portal cut vertex(es) from structure and water')
         return objects, game_objects, bvh
     
     def _import_prefabs(self, parent_collection):
