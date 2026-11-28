@@ -11,13 +11,17 @@ class FaceAttributeMatcher:
     must agree. Keep ambiguous/degenerate polygons instead of guessing.
     """
 
-    def __init__(self, mesh):
+    def __init__(self, mesh, vertex_normals=None):
         self.mesh = mesh
+        self.vertex_normals = vertex_normals
         self.attributes = defaultdict(list)
         self.saved_normals = {}
         ignored = {'position', '.corner_vert', '.corner_edge', '.edge_verts',
                    '.select_vert', '.select_edge', '.select_poly',
                    '.hide_vert', '.hide_edge', '.hide_poly'}
+        if vertex_normals is not None:
+            # Blender's packed corner normals use a face-dependent basis.
+            ignored.add('custom_normal')
         for attribute in mesh.attributes:
             name = attribute.name
             if (name.startswith('ln') and name[2:].isdigit()
@@ -41,6 +45,8 @@ class FaceAttributeMatcher:
                    for a in self.attributes[domain])
 
     def _normal(self, face, corner):
+        if self.vertex_normals is not None:
+            return self.vertex_normals[face.vertices[corner]]
         saved = self.saved_normals.get(corner)
         if saved is not None:
             return saved.data[face.index].vector
