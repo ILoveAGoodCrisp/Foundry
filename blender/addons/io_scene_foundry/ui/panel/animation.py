@@ -2441,12 +2441,22 @@ class NWO_OT_NewAnimation(bpy.types.Operator):
         animation.created_with_foundry = True
         if self.animation_type != 'composite':
             bpy.ops.nwo.set_timeline()
-        self.report({"INFO"}, f"Created animation: {full_name}")
+        if warning := animation_name.animation_name_editor_warning(self, full_name):
+            self.report({"WARNING"}, warning)
+        else:
+            self.report({"INFO"}, f"Created animation: {full_name}")
         return {"FINISHED"}
 
     def invoke(self, context, event):
         if self.fp_animation:
             self.name_type = "first_person"
+        elif utils.get_game(use_external=False) == 'halo1':
+            if not self.is_property_set("mode"):
+                self.mode = "stand"
+            if not self.is_property_set("weapon_class"):
+                self.weapon_class = "unarmed"
+            if not self.is_property_set("weapon_type"):
+                self.weapon_type = ""
         animation_name.prepare_animation_name_editor(self)
         wm = context.window_manager
         return wm.invoke_props_dialog(self)

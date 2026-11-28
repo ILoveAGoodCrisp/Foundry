@@ -1841,6 +1841,23 @@ def bpy_enum_list(name, index):
 def bpy_enum_seam(name, index):
     return (name, name, "", get_icon_id("seam"), index)
 
+def export_object_scope(context, scene_settings):
+    """Snapshot the user's object scope before export preparation changes the view."""
+    visible_only = scene_settings.export_visible_only
+    selected_only = scene_settings.export_selected_only
+    if not (visible_only or selected_only):
+        return None
+
+    view_layer = context.view_layer
+    space = context.space_data
+    viewport = space if isinstance(space, bpy.types.SpaceView3D) else None
+    return {
+        ob for ob in view_layer.objects
+        if (not visible_only or ob.visible_get(view_layer=view_layer, viewport=viewport))
+        and (not selected_only or ob.select_get(view_layer=view_layer))
+    }
+
+
 def export_objects(context):
     return {ob for ob in context.view_layer.objects if not ob.nwo.ignore_for_export}
 
@@ -6204,9 +6221,10 @@ def connect_verts_on_edge(mesh: bpy.types.Mesh, do_degen_dissolve=True, *, spati
             mesh.normals_split_custom_set(normals)
             mesh.attributes.remove(attribute)
 
-def set_two_sided(mesh, is_io=False, match_collision_patches=False, *, orient_two_sided=False):
+def set_two_sided(mesh, is_io=False, match_collision_patches=False, *, orient_two_sided=False,
+                  vertex_normals=None, source_winding=None):
     from .two_sided import FaceAttributeMatcher
-    attribute_matcher = FaceAttributeMatcher(mesh)
+    attribute_matcher = FaceAttributeMatcher(mesh, vertex_normals)
     face_dict = {}
     verts = mesh.vertices
     for face in mesh.polygons:
@@ -6265,7 +6283,15 @@ def set_two_sided(mesh, is_io=False, match_collision_patches=False, *, orient_tw
         from .two_sided import two_sided_faces_to_flip
         active_faces = {face.index: tuple(verts[v].co.to_tuple() for v in face.vertices)
                         for face in mesh.polygons if face.index not in to_remove}
-        for keep in two_sided_faces_to_flip(active_faces, set(opposite_pairs)):
+        flips = two_sided_faces_to_flip(active_faces, set(opposite_pairs))
+        if source_winding is not None:
+            for face_index in opposite_pairs:
+                flip = source_winding(mesh.polygons[face_index])
+                if flip is True:
+                    flips.add(face_index)
+                elif flip is False:
+                    flips.discard(face_index)
+        for keep in flips:
             remove = opposite_pairs[keep]
             to_remove.remove(remove)
             to_remove.add(keep)
@@ -6885,11 +6911,12 @@ def is_child_of_any(potential_child, parents):
     
     return False
 
-def recursive_parentage(ob, collection_map):
+def recursive_parentage(ob, collection_map, object_scope=None):
     if ob.parent:
-        return recursive_parentage(ob.parent, collection_map)
-        
-    return ignore_for_export_fast_no_frame(ob, collection_map, ob)
+        return recursive_parentage(ob.parent, collection_map, object_scope)
+
+    return ((object_scope is not None and ob not in object_scope)
+            or ignore_for_export_fast_no_frame(ob, collection_map, ob))
 
 def ignore_for_export_fast_no_frame(ob, collection_map, instancer):
     nwo = ob.nwo
@@ -6907,7 +6934,15 @@ def ignore_for_export_fast_no_frame(ob, collection_map, instancer):
     
     return False
 
-def ignore_for_export_fast(ob, collection_map, instancer_parent):
+def ignore_for_export_fast(ob, collection_map, instancer_parent, object_scope=None):
+    if object_scope is not None:
+        # A generated instance is selected and hidden through its scene instancer.
+        scope_object = ob if instancer_parent is None else instancer_parent.original
+        if scope_object not in object_scope:
+            return True
+        if scope_object.parent and recursive_parentage(scope_object.parent, collection_map, object_scope):
+            return True
+
     nwo = ob.nwo
     if not nwo.export_this:
         return True

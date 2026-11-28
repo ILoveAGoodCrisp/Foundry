@@ -2,6 +2,7 @@ import bpy
 from . import bar, node_editor, outliner, viewport, panel, timeline, properties, shader_socket_visibility, workflow, window
 from .panel import animation, asset, halo_transform, help, material, object, scene, sets, setting, tools, cinematic, cinematic_lighting, light, render_culling
 from ..tools.animation import animation_name
+from .. import object_type_defaults
 
 _TOOLBAR_WATCHDOG_INTERVAL = 5.0
 _TOOLBAR_FORCE_REPAIR_TICKS = 12
@@ -164,6 +165,7 @@ classes = [
     animation_name.NWO_MT_AnimationNameBunkerSetPicker,
     animation_name.NWO_MT_AnimationNameBunkerStatePicker,
     animation_name.NWO_MT_AnimationNameDestinationStatePicker,
+    *animation_name.ANIMATION_NAME_SUBMENUS,
     animation_name.NWO_OT_SetAnimationName,
     animation.NWO_OT_NewAnimation,
     animation.NWO_OT_AnimationRenameMove,
@@ -269,6 +271,8 @@ classes = [
     object.NWO_MT_MarkerPermutationsMenu,
     object.NWO_MT_MeshTypes,
     object.NWO_MT_MarkerTypes,
+    object_type_defaults.NWO_OT_SaveObjectTypeDefault,
+    object_type_defaults.NWO_OT_ClearObjectTypeDefault,
     # object.NWO_UL_FaceMapProps,
     object.NWO_OT_FaceDefaultsToggle,
     # object.NWO_MT_MeshPropAddMenu,

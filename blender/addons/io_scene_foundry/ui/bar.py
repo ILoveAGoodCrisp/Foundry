@@ -868,6 +868,8 @@ class NWO_HaloExportCoordinateSystem(bpy.types.Panel):
         col.prop(scene_nwo, 'scale', text='Scale')
         col.prop(scene_nwo, "forward_direction", text="Forward")
         col.prop(scene_nwo_export, "granny_mirror")
+        col.prop(scene_nwo, "export_visible_only")
+        col.prop(scene_nwo, "export_selected_only")
                 
 class NWO_HaloExportGranny(bpy.types.Panel):
     bl_label = "GR2 Debug Settings"

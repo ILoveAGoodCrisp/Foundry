@@ -6,7 +6,7 @@ from ..icons import get_icon_id
 
 from ..tools.instance_proxies import coacd_property_annotations, draw_coacd_settings, run_coacd
 from ..tools.property_apply import apply_prefix, apply_props_material
-from .. import utils
+from .. import object_type_defaults, utils
 from ..game_capabilities import mesh_type_supported, marker_type_supported
 
 from ..constants import VALID_MESHES 
@@ -423,12 +423,13 @@ class NWO_OT_ApplyTypeMesh(bpy.types.Operator):
                 if apply_materials and self.apply_material:
                     apply_props_material(converted_ob, material)
 
-                converted_ob.select_set(False)
+                if self.convert_mesh == "convex_hull":
+                    utils.to_convex_hull(converted_ob)
+                elif self.convert_mesh == "bounding_box":
+                    utils.to_bounding_box(converted_ob)
 
-            if self.convert_mesh == "convex_hull":
-                utils.to_convex_hull(ob)
-            elif self.convert_mesh == "bounding_box":
-                utils.to_bounding_box(ob)
+                object_type_defaults.apply(converted_ob, mesh_type)
+                converted_ob.select_set(False)
 
         self.report(
             {"INFO"},
@@ -461,6 +462,7 @@ class NWO_OT_ApplyTypeMeshSingle(NWO_OT_ApplyTypeMesh):
         if apply_materials:
             apply_props_material(ob, material)
 
+        object_type_defaults.apply(ob, mesh_type)
         return {"FINISHED"}
 
 class NWO_MT_PIE_ApplyTypeMarker(bpy.types.Menu):
@@ -650,6 +652,7 @@ class NWO_OT_ApplyTypeMarker(bpy.types.Operator):
             ob.select_set(True)
             nwo = ob.nwo
             nwo.marker_type = marker_type
+            object_type_defaults.apply(ob, marker_type)
             if self.m_type == 'cubemap' and ob.type == 'EMPTY' and utils.get_prefs().apply_empty_display:
                 ob.empty_display_type = display_type
             apply_prefix(ob, self.m_type, prefix_setting)
@@ -676,6 +679,7 @@ class NWO_OT_ApplyTypeMarkerSingle(NWO_OT_ApplyTypeMarker):
         ob = context.object
         nwo = ob.nwo
         nwo.marker_type, display_type = self.get_marker_type()
+        object_type_defaults.apply(ob, nwo.marker_type)
         if apply_display and display_type:
             ob.empty_display_type = display_type
         apply_prefix(ob, self.m_type, prefix_setting)

@@ -10,7 +10,7 @@ from ... import constants
 from ... import utils
 from ... import sidebar
 from ... import game_capabilities as capabilities
-from ... import startup
+from ... import startup, object_type_defaults
 from ..bar import draw_lightmap_settings
 from .. import workflow
 from .animation import animation_track_warning
@@ -20,6 +20,7 @@ from ...props.object import IgnoreReason
 from ...tools.object_visibility import visibility_items
 from ...tools.asset_types import draw_asset_type_menu
 from ...tools.animation.current_preview import draw_current_preview
+from ...tools.animation.preview import animation_panel_companions
 from ...tools.physics_preview import PREVIEW_SOURCE
 
 FOUNDRY_DOCS = r"https://halomods.com/Tools/Foundry"
@@ -549,6 +550,9 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         row.prop(self.scene_nwo, 'scale', text='Scale', expand=True)
         row = col.row(heading="Forward")
         row.prop(self.scene_nwo, "forward_direction", text="Forward", expand=True)
+        row = col.row(align=True)
+        row.prop(self.scene_nwo, "export_visible_only")
+        row.prop(self.scene_nwo, "export_selected_only")
         # col.label(text="These settings describe the current scene.")
         # col.label(text="Use Convert Scene to preserve in-game placement.")
         col.label(text="Units Display")
@@ -2138,13 +2142,12 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         function_props = [k for k in custom_props if k in game_functions and k not in authored]
         built_in_props = set(change_colors_props + weapon_props + shader_props + function_props)
         tag_props = [k for k in custom_props if k and (k.lower() == k or k in authored) and k not in built_in_props]
-        if ob.animation_data is not None:
-            # Imported function outputs are calculated by drivers, not edited here.
-            driven_paths = {curve.data_path for curve in ob.animation_data.drivers}
-            function_props = [k for k in function_props
-                              if f'["{bpy.utils.escape_identifier(k)}"]' not in driven_paths]
-            tag_props = [k for k in tag_props
-                         if f'["{bpy.utils.escape_identifier(k)}"]' not in driven_paths]
+        driven_paths = ({curve.data_path for curve in ob.animation_data.drivers}
+                        if ob.animation_data is not None else set())
+        function_props = [k for k in function_props
+                          if f'["{bpy.utils.escape_identifier(k)}"]' not in driven_paths]
+        tag_props = [k for k in tag_props
+                     if k in authored or f'["{bpy.utils.escape_identifier(k)}"]' not in driven_paths]
         has_driver_remap = ob.type == 'ARMATURE'
 
         if not (change_colors_props or weapon_props or shader_props or function_props or tag_props or has_driver_remap):
@@ -2188,7 +2191,10 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
             tag_box.label(text="Object Tag Functions")
             tag_box.separator()
             for key in sorted(tag_props):
-                tag_box.prop(ob, f'["{key}"]', text=utils.formalise_string(key))
+                path = f'["{bpy.utils.escape_identifier(key)}"]'
+                row = tag_box.row()
+                row.enabled = path not in driven_paths
+                row.prop(ob, path, text=utils.formalise_string(key))
 
     def draw_attachments(self, box: bpy.types.UILayout, arm: bpy.types.Object):
         nwo = arm.nwo
@@ -3193,6 +3199,8 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                 display_name, icon_id = utils.get_mesh_display(nwo.mesh_type)
                 row.menu('NWO_MT_MeshTypes', text=display_name, icon_value=icon_id)
                 
+            object_type_defaults.draw(box, context, self.asset_type)
+
             # SPECIFIC MESH PROPS
             flow = box.grid_flow(
                 row_major=True,
@@ -3536,6 +3544,7 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
             row.emboss = "NORMAL"
             display_name, icon_id = utils.get_marker_display(nwo.marker_type, ob)
             row.menu('NWO_MT_MarkerTypes', text=display_name, icon_value=icon_id)
+            object_type_defaults.draw(col, context, self.asset_type)
 
             col.separator()
 
@@ -4717,18 +4726,16 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
 
     def draw_animation_manager(self):
         box = self.box
-
         context = self.context
         ob = context.object
         scene_nwo = utils.get_scene_props()
 
         if self.asset_type == 'cinematic':
-            return self.draw_cinematic_events(self.context.scene.nwo, ob, box) # cinematic events are scene specific
+            return self.draw_cinematic_events(context.scene.nwo, ob, box)
 
         if draw_current_preview(context, box):
             return
 
-        row = box.row()
         if not scene_nwo.animations:
             box.operator("nwo.new_animation", icon="ANIM", text="New Animation")
             box.operator("nwo.select_armature", text="Select Armature", icon='OUTLINER_OB_ARMATURE')
@@ -4736,6 +4743,7 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
             box.operator("nwo.animations_from_blend", icon='IMPORT')
             return
 
+        row = box.row()
         row.template_list(
             "NWO_UL_AnimationList",
             "",
@@ -4760,100 +4768,78 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         col.separator()
         col.menu("NWO_MT_AnimationTools", text="", icon='DOWNARROW_HLT')
 
-        col = box.column()
-        row = col.row()
-
         if scene_nwo.active_animation_index < 0:
-            col.label(text="No Animation Selected")
+            box.label(text="No Animation Selected")
             return
 
         animation = scene_nwo.animations[min(scene_nwo.active_animation_index, len(scene_nwo.animations) - 1)]
+        show_vehicle, show_sync_actor = animation_panel_companions(context)
+        toolbar = box.row(align=True)
+        toolbar.operator_context = 'INVOKE_DEFAULT'
+        toolbar.operator('nwo.preview_current_animation', text='Preview', icon='PLAY')
+        companions = toolbar.row(align=True)
+        companions.alignment = 'RIGHT'
+        companions.operator('nwo.load_animation_weapon', text='', icon_value=get_icon_id('weapon'))
+        if show_vehicle:
+            companions.operator('nwo.load_animation_vehicle', text='', icon_value=get_icon_id('vehicle'))
+        if show_sync_actor:
+            companions.operator('nwo.load_animation_sync_participant', text='', icon_value=get_icon_id('biped'))
+
         if utils.uses_legacy_export():
             try:
                 capabilities.validate_legacy_animation(animation, utils.get_game(), animation.name)
             except ValueError as exc:
                 workflow.draw_text(box, str(exc), context, 'ERROR')
 
-        col = box.column()
-        companions = col.column(align=True)
-        companions.operator_context = 'INVOKE_DEFAULT'
-        if utils.get_game(use_external=False) in REACH_PLUS_GAMES:
-            companions.operator('nwo.load_animation_sync_participant', icon='OUTLINER_OB_ARMATURE')
-        companions.operator('nwo.preview_current_animation', icon='PLAY')
-        companions.operator('nwo.load_animation_weapon', icon='CON_CHILDOF')
-        row = col.row()
-        row.use_property_split = True
-        row.prop(animation, "animation_type")
         project = utils.get_project(scene_nwo.scene_project)
-        if (animation.animation_type == 'overlay' and project
-                and project.game in {'halo1', 'halo2', 'halo3', 'halo3odst'}):
-            row = col.row()
-            row.use_property_split = True
-            row.prop_search(animation, "blend_screen", scene_nwo, "blend_screens")
-            if not animation.external:
-                row = col.row(align=True)
-                row.operator('nwo.generate_blend_screen_poses', text='Regenerate Aim Keys', icon='ANIM')
-                row.operator('nwo.generate_blend_screen_poses', text='New Authored Screen', icon='ADD').create_screen = True
+        game = project.game if project else utils.get_game()
+        animation_type = animation.animation_type
+        box.separator(factor=0.5)
+        settings = box.column(align=True)
+        settings.use_property_split = True
+        settings.prop(animation, "animation_type")
+        if animation_type == 'base':
+            settings.prop(animation, 'animation_movement_data')
+        elif animation_type == 'replacement':
+            settings.row().prop(animation, 'animation_space', expand=True)
+        if game != 'halo1':
+            settings.prop(animation, "compression", text="Compression")
 
-        is_composite = animation.animation_type == 'composite'
+        if animation_type == 'overlay':
+            if game in capabilities.LEGACY_GAMES:
+                settings.prop_search(animation, "blend_screen", scene_nwo, "blend_screens")
+                if not animation.external:
+                    row = box.row(align=True)
+                    row.operator('nwo.generate_blend_screen_poses', text='Regenerate Aim Keys', icon='ANIM')
+                    row.operator('nwo.generate_blend_screen_poses', text='New Authored Screen', icon='ADD').create_screen = True
+            else:
+                settings.prop(animation, "pose_overlay")
+                if animation.pose_overlay and not animation.external:
+                    box.operator('nwo.generate_poses', text='Generate Poses', icon='ANIM')
 
-        if is_composite:
+        if animation_type == 'composite':
             if self.h4:
                 self.draw_animation_composites(box, animation)
             else:
-                col.label(text=f"Composite animations are not supported by {workflow.GAME_NAMES.get(utils.get_game(), utils.get_game())}")
-
-        elif animation.animation_type != 'world':
-            row = col.row()
-            row.use_property_split = True
-            if animation.animation_type == 'base':
-                row.prop(animation, 'animation_movement_data')
-            elif animation.animation_type == 'replacement':
-                row.prop(animation, 'animation_space', expand=True)
-            if not project or project.game != 'halo1':
-                row = col.row()
-                row.use_property_split = True
-                row.prop(animation, "compression", text="Compression")
-            col.separator()
-            row = col.row(align=False)
-            row.use_property_split = False
+                game_name = workflow.GAME_NAMES.get(game, game)
+                box.label(text=f"Composite animations are not supported by {game_name}")
+        elif animation_type != 'world':
+            row = box.row(align=True)
             row.prop(animation, "frame_start", text='Start Frame', icon='KEYFRAME_HLT')
             row.prop(animation, "frame_end", text='End Frame', icon='KEYFRAME_HLT')
             tokens = utils.tokenise(animation.name)
             if tokens and tokens[0] == "suspension":
-                col.separator()
-                row = col.row()
-                row.use_property_split = True
-                row.prop(animation, "suspension_marker", icon='OUTLINER_OB_EMPTY')
-                col.separator()
-                row = col.row()
-                row.use_property_split = True
-                row.prop(animation, "suspension_contact_marker", icon='OUTLINER_OB_EMPTY')
-                col.separator()
-                row = col.row()
-                row.use_property_split = True
-                row.prop_search(animation, "suspension_destroyed_region_name", scene_nwo, "regions_table")
+                suspension = box.column(align=True)
+                suspension.use_property_split = True
+                suspension.prop(animation, "suspension_marker", icon='OUTLINER_OB_EMPTY')
+                suspension.prop(animation, "suspension_contact_marker", icon='OUTLINER_OB_EMPTY')
+                suspension.prop_search(animation, "suspension_destroyed_region_name", scene_nwo, "regions_table")
                 if animation.suspension_destroyed_region_name:
-                    col.separator()
-                    row = col.row()
-                    row.use_property_split = True
-                    row.prop(animation, "suspension_destroyed_contact_marker", icon='OUTLINER_OB_EMPTY')
+                    suspension.prop(animation, "suspension_destroyed_contact_marker", icon='OUTLINER_OB_EMPTY')
 
-            col.separator()
-            row = col.row()
-            row.use_property_split = True
-            if animation.animation_type == 'overlay' and (not project or project.game not in capabilities.LEGACY_GAMES):
-                row.prop(animation, "pose_overlay")
-                if animation.pose_overlay and not animation.external:
-                    col.operator('nwo.generate_poses', text='Generate Poses', icon='ANIM')
-
-        if animation.animation_type in {'world', 'composite'} and (not project or project.game != 'halo1'):
-            row = col.row()
-            row.use_property_split = True
-            row.prop(animation, "compression", text="Compression")
-
-        col.separator()
+        box.separator(factor=0.5)
         if animation.external:
+            col = box.column(align=True)
             col.prop(animation, "external")
             row = col.row(align=True)
             row.prop(animation, "gr2_path")
@@ -4865,10 +4851,17 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
             row.operator("nwo.select_external_animation_path", text="", icon='FILEBROWSER').path_type = 'BLEND'
             row.operator("nwo.open_external_animation_blend", icon='BLENDER', text="")
         else:
-            row = col.row()
-            row.label(text="Action Tracks")
-            row = col.row()
-            rows = 3
+            header = box.row(align=True)
+            header.label(text="Action Tracks")
+            actions = header.row(align=True)
+            actions.alignment = 'RIGHT'
+            actions.operator("nwo.animation_frames_sync_to_keyframes", text="", icon='FILE_REFRESH',
+                             depress=scene_nwo.keyframe_sync_active)
+            actions.operator("nwo.action_tracks_set_active", text="", icon='ACTION_TWEAK')
+            if utils.has_gr2_viewer():
+                actions.operator("nwo.open_external_animation_gr2", icon_value=get_icon_id("granny3d"), text="")
+
+            row = box.row()
             row.template_list(
                 "NWO_UL_ActionTrack",
                 "",
@@ -4876,7 +4869,7 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                 "action_tracks",
                 animation,
                 "active_action_group_index",
-                rows=rows,
+                rows=3,
             )
             col = row.column(align=True)
             col.operator("nwo.action_track_add", text="", icon="ADD")
@@ -4885,17 +4878,9 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
             col.operator("nwo.action_track_move", text="", icon="TRIA_UP").direction = 'up'
             col.operator("nwo.action_track_move", icon="TRIA_DOWN", text="").direction = 'down'
 
-            col = box.column(align=True)
-            if utils.has_gr2_viewer():
-                col.operator("nwo.open_external_animation_gr2", icon_value=get_icon_id("granny3d"))
             warning = animation_track_warning(animation)
             if warning:
-                workflow.draw_text(col, warning, context, 'ERROR')
-            col.separator()
-            row = col.row()
-            row.operator("nwo.animation_frames_sync_to_keyframes", text="Sync Frame Range to Keyframes", icon='FILE_REFRESH', depress=scene_nwo.keyframe_sync_active)
-            row.operator("nwo.action_tracks_set_active", icon='ACTION_TWEAK')
-            col.separator()
+                workflow.draw_text(box, warning, context, 'ERROR')
 
         if not scene_nwo.is_child_asset:
             self.draw_expandable_box(box.box(), scene_nwo, "animation_renames",
