@@ -81,8 +81,10 @@ def draw_current_preview(context, layout):
     armature = _session_armature(session)
     if armature is not None:
         _draw_options(layout, props, armature, session.animation_type)
-        layout.operator('nwo.preview_current_animation', text='Refresh Preview', icon='FILE_REFRESH')
-    layout.operator('nwo.exit_current_animation_preview', icon='LOOP_BACK')
+    row = layout.row(align=True)
+    if armature is not None:
+        row.operator('nwo.preview_current_animation', text='Refresh Preview', icon='FILE_REFRESH')
+    row.operator('nwo.exit_current_animation_preview', icon='LOOP_BACK')
     return True
 
 

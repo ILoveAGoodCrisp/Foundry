@@ -518,17 +518,34 @@ def _vehicle_index(root, game):
     return seats, {path: variants[0][0] for path, variants in variants_by_path.items()}
 
 
-def _vehicle_seat_matches(graph_path, animation_name):
-    root, game = _preview_project(graph_path)
-    mode = utils.AnimationName(animation_name_key(animation_name), game=game).mode
-    if mode == 'any' or root is None or not root.is_dir():
-        return root, mode, ()
+@lru_cache(maxsize=256)
+def _vehicle_animation_mode(name, game):
+    return utils.AnimationName(name, game=game).mode
+
+
+def _vehicle_seat_matches(root, game, animation_name):
+    if root is None or not root.is_dir():
+        return 'any', ()
+    mode = _vehicle_animation_mode(animation_name_key(animation_name), game)
+    if mode == 'any':
+        return mode, ()
     seats, _ = _vehicle_index(root, game)
-    return root, mode, seats.get(mode, ())
+    return mode, seats.get(mode, ())
 
 
 def uses_vehicle_seat(graph_path, animation_name):
-    return bool(_vehicle_seat_matches(graph_path, animation_name)[2])
+    root, game = _preview_project(graph_path)
+    return bool(_vehicle_seat_matches(root, game, animation_name)[1])
+
+
+def vehicle_tag_paths(graph_path, animation_name):
+    root, game = _preview_project(graph_path)
+    if root is None or not root.is_dir():
+        return ()
+    _, matches = _vehicle_seat_matches(root, game, animation_name)
+    _, paths = _vehicle_index(root, game)
+    ordered = dict.fromkeys([*(seat.path for seat in matches), *paths])
+    return tuple(path.relative_to(root).as_posix() for path in ordered)
 
 
 def vehicle_search(properties, context, _edit_text):
@@ -539,19 +556,14 @@ def vehicle_search(properties, context, _edit_text):
         return ()
     try:
         graph, _ = resolve_preview_graph(armature, properties.graph_path, allow_missing=hasattr(properties, 'recompile'))
-        root, game = _preview_project(graph)
-        if root is None or not root.is_dir():
-            return ()
-        matches = _vehicle_seat_matches(graph, properties.animation_name)[2]
-        _, paths = _vehicle_index(root, game)
-        ordered = dict.fromkeys([*(seat.path for seat in matches), *paths])
-        return tuple(path.relative_to(root).as_posix() for path in ordered)
+        return vehicle_tag_paths(graph, properties.animation_name)
     except TAG_ERRORS:
         return ()
 
 
 def select_vehicle(graph_path, animation_name, override):
-    root, mode, matches = _vehicle_seat_matches(graph_path, animation_name)
+    root, game = _preview_project(graph_path)
+    mode, matches = _vehicle_seat_matches(root, game, animation_name)
     if not matches:
         return None
     if not override.strip():
@@ -606,10 +618,10 @@ def _vehicle_seat_variant(seat):
     return seat.variant
 
 
-def load_vehicle(context, armature, seat, *, load_materials=True):
+def load_vehicle(context, armature, seat, *, temporary=True, load_materials=True):
     from ..importer import _armature_attachment_markers
 
-    with _companion_collection(context.scene, 'Animation Preview Vehicle', temporary=True) as collection:
+    with _companion_collection(context.scene, 'Animation Preview Vehicle', temporary) as collection:
         vehicle = _import_object(context, seat.path, collection, load_materials=load_materials,
                                  vehicle_variant=_vehicle_seat_variant(seat))
         seat_owner = vehicle

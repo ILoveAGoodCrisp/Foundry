@@ -1,20 +1,17 @@
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
+from textwrap import wrap
 
 import bpy
-from ... import utils
+from ... import halo1_animation_names as halo1, utils
+from ...tags.animation_names import REACH_PLUS_GAMES
 from ...tags.object_blender import ObjectTag
-from ...tags.animation_names import convert_animation_name_for_project
+from .graph_descriptions import MODE_DESCRIPTIONS, STATE_DESCRIPTIONS
+from .graph_labels import MODES, MODE_MENU_GROUPS, STATES, STATE_MENU_GROUPS, group_animation_labels
 
-# Add (identifier, display name, description) entries to these lists as needed.
-HARD_CODED_MODE_OPTIONS = [
-    ("combat", "combat", "The default mode for units"),
-    ("crouch", "crouch", "Active when a biped is crouching"),
-    ("sprint", "sprint", "Active when a biped is sprinting"),
-]
 HARD_CODED_SET_OPTIONS = [("sync_actions", "sync_actions", "For ai sync actions"),]
-HARD_CODED_STATE_OPTIONS = [("idle", "idle", "The animation a unit should play when idle"),]
 
 BUNKER_SET_OPTIONS = [
     ("center_crouch_closed", "center_crouch_closed", "Closed center crouch bunker set"),
@@ -29,34 +26,34 @@ BUNKER_SET_OPTIONS = [
     ("right_stand_open", "right_stand_open", "Open right standing bunker set"),
 ]
 BUNKER_CLOSED_ACTION_OPTIONS = [
-    ("brace", "brace", "Closed-set bunker action"),
-    ("enter", "enter", "Closed-set bunker action"),
-    ("exit", "exit", "Closed-set bunker action"),
-    ("idle", "idle", "Closed-set bunker action"),
-    ("open", "open", "Closed-set bunker action"),
-    ("peek", "peek", "Closed-set bunker action"),
-    ("throw_grenade", "throw_grenade", "Closed-set bunker action"),
+    ("brace", "brace", "Brace while behind cover"),
+    ("enter", "enter", "Enter the bunker in its covered position"),
+    ("exit", "exit", "Leave the bunker from its covered position"),
+    ("idle", "idle", "Resting pose or loop behind cover"),
+    ("open", "open", "Move from behind cover into the exposed position"),
+    ("peek", "peek", "Look out from behind cover"),
+    ("throw_grenade", "throw_grenade", "Throw a grenade from the covered position"),
 ]
 BUNKER_CLOSED_OVERLAY_OPTIONS = [
-    ("aim_open", "aim_open", "Closed-set bunker overlay animation"),
+    ("aim_open", "aim_open", "Aim overlay for moving out from behind cover"),
     ("aim_open_out", "aim_open_out", "Closed-set bunker overlay animation"),
-    ("aim_still_up", "aim_still_up", "Closed-set bunker overlay animation"),
-    ("look_still_up", "look_still_up", "Closed-set bunker overlay animation"),
+    ("aim_still_up", "aim_still_up", "Stationary aim overlay while behind cover"),
+    ("look_still_up", "look_still_up", "Stationary look overlay while behind cover"),
 ]
 BUNKER_OPEN_ACTION_OPTIONS = [
-    ("close", "close", "Open-set bunker action"),
-    ("enter", "enter", "Open-set bunker action"),
-    ("exit", "exit", "Open-set bunker action"),
-    ("idle", "idle", "Open-set bunker action"),
+    ("close", "close", "Move from the exposed position back behind cover"),
+    ("enter", "enter", "Enter the bunker in its exposed position"),
+    ("exit", "exit", "Leave the bunker from its exposed position"),
+    ("idle", "idle", "Resting pose or loop in the exposed position"),
 ]
 BUNKER_OPEN_OVERLAY_OPTIONS = [
-    ("aim_enter", "aim_enter", "Open-set bunker overlay animation"),
+    ("aim_enter", "aim_enter", "Aim overlay for entering the exposed position"),
     ("aim_enter_out", "aim_enter_out", "Open-set bunker overlay animation"),
-    ("aim_exit", "aim_exit", "Open-set bunker overlay animation"),
+    ("aim_exit", "aim_exit", "Aim overlay for leaving the exposed position"),
     ("aim_exit_in", "aim_exit_in", "Open-set bunker overlay animation"),
-    ("aim_still_up", "aim_still_up", "Open-set bunker overlay animation"),
-    ("fire_1", "fire_1", "Open-set bunker overlay animation"),
-    ("look_still_up", "look_still_up", "Open-set bunker overlay animation"),
+    ("aim_still_up", "aim_still_up", "Stationary aim overlay in the exposed position"),
+    ("fire_1", "fire_1", "Primary firing overlay in the exposed position"),
+    ("look_still_up", "look_still_up", "Stationary look overlay in the exposed position"),
 ]
 
 USEFUL_TAG_EXTS = ".biped", ".vehicle", ".giant", ".weapon"
@@ -102,6 +99,41 @@ ANIMATION_NAME_TYPE_OBJECT = (
     "An animation added to the function overlays block",
 )
 ANIMATION_NAME_TYPE_CUSTOM = ("custom", "Custom", "Set the complete animation name directly")
+HALO1_NAME_TYPES = (
+    ("action", "Weapon Class", "A state shared by weapons in the same class"),
+    ("unit", "Unit / Seat", "A state scoped to a unit mode or vehicle seat"),
+    ("weapon_type", "Weapon Type", "A state scoped to a specific weapon type"),
+    ("weapon", "Weapon", "A state on the weapon's own animation graph"),
+    ("first_person", "First Person", "A state on the first-person weapon animation graph"),
+    ("vehicle", "Vehicle", "A state on the vehicle's animation graph"),
+    ANIMATION_NAME_TYPE_SUSPENSION,
+    ("device", "Device", "A state on the device's animation graph"),
+    ("damage", "Death & Damage", "A unit damage or death animation"),
+    ANIMATION_NAME_TYPE_CUSTOM,
+)
+
+
+@cache
+def _built_in_mode_options(game):
+    if game == 'halo1':
+        modes = halo1.UNIT_MODES
+        fallback = "Built-in Halo 1 unit mode"
+    else:
+        modes = sorted(MODES.get(game, ("combat", "crouch")))
+        fallback = "Built-in animation graph mode"
+    return [(mode, mode, MODE_DESCRIPTIONS.get(mode, fallback)) for mode in modes]
+
+
+@cache
+def _built_in_state_items(game, name_type=""):
+    if game == 'halo1':
+        states = halo1.SLOT_STATES.get(name_type, ())
+        fallback = f"Halo 1 {halo1.SLOT_LABELS.get(name_type, name_type)} state"
+    else:
+        states = sorted(STATES.get(game, ("idle",)))
+        fallback = "Built-in animation graph state"
+    return [PICKER_PLACEHOLDER, *((state, state, STATE_DESCRIPTIONS.get(state.replace('-', '_'), fallback))
+                                 for state in states)]
 
 
 def _is_first_person_animation_graph(context) -> bool:
@@ -120,6 +152,8 @@ def _animation_game() -> str:
 
 
 def _animation_name_type_items(_self, context):
+    if _animation_game() == 'halo1':
+        return HALO1_NAME_TYPES
     items = []
     if _is_first_person_animation_graph(context):
         items.append(ANIMATION_NAME_TYPE_FIRST_PERSON)
@@ -169,7 +203,6 @@ class ExternalGraphInfo:
     weapon_type_items: list[tuple[str, str, str]] = field(default_factory=list)
     vehicle_mode_items: dict[str, list[tuple[str, str, str]]] = field(default_factory=dict)
     set_items: list[tuple[str, str, str]] = field(default_factory=list)
-    state_items: list[tuple[str, str, str]] = field(default_factory=list)
 
 
 def _build_option_items(
@@ -177,6 +210,7 @@ def _build_option_items(
     discovered_options: dict[str, set[str]],
     discovered_heading: str,
     include_any: bool = True,
+    literal_labels: bool = False,
 ) -> list[tuple[str, str, str]]:
     entries = {}
     if include_any:
@@ -188,9 +222,14 @@ def _build_option_items(
             entries[identifier] = (label, description)
 
     for identifier, tag_paths in discovered_options.items():
-        identifier = _clean_graph_value(identifier, "")
-        if not identifier:
-            continue
+        if literal_labels:
+            identifier = identifier.strip()
+            if not _halo1_label(identifier):
+                continue
+        else:
+            identifier = _clean_graph_value(identifier, "")
+            if not identifier:
+                continue
 
         tag_description = f"{discovered_heading}:\n" + "\n".join(sorted(tag_paths))
         if identifier in entries:
@@ -243,7 +282,8 @@ def _get_external_graph_info() -> ExternalGraphInfo:
     global info_cache, info_cache_key
     project = utils.get_project(use_external=False)
     tags_path = project.tags_directory if project and getattr(project, 'available', True) else ""
-    cache_key = (tags_path, getattr(project, 'game', ""))
+    game = getattr(project, 'game', "")
+    cache_key = (tags_path, game)
     if info_cache is not None and info_cache_key == cache_key:
         return info_cache
 
@@ -251,6 +291,7 @@ def _get_external_graph_info() -> ExternalGraphInfo:
     # Graph suggestions are optional; naming local animations does not need a project.
     useful_tags = utils.paths_in_dir(tags_path, USEFUL_TAG_EXTS) if tags_path and Path(tags_path).is_dir() else []
     info = ExternalGraphInfo()
+    is_halo1 = game == 'halo1'
 
     for path in useful_tags:
         try:
@@ -259,7 +300,7 @@ def _get_external_graph_info() -> ExternalGraphInfo:
                     with ObjectTag(path=path) as unit:
                         rel_path = unit.tag_path.RelativePathWithExtension
                         for label in unit.get_seat_names():
-                            if label:
+                            if label and (not is_halo1 or _halo1_label(label)):
                                 info.vehicle_modes[label].add(rel_path)
                                 info.vehicle_modes_by_tag[rel_path].add(label)
                 case ".weapon":
@@ -274,28 +315,28 @@ def _get_external_graph_info() -> ExternalGraphInfo:
             utils.print_warning(f"Could not read animation name options from {path}: {ex}")
 
     info.mode_items = _build_option_items(
-        HARD_CODED_MODE_OPTIONS,
+        _built_in_mode_options(game),
         info.vehicle_modes,
         "Vehicle/unit tags using this mode",
+        include_any=not is_halo1,
+        literal_labels=is_halo1,
     )
     _build_vehicle_mode_groups(info)
     info.weapon_class_items = _build_option_items(
-        [],
+        [('unarmed', 'unarmed', 'Built-in Halo 1 weapon class')] if is_halo1 else [],
         info.weapon_classes,
         "Weapon tags using this class",
+        include_any=not is_halo1,
+        literal_labels=is_halo1,
     )
     info.weapon_type_items = _build_option_items(
         [],
         info.weapon_types,
         "Weapon tags using this type",
+        include_any=not is_halo1,
+        literal_labels=is_halo1,
     )
     info.set_items = _build_option_items(HARD_CODED_SET_OPTIONS, {}, "")
-    info.state_items = _build_option_items(
-        HARD_CODED_STATE_OPTIONS,
-        {},
-        "",
-        include_any=False,
-    )
     info_cache = info
     info_cache_key = cache_key
     return info_cache
@@ -317,8 +358,13 @@ def _set_picker_items(_self, _context):
     return _get_external_graph_info().set_items
 
 
-def _state_picker_items(_self, _context):
-    return _get_external_graph_info().state_items
+def _state_picker_scope(editor):
+    game = _animation_game()
+    return game, getattr(editor, "name_type", "") if game == 'halo1' else ""
+
+
+def _state_picker_items(editor, _context):
+    return _built_in_state_items(*_state_picker_scope(editor))
 
 
 
@@ -376,6 +422,13 @@ def _update_bunker_state_picker(self, _context):
 
 
 def _update_animation_name_type(self, _context):
+    if _animation_game() == 'halo1':
+        states = halo1.SLOT_STATES.get(self.name_type, ())
+        if states and self.state not in states:
+            self.state = states[0]
+        elif self.name_type == 'suspension':
+            self.state = ''
+        return
     if self.name_type != "bunker":
         return
 
@@ -438,8 +491,26 @@ def build_shortest_animation_name(
     damage_region: str = "gut",
     variant: int = 0,
     custom: str = "",
+    halo1_variant_zero: bool = False,
 ) -> str:
     """Build the shortest name that resolves to the requested graph values."""
+    if game == 'halo1':
+        if name_type == 'custom':
+            return custom.strip().replace(':', ' ') or 'idle'
+        state = state.strip()
+        if name_type == 'damage':
+            tokens = (f'{damage_power}-{damage_type}', damage_direction, damage_region.replace('_', '-'))
+        elif name_type in halo1.UNIT_LABELS:
+            labels = (mode, weapon_class, weapon_type)[:len(halo1.UNIT_LABELS[name_type])]
+            tokens = (*labels, state.lower().replace('_', '-'))
+        elif name_type in halo1.SLOT_PREFIXES:
+            if name_type != 'suspension':
+                state = state.lower().replace('_', '-')
+            tokens = (halo1.SLOT_PREFIXES[name_type], state)
+        else:
+            return custom.strip().replace(':', ' ') or 'idle'
+        name = ' '.join(token.strip() for token in tokens if token.strip())
+        return f'{name}%{variant}' if variant > 0 or halo1_variant_zero else name
     if name_type == "custom":
         return _clean_custom_name(custom) or "idle"
 
@@ -454,7 +525,10 @@ def build_shortest_animation_name(
         bunker_prefix = _shortest_graph_prefix("bunker", weapon_class, weapon_type, set_name)
         tokens = [*bunker_prefix, state]
     elif name_type == "transition":
-        tokens = [*prefix, state] if prefix else [state]
+        # Keep a state such as "vehicle" from being read as a graph prefix.
+        if not prefix and state in utils.animation_modes_to_any:
+            prefix = ["any"]
+        tokens = [*prefix, state]
         tokens.append("2")
         destination_mode = _clean_graph_value(destination_mode)
         destination_state = _clean_graph_value(destination_state, "idle")
@@ -469,9 +543,7 @@ def build_shortest_animation_name(
         tokens.append(_clean_graph_value(damage_region, "gut"))
     else:
         if name_type == "first_person":
-            special_mode = ("first_person dual"
-                            if is_first_person_dual and game != "halo1"
-                            else "first_person")
+            special_mode = "first_person dual" if is_first_person_dual else "first_person"
         else:
             special_mode = {
                 "vehicle": "vehicle",
@@ -482,16 +554,13 @@ def build_shortest_animation_name(
             }.get(name_type)
         tokens = [*special_mode.split(), state] if special_mode else ["any", state]
 
-    if is_stance and name_type in {"action", "transition", "damage"}:
+    if game in REACH_PLUS_GAMES and is_stance and name_type in {"action", "transition", "damage"}:
         tokens.insert(0, "stance")
 
     if variant > 0:
         tokens.append(f"var{variant}")
 
-    name = " ".join(tokens)
-    if name_type == "first_person" and game == "halo1":
-        return convert_animation_name_for_project(name, "reach", "halo1")
-    return name
+    return " ".join(tokens)
 
 
 def build_animation_name_from_editor(operator) -> str:
@@ -513,7 +582,57 @@ def build_animation_name_from_editor(operator) -> str:
         damage_region=operator.damage_region,
         variant=operator.variant,
         custom=operator.custom,
+        halo1_variant_zero=getattr(operator, 'halo1_variant_zero', False),
     )
+
+
+def _halo1_label(value):
+    return len(value.split()) == 1 and not any(character in value for character in ':%')
+
+
+def animation_name_editor_warning(operator, name):
+    if _animation_game() != 'halo1':
+        return None
+    kind = operator.name_type
+    if kind in halo1.UNIT_LABELS:
+        label_values = (operator.mode, operator.weapon_class, operator.weapon_type)
+        for label, value in zip(halo1.UNIT_LABELS[kind], label_values):
+            if not value.strip():
+                return f'Enter a {label}.'
+            if not _halo1_label(value):
+                return f'Use a single token for the {label}.'
+    if kind in halo1.SLOT_STATES and not _halo1_label(operator.state):
+        return 'Choose one Halo 1 state from the state menu.'
+    return halo1.slot_name_warning(name, expected_kind=kind)
+
+
+def _draw_halo1_animation_name_fields(operator, layout):
+    kind = operator.name_type
+    if kind == 'custom':
+        layout.prop(operator, 'custom')
+    elif kind == 'damage':
+        for prop in ('damage_power', 'damage_type', 'damage_direction', 'damage_region'):
+            layout.prop(operator, prop)
+    elif kind == 'suspension':
+        layout.prop(operator, 'state', text='Suffix')
+    else:
+        fields = (('mode', 'mode_picker', 'Unit / Seat'),
+                  ('weapon_class', 'weapon_class_picker', 'Weapon Class'),
+                  ('weapon_type', 'weapon_type_picker', 'Weapon Type'))
+        for prop, picker, label in fields[:len(halo1.UNIT_LABELS.get(kind, ()))]:
+            _draw_shared_graph_value(operator, layout, prop, picker, label)
+        _draw_shared_graph_value(operator, layout, 'state', 'state_picker')
+    if kind != 'custom':
+        layout.prop(operator, 'variant', text='Permutation')
+        if operator.variant == 0:
+            layout.prop(operator, 'halo1_variant_zero')
+
+    name = build_animation_name_from_editor(operator)
+    layout.box().label(text=f"Result: {name}", icon="SORTALPHA")
+    if warning := animation_name_editor_warning(operator, name):
+        box = layout.box()
+        for index, line in enumerate(wrap(warning, 54)):
+            box.label(text=line, icon='ERROR' if index == 0 else 'BLANK1')
 
 
 ANIMATION_NAME_PICKER_MENUS = {
@@ -548,9 +667,13 @@ def draw_animation_name_fields(operator, layout, context):
     layout.use_property_split = True
     layout.use_property_decorate = False
     layout.prop(operator, "name_type")
-    if operator.name_type in {"action", "transition", "damage"}:
+    game = _animation_game()
+    if game == 'halo1':
+        _draw_halo1_animation_name_fields(operator, layout)
+        return
+    if game in REACH_PLUS_GAMES and operator.name_type in {"action", "transition", "damage"}:
         layout.prop(operator, "is_stance")
-    elif operator.name_type == "first_person" and _animation_game() != "halo1":
+    elif operator.name_type == "first_person":
         layout.prop(operator, "is_first_person_dual")
 
     if operator.name_type == "custom":
@@ -583,7 +706,7 @@ def draw_animation_name_fields(operator, layout, context):
         _draw_shared_graph_value(operator, layout, "mode", "mode_picker")
         _draw_shared_graph_value(operator, layout, "weapon_class", "weapon_class_picker")
         _draw_shared_graph_value(operator, layout, "weapon_type", "weapon_type_picker")
-        if _animation_game() not in {'halo1', 'halo2', 'halo3', 'halo3odst'}:
+        if game not in {'halo2', 'halo3', 'halo3odst'}:
             _draw_shared_graph_value(operator, layout, "set_name", "set_picker")
 
         if operator.name_type == "transition":
@@ -761,24 +884,50 @@ def unregister_vehicle_mode_operators():
     vehicle_mode_operator_classes.clear()
 
 
-def _draw_animation_name_mode_menu(layout, target_property: str):
-    for identifier, label, description in (ANY_OPTION, *HARD_CODED_MODE_OPTIONS):
+def _draw_mode_options(layout, target_property, options):
+    for identifier, label, description in options:
         operator = layout.operator("nwo.animation_name_set_mode", text=label)
         operator.mode = identifier
         operator.target_property = target_property
         operator.description_text = description
 
-    layout.separator()
-    layout.label(text="Seat (Vehicle) Modes")
 
+@cache
+def _mode_menu_groups(game):
+    return group_animation_labels(_built_in_mode_options(game), MODE_MENU_GROUPS)
+
+
+def _draw_mode_group(layout, target_property, group):
+    options = _mode_menu_groups(_animation_game()).get(group, ())
+    _draw_mode_options(layout, target_property, options)
+
+
+VEHICLE_MENU_RANGES = {
+    'seats_af': ("A–F", "abcdef"),
+    'seats_gl': ("G–L", "ghijkl"),
+    'seats_mr': ("M–R", "mnopqr"),
+    'seats_sz': ("S–Z", "stuvwxyz"),
+    'seats_other': ("Other", ""),
+}
+
+
+def _draw_vehicle_seat_group(layout, target_property, group):
     info = _get_external_graph_info()
-    if not info.vehicle_mode_groups:
-        layout.label(text="No seat modes found", icon="INFO")
-        return
+    vehicles = info.vehicle_mode_groups
+    if group != "seats" or len(vehicles) > 24:
+        ranges = defaultdict(list)
+        for item in vehicles:
+            first = item[1].casefold()[:1]
+            key = next((key for key, (_, letters) in VEHICLE_MENU_RANGES.items()
+                        if first and first in letters), "seats_other")
+            ranges[key].append(item)
+        if group == "seats":
+            _draw_picker_submenus(layout, target_property, VEHICLE_MENU_RANGES, ranges)
+            return
+        vehicles = ranges[group]
 
     _ensure_vehicle_mode_operators()
-
-    for tag_path, display_name, description in info.vehicle_mode_groups:
+    for tag_path, display_name, description in vehicles:
         operator = layout.operator_menu_enum(
             vehicle_mode_operator_ids[tag_path],
             "mode",
@@ -788,9 +937,25 @@ def _draw_animation_name_mode_menu(layout, target_property: str):
         operator.description_text = description
 
 
+def _draw_animation_name_mode_menu(layout, target_property: str):
+    game = _animation_game()
+    options = _built_in_mode_options(game)
+    if game != 'halo1':
+        _draw_mode_options(layout, target_property, (ANY_OPTION,))
+    if len(options) <= 12:
+        _draw_mode_options(layout, target_property, options)
+    else:
+        _draw_picker_submenus(layout, target_property, MODE_MENU_GROUPS, _mode_menu_groups(game))
+
+    if _get_external_graph_info().vehicle_mode_groups:
+        layout.separator()
+        layout.menu(_PICKER_SUBMENUS[target_property, "seats"].bl_idname)
+
+
 class NWO_MT_AnimationNameModePicker(bpy.types.Menu):
     bl_idname = "NWO_MT_AnimationNameModePicker"
     bl_label = "Mode Options"
+    bl_options = {"SEARCH_ON_KEY_PRESS"}
 
     def draw(self, context):
         _draw_animation_name_mode_menu(self.layout, "mode")
@@ -799,6 +964,7 @@ class NWO_MT_AnimationNameModePicker(bpy.types.Menu):
 class NWO_MT_AnimationNameDestinationModePicker(bpy.types.Menu):
     bl_idname = "NWO_MT_AnimationNameDestinationModePicker"
     bl_label = "Destination Mode Options"
+    bl_options = {"SEARCH_ON_KEY_PRESS"}
 
     def draw(self, context):
         _draw_animation_name_mode_menu(self.layout, "destination_mode")
@@ -853,14 +1019,34 @@ class NWO_MT_AnimationNameSetPicker(bpy.types.Menu):
         )
 
 
+@cache
+def _state_menu_groups(game, name_type):
+    options = _built_in_state_items(game, name_type)[1:]
+    return group_animation_labels((item for item in options if item[0] != "idle"), STATE_MENU_GROUPS)
+
+
+def _draw_state_group(layout, target_property, group):
+    groups = _state_menu_groups(*_state_picker_scope(active_animation_name_editor))
+    _draw_animation_name_value_menu(layout, target_property, groups.get(group, ()))
+
+
+def _draw_animation_name_state_menu(layout, target_property):
+    scope = _state_picker_scope(active_animation_name_editor)
+    options = _built_in_state_items(*scope)[1:]
+    if len(options) <= 12:
+        _draw_animation_name_value_menu(layout, target_property, options)
+        return
+    _draw_animation_name_value_menu(layout, target_property, (item for item in options if item[0] == "idle"))
+    _draw_picker_submenus(layout, target_property, STATE_MENU_GROUPS, _state_menu_groups(*scope))
+
+
 class NWO_MT_AnimationNameStatePicker(bpy.types.Menu):
     bl_idname = "NWO_MT_AnimationNameStatePicker"
     bl_label = "State Options"
+    bl_options = {"SEARCH_ON_KEY_PRESS"}
 
     def draw(self, context):
-        _draw_animation_name_value_menu(
-            self.layout, "state", _get_external_graph_info().state_items
-        )
+        _draw_animation_name_state_menu(self.layout, "state")
 
 
 class NWO_MT_AnimationNameBunkerSetPicker(bpy.types.Menu):
@@ -888,11 +1074,43 @@ class NWO_MT_AnimationNameBunkerStatePicker(bpy.types.Menu):
 class NWO_MT_AnimationNameDestinationStatePicker(bpy.types.Menu):
     bl_idname = "NWO_MT_AnimationNameDestinationStatePicker"
     bl_label = "Destination State Options"
+    bl_options = {"SEARCH_ON_KEY_PRESS"}
 
     def draw(self, context):
-        _draw_animation_name_value_menu(
-            self.layout, "destination_state", _get_external_graph_info().state_items
-        )
+        _draw_animation_name_state_menu(self.layout, "destination_state")
+
+
+def _draw_picker_submenus(layout, target_property, definitions, groups):
+    for group in definitions:
+        if groups.get(group):
+            layout.menu(_PICKER_SUBMENUS[target_property, group].bl_idname)
+
+
+def _picker_submenu(target_property, group, label, draw_group):
+    def draw(self, _context):
+        draw_group(self.layout, target_property, group)
+
+    name = f"NWO_MT_AnimationName_{target_property}_{group}"
+    return type(name, (bpy.types.Menu,), {
+        "__module__": __name__,
+        "bl_idname": name,
+        "bl_label": label,
+        "bl_options": {"SEARCH_ON_KEY_PRESS"},
+        "draw": draw,
+    })
+
+
+_PICKER_SUBMENUS = {
+    (target, group): _picker_submenu(target, group, label, draw_group)
+    for targets, definitions, draw_group in (
+        (("mode", "destination_mode"), MODE_MENU_GROUPS, _draw_mode_group),
+        (("mode", "destination_mode"), {"seats": ("Vehicle Seats",), **VEHICLE_MENU_RANGES}, _draw_vehicle_seat_group),
+        (("state", "destination_state"), STATE_MENU_GROUPS, _draw_state_group),
+    )
+    for target in targets
+    for group, (label, *_) in definitions.items()
+}
+ANIMATION_NAME_SUBMENUS = tuple(_PICKER_SUBMENUS.values())
 
 
 class NWO_OT_SetAnimationName(bpy.types.Operator):
@@ -995,7 +1213,12 @@ class NWO_OT_SetAnimationName(bpy.types.Operator):
         default=0,
         min=0,
         options=set(),
-        description="Values greater than zero add 'var' followed by this number to the animation name",
+        description="Values greater than zero add a permutation suffix to the animation name",
+    )
+    halo1_variant_zero: bpy.props.BoolProperty(
+        name="Use %0",
+        options=set(),
+        description="Include the explicit %0 suffix on this Halo 1 animation",
     )
     custom: bpy.props.StringProperty(
         name="Name",
@@ -1100,19 +1323,35 @@ class NWO_OT_SetAnimationName(bpy.types.Operator):
 
     def _load_name(self, context, name: str):
         original_name = name
-        # Parse H1 first-person names with the editor's canonical tokens so
-        # edits retain the mode and %variant instead of becoming unit actions.
-        if _animation_game() == "halo1" and utils.tokenise(name)[:1] == ("first-person",):
-            name = convert_animation_name_for_project(name, "halo1", "reach")
-        parsed = utils.AnimationName(name, game=_animation_game())
+        game = _animation_game()
+        if game == 'halo1':
+            kind, tokens, permutation = halo1.structured_name(name)
+            self.name_type = kind
+            self.custom = name
+            self.variant = int(permutation) if kind != 'custom' and permutation else 0
+            self.halo1_variant_zero = kind != 'custom' and permutation == '0'
+            if kind in halo1.UNIT_LABELS:
+                label_count = len(halo1.UNIT_LABELS[kind])
+                self.mode = tokens[0]
+                self.weapon_class = tokens[1] if label_count >= 2 else ''
+                self.weapon_type = tokens[2] if label_count == 3 else ''
+                self.state = tokens[-1]
+            elif kind == 'damage':
+                self.damage_power, self.damage_type = tokens[0].split('-')
+                self.damage_direction = tokens[1]
+                self.damage_region = tokens[2].replace('-', '_')
+            elif kind in halo1.SLOT_PREFIXES:
+                self.state = ' '.join(tokens[1:])
+            return
+        parsed = utils.AnimationName(name, game=game)
         tokens = utils.tokenise(name)
         self.custom = original_name
-        self.is_stance = parsed.stance
+        self.is_stance = parsed.stance and game in REACH_PLUS_GAMES
         self.is_first_person_dual = False
         variant = parsed.variant.removeprefix("var")
         self.variant = int(variant) if variant.isdigit() else 0
 
-        if not parsed.valid or not tokens:
+        if not parsed.valid or not tokens or (parsed.stance and not self.is_stance):
             self.name_type = "custom"
             return
 
@@ -1129,8 +1368,6 @@ class NWO_OT_SetAnimationName(bpy.types.Operator):
         elif not parsed.stance and first_token.startswith("device_"):
             name_type = "device"
             self.state = first_token.removeprefix("device_") or "idle"
-        elif not parsed.stance and parsed.mode == "bunker":
-            name_type = "bunker"
         elif parsed.type == utils.AnimationStateType.TRANSITION:
             name_type = "transition"
             self.destination_mode = parsed.destination_mode or "any"
@@ -1141,6 +1378,8 @@ class NWO_OT_SetAnimationName(bpy.types.Operator):
             self.damage_type = "kill" if parsed.state.endswith("_kill") else "ping"
             self.damage_direction = parsed.direction or "front"
             self.damage_region = parsed.region or "gut"
+        elif not parsed.stance and parsed.mode == "bunker" and parsed.set != "any":
+            name_type = "bunker"
         else:
             name_type = "action"
 
@@ -1150,76 +1389,8 @@ class NWO_OT_SetAnimationName(bpy.types.Operator):
     def build_name(self) -> str:
         return build_animation_name_from_editor(self)
 
-    def _draw_graph_value(self, layout, value_property: str, picker_property: str, text: str | None = None):
-        row = layout.row(align=True)
-        if text is None:
-            row.prop(self, value_property)
-        else:
-            row.prop(self, value_property, text=text)
-        row.menu(ANIMATION_NAME_PICKER_MENUS[picker_property], text="", icon="DOWNARROW_HLT")
-
     def draw(self, context):
-        layout = self.layout
-        layout.use_property_split = True
-        layout.use_property_decorate = False
-        layout.prop(self, "name_type")
-        if self.name_type in {"action", "transition", "damage"}:
-            layout.prop(self, "is_stance")
-        elif self.name_type == "first_person" and _animation_game() != "halo1":
-            layout.prop(self, "is_first_person_dual")
-
-        if self.name_type == "custom":
-            layout.prop(self, "custom")
-        elif self.name_type == "bunker":
-            row = layout.row()
-            row.enabled = False
-            row.prop(self, "mode")
-            self._draw_graph_value(layout, "weapon_class", "weapon_class_picker")
-            self._draw_graph_value(layout, "weapon_type", "weapon_type_picker")
-            self._draw_graph_value(layout, "set_name", "bunker_set_picker")
-            self._draw_graph_value(layout, "state", "bunker_state_picker")
-            layout.prop(self, "variant")
-        elif self.name_type in {
-            "vehicle",
-            "first_person",
-            "weapon",
-            "device",
-            "suspension",
-            "object",
-        }:
-            self._draw_graph_value(layout, "state", "state_picker")
-            layout.prop(self, "variant")
-        else:
-            if self.name_type == "transition":
-                layout.label(text="Source Graph Entry")
-            elif self.name_type == "damage":
-                layout.label(text="Graph Scope")
-
-            self._draw_graph_value(layout, "mode", "mode_picker")
-            self._draw_graph_value(layout, "weapon_class", "weapon_class_picker")
-            self._draw_graph_value(layout, "weapon_type", "weapon_type_picker")
-            if _animation_game() not in {'halo1', 'halo2', 'halo3', 'halo3odst'}:
-                self._draw_graph_value(layout, "set_name", "set_picker")
-
-            if self.name_type == "transition":
-                self._draw_graph_value(layout, "state", "state_picker", "Source State")
-                layout.separator()
-                layout.label(text="Destination Graph Entry")
-                self._draw_graph_value(layout, "destination_mode", "destination_mode_picker")
-                self._draw_graph_value(layout, "destination_state", "destination_state_picker")
-            elif self.name_type == "damage":
-                layout.separator()
-                layout.prop(self, "damage_power")
-                layout.prop(self, "damage_type")
-                layout.prop(self, "damage_direction")
-                layout.prop(self, "damage_region")
-            else:
-                self._draw_graph_value(layout, "state", "state_picker")
-
-            layout.prop(self, "variant")
-
-        layout.separator()
-        layout.box().label(text=f"Result: {self.build_name()}", icon="SORTALPHA")
+        draw_animation_name_fields(self, self.layout, context)
 
     def execute(self, context):
         animation = self._active_animation(context)
@@ -1245,7 +1416,10 @@ class NWO_OT_SetAnimationName(bpy.types.Operator):
 
         name_target.name = new_name
         release_animation_name_editor(self)
-        self.report({"INFO"}, f"Renamed '{old_name}' to '{new_name}'")
+        if warning := animation_name_editor_warning(self, new_name):
+            self.report({"WARNING"}, warning)
+        else:
+            self.report({"INFO"}, f"Renamed '{old_name}' to '{new_name}'")
         return {"FINISHED"}
 
     def cancel(self, context):
@@ -1266,7 +1440,7 @@ ANIMATION_NAME_PROPERTY_NAMES = (
     "name_type", "mode", "weapon_class", "weapon_type", "set_name", "state",
     "destination_mode", "destination_state", "damage_power", "damage_type",
     "damage_direction", "damage_region", "variant", "custom", "is_stance",
-    "is_first_person_dual", "mode_picker", "weapon_class_picker",
+    "is_first_person_dual", "halo1_variant_zero", "mode_picker", "weapon_class_picker",
     "weapon_type_picker", "set_picker", "state_picker", "bunker_set_picker",
     "bunker_state_picker", "destination_mode_picker", "destination_state_picker",
 )

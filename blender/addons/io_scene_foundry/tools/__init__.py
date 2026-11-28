@@ -40,7 +40,7 @@ from .animation.play_game_animation import NWO_OT_AnimationNameSearch, NWO_OT_Co
 from .animation import current_preview
 from .animation.preview import (
     NWO_OT_BrowsePreviewAnimationGraph, NWO_OT_LoadAnimationSyncParticipant,
-    NWO_OT_LoadAnimationWeapon, NWO_OT_PreviewAnimation,
+    NWO_OT_LoadAnimationVehicle, NWO_OT_LoadAnimationWeapon, NWO_OT_PreviewAnimation,
 )
 from .scenario.lightmap import NWO_OT_Lightmap, NWO_OT_LightmapScenario, NWO_OT_LightmapScenarioSettings
 from .scenario import lightmap_charts
@@ -306,6 +306,7 @@ classes = (
     NWO_OT_BrowsePreviewAnimationGraph,
     NWO_OT_PreviewAnimation,
     NWO_OT_LoadAnimationSyncParticipant,
+    NWO_OT_LoadAnimationVehicle,
     NWO_OT_LoadAnimationWeapon,
     NWO_OT_CopyGameAnimation,
     NWO_OT_LockChildBoneLocation,

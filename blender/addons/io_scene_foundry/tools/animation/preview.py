@@ -1,5 +1,6 @@
 from contextlib import contextmanager
 from functools import lru_cache
+from math import ceil
 from pathlib import Path
 
 import bpy
@@ -20,7 +21,7 @@ TAG_ERRORS = (OSError, ValueError, RuntimeError, TypeError, KeyError)
 SETTINGS_KEY = 'animation_preview_settings'
 SETTINGS_FIELDS = ('graph_path', 'animation_name', 'base_animation_name', 'root_translation_scale_only', 'no_root_movement',
                    'load_sync_participant', 'load_weapon', 'weapon_path', 'bake_ik', 'bake_replacement_corrections',
-                   'apply_object_space_offsets',
+                   'apply_object_space_offsets', 'speed_scale', 'constant_interpolation',
                    'load_vehicle', 'vehicle_path', 'load_materials', 'clear_temp_objects')
 
 
@@ -289,6 +290,16 @@ class PreviewOptions:
         name='Animation Graph', description='Optional graph override. Accepts a full path or a path relative to tags',
         options={'SKIP_SAVE'},
     )
+    speed_scale: bpy.props.FloatProperty(
+        name='Speed Scale',
+        description='Play at this multiple of normal speed. For example, 0.5 plays at half speed',
+        default=1.0, min=0.01, soft_min=0.1, soft_max=4.0, options={'SKIP_SAVE'},
+    )
+    constant_interpolation: bpy.props.BoolProperty(
+        name='Constant Interpolation',
+        description='Hold each keyed pose until the next keyframe',
+        default=False, options={'SKIP_SAVE'},
+    )
     root_translation_scale_only: bpy.props.BoolProperty(
         name='Root Translation / Scale Only',
         description='Applies translation and scale to root/pedestal bones and their direct children, '
@@ -456,6 +467,9 @@ def draw_preview_options(layout, props, armature, *, managed=False, authored_typ
     clip_type = animation_types.get(animation_name_key(props.animation_name), authored_type)
     if clip_type in (AnimationType.OVERLAY, AnimationType.REPLACEMENT):
         layout.prop(props, 'base_animation_name', placeholder='Search base animations')
+    timing = layout.column(align=True)
+    timing.prop(props, 'speed_scale')
+    timing.prop(props, 'constant_interpolation')
     options = layout.column(align=True)
     options.prop(props, 'root_translation_scale_only')
     options.prop(props, 'no_root_movement')
@@ -488,6 +502,25 @@ def draw_preview_options(layout, props, armature, *, managed=False, authored_typ
     options.prop(props, 'clear_temp_objects')
 
 
+def _set_preview_timing(action, origin, speed_scale, constant_interpolation):
+    def scaled_frame(frame):
+        return origin + (frame - origin) / speed_scale
+
+    scale_time = speed_scale != 1.0
+    for slot in action.slots:
+        for curve in utils.get_fcurves(action, slot) or ():
+            for key in curve.keyframe_points:
+                if scale_time:
+                    key.co.x = scaled_frame(key.co.x)
+                    key.handle_left.x = scaled_frame(key.handle_left.x)
+                    key.handle_right.x = scaled_frame(key.handle_right.x)
+                if constant_interpolation:
+                    key.interpolation = 'CONSTANT'
+            curve.update()
+    if scale_time and action.use_frame_range:
+        action.frame_range = scaled_frame(action.frame_start), scaled_frame(action.frame_end)
+
+
 def run_preview(context, armature, props, report, *, resolved=None):
     if not props.animation_name.strip():
         report({'WARNING'}, 'Choose an animation to preview')
@@ -504,9 +537,13 @@ def run_preview(context, armature, props, report, *, resolved=None):
     except TAG_ERRORS as exc:
         report({'ERROR'}, str(exc))
         return None
+    scene = context.scene
     if props.clear_temp_objects:
-        preview_objects.clear_temporary_objects(context.scene, armature)
-    if sync is not None or props.load_weapon or props.load_vehicle:
+        preview_objects.clear_temporary_objects(scene, armature)
+    adjust_timing = props.speed_scale != 1.0 or props.constant_interpolation
+    existing_actions = set(bpy.data.actions) if adjust_timing and sync is not None else None
+    load_objects = sync is not None or props.load_weapon or props.load_vehicle
+    if load_objects:
         with preview_objects.preserve_selection(context):
             mode_target = None
             if props.load_vehicle:
@@ -554,8 +591,18 @@ def run_preview(context, armature, props, report, *, resolved=None):
                                    base_name=props.base_animation_name, mode_target=mode_target)
                 except TAG_ERRORS as exc:
                     report({'WARNING'}, str(exc))
-        context.scene.frame_set(context.scene.frame_current)
-    context.scene.nwo[SETTINGS_KEY] = {name: getattr(props, name) for name in SETTINGS_FIELDS}
+    if adjust_timing:
+        # IK baking and sync events use the original game frame numbers.
+        origin = action.frame_start
+        _set_preview_timing(action, origin, props.speed_scale, props.constant_interpolation)
+        if existing_actions is not None:
+            for companion_action in bpy.data.actions:
+                if companion_action not in existing_actions and companion_action.get(preview_objects.TEMP_KEY):
+                    _set_preview_timing(companion_action, origin, props.speed_scale, props.constant_interpolation)
+        scene.frame_preview_end = ceil(action.frame_end)
+    if load_objects or adjust_timing:
+        scene.frame_set(scene.frame_current, subframe=scene.frame_subframe)
+    scene.nwo[SETTINGS_KEY] = {name: getattr(props, name) for name in SETTINGS_FIELDS}
     report({'INFO'}, f'Loaded {action.name}')
     return action
 
@@ -589,12 +636,46 @@ def _animation_panel_target(context):
     return animation, armature
 
 
-def _animation_weapon_graph(armature):
+def _animation_companion_graph(armature):
+    if armature is not None:
+        try:
+            return resolve_preview_graph(armature)[0]
+        except TAG_ERRORS:
+            # Authored animations can use a weapon class or seat before export.
+            pass
+    return None
+
+
+@lru_cache(maxsize=16)
+def _sync_action_clips(path, _mtime_ns, _size):
+    with _tag_project(path), read_only_tags(), AnimationGraphTag(path=path) as graph:
+        return frozenset(animation_name_key(participant.animation)
+                         for action in graph.sync_actions() for participant in action.participants)
+
+
+def animation_panel_companions(context):
+    animation, armature = _animation_panel_target(context)
+    if animation is None:
+        return False, False
+
+    graph = _animation_companion_graph(armature)
+    vehicle = False
     try:
-        return resolve_preview_graph(armature)[0]
+        vehicle = preview_objects.uses_vehicle_seat(graph, animation.name)
     except TAG_ERRORS:
-        # An authored animation can have a weapon class and type before export.
-        return None
+        pass
+
+    sync = False
+    if utils.get_game(use_external=False) in REACH_PLUS_GAMES:
+        name = animation_name_key(animation.name)
+        sync = bool({'sync_action', 'sync_actions'}.intersection(name.split(':')))
+        if not sync and graph is not None:
+            try:
+                stat = graph.stat()
+                sync = name in _sync_action_clips(graph, stat.st_mtime_ns, stat.st_size)
+            except TAG_ERRORS:
+                pass
+    return vehicle, sync
 
 
 def _animation_panel_weapon_search(_properties, context, _edit_text):
@@ -603,7 +684,19 @@ def _animation_panel_weapon_search(_properties, context, _edit_text):
     try:
         _, armature = _animation_panel_target(context)
         if armature is not None:
-            return preview_objects.weapon_tag_paths(_animation_weapon_graph(armature))
+            return preview_objects.weapon_tag_paths(_animation_companion_graph(armature))
+    except TAG_ERRORS:
+        pass
+    return ()
+
+
+def _animation_panel_vehicle_search(_properties, context, _edit_text):
+    if context is None:
+        return ()
+    try:
+        animation, armature = _animation_panel_target(context)
+        if animation is not None and armature is not None:
+            return preview_objects.vehicle_tag_paths(_animation_companion_graph(armature), animation.name)
     except TAG_ERRORS:
         pass
     return ()
@@ -644,8 +737,8 @@ class _AnimationCompanionOperator:
 
 class NWO_OT_LoadAnimationSyncParticipant(_AnimationCompanionOperator, bpy.types.Operator):
     bl_idname = 'nwo.load_animation_sync_participant'
-    bl_label = 'Load Sync Action Participant'
-    bl_description = 'Load the sync participant and weapon for the selected animation'
+    bl_label = 'Load Sync Actor'
+    bl_description = 'Load and animate the other sync participant and load any weapon used by the sync action'
 
     graph_path: bpy.props.StringProperty(
         name='Animation Graph', description='Optional override for the graph defining the sync action',
@@ -692,6 +785,55 @@ class NWO_OT_LoadAnimationSyncParticipant(_AnimationCompanionOperator, bpy.types
         return {'FINISHED'}
 
 
+class NWO_OT_LoadAnimationVehicle(_AnimationCompanionOperator, bpy.types.Operator):
+    bl_idname = 'nwo.load_animation_vehicle'
+    bl_label = 'Load Vehicle'
+    bl_description = 'Load a vehicle and align its seat to the selected animation rig'
+
+    vehicle_path: bpy.props.StringProperty(
+        name='Vehicle', description='Optional .vehicle tag override. Accepts a full path or a path relative to tags',
+        search=_animation_panel_vehicle_search, search_options={'SUGGESTION'}, options={'SKIP_SAVE'},
+    )
+    bake_ik: bpy.props.BoolProperty(
+        name='Bake Vehicle IK', description='Apply seat IK from the animation graph to a preview copy of the action',
+        default=True, options={'SKIP_SAVE'},
+    )
+
+    def draw(self, context):
+        self.layout.prop(self, 'vehicle_path', placeholder="Match the animation's seat")
+        self.layout.prop(self, 'bake_ik')
+        self.layout.prop(self, 'load_materials')
+        self.layout.prop(self, 'keep_objects')
+
+    def execute(self, context):
+        from .preview_weapon_ik import bake_weapon_ik
+
+        animation, armature = _animation_panel_target(context)
+        graph = _animation_companion_graph(armature)
+        try:
+            seat = preview_objects.select_vehicle(graph, animation.name, self.vehicle_path)
+            if seat is None:
+                raise ValueError(f'No vehicle seat matches {animation.name}')
+            with preview_objects.preserve_selection(context):
+                target, aligned = preview_objects.load_vehicle(
+                    context, armature, seat, temporary=not self.keep_objects, load_materials=self.load_materials,
+                )
+                if not aligned:
+                    self.report({'WARNING'}, f'Loaded {seat.path.name} at the rig origin because its seat marker is unavailable')
+                elif self.bake_ik and graph is not None:
+                    try:
+                        bake_weapon_ik(context, armature, None, graph, animation.name,
+                                       animation=animation, mode_target=target)
+                    except TAG_ERRORS as exc:
+                        self.report({'WARNING'}, f'Could not bake vehicle IK: {exc}')
+            scene = context.scene
+            scene.frame_set(scene.frame_current, subframe=scene.frame_subframe)
+        except TAG_ERRORS as exc:
+            self.report({'WARNING'}, str(exc))
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
 class NWO_OT_LoadAnimationWeapon(_AnimationCompanionOperator, bpy.types.Operator):
     bl_idname = 'nwo.load_animation_weapon'
     bl_label = 'Load Weapon'
@@ -711,7 +853,7 @@ class NWO_OT_LoadAnimationWeapon(_AnimationCompanionOperator, bpy.types.Operator
     def execute(self, context):
         animation, armature = _animation_panel_target(context)
         try:
-            graph = _animation_weapon_graph(armature)
+            graph = _animation_companion_graph(armature)
             weapon = preview_objects.select_weapon(
                 armature, graph, animation.name, self.weapon_path,
             )
