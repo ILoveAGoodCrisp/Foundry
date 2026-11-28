@@ -3,7 +3,7 @@ from mathutils import Matrix
 
 from ..icons import get_icon_id
 
-from .. import utils
+from .. import object_type_defaults, utils
 from ..game_capabilities import marker_type_supported
 
 class NWO_MeshToMarker(bpy.types.Operator):
@@ -245,6 +245,7 @@ class NWO_MeshToMarker(bpy.types.Operator):
                 ob.empty_display_type = 'PLAIN_AXES'
                 ob.empty_display_size = 0.01
                 ob.nwo.marker_instance = True
+            object_type_defaults.apply(ob, ob.nwo.marker_type)
         
         bpy.ops.object.delete()
         
