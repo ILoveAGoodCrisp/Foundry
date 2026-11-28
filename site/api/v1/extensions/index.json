@@ -6,33 +6,29 @@
       "schema_version": "1.0.0",
       "id": "io_scene_foundry",
       "name": "Foundry",
-      "tagline": "An import & export pipeline for Halo Reach, Halo 4, and Halo 2 Anniversary Multiplayer",
-      "version": "1.9.19",
+      "tagline": "Halo MCC asset import and export pipeline",
+      "version": "2.0.0",
       "type": "add-on",
       "maintainer": "Crisp",
       "license": [
         "SPDX:GPL-3.0-or-later"
       ],
-      "blender_version_min": "5.2.0",
+      "blender_version_min": "5.3.0",
       "website": "https://c20.reclaimers.net/general/community-tools/foundry/",
-      "permissions": [
-        "files",
-        "clipboard"
-      ],
+      "permissions": {
+        "files": "Import and export Halo tags and asset files",
+        "clipboard": "Copy tag paths and asset references"
+      },
       "tags": [
         "Import-Export",
         "Pipeline"
       ],
-      "platforms": [
-        "windows-amd64",
-        "windows-x64"
-      ],
       "python_versions": [
-        "3.13"
+        "3"
       ],
       "archive_url": "./io_scene_foundry.zip",
-      "archive_size": 17150694,
-      "archive_hash": "sha256:37f58c067c997a565608e06c79c9b59ff0c54502bc74661b49d32fb6d29f3c3c"
+      "archive_size": 96037380,
+      "archive_hash": "sha256:3bac520442718caf7a6c994fd508ac28e1fc093cd97d7ec932913840452bb89d"
     }
   ]
 }
