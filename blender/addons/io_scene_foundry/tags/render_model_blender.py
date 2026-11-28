@@ -1,12 +1,14 @@
 
 
 from collections import defaultdict
+from functools import partial
 import math
 from mathutils import Color, Matrix, Vector
 
 from ..tools.rigging import HaloRig, ensure_imported_control_shapes, needs_reach_fp_ik_fix
 
 from ..constants import HALO_FACTOR
+from ..game_capabilities import LEGACY_GAMES
 
 from .connected_geometry import CompressionBounds, InstancePlacement, MarkerGroup, Material, Mesh, Node, Region, RenderArmature
 from .. import import_transform
@@ -76,6 +78,14 @@ class RenderModelTag(RenderModelMetadataTag):
         for me in meshes:
             utils.consolidate_face_attributes(me)
 
+        if not no_armature:
+            # Fit the pedestal and legacy aim guide once the render mesh is linked.
+            if build_control_rig and self.game in LEGACY_GAMES:
+                from ..tools.animation.generate_blend_screen_poses import ensure_legacy_aim_control
+                ensure_legacy_aim_control(self.armature)
+            reach_fp_fix = bool(self._native_nodes and self._native_nodes[0].rotation[1] == 0.5)
+            ensure_imported_control_shapes(self.armature, reach_fp_fix=reach_fp_fix)
+
         if build_control_rig and geometry:
             self._apply_control_rig_deform_shapes_after_geometry()
         
@@ -84,8 +94,6 @@ class RenderModelTag(RenderModelMetadataTag):
             self._remove_import_armature()
             return objects
         
-        reach_fp_fix = bool(self._native_nodes and self._native_nodes[0].rotation[1] == 0.5)
-        ensure_imported_control_shapes(self.armature, reach_fp_fix=reach_fp_fix)
         return objects, self.armature
 
     def _remove_import_armature(self):
@@ -172,10 +180,6 @@ class RenderModelTag(RenderModelMetadataTag):
             nodes_dict[node.name] = node
 
         if arm.data.bones:
-            project = utils.get_project()
-            if build_control_rig and project and project.game in {'halo1', 'halo2', 'halo3', 'halo3odst'}:
-                from ..tools.animation.generate_blend_screen_poses import ensure_legacy_aim_control
-                ensure_legacy_aim_control(arm.ob)
             return arm.ob
 
         reach_fp_ik_fix = reach_fp_fix and needs_reach_fp_ik_fix(self.tag_path.RelativePathWithExtension)
@@ -209,13 +213,9 @@ class RenderModelTag(RenderModelMetadataTag):
             rig.build_fk_ik_rig(reverse_controls=False, reach_fp_ik_fix=reach_fp_ik_fix)
             rig.generate_bone_collections()
 
-        project = utils.get_project()
-        if project and project.game in {'halo1', 'halo2', 'halo3', 'halo3odst'}:
+        if self.game in LEGACY_GAMES:
             from ..legacy.biped_controller import ensure_controller
-            ensure_controller(arm.ob)
-            if build_control_rig:
-                from ..tools.animation.generate_blend_screen_poses import ensure_legacy_aim_control
-                ensure_legacy_aim_control(arm.ob)
+            ensure_controller(arm.ob, add_shape=False)
         return arm.ob
         
 
@@ -227,6 +227,11 @@ class RenderModelTag(RenderModelMetadataTag):
         self.bounds = CompressionBounds.from_native(
             self._native_compression_bounds[0])
         native_render_meshes = self._native_render_meshes
+        source_winding = None
+        source_scopes = defaultdict(list)
+        if self.game == 'halo2':
+            from .halo2_geometry import RenderSourceWinding
+            source_winding = RenderSourceWinding(self)
         
         materials = [Material.from_native(record)
                      for record in self._native_render_materials]
@@ -260,6 +265,11 @@ class RenderModelTag(RenderModelMetadataTag):
         for region in self.regions:
             for permutation in region.permutations:
                 region_perm = (region.name, permutation.name)
+                if source_winding is not None:
+                    # LODs and permutations can share a compiled section.
+                    for lod, section in permutation.lod_mesh_indices:
+                        source_scopes[section].append((region.name.casefold(),
+                                                       permutation.name.casefold(), lod.casefold()))
                 if allowed_region_permutations and region_perm in allowed_region_permutations:
                     valid_instance_indexes.update(permutation.instance_indices)
 
@@ -322,6 +332,9 @@ class RenderModelTag(RenderModelMetadataTag):
                     mesh.permutation = permutation
                     mesh.from_vert_normals = from_vert_normals
                     mesh.tag_path = self.tag_path.RelativePathWithExtension
+                    if source_winding is not None:
+                        mesh.source_winding = partial(
+                            source_winding.flip, geometry_record, source_scopes[mesh_index])
                     
                     obs = mesh.create(None, None, self._blender_nodes, self.armature,
                                       real_mesh_index=real_mesh_idx)

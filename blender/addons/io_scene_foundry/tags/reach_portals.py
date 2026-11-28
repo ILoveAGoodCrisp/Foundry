@@ -299,30 +299,52 @@ def _differences_are_supported(source, target, origin, axes, normal, is_solid, c
                for points, _ in significant)
 
 
-def keep_supported_portal_volumes(stock, recovered, planes, is_solid):
-    """Choose leaf-tree cuts using the original outlines and collision volumes."""
+def _portal_fragment_intersection(first, second):
+    """Intersect two convex fragments projected onto the cutting plane."""
+    for a, b in zip(second, second[1:] + second[:1]):
+        x, y = np.subtract(b, a)
+        outward = (y, -x)
+        first = _clip_2d(first, outward, np.dot(outward, a))
+        if len(first) < 3:
+            return []
+    return first
+
+
+def _portal_fragments_overlap(first, second):
+    return _projected_area(_portal_fragment_intersection(first, second)) > 1e-7
+
+
+def keep_supported_portal_volumes(stock, recovered, planes, is_solid, *, ceiling_indices=()):
+    """Keep complete leaf-derived cuts anchored to their compiled footprints.
+
+    Reach stores clipped visibility outlines. Leaf-derived cuts can extend
+    through solid on one side or discard coverage assigned to a different
+    connection. Preserve the flags and direction of the original records.
+    """
     def group_cuts(records):
         groups = {}
         for record in records:
             clusters = (record.back_cluster, record.front_cluster)
             if not record.one_way:
                 clusters = tuple(sorted(clusters))
-            key = (record.plane_index, clusters, record.one_way, record.no_way,
-                   record.ai_deafening, record.blocks_sounds, record.is_door)
-            groups.setdefault(key, []).append(record)
+            flags = frozenset(flag for flag in _FOLD_FLAGS if getattr(record, flag))
+            groups.setdefault((record.plane_index, clusters, flags), []).append(record)
         return groups
 
     original, proposed = group_cuts(stock), group_cuts(recovered)
-
     changed_planes = {record.plane_index for record in recovered if record.polygons}
-    keep_native = set()
+    ceiling_planes = {r.plane_index for r in stock if r.index in ceiling_indices}
+    flags_by_plane = defaultdict(set)
+    for plane_index, _, flags in original:
+        flags_by_plane[plane_index].update(flags)
+    keep_native = {key[0] for key in proposed.keys() - original.keys()}
     for key, records in original.items():
-        plane_index = key[0]
+        plane_index, clusters, flags = key
         if plane_index not in changed_planes or plane_index in keep_native:
             continue
         replacements = proposed.get(key)
         if (not replacements or any(len(record.vertices) < 3 for record in records)
-                or not hasattr(is_solid, 'contains_prism') or not 0 <= plane_index < len(planes)):
+                or not 0 <= plane_index < len(planes)):
             keep_native.add(plane_index)
             continue
         if not any(record.polygons for record in replacements):
@@ -340,10 +362,42 @@ def keep_supported_portal_volumes(stock, recovered, planes, is_solid):
         origin += normal * (planes[plane_index][3] / length - normal @ origin)
         old = _portal_fragments(records, origin, axes)
         new = _portal_fragments(replacements, origin, axes)
+        plane_flags = flags_by_plane[plane_index]
+        if plane_index not in ceiling_planes and old and new:
+            if not flags and plane_flags <= {'no_way'}:
+                # A no-way overlay can cover part of the compiled ordinary
+                # hull. Recovery assigns that portion to the flagged record.
+                if ((plane_index, clusters, frozenset({'no_way'})) in original
+                        or all(any(_portal_fragments_overlap(outline, part) for part in new) for outline in old)):
+                    continue
+            if plane_flags == {'no_way'} and flags:
+                # Keep every no-way footprint with the same owner and pair
+                # of clusters. A flagged cut can also own the whole pair.
+                by_index = {r.index: r for r in replacements}
+                if all(r.index in by_index and any(
+                        _portal_fragments_overlap(outline, fragment)
+                        for fragment in _portal_fragments((by_index[r.index],), origin, axes))
+                        for r, outline in zip(records, old)):
+                    continue
+            if (plane_flags == flags == {'blocks_sounds'} and len(records) > 1
+                    and all(any(_portal_fragments_overlap(outline, part) for part in new) for outline in old)):
+                # Fragments of the same bidirectional acoustic cut can rejoin
+                # when the leaf cut meets every compiled fragment.
+                continue
+            if plane_flags == {'one_way'} and len(records) == len(replacements) == 1:
+                # Directional footprints can grow into the wall, but must
+                # retain nearly all of the opening and stay close to its size.
+                old_area = sum(map(_projected_area, old))
+                new_area = sum(map(_projected_area, new))
+                overlap = sum(_projected_area(_portal_fragment_intersection(outline, part))
+                              for outline in old for part in new)
+                if overlap >= .95 * old_area and new_area <= 1.75 * old_area:
+                    continue
         if (not old or not new
+                or not hasattr(is_solid, 'contains_prism')
                 or not _differences_are_supported(old, new, origin, axes, normal, is_solid)
                 or not _differences_are_supported(new, old, origin, axes, normal, is_solid,
-                                                  () if any(key[2:]) else key[1])):
+                                                  () if flags else clusters)):
             # Records on one plane can be consolidated as a group by recovery.
             # Restore the compiled cut together, including any flagged pieces.
             keep_native.add(plane_index)
@@ -359,6 +413,123 @@ _FOLD_CONTACT = .0025
 _FOLD_BOUNDARY = .00025
 _MAX_APERTURE_FACES = 128
 _FOLD_FLAGS = ('one_way', 'no_way', 'ai_deafening', 'blocks_sounds', 'is_door')
+
+
+def stabilize_recovered_portal(mesh, plane, scale):
+    """Retessellate fragile leaf fragments using their shared planar outline."""
+    from mathutils import Vector
+    from mathutils.geometry import delaunay_2d_cdt
+
+    if not mesh.polygons or not math.isfinite(scale) or scale <= 0:
+        return False
+    mesh.calc_loop_triangles()
+    points = np.asarray([tuple(v.co) for v in mesh.vertices], dtype=np.float64) / scale
+    if not mesh.loop_triangles or not np.isfinite(points).all():
+        return False
+    triangles = points[np.asarray([tuple(triangle.vertices) for triangle in mesh.loop_triangles])]
+    vectors = triangles - np.roll(triangles, 1, axis=1)
+    lengths = np.linalg.norm(vectors, axis=2)
+    double_areas = np.linalg.norm(np.cross(vectors[:, 0], vectors[:, 1]), axis=1)
+    minimum_edge = .001
+    if not (np.any(lengths < minimum_edge) or np.any(double_areas < .00025 * lengths.max(axis=1))):
+        return False
+
+    plane = np.asarray(plane, dtype=np.float64)
+    length = np.linalg.norm(plane[:3])
+    if not np.isfinite(plane).all() or length < .5:
+        return False
+    normal = plane[:3] / length
+    distance = plane[3] / length
+    if np.max(np.abs(points @ normal - distance)) > .00025:
+        return False
+    u = np.cross(normal, (0, 0, 1) if abs(normal[2]) < .9 else (1, 0, 0))
+    u /= np.linalg.norm(u)
+    axes = np.asarray((u, np.cross(normal, u)))
+    origin = points[0] + normal * (distance - points[0] @ normal)
+    projected = (points - origin) @ axes.T
+    polygons = [tuple(face.vertices) for face in mesh.polygons]
+    loop = projected[list(polygons[0])]
+    clockwise = np.sum(loop[:, 0] * np.roll(loop[:, 1], -1)
+                       - loop[:, 1] * np.roll(loop[:, 0], -1)) < 0
+    if clockwise:
+        polygons = [face[::-1] for face in polygons]
+
+    # Resolve the union first. Leaf clipping may leave duplicate points or
+    # T-junctions. The boundary of the union discards those internal seams.
+    coords, _, faces, _, _, _ = delaunay_2d_cdt(list(map(Vector, projected)), [], polygons, 2, 1e-6, False)
+    uses = Counter(tuple(sorted((a, b))) for face in faces for a, b in zip(face, face[1:] + face[:1]))
+    edges = [edge for edge, count in uses.items() if count == 1]
+    if not edges:
+        return False
+    projected_outline = np.asarray(coords)
+    rim = projected_outline[np.asarray(edges)]
+    neighbors = defaultdict(set)
+    for a, b in edges:
+        neighbors[a].add(b)
+        neighbors[b].add(a)
+    # Keep actual corners and portal junctions. A nearly straight edge can
+    # have several subdivisions left by the leaf partition, and keeping those
+    # constraints forces the triangulator to produce long, unstable slivers.
+    for index in sorted(neighbors):
+        if len(neighbors[index]) != 2:
+            continue
+        a, b = sorted(neighbors[index])
+        if b in neighbors[a]:
+            continue
+        start, end = projected_outline[[a, b]]
+        segment = end - start
+        length2 = segment @ segment
+        if length2 <= 1e-12:
+            continue
+        relative = projected_outline[index] - start
+        along = (relative @ segment) / length2
+        if 0 < along < 1 and np.linalg.norm(relative - along * segment) <= .00025:
+            neighbors[a].remove(index)
+            neighbors[b].remove(index)
+            neighbors[a].add(b)
+            neighbors[b].add(a)
+            neighbors[index].clear()
+    indices = sorted(index for index, adjacent in neighbors.items() if adjacent)
+    remap = {index: i for i, index in enumerate(indices)}
+    coords2, _, tessellation, _, _, _ = delaunay_2d_cdt(
+        [coords[i] for i in indices], [(remap[a], remap[b]) for a in indices for b in sorted(neighbors[a]) if a < b],
+        [], 0, minimum_edge * 1.05, False)
+    first, second = rim[:, 0], rim[:, 1]
+    spans = second[:, 1] - first[:, 1]
+    slopes = np.divide(second[:, 0] - first[:, 0], spans, out=np.zeros(len(spans)), where=spans != 0)
+    new_points = np.asarray(coords2)
+
+    def inside(point):
+        x, y = point
+        intersects = (first[:, 1] > y) != (second[:, 1] > y)
+        return np.count_nonzero(intersects & (x < first[:, 0] + (y - first[:, 1]) * slopes)) % 2
+
+    kept = [face for face in tessellation if inside(new_points[face].mean(axis=0))]
+    if not kept or len(kept) >= len(triangles):
+        return False
+    candidate = new_points[np.asarray(kept)]
+    candidate_edges = candidate - np.roll(candidate, 1, axis=1)
+    longest = np.linalg.norm(candidate_edges, axis=2).max(axis=1)
+    a, b = candidate_edges[:, 0], candidate_edges[:, 1]
+    twice_area = np.abs(a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0])
+    if np.any(twice_area < .00025 * longest):
+        return False
+    old_area = sum(_projected_area([tuple(coords[i]) for i in face]) for face in faces)
+    new_area = sum(_projected_area([tuple(new_points[i]) for i in face]) for face in kept)
+    rim_length = np.linalg.norm(first - second, axis=1).sum()
+    if abs(old_area - new_area) > min(.001 * old_area, .00025 * rim_length):
+        return False
+
+    material_index = mesh.polygons[0].material_index
+    used = sorted({i for face in kept for i in face})
+    remap = {index: i for i, index in enumerate(used)}
+    faces = [tuple(remap[i] for i in (face[::-1] if clockwise else face)) for face in kept]
+    mesh.clear_geometry()
+    mesh.from_pydata((origin + new_points[used] @ axes) * scale, [], faces)
+    for face in mesh.polygons:
+        face.material_index = material_index
+    mesh.update()
+    return True
 
 
 def recover_portal_overlays(records, planes, units_per_world):

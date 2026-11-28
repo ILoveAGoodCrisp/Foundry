@@ -518,14 +518,18 @@ class ScenarioStructureBspTag(ScenarioStructureBspMetadataTag):
                 is_solid = None
         recovered_contacts = set()
         native_portal_indices = set()
+        ceiling_levels = {}
         if self.game == 'reach' and collision_tree:
             from .reach_portals import (
-                keep_supported_portal_volumes, recover_bevelled_portal_junctions,
+                align_portal_ceiling, keep_supported_portal_volumes, portal_ceiling_levels,
+                recover_bevelled_portal_junctions,
                 recover_clipped_portal_corners, recover_coplanar_portal_slivers,
                 recover_folded_portal_apertures, recover_opposing_portal_sides, recover_portal_overlays,
+                stabilize_recovered_portal,
             )
+            ceiling_levels = portal_ceiling_levels(stock_records, collision_tree['planes'])
             records = keep_supported_portal_volumes(
-                stock_records, records, collision_tree['planes'], is_solid)
+                stock_records, records, collision_tree['planes'], is_solid, ceiling_indices=ceiling_levels)
             try:
                 apertures = recover_folded_portal_apertures(stock_records, records, collision_tree, preserved)
             except (ValueError, RecursionError) as error:
@@ -641,6 +645,10 @@ class ScenarioStructureBspTag(ScenarioStructureBspMetadataTag):
                         or recover_solid_portal_outline(ob.data, group, source_records, is_solid, scale))
                 if recovered:
                     recovered_outline_count += 1
+                if (self.game == 'reach' and collision_tree and any(r.polygons for r in group)
+                        and all(r.plane_index == record.plane_index for r in group)
+                        and 0 <= record.plane_index < len(collision_tree['planes'])):
+                    stabilize_recovered_portal(ob.data, collision_tree['planes'][record.plane_index], scale)
                 stabilize_portal_tessellation(ob, scale)
             # The compiled tag does not retain the authored exact flag.
             # Import ordinary portals rather than inventing that setting.
@@ -670,14 +678,12 @@ class ScenarioStructureBspTag(ScenarioStructureBspMetadataTag):
             contact_guard['loses_aperture'] = portal_snap_aperture_guard(contact_stock, collision_tree)
         snapped = snap_portal_vertices(contact_portals, structure_objects,
                                       0.01 * 100 * import_transform.scale_factor(), **contact_guard)
-        if self.game == 'reach' and collision_tree:
-            from .reach_portals import align_portal_ceiling, portal_ceiling_levels
-            levels = portal_ceiling_levels(stock_records, collision_tree['planes'])
+        if ceiling_levels:
             aligned = 0
             for ob, group in zip(objects, groups):
                 if group[0].index in native_portal_indices:
                     continue
-                targets = {levels.get(record.index) for record in group}
+                targets = {ceiling_levels.get(record.index) for record in group}
                 if len(targets) == 1 and None not in targets:
                     height, whole_cut = targets.pop()
                     align_portal_ceiling(ob.data, height, whole_cut, import_transform.distance(1))
