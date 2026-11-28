@@ -930,9 +930,6 @@ def draw_foundry_preferences(layout, prefs, context=None, show_save_button=False
         row = box.row(align=True)
         row.prop(prefs, "granny_viewer_path")
         row = box.row(align=True)
-        row.prop(prefs, "mantini_path")
-        row.operator("nwo.launch_mantini", text="", icon='PLAY')
-        row = box.row(align=True)
         row.prop(prefs, "copy_scenario_path_on_sapien_launch")
         row = box.row(align=True)
         row.prop(prefs, "update_legacy_init_on_launch")
@@ -1024,6 +1021,7 @@ class FoundryPreferences(AddonPreferences):
     bl_idname = __package__
 
     welcome_complete: BoolProperty(default=False, options={'HIDDEN'})
+    object_type_defaults: StringProperty(options={'HIDDEN'})
 
     mcc_profile_on_launch: BoolProperty(
         name="Use MCC Appearance on Game Launch",
@@ -1056,12 +1054,6 @@ class FoundryPreferences(AddonPreferences):
     baboon_path: StringProperty(
         name="Baboon Path",
         description="Path to Baboon's executable. An invalid path or no matching editing kit in Baboon's prefs.json falls back to the editing kit's tag editor",
-        subtype='FILE_PATH',
-    )
-
-    mantini_path: StringProperty(
-        name="Mantini Path",
-        description="Path to standalone Mantini.exe. Leave blank to use this checkout's mantini/dist/Mantini build. Keep the executable beside its _internal folder",
         subtype='FILE_PATH',
     )
 

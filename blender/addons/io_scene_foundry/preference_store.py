@@ -71,7 +71,8 @@ def restore(preferences):
         return
     for prop in _properties(preferences):
         name = prop.identifier
-        if name not in values or preferences.is_property_set(name):
+        # Object type defaults are saved here immediately by their panel buttons.
+        if name not in values or (name != 'object_type_defaults' and preferences.is_property_set(name)):
             continue
         try:
             value = values[name]
