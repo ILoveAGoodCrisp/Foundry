@@ -30,14 +30,15 @@ def scenario_object_export_matrix(ob, game):
     return result
 
 
-def gather_scenario_objects(context):
+def gather_scenario_objects(context, *, object_scope=None):
     objects = []
     mapping = utils.create_parent_mapping(context)
     with utils.DepsgraphRead():
         for instance in context.evaluated_depsgraph_get().object_instances:
             original = (instance.instance_object if instance.is_instance else instance.object).original
             parent = instance.parent if instance.is_instance else original
-            if original.type != 'EMPTY' or original.nwo.marker_type != SCENARIO_OBJECT or utils.ignore_for_export_fast(original, mapping, parent):
+            if (original.type != 'EMPTY' or original.nwo.marker_type != SCENARIO_OBJECT
+                    or utils.ignore_for_export_fast(original, mapping, parent, object_scope)):
                 continue
             objects.append(SimpleNamespace(name=original.name, nwo=original.nwo,
                 parent=original.parent, matrix_world=instance.matrix_world.copy()))
@@ -90,7 +91,7 @@ def object_placement(ob, game, scenario):
 
 
 def export_scenario_objects(*, context=None, objects=None, scenario_path=None, tags_root=None, game=None,
-                            new_scenario=False):
+                            new_scenario=False, object_scope=None):
     settings = utils.get_scene_props()
     game = game or utils.get_project(settings.scene_project).game
     enabled = {block for block, *_ in object_types(game) if getattr(settings, authoring_property(block))}
@@ -99,7 +100,7 @@ def export_scenario_objects(*, context=None, objects=None, scenario_path=None, t
     if game == 'reach' and not new_scenario:
         require_reach_authoring_coverage(settings, owners={authoring_property(block) for block in enabled})
     if objects is None:
-        objects = gather_scenario_objects(context or bpy.context)
+        objects = gather_scenario_objects(context or bpy.context, object_scope=object_scope)
     objects = [ob for ob in objects if ob.nwo.scenario_object_type in enabled]
     from ..haloscript_dropped_placements import validate_export
     validate_export(objects)

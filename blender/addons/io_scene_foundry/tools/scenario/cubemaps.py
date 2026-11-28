@@ -7,6 +7,7 @@ import bpy
 from bpy.app.handlers import persistent
 from mathutils import Matrix
 
+from ... import object_type_defaults
 from ...coordinate_system import CoordinateSystem, placement_matrix
 from ...game_capabilities import supports
 from ...tags import scenario_cubemaps as tags
@@ -40,7 +41,7 @@ def encode(points):
     return json.dumps([asdict(point) for point in points], separators=(',', ':'))
 
 
-def make_marker(collection, scene, point, index=-1, *, position=None):
+def make_marker(collection, scene, point, index=-1, *, position=None, use_defaults=False):
     name = point.name or (f'Cubemap Point {index + 1}' if index >= 0 else 'Cubemap Point')
     ob = bpy.data.objects.new(name, None)
     collection.objects.link(ob)
@@ -49,7 +50,10 @@ def make_marker(collection, scene, point, index=-1, *, position=None):
     ob.empty_display_size = cs.distance(.15, world_units=True)
     ob.nwo.marker_type = tags.MARKER_TYPE
     ob.nwo.cubemap_point_name = point.name
-    ob.nwo.cubemap_point_resolution = tags.RESOLUTIONS[point.resolution]
+    if use_defaults:
+        object_type_defaults.apply(ob, tags.MARKER_TYPE)
+    if not ob.nwo.is_property_set('cubemap_point_resolution'):
+        ob.nwo.cubemap_point_resolution = tags.RESOLUTIONS[point.resolution]
     ob.nwo.cubemap_point_bsps = ', '.join(point.bsps)
     if point.references:
         ob.nwo.cubemap_point_references = json.dumps(point.references, separators=(',', ':'))
@@ -105,11 +109,11 @@ def ordering(ob):
     return index < 0, index
 
 
-def export_markers(*, context, scenario_path, tags_root, game):
+def export_markers(*, context, scenario_path, tags_root, game, object_scope=None):
     if not supports(game, 'cubemap_points'):
         return 0
     from .markers import gather_scenario_markers
-    objects = gather_scenario_markers(context, {tags.MARKER_TYPE})
+    objects = gather_scenario_markers(context, {tags.MARKER_TYPE}, object_scope=object_scope)
     cs = CoordinateSystem.from_scene(context.scene.nwo)
     count = 0
     with scenario_targets(objects, scenario_path=scenario_path, tags_root=tags_root, game=game,
@@ -277,7 +281,7 @@ class NWO_OT_AddCubemapPoint(bpy.types.Operator):
     def execute(self, context):
         collection = editor_collection(context)
         ob = make_marker(collection, context.scene, tags.Point((0., 0., 0.)),
-                         position=context.scene.cursor.location)
+                         position=context.scene.cursor.location, use_defaults=True)
         context.view_layer.update()
         select(context, ob)
         return {'FINISHED'}

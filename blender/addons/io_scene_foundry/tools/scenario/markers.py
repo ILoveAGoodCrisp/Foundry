@@ -7,7 +7,7 @@ from ...tags.scenario_markers import PLAYER_FIELDS, block_fields, MARKER_PREFIX
 from .targets import scenario_targets
 
 
-def gather_scenario_markers(context, kinds=None):
+def gather_scenario_markers(context, kinds=None, *, object_scope=None):
     from types import SimpleNamespace
     if kinds is None:
         kinds = {MARKER_PREFIX + 'player_start', MARKER_PREFIX + 'cutscene_flag'}
@@ -19,14 +19,14 @@ def gather_scenario_markers(context, kinds=None):
             original = evaluated.original
             parent = instance.parent if instance.is_instance else original
             if (original.type != 'EMPTY' or original.nwo.marker_type not in kinds
-                    or utils.ignore_for_export_fast(original, collection_map, parent)):
+                    or utils.ignore_for_export_fast(original, collection_map, parent, object_scope)):
                 continue
             markers.append(SimpleNamespace(name=original.name, nwo=original.nwo,
                 matrix_world=instance.matrix_world.copy()))
     return markers
 
 
-def gather_camera_points(context):
+def gather_camera_points(context, *, object_scope=None):
     from types import SimpleNamespace
     cameras = []
     collection_map = utils.create_parent_mapping(context)
@@ -35,7 +35,8 @@ def gather_camera_points(context):
             evaluated = instance.instance_object if instance.is_instance else instance.object
             original = evaluated.original
             parent = instance.parent if instance.is_instance else original
-            if original.type != 'CAMERA' or utils.ignore_for_export_fast(original, collection_map, parent):
+            if (original.type != 'CAMERA'
+                    or utils.ignore_for_export_fast(original, collection_map, parent, object_scope)):
                 continue
             cameras.append(SimpleNamespace(name=original.name, nwo=original.nwo, data=evaluated.data,
                 matrix_world=instance.matrix_world.copy()))
@@ -55,13 +56,14 @@ def camera_point_placement(camera):
         int(nwo.camera_point_type), nwo.camera_point_zone_set)
 
 
-def export_camera_points(camera_objects=None, *, context=None, scenario_path=None, tags_root=None, game=None):
+def export_camera_points(camera_objects=None, *, context=None, scenario_path=None, tags_root=None, game=None,
+                         object_scope=None):
     import bpy
     settings = utils.get_scene_props()
     if not settings.camera_points_from_blender:
         return 0
     if camera_objects is None:
-        camera_objects = gather_camera_points(context or bpy.context)
+        camera_objects = gather_camera_points(context or bpy.context, object_scope=object_scope)
     game = game or utils.get_project(settings.scene_project).game
     count = 0
     with scenario_targets(camera_objects, scenario_path=scenario_path or utils.get_asset_tag('.scenario', True),
