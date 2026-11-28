@@ -66,14 +66,14 @@ def _source_paths(record, path, data, tags):
                 graph = Path(graph_name)
                 if graph.suffix != graph_suffix:
                     raise ValueError(f'Invalid animation graph path: {graph}')
-                actor_clip = graph.parent / 'animations' / Path(clip).with_suffix('.jmm')
+                actor_clip = graph.parent / 'animations' / clip
                 try:
-                    actors[name] = _project_file(data, actor_clip, '.jmm')
+                    actors[name] = _project_file(data, actor_clip, extension)
                 except FileNotFoundError:
-                    if record['game'] != 'halo1' or record['version'] == 2:
+                    if record['game'] != 'halo1':
                         raise
-                    # Earlier Halo 1 exports used JMW for actor clips.
-                    actors[name] = _project_file(data, actor_clip.with_suffix('.jmw'), '.jmw')
+                    # Earlier Halo 1 exports also used JMM for world-space actors.
+                    actors[name] = _project_file(data, actor_clip.with_suffix('.jmm'), '.jmm')
             shots.append((camera, actors))
         result.append(shots)
     if not result:

@@ -140,7 +140,7 @@ def _decorator_cloud_marker_data(ob):
 def _is_decorator_cloud(ob):
     return utils.is_decorator_cloud(ob)
 
-def gather_decorators(context):
+def gather_decorators(context, *, object_scope=None):
     print("--- Start decorator gather")
     start = time.perf_counter()
     
@@ -163,7 +163,7 @@ def gather_decorators(context):
                 parent = inst.parent
 
             if _is_decorator_cloud(original):
-                if not utils.ignore_for_export_fast(original, collection_map, parent):
+                if not utils.ignore_for_export_fast(original, collection_map, parent, object_scope):
                     proxies.extend(_decorator_cloud_proxies(original, inst.matrix_world, obj))
                 continue
             # Geometry Nodes emits preview instances for these same placements.
@@ -174,7 +174,7 @@ def gather_decorators(context):
             if not (original.type == 'EMPTY' and _is_decorator_instance(nwo)):
                 continue
             
-            if utils.ignore_for_export_fast(original, collection_map, parent):
+            if utils.ignore_for_export_fast(original, collection_map, parent, object_scope):
                 continue
 
             proxy = types.SimpleNamespace()

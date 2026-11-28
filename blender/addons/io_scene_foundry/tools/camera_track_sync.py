@@ -7,10 +7,11 @@ from ..exceptions import ExportCancelled
 from ..tags.camera_track import CameraTrackTag
 
 
-def camera_action_track(animation, preferred_camera=None):
+def camera_action_track(animation, preferred_camera=None, *, object_scope=None):
     """Resolve each animation's camera, including older multi-camera imports."""
     tracks = [track for track in animation.action_tracks
-              if track.object is not None and track.object.type == 'CAMERA' and track.action]
+              if track.object is not None and track.object.type == 'CAMERA' and track.action
+              and (object_scope is None or track.object in object_scope)]
     preferred = [track for track in tracks if track.object == preferred_camera]
     if preferred:
         tracks = preferred
@@ -19,7 +20,8 @@ def camera_action_track(animation, preferred_camera=None):
             f'Animation {animation.name} has multiple camera actions. Select its camera '
             'in the Camera Track Set settings or remove the duplicate action tracks')
     if not tracks:
-        utils.print_warning(f'Animation {animation.name} has no assigned camera action. Skipping')
+        reason = 'no assigned camera action' if object_scope is None else 'no camera action in the export scope'
+        utils.print_warning(f'Animation {animation.name} has {reason}. Skipping')
         return None
     return tracks[0]
 
@@ -38,9 +40,10 @@ def export_current_action_as_camera_track(context, asset_path, scope='ACTIVE'):
     # Resolve the complete request before writing, so an ambiguous assignment
     # cannot leave a partially exported set. Explicit camera selection takes
     # precedence when that camera has a track in the animation.
+    object_scope = utils.export_object_scope(context, scene_nwo)
     plans = []
     for animation in animations:
-        track = camera_action_track(animation, scene_nwo.camera_track_camera)
+        track = camera_action_track(animation, scene_nwo.camera_track_camera, object_scope=object_scope)
         if track is not None:
             plans.append((animation, track))
     original_states = {}

@@ -8,7 +8,6 @@ from math import radians
 import json
 import os
 from pathlib import Path, PureWindowsPath
-from random import random
 import re
 from tempfile import TemporaryDirectory
 import time
@@ -96,10 +95,10 @@ from ..constants import (
     face_prop_game_supported,
 )
 from ..tags.connected_material import GameFunctionType, game_functions
-from ..tags.function_driver import (CHANGE_COLOR_PROPERTIES, OBJECT_FUNCTION_PHASE,
+from ..tags.function_driver import (CHANGE_COLOR_PROPERTIES,
                                     OBJECT_FUNCTIONS_PROPERTY, VARIANT_DEFAULT_PROPERTY,
-                                    bind_property_driver, object_function_expression,
-                                    refresh_driver_dependencies, set_scalar_driver_expression)
+                                    bind_property_driver, evaluate_scalar_expression, object_function_expression,
+                                    passthrough_clamp, refresh_driver_dependencies)
 from .. import utils, foundry_output
 from ..coordinate_system import CoordinateSystem
 from .model_to_instance import ModelInstance
@@ -1488,6 +1487,12 @@ def set_shader_permutation_property(ob, value=None):
         description="Zero-based bitmap permutation; negative values preview the first bitmap")
 
 
+def function_property_default(source, name):
+    function = game_functions.get(name)
+    default = function.default_value if function is not None else 0.0
+    return source.get(VARIANT_DEFAULT_PROPERTY, default) if name == 'variant' else default
+
+
 def add_function(scene: bpy.types.Scene, name: str, rename: str, ob: bpy.types.Object, armature: bpy.types.Object=None) -> bool:
     if name in {'', 'none', 'one', 'zero'}:
         return False
@@ -1523,10 +1528,12 @@ def add_function(scene: bpy.types.Scene, name: str, rename: str, ob: bpy.types.O
         if control not in owner:
             owner[control] = 0
             owner.id_properties_ui(control).update(min=0)
-        owner[name] = 0.0
-        owner.id_properties_ui(name).update(min=0, max=1, subtype='FACTOR')
-        owner.update_tag(refresh={'DATA'})
-        digit_driver = owner.driver_add(f'["{bpy.utils.escape_identifier(name)}"]').driver
+        if ob.type == 'ARMATURE':
+            return False
+        ob[name] = 0.0
+        ob.id_properties_ui(name).update(min=0, max=1, subtype='FACTOR')
+        refresh_driver_dependencies(ob, owner)
+        digit_driver = ob.driver_add(f'["{bpy.utils.escape_identifier(name)}"]').driver
         digit_driver.type = 'SCRIPTED'
         while digit_driver.variables:
             digit_driver.variables.remove(digit_driver.variables[0])
@@ -1551,9 +1558,6 @@ def add_function(scene: bpy.types.Scene, name: str, rename: str, ob: bpy.types.O
             capacity.targets[0].id = owner
             capacity.targets[0].data_path = 'nwo["ammo_capacity"]'
             digit_driver.expression = 'min(max(var/max(capacity,1),0),1)'
-        if owner != ob:
-            ob[name] = 0.0
-            bind_property_driver(ob, owner, name)
         refresh_driver_dependencies(ob, owner)
         return False
     
@@ -1568,9 +1572,7 @@ def add_function(scene: bpy.types.Scene, name: str, rename: str, ob: bpy.types.O
     source = scene if from_scene else owner
     key = name if from_scene else rename
     if key not in source:
-        default = func.default_value if func is not None else 0.0
-        if name == 'variant':
-            default = source.get(VARIANT_DEFAULT_PROPERTY, default)
+        default = function_property_default(source, name)
         source[key] = default if isinstance(default, bool) else float(default)
         if not isinstance(default, bool):
             source.id_properties_ui(key).update(min=0, max=1, subtype='FACTOR')
@@ -1593,72 +1595,98 @@ def store_variant_default(armature, objects, model, selection):
                 ob[VARIANT_DEFAULT_PROPERTY] = value
 
 
-def add_object_functions(scene, ob, armature, functions, required):
-    """Bind the tag functions actually read by this consumer and their inputs."""
-    owner = armature if armature is not None else ob
+def builtin_function_aliases(scene, functions):
+    """Find exported functions that only forward a built-in control."""
     fps = scene.render.fps / scene.render.fps_base
-    pending = list(required)
-    mapped = {}
-    inputs = set()
-    while pending:
-        name = pending.pop()
-        if name in mapped or name in inputs:
-            continue
-        function = functions.get(name)
-        if function is None or name.startswith(ammo_names) or name.startswith(tether_name):
-            inputs.add(name)
+    aliases = {}
+    for name, function in functions.items():
+        if name.startswith(ammo_names + (tether_name,)) or name in game_functions:
             continue
         try:
-            mapping = object_function_expression(function, fps)
+            expression, inputs, _ = object_function_expression(function, fps)
+        except (ValueError, NotImplementedError):
+            continue
+        if len(inputs) != 1:
+            continue
+        variable, source = next(iter(inputs.items()))
+        builtin = game_functions.get(source)
+        if builtin is None or builtin.function_type == GameFunctionType.CONSTANT or source in functions:
+            continue
+        clamp = passthrough_clamp(expression, variable)
+        if clamp is not None:
+            aliases[name] = (source, clamp)
+    return aliases
+
+
+def function_driver_source(scene, ob, owner, name):
+    function = game_functions.get(name)
+    if function is not None and function.attribute_type == 'VIEW_LAYER':
+        return scene
+    return ob if name.startswith(ammo_names + (tether_name,)) else owner
+
+
+def add_object_functions(scene, ob, armature, functions, required, aliases=None):
+    """Initialize editable tag controls and bind their consumers."""
+    owner = armature if armature is not None else ob
+    aliases = aliases or {}
+    authored = required & functions.keys()
+    editable = {name for name in authored - aliases.keys() if not name.startswith(ammo_names + (tether_name,))}
+    initial_values = {}
+    resolving = set()
+
+    def initial_value(name):
+        function = game_functions.get(name)
+        source = scene if function is not None and function.attribute_type == 'VIEW_LAYER' else owner
+        if name in source:
+            return source[name]
+        if name in initial_values:
+            return initial_values[name]
+        fallback = function_property_default(source, name)
+        if name not in functions or name in resolving or name.startswith(ammo_names + (tether_name,)):
+            return fallback
+
+        resolving.add(name)
+        try:
+            fps = scene.render.fps / scene.render.fps_base
+            expression, dependencies, default = object_function_expression(functions[name], fps)
+            if default is None:
+                variables = {token: initial_value(channel) for token, channel in dependencies.items()}
+                default = evaluate_scalar_expression(expression, {'frame': 0, **variables})
         except (ValueError, NotImplementedError) as exc:
-            utils.print_warning(f'{owner.name}: could not preview object function {name!r} ({exc})')
-            inputs.add(name)
-            continue
-        if name in mapping[1].values():
-            # H1 usage names can alias their own built-in input, such as
-            # hover. The named input remains a control for the slot output.
-            inputs.add(name)
-            continue
-        mapped[name] = mapping
-        pending.extend(mapping[1].values())
+            utils.print_warning(f'{owner.name}: could not read the default for object function {name!r} ({exc})')
+            default = None
+        finally:
+            resolving.remove(name)
+        initial_values[name] = fallback if default is None else default
+        return initial_values[name]
 
-    if OBJECT_FUNCTION_PHASE in inputs:
-        if OBJECT_FUNCTION_PHASE not in owner:
-            owner[OBJECT_FUNCTION_PHASE] = random()
-        inputs.remove(OBJECT_FUNCTION_PHASE)
-    for name in sorted(inputs):
-        add_function(scene, name, name, ob, armature)
-    for name, (_, _, default) in mapped.items():
-        value = owner.get(name)
-        if value is None or isinstance(value, (bool, int)):
-            owner[name] = float(default if default is not None else value or 0.0)
+    # Sample the authored mapping once so preview controls start at the tag's
+    # default and can subsequently be edited or keyframed on the rig.
+    for name in sorted(editable):
+        if name not in owner:
+            owner[name] = float(initial_value(name))
             owner.id_properties_ui(name).update(min=0, max=1, subtype='FACTOR')
-    for name, (expression, dependencies, default) in mapped.items():
-        if default is None:
-            curve = owner.driver_add(f'["{bpy.utils.escape_identifier(name)}"]')
-            driver = curve.driver
-            while driver.variables:
-                driver.variables.remove(driver.variables[0])
-            for token, source in dependencies.items():
-                var = driver.variables.new()
-                var.name = token
-                var.type = 'SINGLE_PROP'
-                func = game_functions.get(source)
-                from_scene = func is not None and func.attribute_type == 'VIEW_LAYER'
-                var.targets[0].id_type = 'SCENE' if from_scene else 'OBJECT'
-                var.targets[0].id = scene if from_scene else owner
-                var.targets[0].data_path = f'["{bpy.utils.escape_identifier(source)}"]'
-            set_scalar_driver_expression(owner, curve, expression)
-        if ob != owner and name in required:
-            ob[name] = owner[name]
-            bind_property_driver(ob, owner, name)
-    if mapped:
-        authored = set(owner.get(OBJECT_FUNCTIONS_PROPERTY, '').split(',')) - {''}
-        owner[OBJECT_FUNCTIONS_PROPERTY] = ','.join(sorted(authored | mapped.keys()))
-    refresh_driver_dependencies(owner)
+    for name in sorted(required):
+        alias = aliases.get(name)
+        if alias is None:
+            add_function(scene, name, name, ob, armature)
+            continue
+        source, clamp = alias
+        target = function_driver_source(scene, ob, owner, source)
+        if ob != owner or target != scene:
+            add_function(scene, source, source, ob, armature)
+        if ob != owner:
+            ob[name] = float(target[source])
+            ob.id_properties_ui(name).update(min=0, max=1, subtype='FACTOR')
+            bind_property_driver(ob, target, name, source, clamp=clamp)
+    for target in dict.fromkeys((owner, ob)):
+        tag_controls = editable if target == owner else editable | (authored & aliases.keys())
+        if tag_controls:
+            names = set(target.get(OBJECT_FUNCTIONS_PROPERTY, '').split(',')) - {''}
+            target[OBJECT_FUNCTIONS_PROPERTY] = ','.join(sorted(names | tag_controls))
 
 
-def bind_sequence_drivers(scene, ob, slot_index):
+def bind_sequence_drivers(scene, ob, slot_index, armature, aliases):
     """Bind every sequence texture, including copied and reused materials."""
     import ast
 
@@ -1679,7 +1707,7 @@ def bind_sequence_drivers(scene, ob, slot_index):
                 or curve.data_path.startswith('["_foundry_driver_')]
 
     material = ob.material_slots[slot_index].material
-    owner = ob.parent if ob.parent is not None else ob
+    owner = armature if armature is not None else ob
     if any(var.targets[0].id_type != 'NODETREE' and var.targets[0].id is not None
            and var.targets[0].id not in {owner, ob, scene}
            for _, tree in sequence_trees(material) for curve in sequence_curves(tree)
@@ -1707,12 +1735,13 @@ def bind_sequence_drivers(scene, ob, slot_index):
                     var.targets[0].id = tree
                     continue
                 name = ast.literal_eval(var.targets[0].data_path[1:-1])
-                add_function(scene, name, name, ob, ob.parent)
-                func = game_functions.get(name)
-                from_scene = func is not None and func.attribute_type == 'VIEW_LAYER'
-                target = scene if from_scene else owner
+                if name in aliases:
+                    target = ob
+                else:
+                    add_function(scene, name, name, ob, armature)
+                    target = function_driver_source(scene, ob, owner, name)
                 refresh_driver_dependencies(target)
-                var.targets[0].id_type = 'SCENE' if from_scene else 'OBJECT'
+                var.targets[0].id_type = 'SCENE' if target == scene else 'OBJECT'
                 var.targets[0].id = target
         refresh_driver_dependencies(tree)
     return material
@@ -2336,6 +2365,15 @@ class NWO_Import(bpy.types.Operator):
             )
             return {'CANCELLED'} if 'CANCELLED' in result else {'FINISHED'}
 
+        self._output_started = False
+        self._output_outcome = 'failed'
+        try:
+            return self._execute_import(context)
+        finally:
+            if self._output_started:
+                foundry_output.operation_event('end', state=self._output_outcome)
+
+    def _execute_import(self, context):
         global deferred_ops
         deferred_ops = []
         scene_nwo = utils.get_scene_props()
@@ -2392,7 +2430,9 @@ class NWO_Import(bpy.types.Operator):
 
         with import_mips(self.use_mips), TemporaryDirectory(prefix="foundry_import_info_") as import_info_directory, utils.ExportManager():
             utils.clear_output()
-            
+            foundry_output.operation_event('begin', operation='Import')
+            self._output_started = True
+
             if not self.place_at_mouse and scene_nwo_export.show_output:
                 utils.show_output()  # open Foundry Output so users can see progress
                 scene_nwo_export.show_output = False
@@ -2436,6 +2476,17 @@ class NWO_Import(bpy.types.Operator):
                 
                 imported_animations = []
                 current_animations = set(scene_nwo.animations[:])
+
+                deferred_types = {'bitmap', 'camera_track'}
+                imports_files = bool(importer.extensions - deferred_types) or self.place_at_mouse
+                imports_later = bool(importer.extensions & deferred_types)
+                files_end = 0.04
+                if imports_files:
+                    files_end = 0.62 if imports_later else 0.80
+                    if not self.build_blender_materials:
+                        files_end += 0.10
+                    foundry_output.operation_stage('Importing files', 0.04, files_end)
+                materials_end = (0.80 if imports_files else 0.08) if imports_later else 0.94
 
                 if 'sidecar' in importer.extensions:
                     objects, actions = importer.import_sidecar_files(
@@ -3255,26 +3306,39 @@ class NWO_Import(bpy.types.Operator):
                     for sdata in scene_datas:
                         add_scene_data_to_nla(sdata, scene_nwo)
                 
+                foundry_output.operation_stage('Setting up materials', files_end, materials_end)
                 setup_materials(context, importer, starting_materials, imported_objects, self.build_blender_materials, self.always_extract_bitmaps, importer.emissive_meshes)
-                        
+
+                camera_start = materials_end
                 if 'bitmap' in importer.extensions:
                     bitmap_files = importer.sorted_filepaths["bitmap"]
                     if not bitmap_files:
                         self.nothing_imported = True
                     else:
+                        bitmap_end = 0.94
+                        if 'camera_track' in importer.extensions:
+                            bitmap_end = materials_end + 0.8 * (bitmap_end - materials_end)
+                        extract_end = bitmap_end
+                        if self.import_images_to_blender:
+                            extract_end = materials_end + 0.8 * (bitmap_end - materials_end)
+                        foundry_output.operation_stage('Extracting bitmaps', materials_end, extract_end)
                         extracted_bitmaps = importer.extract_bitmaps(bitmap_files, self.extracted_bitmap_format)
                         if self.import_images_to_blender:
+                            foundry_output.operation_stage('Loading bitmaps', extract_end, bitmap_end)
                             importer.load_bitmaps(extracted_bitmaps, self.images_fake_user)
+                        camera_start = bitmap_end
                                     
                         self.report({'INFO'}, f"Extracted {'and imported' if self.import_images_to_blender else ''} {len(bitmap_files)} bitmaps")
                         
                 if 'camera_track' in importer.extensions:
+                    foundry_output.operation_stage('Importing camera tracks', camera_start, 0.94)
                     camera_track_files = importer.sorted_filepaths["camera_track"]
                     cameras, actions = importer.import_camera_tracks(camera_track_files, self.camera_track_animation_scale)
                     
                     if scene_nwo.animations:
                         scene_nwo.active_animation_index = len(scene_nwo.animations) - 1
                         
+                foundry_output.operation_stage('Finalizing import', 0.94, 0.99)
                 if self.generate_frames and imported_animations and 'jma' in importer.extensions:
                     generator = FrameGenerator(a for a in scene_nwo.animations if a not in current_animations)
                     generator.generate()
@@ -3382,6 +3446,10 @@ class NWO_Import(bpy.types.Operator):
         
         clear_cache()
         utils.clear_external_project()
+        if self.user_cancelled:
+            self._output_outcome = 'cancelled'
+        elif not failed and not self.nothing_imported:
+            self._output_outcome = 'success'
         if self.cancel_on_failure and (failed or self.nothing_imported):return {'CANCELLED'}
         return {'FINISHED'}
     
@@ -5093,7 +5161,7 @@ class NWOImporter:
                                         if has_change_colors:
                                             self._apply_change_color_properties(ob, change_colors)
 
-                                        if ob.type == 'MESH':
+                                        if ob.type in {'ARMATURE', 'MESH'}:
                                             self.obs_for_props[ob] = functions
                                     
                                     if not is_game_object:    
@@ -5476,7 +5544,7 @@ class NWOImporter:
                             if has_change_colors:
                                 self._apply_change_color_properties(ob, change_colors)
 
-                            if ob.type == 'MESH':
+                            if ob.type in {'ARMATURE', 'MESH'}:
                                 self.obs_for_props[ob] = functions
                                 
                         if ob.type == 'ARMATURE':
@@ -8385,8 +8453,11 @@ def setup_materials(context: bpy.types.Context, importer: NWOImporter, starting_
             print('Building Blender materials from shader tags')
 
         processed_shader_paths = {}
-        
-        for mat in new_materials:
+
+        material_count = len(new_materials)
+        progress_label = "--- Building Blender materials"
+        for index, mat in enumerate(new_materials):
+            utils.update_job_count(progress_label, "", index, material_count)
             if not mat.users:
                 bpy.data.materials.remove(mat)
                 continue
@@ -8435,27 +8506,67 @@ def setup_materials(context: bpy.types.Context, importer: NWOImporter, starting_
                                 mat.nwo.set_shader_type('.' + family, importer.target_game)
                                 break
         
+        if material_count:
+            utils.update_job_count(progress_label, "", material_count, material_count)
+
         # Geometry and cached shader copies now exist. Resolve water UV names
         # before binding object drivers, including reused water materials.
         from ..tags.water_coordinates import bind_water_materials
         bind_water_materials({ob.data for ob in imported_objects if ob.type == 'MESH'})
 
+    material_consumers = {}
+    rig_functions = defaultdict(set)
+    aliases_by_functions = {}
+
+    def aliases_for(functions, owner):
+        if not functions or owner is None or owner.type != 'ARMATURE':
+            return {}
+        key = id(functions)
+        if key not in aliases_by_functions:
+            aliases_by_functions[key] = builtin_function_aliases(context.scene, functions)
+        return aliases_by_functions[key]
+
     for ob in imported_objects:
+        functions = importer.obs_for_props.get(ob, {})
+        if ob.type == 'ARMATURE':
+            if functions:
+                add_object_functions(context.scene, ob, None, functions, functions.keys(),
+                                     aliases_for(functions, ob))
+            continue
         slots = [(index, slot.material) for index, slot in enumerate(ob.material_slots)
                  if slot.material is not None and slot.material.node_tree is not None]
         required = {name.strip() for _, material in slots
                     for names in (material.nwo.game_functions, material.nwo.object_functions)
                     for name in names.split(',') if name.strip()}
+        render_mesh = ob.type == 'MESH' and (
+            ob in importer.obs_for_props or ob.data.nwo.mesh_type == '_connected_geometry_mesh_type_default')
+        rig = utils.ultimate_armature_parent(ob) if render_mesh else None
+        if rig is not None:
+            rig_functions[rig].update(required)
+        material_consumers[ob] = slots, required, functions, rig
+
+    for ob, (slots, required, functions, rig) in material_consumers.items():
+        owner = rig if rig is not None else ob.parent
+        if rig is not None:
+            # Every render mesh shares the rig controls, including meshes
+            # whose current shaders do not use a particular function.
+            required.update(rig_functions[rig])
+            rig_definitions = importer.obs_for_props.get(rig, {})
+            required.update(rig_definitions)
+            functions = functions or rig_definitions
+        required.update(functions)
+        aliases = aliases_for(functions, owner)
         if required:
-            add_object_functions(context.scene, ob, ob.parent, importer.obs_for_props.get(ob, {}), required)
+            add_object_functions(context.scene, ob, owner, functions, required, aliases)
         for index, _ in slots:
-            bind_sequence_drivers(context.scene, ob, index)
+            bind_sequence_drivers(context.scene, ob, index, owner, aliases)
 
     for attachment in importer.attachments:
         if attachment.function_names:
             for ob in attachment.objects:
                 add_object_functions(context.scene, ob, attachment.armature,
-                                     attachment.object_functions, attachment.function_names)
+                                     attachment.object_functions, attachment.function_names,
+                                     aliases_for(attachment.object_functions, attachment.armature))
                         
     if build_materials:
         # Shader building only updates materials. Resolve mesh face properties
