@@ -14,12 +14,13 @@ def controller_bone(armature):
     return armature.pose.bones.get(name) if name else None
 
 
-def ensure_controller(armature):
+def ensure_controller(armature, *, add_shape=True):
     from ..tools.rigging import ensure_imported_control_shapes
 
     existing = controller_bone(armature)
     if existing is not None:
-        ensure_imported_control_shapes(armature, existing, reach_fp_fix=False)
+        if add_shape:
+            ensure_imported_control_shapes(armature, existing, reach_fp_fix=False)
         return existing.name
     utils.set_object_mode(bpy.context)
     utils.set_active_object(armature)
@@ -43,7 +44,8 @@ def ensure_controller(armature):
     armature.nwo.biped_controller_bone = name
     pedestal = armature.pose.bones[name]
     pedestal.rotation_mode = 'QUATERNION'
-    ensure_imported_control_shapes(armature, pedestal, reach_fp_fix=False)
+    if add_shape:
+        ensure_imported_control_shapes(armature, pedestal, reach_fp_fix=False)
     return name
 
 

@@ -5,6 +5,7 @@ material creation occurs here. VirtualScene adapters belong at the boundary.
 """
 from dataclasses import dataclass, field
 from collections import defaultdict, deque
+from io import StringIO
 from pathlib import Path
 import math
 import re
@@ -197,6 +198,15 @@ class JMS:
         except UnicodeDecodeError:
             with path.open(encoding='cp1252') as stream:
                 return cls.read(stream, path.stem)
+
+    @classmethod
+    def from_bytes(cls, data, name=''):
+        encoding = 'utf-16' if data.startswith((b'\xff\xfe', b'\xfe\xff')) else 'utf-8-sig'
+        try:
+            content = data.decode(encoding)
+        except UnicodeDecodeError:
+            content = data.decode('cp1252')
+        return cls.read(StringIO(content, newline=None), name)
 
     @classmethod
     def read(cls, stream, name=''):
