@@ -66,14 +66,14 @@
       "HR_Helmet_EVAC_Base": "emile",
       "HR_Helmet_EVAC_CNM": "emile_a",
       "HR_Helmet_EVAC_UAHUL3": "emile_b",
-      "HR_Helmet_GRD_Base": "cndmnd",
-      "HR_Helmet_GRD_OPTREX": "cndmnd_a",
-      "HR_Helmet_GRD_CBRN": "cndmnd_b",
-      "HR_Helmet_GRD_OPTREX_CBRN": "cndmnd_c",
-      "HR_Helmet_Mariner_Base": "hilands",
-      "HR_Helmet_Mariner_DEFIANT": "hilands_a",
-      "HR_Helmet_Mariner_MISTERCHIEF": "hilands_b",
-      "HR_Helmet_Mariner_OPTREX": "hilands_c",
+      "HR_Helmet_GRD_Base": "hilands",
+      "HR_Helmet_GRD_OPTREX": "hilands_a",
+      "HR_Helmet_GRD_CBRN": "hilands_b",
+      "HR_Helmet_GRD_OPTREX_CBRN": "hilands_c",
+      "HR_Helmet_Mariner_Base": "cndmnd",
+      "HR_Helmet_Mariner_DEFIANT": "cndmnd_a",
+      "HR_Helmet_Mariner_MISTERCHIEF": "cndmnd_b",
+      "HR_Helmet_Mariner_OPTREX": "cndmnd_c",
       "HR_Helmet_Belos_CORINTHIAN": "s8_helmet_belos_corinthian",
       "HR_Helmet_Belos_BISHOP": "s8_helmet_belos_bishop",
       "HR_Helmet_Belos_TRANSVERSE": "s8_helmet_belos_transverse",
@@ -183,17 +183,23 @@
       "HR_Elite_Officer": "officer",
       "HR_SpartanArmorEffect_Default": "default_armor",
       "HR_SpartanArmorEffect_BirthdayParty": "halo_bday",
+      "HR_SpartanArmorEffect_HeartAttack": "heart_attack",
       "HR_SpartanArmorEffect_Hearts": "heart_attack",
       "HR_SpartanArmorEffect_Pestilence": "pestilence",
       "HR_SpartanArmorEffect_InclementWeather": "storm",
+      "HR_SpartanArmorEffect_Flames": "legendary_flame",
       "HR_SpartanArmorEffect_Legendary": "legendary_flame",
+      "HR_SpartanArmorEffect_BlueFlames": "eternal_flame",
       "HR_SpartanArmorEffect_Eternal": "eternal_flame",
       "HR_EliteArmorEffect_Default": "default_armor",
       "HR_EliteArmorEffect_BirthdayParty": "halo_bday",
+      "HR_EliteArmorEffect_HeartAttack": "heart_attack",
       "HR_EliteArmorEffect_Hearts": "heart_attack",
       "HR_EliteArmorEffect_Pestilence": "pestilence",
       "HR_EliteArmorEffect_InclementWeather": "storm",
+      "HR_EliteArmorEffect_Flames": "legendary_flame",
       "HR_EliteArmorEffect_Legendary": "legendary_flame",
+      "HR_EliteArmorEffect_BlueFlames": "eternal_flame",
       "HR_EliteArmorEffect_Eternal": "eternal_flame"
     },
     "halo3": {
@@ -1428,6 +1434,11 @@
     }
   },
   "unavailable_selections": {
+    "reach": {
+      "HR_Helmet_Belos_BISHOP": {
+        "reason": "HR_Helmet_Belos_BISHOP is listed in the MCC catalog, but this Reach tag set has no matching helmet selection"
+      }
+    },
     "halo3": {
       "H3E_Helmet_Knight": {
         "label": "CHIGOE",
