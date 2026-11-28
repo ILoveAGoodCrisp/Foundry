@@ -3341,6 +3341,15 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
         description="Describe the forward axis of existing coordinates. Use Convert Scene Coordinates to change it while preserving in-game orientation",
     )
 
+    export_visible_only: bpy.props.BoolProperty(
+        name="Visible Only", default=False, options=set(),
+        description="Treat objects hidden in the current view layer or viewport as non-export",
+    )
+    export_selected_only: bpy.props.BoolProperty(
+        name="Selected Only", default=False, options=set(),
+        description="Treat objects that are not selected in the current view layer as non-export",
+    )
+
     halo2_multi_model_type: bpy.props.EnumProperty(
         name="Object Type",
         description="Tag created for each exported collection",
