@@ -1787,6 +1787,9 @@ class ShaderTag(BlenderTag, TagDocument):
             function.input = function.input or 'one'
             function.range = self.value(animation, 'range name')
             function.time_period = float(self.value(animation, 'time period'))
+            if kind == 'color':
+                from .halo2_shader_io import color_animation_source
+                function.h2_color_animation = color_animation_source(animation, self.value(element, 'name'))
             return function
 
     def _to_nodes_halo1_group(self, blender_material: bpy.types.Material, shader_type: str):
@@ -2928,8 +2931,8 @@ class ShaderTag(BlenderTag, TagDocument):
             from .halo2_illumination import illum_detail_group
             group_tree = illum_detail_group()
         if group_tree is None:
-            if 'change_color' in template_name:
-                utils.print_warning(f'Halo 2 template {template_name} has no reviewed node group; using Basic H2 shader')
+            if template_name:
+                utils.print_warning(f'Halo 2 template {template_name} has no Blender node group; using Basic H2 shader')
             group_tree = import_resource('h2_nodes', 'Basic H2 shader')
         if group_tree is None:
             utils.print_warning('Missing Basic H2 shader node group in h2_nodes.blend')
@@ -3019,6 +3022,11 @@ class ShaderTag(BlenderTag, TagDocument):
                     image.image = mask_image
                     set_bitmap_color_space(image.image, DATA)
                     image.image.alpha_mode = 'CHANNEL_PACKED'
+                elif name == 'self_illum_map' and image.image.alpha_mode != 'CHANNEL_PACKED':
+                    # The pass reads RGB independently. Some H2 glow maps have
+                    # an all-zero alpha channel, including the Elite's arms.
+                    image.image = image.image.copy()
+                    image.image.alpha_mode = 'CHANNEL_PACKED'
                 if image.type == 'TEX_IMAGE':
                     modes = address_modes.get(name)
                     if name == 'foreground_map':
@@ -3055,7 +3063,7 @@ class ShaderTag(BlenderTag, TagDocument):
                     if texcoord is None:
                         texcoord = nodes.new('ShaderNodeTexCoord')
                         texcoord.location = (-1000, 0)
-                    vector = texcoord.outputs['Reflection' if reflection else 'UV']
+                    vector = texcoord.outputs['Reflection' if reflection else 'Generated' if self.generated_uvs else 'UV']
                     if not reflection:
                         mapping = nodes.new('ShaderNodeMapping')
                         mapping.location = (-700, image.location.y)
@@ -3963,6 +3971,8 @@ class ShaderTag(BlenderTag, TagDocument):
         function = tree.nodes.new('ShaderNodeGroup')
         function.node_tree = group
         function.label = end_input.name + ' function'
+        if hasattr(data, 'h2_color_animation'):
+            function['h2_color_animation'] = json.dumps(data.h2_color_animation)
         tree.links.new(function.outputs[0], end_input)
         for name in function_attributes(group):
             (self.game_functions if name in game_functions else self.object_functions).add(name)
