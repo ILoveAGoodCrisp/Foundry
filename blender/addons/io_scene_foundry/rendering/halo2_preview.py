@@ -4,6 +4,7 @@ The resource libraries remain unchanged, including for files linking to them.
 Only the import path opts into these copies. MCC photon formulas are preserved.
 """
 import bpy
+import json
 from pathlib import Path
 import re
 
@@ -31,7 +32,11 @@ def import_resource(library, name):
             return None
         destination.node_groups = [name]
     group = destination.node_groups[0]
-    if not link:
+    if library == 'h2_nodes':
+        passes = json.loads(group.get('h2_source_passes', '[]'))
+        group = with_default_self_illumination(group, passes)
+        group = with_sphere_specular(group, passes)
+    if group.library is None:
         group['foundry_h2_resource_name'] = name
     _resources[key] = group
     return group
@@ -50,6 +55,107 @@ def display_rays(tree):
     tree.links.new(a.outputs[0], b.inputs[0])
     tree.links.new(ray.outputs['Is Transmission Ray'], b.inputs[1])
     return b.outputs[0]
+
+
+def with_default_self_illumination(source, passes):
+    """Supply the additive pass for templates missing it in the preview library."""
+    if not any(entry['layer'] == 'self-illumination' and
+               entry['path'].replace('\\', '/').endswith('/default_self_illumination')
+               for entry in passes):
+        return source
+    inputs = {socket.name for socket in source.interface.items_tree
+              if socket.item_type == 'SOCKET' and socket.in_out == 'INPUT'}
+    if {'self_illum_map.rgb', 'self_illum_color'} & inputs:
+        return source
+
+    tree = source.copy()
+    tree.name = source.name + ' [self illumination]'
+    for name, default in (('self_illum_map.rgb', (0.0, 0.0, 0.0, 1.0)),
+                          ('self_illum_color', (1.0, 1.0, 1.0, 1.0))):
+        tree.interface.new_socket(name=name, in_out='INPUT',
+                                  socket_type='NodeSocketColor').default_value = default
+    output = next(node for node in tree.nodes if node.type == 'GROUP_OUTPUT' and node.is_active_output)
+    surface = output.inputs['Shader']
+    base = surface.links[0].from_socket
+    parameters = tree.nodes.new('NodeGroupInput')
+    parameters.label = 'Self-illumination parameters'
+    tint = tree.nodes.new('ShaderNodeGamma')
+    tint.label = 'Halo 2 tint to linear'
+    tint.inputs['Gamma'].default_value = 2.2
+    tree.links.new(parameters.outputs['self_illum_color'], tint.inputs['Color'])
+    color = tree.nodes.new('ShaderNodeVectorMath')
+    color.operation = 'MULTIPLY'
+    color.label = 'Self-illumination texture × tint'
+    tree.links.new(parameters.outputs['self_illum_map.rgb'], color.inputs[0])
+    tree.links.new(tint.outputs[0], color.inputs[1])
+    emission = tree.nodes.new('ShaderNodeEmission')
+    emission.label = 'Self illumination'
+    tree.links.new(color.outputs[0], emission.inputs['Color'])
+    tree.links.new(display_rays(tree), emission.inputs['Strength'])
+    combine = tree.nodes.new('ShaderNodeAddShader')
+    tree.links.new(base, combine.inputs[0])
+    tree.links.new(emission.outputs[0], combine.inputs[1])
+    tree.links.new(combine.outputs[0], surface)
+    from ..tools.node_layout import layout_nodes
+    layout_nodes(tree)
+    return tree
+
+
+def with_sphere_specular(source, passes):
+    """Restore direct specular for templates built on the Basic H2 group."""
+    if not any(entry['layer'] == 'specular' and
+               entry['path'].replace('\\', '/').endswith('/default_light_combined_tangentspace_specular_sphere')
+               for entry in passes):
+        return source
+    inputs = {socket.name for socket in source.interface.items_tree
+              if socket.item_type == 'SOCKET' and socket.in_out == 'INPUT'}
+    if {'specular_color', 'specular_glancing_color'} & inputs:
+        return source
+    basic = next((node for node in source.nodes if node.type == 'GROUP' and node.node_tree and
+                  re.sub(r'\.\d{3,}$', '', node.node_tree.name) == 'Basic H2 shader'), None)
+    if basic is None:
+        return source
+    lighting = import_resource('h2_nodes', '.H2 source opaque surface')
+    if lighting is None:
+        return source
+
+    tree = source.copy()
+    tree.name = source.name + ' [specular]'
+    for name, default in (('specular_color', (1.0, 1.0, 1.0, 1.0)),
+                          ('specular_glancing_color', (0.705882, 0.701961, 0.741176, 1.0))):
+        tree.interface.new_socket(name=name, in_out='INPUT',
+                                  socket_type='NodeSocketColor').default_value = default
+    controls = tree.nodes.new('NodeGroupInput')
+    controls.label = 'Specular parameters'
+    lobe = tree.nodes.new('ShaderNodeGroup')
+    lobe.node_tree = lighting
+    lobe.label = 'Halo 2 direct specular'
+    # Reuse the view tint, normal reconstruction and glossy lobe. Zero
+    # albedo, reflection and illumination leave only direct specular.
+    lobe.inputs['base_map.rgb'].default_value = (0.0, 0.0, 0.0, 1.0)
+    for name in ('specular_color', 'specular_glancing_color'):
+        tree.links.new(controls.outputs[name], lobe.inputs[name])
+    mask = tree.nodes.new('ShaderNodeMath')
+    mask.operation = 'MULTIPLY'
+    mask.label = 'Base times detail alpha'
+    base_inputs = tree.nodes[basic.name].inputs
+    for destination, name in ((lobe.inputs['bump_map'], 'bump_map'),
+                              (mask.inputs[0], 'base_map.a'), (mask.inputs[1], 'detail_map.a')):
+        port = base_inputs[name]
+        if port.is_linked:
+            tree.links.new(port.links[0].from_socket, destination)
+        else:
+            destination.default_value = port.default_value
+    tree.links.new(mask.outputs[0], lobe.inputs['base_map.a'])
+    output = next(node for node in tree.nodes if node.type == 'GROUP_OUTPUT' and node.is_active_output)
+    surface = output.inputs['Shader']
+    combine = tree.nodes.new('ShaderNodeAddShader')
+    tree.links.new(surface.links[0].from_socket, combine.inputs[0])
+    tree.links.new(lobe.outputs['Shader'], combine.inputs[1])
+    tree.links.new(combine.outputs[0], surface)
+    from ..tools.node_layout import layout_nodes
+    layout_nodes(tree)
+    return tree
 
 
 def corrected_group(source, copies):
