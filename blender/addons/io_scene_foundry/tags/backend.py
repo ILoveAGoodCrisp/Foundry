@@ -23,6 +23,7 @@ class BlamTagsModule(Protocol):
     """Runtime module surface used by the backend's lazy wheel import."""
 
     TagFile: type[blam_tags.TagFile]
+    TagReadError: type[Exception]
 
     def format_group_tag(self, tag: int) -> str: ...
 
@@ -177,15 +178,19 @@ class TagDocument:
             self._tag = self.api.TagFile.new(schema)
             self.tag_has_changes = True
         else:
-            if game in {'halo1', 'halo2'}:
-                if not schema.is_file():
-                    raise FileNotFoundError(f'Missing blam-tags schema: {schema}')
-                self._tag = self.api.TagFile.read_classic(self.system_path, schema)
-            else:
-                from .scenario_save_history import current, read_bytes
-                scope = current()
-                self._tag = (self.api.TagFile.read_from_bytes(read_bytes(self.system_path))
-                             if scope and self.system_path in scope.reads else self.api.TagFile.read(self.system_path))
+            try:
+                if game in {'halo1', 'halo2'}:
+                    if not schema.is_file():
+                        raise FileNotFoundError(f'Missing blam-tags schema: {schema}')
+                    self._tag = self.api.TagFile.read_classic(self.system_path, schema)
+                else:
+                    from .scenario_save_history import current, read_bytes
+                    scope = current()
+                    self._tag = (self.api.TagFile.read_from_bytes(read_bytes(self.system_path))
+                                 if scope and self.system_path in scope.reads else self.api.TagFile.read(self.system_path))
+            except self.api.TagReadError as exc:
+                exc.add_note(f'Failed to read tag: {self.system_path}')
+                raise
         self.valid = True
 
     @property
