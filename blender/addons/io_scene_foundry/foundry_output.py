@@ -1,3 +1,5 @@
+from contextlib import contextmanager
+from contextvars import ContextVar
 import ctypes
 from ctypes import wintypes
 import json
@@ -9,6 +11,7 @@ import sys
 import tempfile
 import threading
 import time
+import xml.etree.ElementTree as ET
 
 import bpy
 
@@ -35,6 +38,7 @@ _mute_depth = 0
 _tool_job_handle = None
 _tool_kernel32 = None
 _cancel_monitor = None
+_operation_range = ContextVar("foundry_output_range", default=None)
 
 
 def _ensure_tool_job():
@@ -503,6 +507,45 @@ def clear():
 def child_stream():
     """Return the binary session stream suitable for subprocess stdout/stderr."""
     return _log_stream
+
+
+def operation_event(event, **attributes):
+    """Send an operation boundary or stage label to the output viewer."""
+    if event == "begin":
+        _operation_range.set((0.0, 1.0))
+    elif event == "end":
+        _operation_range.set(None)
+    attributes.update(event=event, timestamp=str(time.monotonic()))
+    record = ET.Element("foundry_operation", attributes)
+    _write_bytes(b"\n" + ET.tostring(record, encoding="utf-8") + b"\n")
+
+
+def _scale_progress(bounds, start, end):
+    offset, limit = bounds
+    span = limit - offset
+    return offset + span * start, offset + span * end
+
+
+@contextmanager
+def operation_range(start, end):
+    """Assign part of the operation to a child export in a batch."""
+    bounds = _operation_range.get()
+    if bounds is None:
+        yield
+        return
+    token = _operation_range.set(_scale_progress(bounds, start, end))
+    try:
+        yield
+    finally:
+        _operation_range.reset(token)
+
+
+def operation_stage(message, start, end):
+    """Report a completed checkpoint and bound the next stage's counters."""
+    bounds = _operation_range.get()
+    if bounds is not None:
+        start, end = _scale_progress(bounds, start, end)
+        operation_event("stage", message=message, start=f"{start:.6f}", end=f"{end:.6f}")
 
 
 def watch_file(path, label=None):
