@@ -41,6 +41,29 @@ ANIMATION_FORMATS = (
 )
 
 
+MESH_EXPORT_VERSIONS = {
+    format_name: tuple(sorted({
+        versions[index] for versions in VERSIONS.values() if versions[index] is not None
+    }))
+    for index, format_name in enumerate(('jms', 'ass'))
+}
+
+
+def mesh_version_dropdown(format_name):
+    versions = MESH_EXPORT_VERSIONS[format_name]
+
+    def set_version(self, version):
+        self.version = version
+
+    # Keep the integer version as the stored property for existing scripts and presets.
+    return EnumProperty(
+        name='Version', description=f'{format_name.upper()} file version',
+        items=tuple((str(version), str(version), '', version) for version in versions),
+        get=lambda self: self.version if self.version in versions else versions[-1],
+        set=set_version, options={'SKIP_SAVE'},
+    )
+
+
 class SettingsView:
     """Local overrides keep export options out of the saved asset settings."""
     def __init__(self, source, **overrides):
@@ -430,7 +453,7 @@ class StandaloneExport:
         if self.format != 'gr2':
             format_box = layout.box()
             format_box.label(text='Format')
-            format_box.prop(self, 'version')
+            format_box.prop(self, 'version_choice' if self.format in MESH_EXPORT_VERSIONS else 'version')
             if self.format == 'jma':
                 format_box.prop(self, 'animation_format')
 
@@ -439,6 +462,12 @@ class StandaloneExport:
         try:
             if self.format != 'gr2' and not self.properties.is_property_set('version'):
                 self.version = project_versions(context)[{'jms': 0, 'ass': 1, 'jma': 2}[self.format]]
+            supported_versions = MESH_EXPORT_VERSIONS.get(self.format)
+            if supported_versions is not None and self.version not in supported_versions:
+                raise ExportCancelled(
+                    f'Unsupported {self.format.upper()} export version {self.version}. '
+                    'Select a version from the Format menu.'
+                )
             filepath = Path(bpy.path.abspath(self.filepath))
             if self.format == 'jma':
                 filepath = filepath.with_suffix('.' + self.animation_format)
@@ -472,7 +501,8 @@ class NWO_ExportJMS(StandaloneExport, bpy.types.Operator, ExportHelper):
     format = 'jms'
     filename_ext = '.jms'
     filter_glob: StringProperty(default='*.jms', options={'HIDDEN'})
-    version: IntProperty(name='Version', description='JMS file version; initialized from the project default', default=8213, min=8197, max=8213)
+    version: IntProperty(name='Version', default=8213)
+    version_choice: mesh_version_dropdown('jms')
 
 
 class NWO_ExportASS(StandaloneExport, bpy.types.Operator, ExportHelper):
@@ -482,7 +512,8 @@ class NWO_ExportASS(StandaloneExport, bpy.types.Operator, ExportHelper):
     format = 'ass'
     filename_ext = '.ass'
     filter_glob: StringProperty(default='*.ass', options={'HIDDEN'})
-    version: IntProperty(name='Version', description='ASS file version; initialized from the project default', default=7, min=1, max=7)
+    version: IntProperty(name='Version', default=7)
+    version_choice: mesh_version_dropdown('ass')
 
 
 def update_animation_format(self, context):

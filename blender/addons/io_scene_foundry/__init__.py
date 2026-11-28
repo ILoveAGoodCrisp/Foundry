@@ -9,7 +9,7 @@ from . import export
 from . import keymap
 from . import icons
 from . import preferences
-from . import preference_store
+from . import preference_store, object_type_defaults
 
 modules = [
     preferences,
@@ -33,10 +33,12 @@ def register():
     if addon is not None:
         preference_store.restore(addon.preferences)
     startup.load_projects()
+    object_type_defaults.register()
     from .tags import detail_mip_lod
     detail_mip_lod.register()
 
 def unregister():
+    object_type_defaults.unregister()
     from .game import h1_tag_reload
     h1_tag_reload.stop_all()
     addon = bpy.context.preferences.addons.get(__package__)

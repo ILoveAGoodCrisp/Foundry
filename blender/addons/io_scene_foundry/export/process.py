@@ -384,8 +384,11 @@ class ExportScene:
         self.collision_physics_regions_perms = defaultdict(set)
         self.collection_view_layers_to_restore = {}
         self.auto_bsp_assigner = None
-        
-    def ready_scene(self, collection_view_layer=None):
+        self.object_scope = None
+
+    def ready_scene(self, collection_view_layer=None, *, object_scope=None):
+        self.object_scope = (utils.export_object_scope(self.context, self.scene_settings)
+                             if object_scope is None else object_scope)
         # Annoying but need to loop all instancers and set them to not instance if they are intended as markers
         preview_sources = utils.decorator_preview_sources()
         self.marker_instancers = [ob for ob in bpy.data.objects if ob.type == 'EMPTY' and ob.instance_type == 'COLLECTION'
@@ -434,25 +437,33 @@ class ExportScene:
         
     def get_initial_export_objects(self):
         self.temp_objects = set()
+        self.collection_map = utils.create_parent_mapping(self.context)
+        collection_map = self.collection_map
+        object_scope = self.object_scope
         main_armature = None
-        if self.collection_armature:
-            # Each bulk child has its own visible rig. The scene-wide rig can
-            # belong to a different, currently excluded collection.
+        if self.collection_armature or (self.uses_main_armature and object_scope is not None):
             rigs = [ob for ob in self.context.view_layer.objects
-                    if ob.type == 'ARMATURE' and ob.nwo.export_this]
-            if len(rigs) > 1:
+                    if ob.type == 'ARMATURE' and ob.nwo.export_this
+                    and (object_scope is None
+                         or not utils.ignore_for_export_fast(ob, collection_map, ob, object_scope))]
+            if self.collection_armature and len(rigs) > 1:
                 raise ExportCancelled('Each Crates collection must contain at most one armature')
-            main_armature = rigs[0] if rigs else None
+            if rigs:
+                saved_rig = self.scene_settings.main_armature
+                if saved_rig in rigs:
+                    main_armature = saved_rig
+                else:
+                    active = self.context.view_layer.objects.active
+                    main_armature = active if active in rigs else rigs[0]
         elif self.uses_main_armature:
             main_armature = utils.get_rig(self.context)
             if self.scene_settings.main_armature != main_armature:
                 self.scene_settings.main_armature = main_armature
+            if main_armature is None:
+                main_armature = utils.get_rig_prioritize_active(self.context)
 
         support_armatures = []
         self.export_objects = []
-            
-        if self.uses_main_armature and not main_armature and not self.collection_armature:
-            main_armature = utils.get_rig_prioritize_active(self.context)
 
         if (main_armature and not self.any_node_usage_override()
                 and self.project_game not in {'halo1', 'halo2', 'halo3', 'halo3odst'}):
@@ -492,16 +503,13 @@ class ExportScene:
                         
             self.context.view_layer.update()
         
-        self.collection_map = utils.create_parent_mapping(self.context)
-
         # Gather while ready_scene's visibility and collection scope are active.
         # Tag processing runs after restore_scene, when that scope is gone.
         if self.asset_type == AssetType.SCENARIO and self.scene_settings.decorators_from_blender:
-            self.decorator_placements = gather_decorators(self.context)
-        
+            self.decorator_placements = gather_decorators(self.context, object_scope=object_scope)
+
         self.depsgraph = self.context.evaluated_depsgraph_get()
         ignore_for_export_fast = utils.ignore_for_export_fast
-        collection_map = self.collection_map
         
         valid_objects = GENERAL_OBJECTS
         if self.uses_main_armature or self.asset_type == AssetType.CINEMATIC:
@@ -532,7 +540,7 @@ class ExportScene:
             # Decorator clouds author placements through their dedicated exporter.
             if is_decorator_geometry(inst, preview_sources):
                 continue
-            if ignore_for_export_fast(original, collection_map, parent):
+            if ignore_for_export_fast(original, collection_map, parent, object_scope):
                 continue
             if (inst.is_instance and parent.type == 'POINTCLOUD'
                     and ignore_for_export_fast(parent, collection_map, parent)):
@@ -593,6 +601,8 @@ class ExportScene:
             proxy_export_objects.append(proxy)
         
         if self.asset_type in {AssetType.ANIMATION, AssetType.SINGLE_ANIMATION} and not self.granny_animations_mesh:
+            if object_scope is not None and self.main_armature is None:
+                raise ExportCancelled("No animation armature matches the scene's export filters")
             self.export_objects = [self.main_armature]
             null_ob = self.make_default_render()
             self.export_objects.append(null_ob)
@@ -3586,7 +3596,7 @@ class ExportScene:
         templated_reexport = (game in {'halo3', 'halo3odst', 'halo2a'} and not self.setup_scenario
                               and bool(template) and Path(self.tags_dir, utils.relative_path(template)).is_file())
         existing_reach_scenario = game == 'reach' and not self.setup_scenario
-        export_scenario_objects(context=self.context,
+        export_scenario_objects(context=self.context, object_scope=self.object_scope,
                                 scenario_path=Path(self.asset_path_relative, self.asset_name).with_suffix('.scenario'),
                                 tags_root=self.tags_dir, game=game, new_scenario=self.setup_scenario)
         export_scenario_markers(self.scenario_markers,
@@ -3599,12 +3609,12 @@ class ExportScene:
                                     or existing_reach_scenario),
                                 preserve_imported_flags=(templated_reexport and game != 'halo2a') or existing_reach_scenario)
         if self.scene_settings.camera_points_from_blender:
-            export_camera_points(context=self.context,
+            export_camera_points(context=self.context, object_scope=self.object_scope,
                                  scenario_path=Path(self.asset_path_relative, self.asset_name).with_suffix('.scenario'),
                                  tags_root=self.tags_dir, game=game)
         if self.scene_settings.cubemap_points_from_blender:
             from ..tools.scenario.cubemaps import export_markers
-            export_markers(context=self.context,
+            export_markers(context=self.context, object_scope=self.object_scope,
                            scenario_path=Path(self.asset_path_relative, self.asset_name).with_suffix('.scenario'),
                            tags_root=self.tags_dir, game=game)
         if self.scene_settings.decorators_from_blender:

@@ -53,7 +53,7 @@ from ..utils import (
     update_debug_menu,
     validate_ek,
 )
-from .. import utils
+from .. import foundry_output, utils
 
 # export keywords
 process = {}
@@ -156,6 +156,20 @@ def _export_project_error(scene_nwo) -> str | None:
         return f"Tool not found, please check that you have tool.exe within your {scene_nwo.scene_project} directory"
 
     return None
+
+
+def draw_scene_convention(layout, scene_settings, export_settings, legacy):
+    box = layout.box()
+    box.label(text="Scene Convention")
+    col = box.column()
+    col.prop(scene_settings, "scale", text="Scale")
+    col.prop(scene_settings, "forward_direction", text="Forward")
+    col.prop(scene_settings, "export_visible_only")
+    col.prop(scene_settings, "export_selected_only")
+    if scene_settings.asset_type != 'camera_track_set':
+        col.prop(export_settings, "granny_mirror")
+        if not legacy:
+            col.prop(export_settings, "gr2_writer")
 
 
 class NWO_ExportScene(Operator, ExportHelper):
@@ -313,6 +327,7 @@ class NWO_ExportScene(Operator, ExportHelper):
         self.fail_explanation = ""
         self._process_results = []
         self._armature_transform_warning = None
+        self._output_started = False
         nwo.export_in_progress = True
         try:
             result = self._execute_export(context)
@@ -333,6 +348,9 @@ class NWO_ExportScene(Operator, ExportHelper):
                                 len(getattr(getattr(item, 'virtual_scene', None), 'warnings', ()))
                                 for item in self._process_results if item is not None)
             completed = 'FINISHED' in result
+            if self._output_started:
+                outcome = 'success' if completed else 'failed' if self.failed else 'cancelled'
+                foundry_output.operation_event('end', state=outcome)
             if completed:
                 status = 'COMPLETED_WITH_WARNINGS' if warning_count else 'COMPLETED'
                 message = f'{warning_count} export warnings. Open Foundry Output to inspect them.' if warning_count else 'Export completed. Inspect the tags or test the asset.'
@@ -447,6 +465,8 @@ class NWO_ExportScene(Operator, ExportHelper):
         if not self.for_cache_build:
             # toggle the console
             utils.clear_output()
+            foundry_output.operation_event('begin', operation='Export')
+            self._output_started = True
             if utils.get_export_props().show_output:
                 utils.show_output()  # open Foundry Output so users can see progress
 
@@ -474,6 +494,8 @@ class NWO_ExportScene(Operator, ExportHelper):
                 process_results = None
                 
                 if scene_nwo.asset_type in {'multi_model', 'multi_prefab'}:
+                    # Isolating a collection can change the selection for later children.
+                    object_scope = utils.export_object_scope(context, scene_nwo)
                     active_collections = None
                     if scene_nwo_export.active_collections_only:
                         active_collections = {c for ob in context.selected_objects for c in ob.users_collection}
@@ -487,6 +509,8 @@ class NWO_ExportScene(Operator, ExportHelper):
                         if coll_layer.exclude or coll.nwo.type != 'none':
                             continue
                         if not legacy and not coll.all_objects:
+                            continue
+                        if object_scope is not None and object_scope.isdisjoint(coll.all_objects):
                             continue
                         if active_collections is not None:
                             active = (_prefab_has_active_collection(coll_layer, active_collections)
@@ -525,7 +549,8 @@ class NWO_ExportScene(Operator, ExportHelper):
                                     None, scene_nwo, is_corinth(context), context).build()
                         parent_sidecar = sidecar_path
 
-                    for coll, coll_layer, coll_asset_name in collections:
+                    collection_count = len(collections)
+                    for index, (coll, coll_layer, coll_asset_name) in enumerate(collections):
                         print_section(f"Exporting Collection - {coll.name}")
                         
                         coll_asset_path = Path(asset_path, coll_asset_name)
@@ -537,7 +562,13 @@ class NWO_ExportScene(Operator, ExportHelper):
                             coll_sidecar_path = str(Path(coll_sidecar_path_full).relative_to(get_data_path()))
                         
                         try:
-                            process_results = export_asset(context, coll_sidecar_path_full, coll_sidecar_path, coll_asset_name, str(coll_asset_path), scene_nwo, scene_nwo_export, is_corinth(context), False, False, coll_layer)
+                            collection_start = 0.03 + 0.95 * index / collection_count
+                            collection_end = 0.03 + 0.95 * (index + 1) / collection_count
+                            with foundry_output.operation_range(collection_start, collection_end):
+                                process_results = export_asset(
+                                    context, coll_sidecar_path_full, coll_sidecar_path, coll_asset_name,
+                                    str(coll_asset_path), scene_nwo, scene_nwo_export, is_corinth(context),
+                                    False, False, coll_layer, object_scope=object_scope)
                         finally:
                             scene_nwo.sidecar_path = parent_sidecar
                             if legacy:
@@ -600,6 +631,7 @@ class NWO_ExportScene(Operator, ExportHelper):
                 self.report({'WARNING'}, self.fail_explanation)
 
             else:
+                foundry_output.operation_stage("Finalizing export", 0.98, 0.99)
                 print(
                     "\n-----------------------------------------------------------------------"
                 )
@@ -688,6 +720,7 @@ class NWO_ExportScene(Operator, ExportHelper):
             box = layout.box()
             box.label(text="Scope")
             box.prop(scene_nwo_export, "camera_track_scope", expand=True)
+            draw_scene_convention(layout, scene_nwo, scene_nwo_export, legacy)
             return
         scenario = scene_nwo.asset_type == "scenario"
         render = utils.poll_ui(("model", "sky"))
@@ -759,15 +792,7 @@ class NWO_ExportScene(Operator, ExportHelper):
         if scene_nwo.asset_type in {'animation', 'model'}:
             col.prop(scene_nwo_export, "export_animations", expand=True)
             
-        box = layout.box()
-        box.label(text="Scene Convention")
-        col = box.column()
-            
-        col.prop(scene_nwo, 'scale', text='Scale')
-        col.prop(scene_nwo, "forward_direction", text="Forward")
-        col.prop(scene_nwo_export, "granny_mirror")
-        if not legacy:
-            col.prop(scene_nwo_export, 'gr2_writer')
+        draw_scene_convention(layout, scene_nwo, scene_nwo_export, legacy)
         
         box = layout.box()
         box.label(text="Triangulation")
@@ -929,7 +954,10 @@ def _schedule_scene_restore(window: bpy.types.Window, scene: bpy.types.Scene):
 
     bpy.app.timers.register(restore_scene, first_interval=0.0)
 
-def export_asset(context, sidecar_path_full, sidecar_path, asset_name, asset_path, scene_settings, export_settings, corinth, single_animation, for_cache_build, collection_view_layer=None):
+def export_asset(context, sidecar_path_full, sidecar_path, asset_name, asset_path, scene_settings,
+                 export_settings, corinth, single_animation, for_cache_build, collection_view_layer=None,
+                 *, object_scope=None):
+    foundry_output.operation_stage("Preparing asset", 0.0, 0.05)
     project = utils.get_project(scene_settings.scene_project, use_external=False)
     if project is not None:
         scene_settings.export_project = project.name
@@ -938,17 +966,20 @@ def export_asset(context, sidecar_path_full, sidecar_path, asset_name, asset_pat
     asset_type = scene_settings.asset_type
     if asset_type == 'camera_track_set':
         # Camera tracks write native tags for every engine, without intermediates.
+        foundry_output.operation_stage("Writing camera tracks", 0.05, 0.98)
         return export_current_action_as_camera_track(context, asset_path, export_settings.camera_track_scope)
     if utils.uses_legacy_export(scene_settings.scene_project):
         from .legacy import export_legacy_asset
         return export_legacy_asset(context, asset_name, asset_path, scene_settings, export_settings,
-                                   single_animation, collection_view_layer, for_cache_build=for_cache_build)
+                                   single_animation, collection_view_layer, for_cache_build=for_cache_build,
+                                   object_scope=object_scope)
     child_animation = _is_child_animation_export(scene_settings)
     if asset_type == 'polyart':
         if export_settings.export_mode == 'GRANNY':
             raise ExportCancelled("Polyart assets do not produce GR2 files. Use Full or Tags export mode")
         print("\n\nWriting Polyart Tags")
         print("-----------------------------------------------------------------------\n")
+        foundry_output.operation_stage("Writing polyart tags", 0.05, 0.98)
         return export_polyart(context, asset_path)
     start_scene = context.scene
     start_window = context.window
@@ -993,29 +1024,54 @@ def export_asset(context, sidecar_path_full, sidecar_path, asset_name, asset_pat
         raise ExportCancelled("No valid scenes to export")
         
     cinematic_tags_only = asset_type == 'cinematic' and export_settings.export_mode == 'TAGS'
+    writes_tags = export_settings.export_mode in {'FULL', 'TAGS'} and (
+        bool(sidecar_path) if single_animation else not child_animation)
+    lightmaps = writes_tags and not single_animation and not for_cache_build and (
+        export_settings.lightmap_structure
+        and (export_scene.asset_type == AssetType.SCENARIO or (corinth and export_scene.is_model)))
+    if writes_tags:
+        sources_end = 0.30 if lightmaps else 0.55
+        if export_settings.export_mode == 'TAGS' and not cinematic_tags_only:
+            sources_end = 0.18
+    else:
+        sources_end = 0.98
+    tags_end = 0.55 if lightmaps else 0.90
+
     if export_settings.export_mode in {'FULL', 'GRANNY'} or cinematic_tags_only:
-        for bscene, scene_id, cinematic_scene_settings in scenes:
+        scene_span = (sources_end - 0.05) / len(scenes)
+        for index, (bscene, scene_id, cinematic_scene_settings) in enumerate(scenes):
+            start = 0.05 + index * scene_span
+            mapped = start + 0.25 * scene_span
+            built = start + 0.50 * scene_span
+            sampled = start + 0.80 * scene_span
+            scene_end = start + scene_span
+            foundry_output.operation_stage(f"Processing {bscene.name}", start, mapped)
             print(f"\n\nProcessing {bscene.name}")
             print("-----------------------------------------------------------------------\n")
             if context.scene != bscene:
                 context.window.scene = bscene
             export_scene.new_scene(scene_id, cinematic_scene_settings)
             try:
-                export_scene.ready_scene(collection_view_layer)
+                export_scene.ready_scene(collection_view_layer, object_scope=object_scope)
                 export_scene.get_initial_export_objects()
                 export_scene.map_halo_properties()
                 if not current_scene_only or bscene == start_scene:
                     if cinematic_tags_only:
+                        foundry_output.operation_stage("Sampling cinematic shots", mapped, scene_end)
                         export_scene.sample_shots(reuse_animations=True)
                     else:
+                        foundry_output.operation_stage("Building export scene", mapped, built)
                         export_scene.set_template_node_order()
                         export_scene.create_virtual_tree()
                         if export_scene.asset_type == AssetType.CINEMATIC:
+                            foundry_output.operation_stage("Sampling cinematic shots", built, sampled)
                             export_scene.sample_shots()
                         else:
+                            foundry_output.operation_stage("Sampling animations", built, sampled)
                             export_scene.sample_animations(single_animation)
                     export_scene.report_warnings()
                     if not cinematic_tags_only:
+                        foundry_output.operation_stage("Writing source files", sampled, scene_end)
                         export_scene.export_files(single_animation)
             finally:
                 export_scene.restore_scene()
@@ -1026,7 +1082,8 @@ def export_asset(context, sidecar_path_full, sidecar_path, asset_name, asset_pat
         if not cinematic_tags_only and not single_animation and not child_animation:
             export_scene.write_sidecar()
             
-    if single_animation and export_settings.export_mode in {'FULL', 'TAGS'} and sidecar_path:
+    if single_animation and writes_tags:
+        foundry_output.operation_stage("Writing tags", sources_end, 0.98)
         print("\n\nWriting Tags")
         print("-----------------------------------------------------------------------\n")
         with export_imposter_flags(export_scene.tags_dir, export_scene.project_game,
@@ -1034,19 +1091,21 @@ def export_asset(context, sidecar_path_full, sidecar_path, asset_name, asset_pat
             export_scene.tool_import_simple(sidecar_path)
         export_scene.export_single_animation_events(sidecar_path)
         
-    if not single_animation and not child_animation and export_settings.export_mode in {'FULL', 'TAGS'}:
+    if not single_animation and writes_tags:
         if export_settings.export_mode == 'TAGS' and not cinematic_tags_only:
+            foundry_output.operation_stage("Processing export scene", 0.05, sources_end)
             # Need to figure out what perms/bsps are selected in this case
             print("\n\nQuick Scene Process")
             print("-----------------------------------------------------------------------\n")
             export_scene.new_scene("default")
             try:
-                export_scene.ready_scene(collection_view_layer)
+                export_scene.ready_scene(collection_view_layer, object_scope=object_scope)
                 export_scene.get_initial_export_objects()
                 export_scene.map_halo_properties()
             finally:
                 export_scene.restore_scene()
         
+        foundry_output.operation_stage("Writing tags", sources_end, tags_end)
         # Camera-only cinematic exports don't run Tool.
         if export_scene.asset_type == AssetType.CINEMATIC:
             export_scene.validate_cinematic_tags()
@@ -1065,12 +1124,15 @@ def export_asset(context, sidecar_path_full, sidecar_path, asset_name, asset_pat
                     print("-----------------------------------------------------------------------\n")
                     export_scene.invoke_tool_import()
 
+            foundry_output.operation_stage("Updating tags", tags_end, 0.63 if lightmaps else 0.98)
             preservation = export_scene.reach_scenario_preservation
             if preservation is not None:
                 preservation.finish()
             export_scene.postprocess_tags()
         export_scene.generate_imposter()
         if not for_cache_build:
+            if lightmaps:
+                foundry_output.operation_stage("Lightmapping", 0.63, 0.98)
             export_scene.lightmap()
             
             

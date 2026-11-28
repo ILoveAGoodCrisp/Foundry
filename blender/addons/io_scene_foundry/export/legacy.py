@@ -47,6 +47,7 @@ from .halo3_shader_paths import (Halo3ShaderPaths,
                                 manifest_path as halo3_shader_manifest_path,
                                 shader_import_paths as halo3_shader_import_paths,
                                 repair_shader_references as repair_halo3_shader_references)
+from ..halo1_animation_names import slot_name_warning as halo1_slot_name_warning
 from ..legacy import jms_format as jms
 from ..legacy import ass_format as ass
 from ..legacy.seam_geometry import ass_seam_triangles
@@ -541,7 +542,12 @@ class LegacyExportScene(ExportScene):
                         self.warnings.append(f'{exc}. Skipping animation')
                         self.skipped_legacy_animations.add(animation.name)
                         continue
-                    outputs.append((Path(self.asset_path, 'animations', filename(animation.name.replace(':', ' ')) + self.animation_extension(animation)), animation_text))
+                    source_name = filename(animation.name.replace(':', ' '))
+                    if self.target_game == 'halo1' and self.export_settings.export_mode == 'GRANNY':
+                        if warning := halo1_slot_name_warning(source_name):
+                            self.virtual_scene.warnings.append(f'{source_name}: {warning}')
+                    outputs.append((Path(self.asset_path, 'animations', source_name + self.animation_extension(animation)),
+                                    animation_text))
                     if animation.suspension:
                         self.suspension_animations[animation.name.replace(' ', ':')] = animation
             utils.update_job_count(process, '', preparation_count, preparation_count)
@@ -1129,10 +1135,10 @@ class LegacyExportScene(ExportScene):
                     apply_instance_scopes(destination, self.tags_dir, self.target_game, render_sources)
 
         animation_dir = Path(self.asset_path, 'animations')
-        has_animation_sources = (animation_dir.is_dir() and any(
-            path.is_file() and path.suffix.lower().startswith('.jm')
-            for path in animation_dir.iterdir()))
-        import_animations = (single_animation or self.has_blend_animations()) and has_animation_sources
+        animation_sources = ([path for path in animation_dir.iterdir()
+                              if path.is_file() and path.suffix.lower().startswith('.jm')]
+                             if animation_dir.is_dir() else [])
+        import_animations = (single_animation or self.has_blend_animations()) and bool(animation_sources)
         graph_extension = ('model_animations' if self.target_game == 'halo1'
                            else 'model_animation_graph')
         graph_path = Path(self.tags_dir, self.asset_path_relative,
@@ -1160,6 +1166,10 @@ class LegacyExportScene(ExportScene):
             command = 'animations' if self.target_game == 'halo1' else 'model-animations'
             animation_tool_options = dict(halo1_tool_options)
             if self.target_game == 'halo1':
+                for source in sorted(animation_sources, key=lambda path: path.name.casefold()):
+                    if source.suffix.lower() in ANIMATION_EXTENSIONS:
+                        if warning := halo1_slot_name_warning(source.stem):
+                            utils.print_warning(f'{source.name}: {warning}')
                 # H1 asks whether to save the graph after animations have been
                 # removed. The output viewer has no interactive stdin.
                 animation_tool_options['input_data'] = b'y\n'
@@ -2926,6 +2936,7 @@ class LegacyExportScene(ExportScene):
         skeletons = set()
         halo1 = self.target_game == 'halo1'
         graph_ext = '.model_animations' if halo1 else '.model_animation_graph'
+        clip_ext = '.jmw' if halo1 else '.jmm'
         skeleton_dir = 'models' if halo1 else 'render'
         actor_skeletons = {}
         if self.target_game in {'halo1', 'halo2'} and self.export_settings.cinematic_scope != 'OBJECT':
@@ -2941,9 +2952,14 @@ class LegacyExportScene(ExportScene):
                 self.cinematic_scene.actor_animations[actor].append(animation)
                 source_dir = Path(self.asset_path, 'objects', self.cinematic_scene.name, filename(actor.name))
                 actor.graph = str(source_dir.relative_to(self.data_dir) / (actor.name + graph_ext))
-                source = source_dir / 'animations' / (filename(animation.name) + '.jmm')
+                source = source_dir / 'animations' / (filename(animation.name) + clip_ext)
+                in_scope = shot.in_scope and shot_actor.in_scope
+                if halo1 and not (in_scope and write_intermediates) and not source.is_file():
+                    legacy_source = source.with_suffix('.jmm')
+                    if legacy_source.is_file():
+                        source = legacy_source
                 inventories[source_dir].add(source)
-                if not shot.in_scope or not shot_actor.in_scope:
+                if not in_scope:
                     continue
                 end_hold = actor_end_hold(self.target_game, actor.original_tag)
                 if end_hold and shot.frame_count > 32767 - end_hold:
@@ -3177,7 +3193,17 @@ def export_legacy_cinematic(export, collection_view_layer=None):
             prepare_playback(export, selected, scenes)
             if export.target_game == 'halo1' and export.classic_playback is not None:
                 pending_sources = []
-        for item in selected:
+        write_tags = settings.export_mode in {'FULL', 'TAGS'}
+        write_intermediates = settings.export_mode in {'FULL', 'GRANNY'}
+        source_stage = "Writing source files" if write_intermediates else "Checking source files"
+        sources_end = 0.55 if write_tags else 0.98
+        scene_span = (sources_end - 0.05) / len(selected)
+        for index, item in enumerate(selected):
+            start = 0.05 + index * scene_span
+            mapped = start + 0.25 * scene_span
+            built = start + 0.45 * scene_span
+            sampled = start + 0.85 * scene_span
+            foundry_output.operation_stage(f"Processing {item.scene.name}", start, mapped)
             if context.scene != item.scene:
                 context.window.scene = item.scene
             export.new_scene(item.name, item)
@@ -3185,10 +3211,13 @@ def export_legacy_cinematic(export, collection_view_layer=None):
                 export.ready_scene(collection_view_layer)
                 export.get_initial_export_objects()
                 export.map_halo_properties()
+                foundry_output.operation_stage("Building export scene", mapped, built)
                 export.set_template_node_order()
                 export.create_virtual_tree()
+                foundry_output.operation_stage("Sampling cinematic shots", built, sampled)
                 export.sample_shots()
-                export.export_cinematic_shots(settings.export_mode in {'FULL', 'GRANNY'}, pending_sources)
+                foundry_output.operation_stage(source_stage, sampled, start + scene_span)
+                export.export_cinematic_shots(write_intermediates, pending_sources)
                 export.report_warnings()
             finally:
                 export.restore_scene()
@@ -3197,7 +3226,8 @@ def export_legacy_cinematic(export, collection_view_layer=None):
         export.cinematic_scenes = [processed.get(item.scene) or CinematicScene(
             export.asset_path_relative, f'{export.asset_name}_{item.name}',
             item.scene, item, scene_settings) for item in scenes]
-        if settings.export_mode in {'FULL', 'TAGS'}:
+        if write_tags:
+            foundry_output.operation_stage("Writing cinematic tags", sources_end, 0.98)
             if export.target_game in {'halo1', 'halo2'}:
                 from .classic_cinematic import write_tags
                 write_tags(export, pending_sources or ())
@@ -3212,7 +3242,7 @@ def export_legacy_cinematic(export, collection_view_layer=None):
 
 
 def export_legacy_asset(context, asset_name, asset_path, scene_settings, export_settings, single_animation,
-                        collection_view_layer=None, *, for_cache_build=False):
+                        collection_view_layer=None, *, for_cache_build=False, object_scope=None):
     project = utils.get_project(scene_settings.scene_project)
     if not project or project.game not in VERSIONS:
         raise ExportCancelled('JMS/ASS export requires an H1, H2, H3 or ODST project')
@@ -3265,9 +3295,22 @@ def export_legacy_asset(context, asset_name, asset_path, scene_settings, export_
         validate_halo2_lods(path / 'render')
     if project.game in {'halo2', 'halo3', 'halo3odst'} and single_animation and write_tags and not write_intermediates:
         validate_animation_sources(path, game=project.game)
+    lightmaps = (write_tags and not for_cache_build and scene_settings.asset_type == 'scenario'
+                 and export_settings.lightmap_structure)
+    if not write_tags:
+        sources_end = 0.98
+    elif not write_intermediates:
+        sources_end = 0.18
+    else:
+        sources_end = 0.30 if lightmaps else 0.55
+    scene_span = sources_end - 0.05
+    mapped = 0.05 + 0.25 * scene_span if write_intermediates else sources_end
+    built = 0.05 + 0.45 * scene_span
+    sampled = 0.05 + 0.75 * scene_span
+    foundry_output.operation_stage("Processing export scene", 0.05, mapped)
     export.new_scene('default')
     try:
-        export.ready_scene(collection_view_layer)
+        export.ready_scene(collection_view_layer, object_scope=object_scope)
         export.get_initial_export_objects()
         export.map_halo_properties()
         if project.game == 'halo1' and not single_animation and scene_settings.asset_type == 'scenario':
@@ -3277,8 +3320,11 @@ def export_legacy_asset(context, asset_name, asset_path, scene_settings, export_
             export.prepare_halo2_material_emissives(write_intermediates, write_tags)
         if write_intermediates:
             # Legacy serializers apply a shared deterministic order without tag templates.
+            foundry_output.operation_stage("Building export scene", mapped, built)
             export.create_virtual_tree()
+            foundry_output.operation_stage("Sampling animations", built, sampled)
             export.sample_animations(single_animation)
+            foundry_output.operation_stage("Writing source files", sampled, sources_end)
             wrote_intermediates = export.export_legacy(single_animation)
             export.report_warnings()
             if single_animation and not wrote_intermediates:
@@ -3290,6 +3336,8 @@ def export_legacy_asset(context, asset_name, asset_path, scene_settings, export_
             os.chdir(export.original_cwd)
 
     if write_tags:
+        tags_end = 0.63 if lightmaps else 0.98
+        foundry_output.operation_stage("Writing tags", sources_end, tags_end)
         try:
             if halo2_model:
                 # Partial exports retain other permutations on disk. Check the
@@ -3305,8 +3353,8 @@ def export_legacy_asset(context, asset_name, asset_path, scene_settings, export_
             if project.game != 'halo1' and not classic_scenario:
                 export.preprocess_tags()
             export.write_tags(single_animation, postprocess=True)
-            if (not for_cache_build and scene_settings.asset_type == 'scenario' and
-                    export_settings.lightmap_structure):
+            if lightmaps:
+                foundry_output.operation_stage("Lightmapping", tags_end, 0.98)
                 scenario_path = Path(export.asset_path_relative, export.asset_name)
                 scenario_tag = Path(export.tags_dir, scenario_path).with_suffix('.scenario')
                 with ScenarioDocument(scenario_tag, tags_root=export.tags_dir,

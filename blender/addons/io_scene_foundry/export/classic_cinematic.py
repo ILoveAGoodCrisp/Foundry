@@ -224,10 +224,14 @@ def _write_graph_tags(export):
             # Tool creates the desired-compression fields for new clips on the first import.
             export._run_import_tool([verb, path.parent], event_level=event_level, **tool_options)
         if halo1:
-            # H1 cinematic tracks are authored in scenario space. Retain
-            # that playback convention when compiling actor JMM sources.
-            with AnimationGraphTag(path=path) as graph:
-                graph.set_world_animations(clips)
+            # Tool sets the flag for JMW. Older actor JMM sources may still
+            # be present when recompiling tags or exporting a single shot.
+            sources = export.data_dir / path.parent / 'animations'
+            legacy_clips = {clip for clip in clips if (sources / (clip + '.jmm')).is_file()
+                            and not (sources / (clip + '.jmw')).is_file()}
+            if legacy_clips:
+                with AnimationGraphTag(path=path) as graph:
+                    graph.set_world_animations(legacy_clips)
 
 
 def write_tags(export, pending_sources=()):
