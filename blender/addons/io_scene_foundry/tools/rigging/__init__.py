@@ -1907,11 +1907,13 @@ def rig_mesh_vertices(arm: bpy.types.Object):
         finally:
             evaluated.to_mesh_clear()
 
-def control_shape_mesh_bounds(arm: bpy.types.Object, frames: dict[str, tuple[str, Matrix, bool]]) -> dict[str, tuple[Vector, Vector]]:
+def control_shape_mesh_bounds(arm: bpy.types.Object, frames: dict[str, tuple[str, Matrix, bool]], *, fit_pelvis=False) -> dict[str, tuple[Vector, Vector]]:
     """Measure weighted/rigid geometry directly in each control's rotated shape frame."""
     if not frames:
         return {}
     bone_targets = defaultdict(set)
+    nearby_pelvis_targets = defaultdict(set)
+    pelvis_bands = {}
     inverses = {}
     for name, (source_name, matrix, include_children) in frames.items():
         source = arm.data.bones.get(source_name)
@@ -1919,6 +1921,20 @@ def control_shape_mesh_bounds(arm: bpy.types.Object, frames: dict[str, tuple[str
             continue
         inverses[name] = matrix.inverted_safe()
         bone_targets[source_name].add(name)
+        if fit_pelvis and bone_name_matches_suffix(source_name, "pelvis"):
+            # Some meshes weight only the seat to the pelvis. Include the lower
+            # spine and upper legs around the hip joint, without following the limbs.
+            neighbors = [
+                child for child in source.children if child.use_deform
+                and (is_spine_deform_bone_name(child.name)
+                     or bone_name_matches_suffix(child.name, "thigh")
+                     or bone_name_matches_suffix(child.name, "upper_leg"))
+            ]
+            half_height = max(((child.head_local - source.head_local).length for child in neighbors), default=0.0)
+            if half_height > 1e-8:
+                pelvis_bands[name] = source.head_local.z, half_height
+                for child in neighbors:
+                    nearby_pelvis_targets[child.name].add(name)
         if include_children:
             for child in source.children_recursive:
                 if child.use_deform and (not is_hand_ik_source_name(source_name)
@@ -1941,19 +1957,30 @@ def control_shape_mesh_bounds(arm: bpy.types.Object, frames: dict[str, tuple[str
                 for weight in vert.groups
                 if group_bones.get(weight.group) is not None and weight.weight > 0.001
             ]
-            targets = set()
             if weights:
                 # Include blended boundaries, but reject tiny stray influences on distant parts.
                 threshold = max(weight for _, weight in weights) * 0.25
-                for bone_name, weight in weights:
-                    if weight >= threshold:
-                        targets.update(bone_targets.get(bone_name, ()))
+                influencing_bones = [bone_name for bone_name, weight in weights if weight >= threshold]
             elif rigid_bone is not None:
-                targets.update(bone_targets.get(rigid_bone, ()))
-            if targets:
-                co = mesh_to_armature @ vert.co
-                for name in targets:
-                    update_bounds(bounds, name, inverses[name] @ co)
+                influencing_bones = (rigid_bone,)
+            else:
+                continue
+
+            targets = set()
+            nearby = set()
+            for bone_name in influencing_bones:
+                targets.update(bone_targets.get(bone_name, ()))
+                nearby.update(nearby_pelvis_targets.get(bone_name, ()))
+            if not targets and not nearby:
+                continue
+
+            co = mesh_to_armature @ vert.co
+            for name in nearby:
+                height, half_height = pelvis_bands[name]
+                if abs(co.z - height) <= half_height:
+                    targets.add(name)
+            for name in targets:
+                update_bounds(bounds, name, inverses[name] @ co)
     return bounds
 
 def deform_bone_vertex_group_lookup(bone_names: set[str]) -> dict[str, str]:
@@ -2452,7 +2479,7 @@ def fit_control_shapes_to_mesh(arm: bpy.types.Object, deform_fk_mapping: dict[st
             frame = pbone.bone.matrix_local @ Euler(pbone.custom_shape_rotation_euler).to_matrix().to_4x4()
             frames[name] = source_name, frame, include_children
 
-    bounds = control_shape_mesh_bounds(arm, frames)
+    bounds = control_shape_mesh_bounds(arm, frames, fit_pelvis=True)
     rig_min, rig_max = stable_armature_rest_aabb(arm)
     rig_size = (rig_max - rig_min).length
     for name, (source_name, _, _) in frames.items():
