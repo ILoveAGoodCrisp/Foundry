@@ -86,7 +86,7 @@ def _object_region(original: bpy.types.Object, instancer_parent: bpy.types.Objec
     )
 
 
-def collect_polyart_meshes(context: bpy.types.Context):
+def collect_polyart_meshes(context: bpy.types.Context, *, object_scope=None):
     """Build one quantized, unified mesh per Foundry region."""
     scene_nwo = utils.get_scene_props()
     regions = [entry.name for entry in scene_nwo.regions_table]
@@ -120,7 +120,7 @@ def collect_polyart_meshes(context: bpy.types.Context):
 
         if original.type not in VALID_MESHES:
             continue
-        if utils.ignore_for_export_fast(original, collection_map, instancer_parent):
+        if utils.ignore_for_export_fast(original, collection_map, instancer_parent, object_scope):
             continue
 
         region, warning = _object_region(original, instancer_parent, collection_map, valid_regions, default_region)
@@ -201,6 +201,7 @@ def export_polyart(context: bpy.types.Context, asset_path: str | Path):
     if not utils.is_corinth(context):
         raise RuntimeError("Polyart assets are only supported by Halo 4 and Halo 2 Anniversary Multiplayer")
 
+    object_scope = utils.export_object_scope(context, context.scene.nwo)
     hidden_objects = {}
     for ob in context.view_layer.objects:
         hidden = ob.hide_get()
@@ -215,7 +216,7 @@ def export_polyart(context: bpy.types.Context, asset_path: str | Path):
     try:
         if hidden_objects:
             context.view_layer.update()
-        meshes, warnings = collect_polyart_meshes(context)
+        meshes, warnings = collect_polyart_meshes(context, object_scope=object_scope)
     finally:
         for ob, (hidden, viewport_hidden) in hidden_objects.items():
             if hidden:
