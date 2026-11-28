@@ -1,15 +1,94 @@
-"""Resolve H2 render-leaf references to the surface mappings used by H3.
+"""Recover editable geometry information from Halo 2 tags.
 
-References name an index-buffer offset and a BSP3D node, NOT a collision
-surface. The parallel collision leaf supplies BSP2D trees for that node's
-plane. Only those trees' surfaces may own the referenced render triangle.
+BSP render-leaf references identify an index-buffer offset and a BSP3D node.
+The parallel collision leaf supplies BSP2D trees for that node's plane.
+Only those trees' surfaces may own the referenced render triangle.
 """
 from collections import defaultdict
 from dataclasses import replace
+from functools import cached_property
 from math import dist, isclose
+from zlib import error as ZlibError
+
+from mathutils import Vector
+from mathutils.kdtree import KDTree
+
+from ..legacy.jms_format import JMS
 
 from .classic_geometry import _area, _subtract
 from .prefab import StructureBspSurfaceMapping
+
+
+class RenderSourceWinding:
+    """Identify authored fronts of the opposing faces emitted by Tool."""
+
+    # Tool can weld nearly coincident source positions during import. Match
+    # both position and UV at every corner before using the source winding.
+    _position_tolerance = 0.0002  # Tag units (JMS coordinates divided by 100).
+    _uv_tolerance = 0.00001
+
+    def __init__(self, document):
+        self.document = document
+
+    @cached_property
+    def _groups(self):
+        groups = defaultdict(list)
+        for source in self.document.import_info_sources():
+            if source.suffix != '.jms':
+                continue
+            try:
+                jms = JMS.from_bytes(source.decompressed_data())
+            except (ValueError, ZlibError):
+                continue  # The compiled geometry can still be imported.
+            for key, triangles in jms.triangle_groups().items():
+                faces = groups[tuple(value.casefold() for value in key)]
+                for triangle in triangles:
+                    vertices = [jms.vertices[i] for i in triangle.vertices]
+                    if all(vertex.uvs for vertex in vertices):
+                        points = tuple(Vector(vertex.position) / 100 for vertex in vertices)
+                        uvs = tuple((vertex.uvs[0][0], 1 - vertex.uvs[0][1]) for vertex in vertices)
+                        faces.append((points, uvs))
+
+        indexed = {}
+        for key, faces in groups.items():
+            if not faces:
+                continue
+            tree = KDTree(len(faces))
+            for index, (points, _) in enumerate(faces):
+                tree.insert(self._centre(points), index)
+            tree.balance()
+            indexed[key] = (faces, tree)
+        return indexed
+
+    @staticmethod
+    def _centre(points):
+        return (points[0] + points[1] + points[2]) / 3
+
+    @staticmethod
+    def _normal(points):
+        return (points[1] - points[0]).cross(points[2] - points[0]).normalized()
+
+    def flip(self, record, scopes, indices):
+        points = tuple(Vector(record.positions[i]) for i in indices)
+        uvs = tuple(record.texcoords[i] for i in indices)
+        centre, normal = self._centre(points), self._normal(points)
+        directions = set()
+        for scope in scopes:
+            group = self._groups.get(scope)
+            if group is None:
+                continue
+            faces, tree = group
+            for _, index, _ in tree.find_range(centre, self._position_tolerance):
+                source_points, source_uvs = faces[index]
+                matches = [{j for j, (source_point, source_uv) in enumerate(zip(source_points, source_uvs))
+                            if (point - source_point).length <= self._position_tolerance
+                            and dist(uv, source_uv) <= self._uv_tolerance}
+                           for point, uv in zip(points, uvs)]
+                if all(len(match) == 1 for match in matches) and len(set.union(*matches)) == 3:
+                    alignment = normal.dot(self._normal(source_points))
+                    if abs(alignment) >= 0.98:
+                        directions.add(alignment < 0)
+        return directions.pop() if len(directions) == 1 else None
 
 
 # Tag-space tolerance, independent of the Blender import scale. The relative
