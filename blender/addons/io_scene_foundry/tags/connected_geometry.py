@@ -4133,7 +4133,14 @@ class Mesh:
             # faces instead of replacing overlaps with geometry face flags.
             from .source_shapes_blender import has_source_shapes
             if not getattr(self, 'preserve_overlapping_faces', False) and not has_source_shapes(mesh):
-                utils.set_two_sided(mesh, is_io, orient_two_sided=not is_bsp_geometry)
+                source_winding = getattr(self, 'source_winding', None)
+                if source_winding is None:
+                    utils.set_two_sided(mesh, is_io, orient_two_sided=not is_bsp_geometry)
+                else:
+                    utils.set_two_sided(
+                        mesh, is_io, orient_two_sided=True, vertex_normals=normals,
+                        source_winding=lambda face: source_winding(
+                            tuple(idx_start + i for i in face.vertices)))
             utils.apply_loop_normals(mesh)
             # utils.loop_normal_magic(mesh)
             
