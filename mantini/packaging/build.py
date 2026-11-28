@@ -1,4 +1,5 @@
 """Build with: .venv/Scripts/python packaging/build.py (from mantini/)."""
+import argparse
 import hashlib
 import json
 import os
@@ -12,7 +13,16 @@ REPO = ROOT.parent
 
 
 def main():
-    subprocess.run([sys.executable, str(ROOT / 'packaging/extract.py'), '--check-staged'], check=True)
+    parser = argparse.ArgumentParser(description='Build the portable Mantini application.')
+    parser.add_argument('--bundle', action='store_true', help='Stage Mantini in Foundry resources for the extension ZIP')
+    args = parser.parse_args()
+    dist = REPO / 'blender/addons/io_scene_foundry/resources' if args.bundle else ROOT / 'dist'
+    console = os.environ.get('MANTINI_CONSOLE') == '1'
+    if args.bundle and console:
+        parser.error('--bundle needs the Mantini GUI build. Unset MANTINI_CONSOLE.')
+    name = 'MantiniConsole' if console else 'Mantini'
+
+    subprocess.run([sys.executable, str(ROOT / 'packaging/extract.py'), '--check'], check=True)
     import blam_tags  # Fail early if the local native wheel has not been installed.
     import PySide6
     source = REPO / 'blender/addons/io_scene_foundry/tags/definitions'
@@ -37,17 +47,17 @@ def main():
     environment['PATH'] = os.pathsep.join(map(str, (
         Path(sys.executable).parent, Path(sys.base_prefix), windows / 'System32', windows)))
     subprocess.run([sys.executable, '-m', 'PyInstaller', '--noconfirm', '--clean',
-        '--distpath', str(ROOT / 'dist'), '--workpath', str(ROOT / 'build'),
+        '--distpath', str(dist), '--workpath', str(ROOT / 'build'),
         str(ROOT / 'packaging/Mantini.spec')], check=True, cwd=ROOT, env=environment)
-    output = ROOT / 'dist/Mantini'
+    output = dist / name
     shutil.copy2(REPO / 'LICENSE', output / 'LICENSE.txt')
-    shutil.copy2(ROOT / 'README.md', output / 'README.md')
+    shutil.copy2(ROOT / 'packaging/README.txt', output / 'README.txt')
     shutil.copy2(ROOT / 'packaging/THIRD_PARTY_NOTICES.txt', output)
     (output / 'build-manifest.json').write_text(json.dumps({
         'python': sys.version, 'qt': PySide6.__version__,
         'source': json.loads((ROOT / 'packaging/source-manifest.json').read_text()),
         'schemas': manifest}, indent=2) + '\n')
-    print('Built ' + str(output / 'Mantini.exe'))
+    print('Built ' + str(output / (name + '.exe')))
 
 
 if __name__ == '__main__':

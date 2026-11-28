@@ -11,7 +11,7 @@ from .settings import GAMES
 
 LIVE_GAMES = frozenset({'halo2', 'halo3', 'halo3odst', 'reach'})
 LEGACY_GAMES = LIVE_GAMES - {'reach'}
-PREVIEW_REASON = 'Actor spawning and task playback currently require Reach. This game supports map controls; its preview backend has not been ported.'
+PREVIEW_REASON = 'Halo 2 supports live map controls and offline editing. Live actor playback is unavailable.'
 
 
 def description(game):
@@ -22,12 +22,9 @@ def description(game):
         return (name + ': select a scenario in Map Setup, then select Scenario Squad. Create / Respawn and Run Tasks use ai_place with the authored character, loadout, team and starting locations. The squad must initially be empty.\n\n'
                 'Supports multiple actors and named scenario squads, animation sequences/loops, Sleep, Weapon Up, invulnerability, braindead, teams, shields, authored-point teleports, starting profiles and objective/task assignment. Other task targets bind to scenario squads of the same name.\n\n'
                 'Movement, vehicles, equipment activation, arbitrary XYZ points, custom scripts, playlists, recovery, Follow Character, full debug readback and live picking still need porting. Unsupported tasks are rejected before spawning. No drop_ai is used. Tags and scenario files are never changed during playback.')
-    if game in LEGACY_GAMES:
-        detail = ('H2 has no explicit-actor vs_* movement overloads and needs a separate command-script runner.'
-                  if game == 'halo2' else 'Its vs_* movement commands are closer to original Mantini, but runtime squad/point creation and cancellable movement still need a game-specific backend.')
-        return (name + ': launch TagTest, load/reset maps, pause/speed, free/player camera, AI Ignore Player and live speed readback are available.\n\n'
-                + PREVIEW_REASON + '\n\n' + detail + '\n\n'
-                'Preset/tag editing remains available. Full camera/debug readback, blend controls, casting, collision picking and follower recovery still require Reach. Live sessions currently use the kit\'s own tags/data folders.')
+    if game == 'halo2':
+        return (name + ': launch TagTest, load/reset maps, pause/speed, free/player camera, AI Ignore Player and live speed readback.\n\n'
+                + PREVIEW_REASON + " Live sessions use the kit's own tags/data folders.")
     return name + ': preset and tag editing only. Live Mantini support has not been enabled.'
 
 
@@ -52,7 +49,7 @@ def control(session, project, action, *, speed=1., scenario='', **kwargs):
         expression = f'(game_start {path})'
         message = 'Map load requested'
     else:
-        raise ValueError(PREVIEW_REASON if action in {'FOLLOW', 'STATUS'} else 'This control currently requires Reach.')
+        raise ValueError('This control currently requires Reach.')
     encode_expression(expression, session.protocol)
     def operation(client, deadline):
         result = client.request(expression, max(.01, deadline-time.monotonic()))

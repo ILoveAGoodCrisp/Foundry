@@ -1,8 +1,8 @@
-"""Inspected native focus-loss pause sites, keyed by whole-file SHA-256.
+"""Inspected native background-running sites, keyed by whole-file SHA-256.
 
-Offsets are file offsets, not process addresses. Each record changes only the
-focus-loss pause decision. The launcher checks the image and original bytes,
-then maps these offsets into its own suspended child (including WOW64).
+Offsets are file offsets, not process addresses. Records bypass focus-loss
+pausing and enable H1 TagTest's background audio. The launcher checks the image
+and original bytes, then maps the offsets into its suspended child (including WOW64).
 """
 
 # sha256: (game, tool role, file offset, original hex, replacement hex)
@@ -96,5 +96,12 @@ BACKGROUND_ADDITIONAL_SITES = {
         (0x477C39, '6a01', '6a00'),            # WM_DISPLAYCHANGE minimizes
         (0x477C63, '6a01', '6a00'),            # WM_KILLFOCUS
         (0x477D73, '6a01', '6a00'),            # Windows key minimizes
+        # Secondary DirectSound buffers need DSBCAPS_GLOBALFOCUS (0x8000)
+        # as well as an unpaused simulation. Cover hardware/software and 2D/3D
+        # creation paths; keep all existing buffer capabilities unchanged.
+        (0x47EF46, 'c7442454a0000100', 'c7442454a0800100'),
+        (0x47EF70, 'b8a0000100', 'b8a0800100'),
+        (0x47EF79, 'c7442454a8000100', 'c7442454a8800100'),
+        (0x47EF81, 'b8a8000100', 'b8a8800100'),
     ),
 }

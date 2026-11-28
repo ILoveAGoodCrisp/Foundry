@@ -20,7 +20,7 @@ def request_prefix(request_id):
     return 'FDR1' + ''.join(_DIGITS[(request_id >> shift) & 15] for shift in range(60, -1, -4)) + ':'
 
 
-def read_reply(read, address):
+def read_reply(read, address, *, accept_started=False):
     """Read a coherent snapshot without suspending the game thread."""
     before = read(address + 28, 4)
     if struct.unpack('<I', before)[0] & 1:
@@ -28,7 +28,11 @@ def read_reply(read, address):
     data = read(address, 32)
     if before != data[28:] or before != read(address + 28, 4):
         return None
-    request_id, status, type_id, value, _, _, _ = struct.unpack('<Q6I', data)
+    request_id, status, type_id, value, thread, compiling, _ = struct.unpack('<Q6I', data)
+    if accept_started and status == 1 and type_id == 4 and thread != 0xffffffff and not compiling:
+        # The evaluator owns a native thread for this void command. The caller
+        # asked for acceptance only, so it can send Stop while playback sleeps.
+        return request_id, 2, type_id, 0
     return request_id, status, type_id, value
 
 
@@ -37,7 +41,8 @@ class MemoryReplyConnection(RemoteCommandConnection):
         super().__init__(connection, protocol)
         self.process = process
 
-    def request(self, expression, timeout=5.0, *, object_datum=None, object_epoch=None):
+    def request(self, expression, timeout=5.0, *, object_datum=None, object_epoch=None,
+                wait_for_completion=True):
         encode_expression(expression, self.protocol)
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError('Timeout must be finite and positive')
@@ -61,12 +66,14 @@ class MemoryReplyConnection(RemoteCommandConnection):
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise TimeoutError('HaloScript completion timed out; the command may still be running')
-                    reply = self.process.script_reply()
+                    reply = (self.process.script_reply() if wait_for_completion
+                             else self.process.script_reply(accept_started=True))
                     if reply is not None and reply[0] == request_id:
                         _, status, type_id, value = reply
                         if status == 2:
                             # Object results are salted 32-bit datums, not pointers.
-                            object_types = range(65, 72) if self.protocol.game == 'halo3' else range(67, 74) if self.protocol.game == 'halo3odst' else ()
+                            object_types = {'halo2': range(50, 56), 'halo3': range(65, 72),
+                                            'halo3odst': range(67, 74)}.get(self.protocol.game, ())
                             if not 4 <= type_id <= 8 and type_id not in object_types:
                                 raise ScriptExecutionError(
                                     f'Command completed, but HaloScript return type {type_id} is not supported yet')

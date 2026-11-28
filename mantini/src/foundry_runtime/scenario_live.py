@@ -139,7 +139,7 @@ def check_bytes(profile, code, base):
     return bytes(expected)
 
 
-def loaded_map(session):
+def loaded_map(session, *, tag_datum=None):
     process = session.process
     profile = MAP_PROFILES.get(process.image.build.sha256)
     if profile is None or profile.game != session.protocol.game:
@@ -189,6 +189,8 @@ def loaded_map(session):
         return loaded, datum, table, secondary, owner, tag
 
     initial = address, datum, array, secondary, _, _ = state()
+    if tag_datum is not None:
+        datum = tag_datum
     if not address or datum == 0xFFFFFFFF:
         if state() != initial:
             raise ValueError('Map is changing')
@@ -229,7 +231,8 @@ def loaded_map(session):
         count = struct.unpack_from('<i', header, 0x44)[0]
         data, valid = struct.unpack_from('<Q', header, 0x50)[0], header[0x31]
     row_size = pointer_size * 2
-    if not valid or not 0 <= index < count <= 65536 or not row_size <= stride <= 4096:
+    if (not valid or not 0 <= index < count <= 65536 or not row_size <= stride <= 4096
+            or not 0x10000 <= data <= limit):
         raise ValueError('Map names are loading')
     row = snapshot(data + stride * index, row_size)
     if profile.salted and struct.unpack_from('<H', row)[0] != datum >> 16:

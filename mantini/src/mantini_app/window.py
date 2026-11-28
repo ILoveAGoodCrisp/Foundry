@@ -296,7 +296,7 @@ class MainWindow(QMainWindow):
         self.project_button = button('Setup…', self.project_setup, 'Add an editing kit or edit its tags and data directories')
         strip_layout.addWidget(self.project_button)
         strip_layout.addWidget(self.live_button('Launch TagTest', self.launch_tool,
-            'Launch a verified H2, H3, ODST or Reach TagTest and load the selected scenario. Starts with the mouse unlocked; Ctrl+M toggles capture. Actor playback currently requires Reach. Existing init files are left untouched.', 'launch'))
+            'Launch a verified H2, H3, ODST or Reach TagTest and load the selected scenario. Starts with the mouse unlocked; Ctrl+M toggles capture. Use Help > Game Support to see which playback features your kit supports.', 'launch'))
         strip_layout.addWidget(self.live_button('Close TagTest', lambda: self.live_action('close_tool'),
             'Close only the TagTest process launched by this Mantini window.', 'close'))
         strip_layout.addSpacing(12)
@@ -974,7 +974,8 @@ class MainWindow(QMainWindow):
             }[requirement]
             widget.setEnabled(enabled)
             reason = ('This game currently supports offline editing.' if not launchable else
-                      game_support.PREVIEW_REASON if not reach and requirement in {'create','control','blend','remove','stop'} else
+                      'This control currently requires Reach.' if not reach and requirement in {'control', 'blend'} else
+                      game_support.PREVIEW_REASON if self.project.game == 'halo2' and requirement in {'create', 'remove', 'stop'} else
                       'Close the current Mantini-owned TagTest before launching another.' if requirement == 'launch' and active else
                       'Wait for the current operation to finish.' if not idle else
                       PENDING if not state.ready else

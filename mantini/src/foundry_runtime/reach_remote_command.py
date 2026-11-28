@@ -29,6 +29,7 @@ class WireProtocol:
 
 
 PROTOCOLS = {
+    'halo1': WireProtocol('halo1', 7, None, 999),
     'halo2': WireProtocol('halo2', 7, None, MAX_EXPRESSION_BYTES - 21),
     'halo3': WireProtocol('halo3', 7, None, MAX_EXPRESSION_BYTES - 21),
     'halo3odst': WireProtocol('halo3odst', 7, None, MAX_EXPRESSION_BYTES - 21),
@@ -147,6 +148,10 @@ class RemoteCommandConnection:
         self.decoder = FrameDecoder()
         self.lock = threading.Lock()
         self.on_poll = None  # Session worker may send a pending native camera packet.
+
+    @property
+    def closed(self):
+        return self.socket.fileno() < 0
 
     def close(self):
         self.socket.close()

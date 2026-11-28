@@ -22,5 +22,6 @@ a = Analysis([str(root / 'packaging/entry.py')], pathex=[str(root / 'src')],
 pyz = PYZ(a.pure)
 exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name=name, debug=False,
           bootloader_ignore_signals=False, strip=False, upx=False, console=console,
+          contents_directory='runtime',
           disable_windowed_traceback=False)
 coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name=name)

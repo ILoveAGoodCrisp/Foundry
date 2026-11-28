@@ -12,7 +12,7 @@ import uuid
 from foundry_runtime.reach_remote_command import PROTOCOLS, encode_expression
 
 NAMED_GAMES = frozenset({'halo2', 'halo3', 'halo3odst'})
-SIMPLE_GAMES = frozenset({'reach', 'halo4', 'halo2a'})
+SIMPLE_GAMES = frozenset({'halo1', 'reach', 'halo4', 'halo2a'})
 
 # Native command 2 serializes an observer result, omitting its padding bytes.
 # (encoded data size, encoded forward-vector offset). The receiver uses only
@@ -52,7 +52,7 @@ def camera_values(text):
 def _game(session):
     game = session.protocol.game
     if game not in NAMED_GAMES | SIMPLE_GAMES:
-        raise CameraTransferError('Camera Sync requires a supported H2+ connection')
+        raise CameraTransferError('Camera Sync requires a supported HaloScript connection')
     return game
 
 
@@ -60,7 +60,15 @@ def write(session, text, timeout=5.0):
     game = _game(session)
     values = camera_values(text)
     # Reformat parsed numbers so camera text can never inject script syntax.
-    command = '(debug_camera_load_text "' + ' '.join(f'{v:.9g}' for v in values) + '")'
+    # H2's debug director is a separate render-camera override; the native
+    # pose setter updates the normal director. Disable that override in H2.
+    # Later games need their debug director enabled to leave first person.
+    debug = 'false' if game == 'halo2' else 'true'
+    command = f'(begin (director_debug_camera {debug}) (debug_camera_load_text "' + ' '.join(f'{v:.9g}' for v in values) + '"))'
+    if game == 'halo1':
+        # Release campaign/cinematic camera control before taking a free camera.
+        pose = encode_camera(text, game)[:-1].decode('ascii')
+        command = f'(begin (camera_control false) (debug_camera_load_text "{pose}"))'
     encode_expression(command, PROTOCOLS[game])
     return session.submit(command, timeout=timeout)
 
@@ -68,6 +76,12 @@ def write(session, text, timeout=5.0):
 def encode_camera(text, game):
     """Encode native camera command 2, which produces no HaloScript reply."""
     values = camera_values(text)
+    if game == 'halo1':
+        try:
+            struct.pack('<10f', *values)
+        except (OverflowError, struct.error) as exc:
+            raise CameraTransferError('The camera values exceed the game float range') from exc
+        return (' '.join(f'{v:.9g}' for v in values)).encode('ascii') + b'\0'
     size, forward_offset = _CAMERA_LAYOUTS[game]
     data = bytearray(size)
     try:
@@ -109,7 +123,7 @@ def read(session, timeout=5.0):
                 raise CameraTransferError('Camera sync expired before it was sent; try again')
             client.request(command, remaining)
             while time.monotonic() < deadline:
-                if client.socket.fileno() < 0:
+                if client.closed:
                     raise ConnectionError('Disconnected while reading the game camera')
                 paths = candidates()
                 if len(paths) > 1:

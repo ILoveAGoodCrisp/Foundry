@@ -78,6 +78,13 @@ PROFILES = {
     ),
 }
 
+# ODST's TagTest pose setter selects the static camera, whose update restores
+# its previous observer position. Select its flying camera so the supplied pose
+# persists. This affects only explicit camera transfers, not player handoff.
+FLYING_CAMERA_PATCHES = {
+    '354ec94158aecce3e9d0f6463023ad5fa6d2afe49b390e6067ebc17465c63c2d': 0x442dcd,
+}
+
 
 def guard_code(profile, base, address):
     """Leaf guard: preserve arguments, reuse the director, or tail-call native.
@@ -122,6 +129,9 @@ def install(process):
     if guards is None:
         return  # H2/H3 already check the camera mode without rebuilding it.
     base = process.base
+    flying = FLYING_CAMERA_PATCHES.get(process.image.build.sha256)
+    if flying is not None and process.read(base + flying, 2) != b'\x33\xd2':
+        raise ValueError('Camera Sync flying-camera selection differs from the verified build')
     originals = [b'\xe8' + struct.pack('<i', p.target - p.site - 5) for p in guards]
     for p, original in zip(guards, originals):
         if process.read(base + p.site, 5) != original:
@@ -144,3 +154,5 @@ def install(process):
     for index, (p, original) in enumerate(zip(guards, originals)):
         replacement = b'\xe8' + struct.pack('<i', memory + index * 0x100 - base - p.site - 5)
         process.patch(base + p.site, original, replacement)
+    if flying is not None:
+        process.patch(base + flying, b'\x33\xd2', b'\xb2\x01')

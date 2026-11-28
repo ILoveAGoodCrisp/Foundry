@@ -29,7 +29,7 @@ def run(app, window, report):
     deadline = time.monotonic() + 170
     results = []
     future = None
-    first_tick = None
+    first_tick = connection_before = None
     paused_at = 0
     outcome = None
     timer = QTimer(window)
@@ -43,7 +43,7 @@ def run(app, window, report):
         window.live_action('close_tool')
 
     def step():
-        nonlocal phase, deadline, future, first_tick, paused_at
+        nonlocal phase, deadline, future, first_tick, paused_at, connection_before
         try:
             state = window.live.state
             if phase == 'closing':
@@ -97,7 +97,7 @@ def run(app, window, report):
                 phase, deadline = 'job', time.monotonic() + 60
             elif phase == 'job' and window.live.job and window.live.job.done:
                 assert window.live.job.status == 'Task set finished', window.live.job.status
-                results.append('animation / sleep / weapon / teleport job')
+                results.append('loaded preset played to completion')
                 window.item = replace(window.item, tasks=(tasks.Task('WAIT', ticks=60),), loop=True)
                 window.run_tasks()
                 phase, deadline = 'loop', time.monotonic() + 20
@@ -130,6 +130,20 @@ def run(app, window, report):
                 phase, deadline = 'reset', time.monotonic() + 90
             elif phase == 'reset' and state.ready and state.ai_ignore_player is True:
                 results.append('map reset readiness; AI Ignore Player on reapplied')
+                window.run_tasks()
+                phase, deadline = 'before_reconnect', time.monotonic() + 30
+            elif phase == 'before_reconnect' and window.live.job and window.live.job.phase == 'WAIT':
+                connection_before = window.live.session.info().connections
+                window.live_action('reconnect')
+                phase, deadline = 'reconnect', time.monotonic() + 45
+            elif (phase == 'reconnect' and state.ready and state.ai_ignore_player is True
+                  and window.live.session.info().connections > connection_before):
+                assert not state.running and (window.live.job is None or window.live.job.done)
+                results.append('reconnected to the owned TagTest, stopped the active job and reapplied AI settings')
+                window.live_action('stop', remove=True)
+                phase, deadline = 'reconnect_cleanup', time.monotonic() + 35
+            elif phase == 'reconnect_cleanup' and not state.preview:
+                results.append('removed owned preview after reconnecting')
                 window.set_theme('dark')
                 window.grab().save(str(report.parent / 'live-dark.png'))
                 finish({'ok': True, 'frozen': bool(getattr(sys, 'frozen', False)),

@@ -162,9 +162,11 @@ PROFILES = {
         game='halo1', tool="tag_test", bits=32,
         device=0x4E49A68, secondary=0x0, enabled=0,
         initialize=0x1C4F00, defwindow=0x626450, key_state=0x6264A4,
+        foreground=0x626434, load_cursor=0x6264B0, set_cursor=0x6264B4,
+        window_entry_call=0x476250,
         sites=(
             ('initialize', 0x476716, 'e8e5e7d4ff'),
-            ('window', 0x47899E, 'ff155064a200'),
+            ('window_entry', 0x4785E0, '83ec20e868dcffff'),
         ),
     ),
 }
