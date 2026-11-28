@@ -173,30 +173,6 @@ def add_empty_cloud_defaults(cloud):
     cloud.modifiers.new(name, 'NODES').node_group = group
 
 
-def attach_preview(context, cloud):
-    from .importer import (_decorator_instance_source_empty, _add_decorator_cloud_instance_nodes,
-                           import_game_instance_geometry)
-    source = _decorator_instance_source_empty(cloud)
-    context.collection.objects.link(source)
-    original_modifiers = set(cloud.modifiers)
-    try:
-        collection = import_game_instance_geometry(context, source)
-        if collection is None or not collection.all_objects:
-            raise ValueError('The selected decorator type has no preview geometry')
-        modifier = _add_decorator_cloud_instance_nodes(cloud, source)
-        if modifier.node_group is None:
-            raise ValueError('The Instanced Decorators node group is unavailable')
-    except Exception:
-        for modifier in list(cloud.modifiers):
-            if modifier not in original_modifiers:
-                cloud.modifiers.remove(modifier)
-        bpy.data.objects.remove(source, do_unlink=True)
-        raise
-    else:
-        for collection in tuple(source.users_collection):
-            collection.objects.unlink(source)
-
-
 class NWO_OT_CreateDecoratorCloud(bpy.types.Operator):
     bl_idname = 'nwo.create_decorator_cloud'
     bl_label = 'Create Decorator Cloud'
@@ -292,7 +268,8 @@ class NWO_OT_CreateDecoratorCloud(bpy.types.Operator):
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
         try:
-            attach_preview(context, cloud)
+            from .importer import import_game_instance_geometry
+            import_game_instance_geometry(context, cloud)
         except Exception as exc:
             # The placements remain useful and exportable if preview assets are missing.
             self.report({'WARNING'}, f'Created cloud, but could not load its preview: {exc}')

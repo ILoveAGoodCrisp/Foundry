@@ -36,6 +36,7 @@ TOOL_FATAL_OUTPUT = re.compile(
     rb"^[ \t]*(?:EXCEPTION(?:[ \t]+halt\b|_[A-Z_]+\b|[ \t]+\(that's all I know!\))|"
     rb"###[ \t]*ASSERTION[ \t]+FAILED\b|FATAL[ \t]+ERROR!)[^\r\n]*", re.I | re.M)
 TOOL_ANIMATION_FAILURE = re.compile(rb"^[^\r\n]*\bcannot import animations\b[^\r\n]*", re.I | re.M)
+TOOL_ANIMATION_NODE_MISMATCH = re.compile(rb"\bnot all animations were using the same node graph\b", re.I)
 TOOL_JMI_FAILURE = re.compile(rb"^[^\r\n]*\bunknown JMI version\b[^\r\n]*", re.I | re.M)
 TOOL_RENDER_FAILURE = re.compile(
     rb"^[^\r\n]*(?:\bunable to import render model\b|"
@@ -126,6 +127,10 @@ def tool_fatal_error(output):
     if jmi_failure:
         return ExportCancelled(
             f"Tool did not import JMI geometry: {jmi_failure[0].decode(errors='replace').strip()}")
+    if TOOL_ANIMATION_NODE_MISMATCH.search(visible):
+        return ExportCancelled(
+            "Halo 1 Tool rejected the node order in the animation sources. Check Original Render Model "
+            "and use Full Export with All Animations to regenerate the sources.")
     animation_failure = TOOL_ANIMATION_FAILURE.search(visible)
     if animation_failure:
         return ExportCancelled(

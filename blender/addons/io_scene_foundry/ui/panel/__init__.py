@@ -2895,6 +2895,7 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                 cloud_box.prop(self.scene_nwo, 'decorators_from_blender')
                 from ...tools.scenario.objects import draw_child_scenario
                 draw_child_scenario(cloud_box, nwo, game)
+            cloud_box.operator('nwo.import_game_instance_tag', text='Import Decorator Model', icon='IMPORT')
             cloud_box.operator('nwo.decorator_cloud_to_instances', icon='OUTLINER_OB_EMPTY')
             return
 

@@ -988,31 +988,6 @@ def _decorator_cloud_marker_data(cloud: bpy.types.Object):
     variant = cloud.nwo.marker_game_instance_tag_variant_name
     return tag_path, variant
 
-def _decorator_instance_source_empty(cloud: bpy.types.Object, game_object_collection: bpy.types.Collection=None):
-    name = f"{cloud.name}_instance_source"
-    source = bpy.data.objects.get(name)
-    if source is None:
-        source = bpy.data.objects.new(name, None)
-    
-    for collection in tuple(source.users_collection):
-        collection.objects.unlink(source)
-    
-    source.empty_display_type = 'PLAIN_AXES'
-    source.empty_display_size = 0.01
-    source.hide_select = False
-    source.hide_viewport = False
-    source.hide_render = False
-    source.instance_type = 'COLLECTION'
-    source.instance_collection = game_object_collection
-    source.matrix_world = Matrix.Identity(4)
-    tag_path, variant = _decorator_cloud_marker_data(cloud)
-    source.nwo.marker_type = '_connected_geometry_marker_type_decorator'
-    source.nwo.marker_game_instance_tag_name = tag_path
-    source.nwo.marker_game_instance_tag_variant_name = variant
-    source.nwo.marker_instance = True
-    source.nwo.export_this = True
-    return source
-
 def _modifier_input_identifier(node_group: bpy.types.NodeTree, socket_name: str):
     search_name = socket_name.casefold()
     if hasattr(node_group, "interface"):
@@ -1083,28 +1058,51 @@ def _set_modifier_attribute_input(mod: bpy.types.NodesModifier, node_group: bpy.
     mod.id_data.update_tag()
     return True
 
-def _add_decorator_cloud_instance_nodes(cloud: bpy.types.Object, source: bpy.types.Object):
-    modifier_name = DECORATOR_INSTANCER_GROUP
-    mod = cloud.modifiers.get(modifier_name) or cloud.modifiers.new(modifier_name, 'NODES')
+def add_decorator_cloud_instancer(cloud: bpy.types.Object, game_object_collection: bpy.types.Collection):
     group = utils.add_node_from_resources("geometry_nodes", DECORATOR_INSTANCER_GROUP)
-    if group is None:
-        return mod
-    
-    mod.node_group = group
-    _set_modifier_input(mod, group, "Instance On", "Points")
-    _set_modifier_input(mod, group, "Input Type", "Data-Block")
-    _set_modifier_input(mod, group, "Instance Type", "Object")
-    _set_modifier_input(mod, group, "Object", source)
-    # Native points render with a radius; only the decorator instances should
-    # appear in the preview. Keep the old mesh-cloud behavior for existing files.
-    _set_modifier_input(mod, group, "Keep Surface", cloud.type == 'MESH')
-    _set_modifier_input(mod, group, "Align Rotation", True)
-    _set_modifier_attribute_input(mod, group, "Scale", DECORATOR_ATTR_SCALE)
+    identifier = _modifier_input_identifier(group, "Object") if group is not None else None
+    if identifier is None:
+        return None
+
+    mod = next((mod for mod in cloud.modifiers if mod.type == 'NODES' and mod.node_group == group), None)
+    new_modifier = mod is None
+    if new_modifier:
+        mod = cloud.modifiers.new(DECORATOR_INSTANCER_GROUP, 'NODES')
+        mod.node_group = group
+        _set_modifier_input(mod, group, "Instance On", "Points")
+        _set_modifier_input(mod, group, "Input Type", "Data-Block")
+        _set_modifier_input(mod, group, "Instance Type", "Object")
+        # Native points render with a radius. Keep the surface only for legacy mesh clouds.
+        _set_modifier_input(mod, group, "Keep Surface", cloud.type == 'MESH')
+        _set_modifier_input(mod, group, "Align Rotation", True)
+        _set_modifier_attribute_input(mod, group, "Scale", DECORATOR_ATTR_SCALE)
+
+    object_input = _modifier_property_input(mod, identifier)
+    if object_input is None:
+        if new_modifier:
+            cloud.modifiers.remove(mod)
+        return None
+
+    source = object_input.value
+    # Duplicated clouds can share their source. Only edit a private source.
+    if (source is None or source.type != 'EMPTY' or source.instance_type != 'COLLECTION'
+            or source.users != 1 or source.users_collection or source.library is not None):
+        source = bpy.data.objects.new(f"{cloud.name}_instance_source", None)
+        source.empty_display_size = 0.01
+        source.instance_type = 'COLLECTION'
+        object_input.value = source
+
+    tag_path, variant = _decorator_cloud_marker_data(cloud)
+    source.instance_collection = game_object_collection
+    source.nwo.marker_type = '_connected_geometry_marker_type_decorator'
+    source.nwo.marker_game_instance_tag_name = tag_path
+    source.nwo.marker_game_instance_tag_variant_name = variant
+    source.nwo.detail_object_sprite_index = cloud.nwo.detail_object_sprite_index
+    source.nwo.marker_instance = True
+    source.nwo.export_this = True
+    cloud.update_tag()
     return mod
 
-def add_decorator_cloud_instancer(cloud: bpy.types.Object, game_object_collection: bpy.types.Collection):
-    source = _decorator_instance_source_empty(cloud, game_object_collection)
-    return _add_decorator_cloud_instance_nodes(cloud, source)
 
 def _apply_scenario_node_orientations(armature: bpy.types.Object, pose, nodes, *, preserve_rotation_mode=False) -> int:
     if armature is None or armature.type != 'ARMATURE' or pose is None:
@@ -6494,8 +6492,7 @@ class NWOImporter:
                                         *key, decorator_lod=lod, decorator_materials=materials)
                                     
                                     if game_object_collection is None:
-                                        decorator_source = _decorator_instance_source_empty(ob) if is_decorator_cloud else ob
-                                        game_object_collection = self.import_decorator_set(decorator_source, build_blender_materials, always_extract_bitmaps, single_type=variant, lod=self.decorator_lod, only_single_type=True, sprite_index=sprite_index)
+                                        game_object_collection = self.import_decorator_set(ob, build_blender_materials, always_extract_bitmaps, single_type=variant, lod=self.decorator_lod, only_single_type=True, sprite_index=sprite_index)
                                         merged_collection = merge_collection(game_object_collection, suffix="Decorator")
                                         imported_objects.extend(game_object_collection.all_objects)
                                         self.scene_collection.children.unlink(game_object_collection)
@@ -6881,11 +6878,13 @@ class NWOImporter:
         print("Importing Decorator Set")
         
         is_game_object = isinstance(file, bpy.types.Object)
+        is_cloud = is_game_object and utils.is_decorator_cloud(file)
         decorator_objects = []
         
         if is_game_object:
             game_object = file
-            file = str(Path(utils.get_tags_path(), game_object.nwo.marker_game_instance_tag_name))
+            tag_path = game_object.nwo.marker_game_instance_tag_name
+            file = str(Path(utils.get_tags_path(), tag_path))
             if only_single_type is not None:
                 global last_used_decorator_type
                 last_used_decorator_type = single_type
@@ -6893,7 +6892,7 @@ class NWOImporter:
         halo2_asset = self.game == 'halo2' and self.setup_as_asset and not is_game_object
         legacy_asset = self.game in {'halo2', 'halo3', 'halo3odst'} and self.setup_as_asset and not is_game_object
         source_objects = self.try_import_gr2_sources(file) if not legacy_asset and not only_single_type and not single_type and lod == 0 else None
-        if source_objects is None and not legacy_asset:
+        if source_objects is None and not legacy_asset and not is_cloud:
             source_files = [path for path in self.import_info_sources_for_tag(file)
                             if Path(path).suffix.lower() in legacy_model_formats]
             if source_files:
@@ -6910,6 +6909,13 @@ class NWOImporter:
         self.scene_collection.children.link(collection)
         with utils.TagImportMover(self.tags_dir, file) as mover:
             with DecoratorSetTag(path=mover.tag_path) as decorator:
+                if is_cloud and single_type:
+                    type_name = single_type.strip().casefold()
+                    matching_type = next((item for item in decorator.get_decorator_types()
+                                          if item.decorator_type_name.casefold() == type_name), None)
+                    if matching_type is None:
+                        raise ValueError(f'Decorator type "{single_type}" is not in {tag_path}')
+                    single_type = matching_type.decorator_type_name
                 if self.game == 'reach' and build_materials and extract_bitmaps:
                     decorator.refresh_preview_bitmap(self._refreshed_decorator_bitmaps)
                     extract_bitmaps = False
@@ -8601,7 +8607,8 @@ def setup_materials(context: bpy.types.Context, importer: NWOImporter, starting_
 
 def import_game_instance_geometry(context, ob, *, use_mips=True, build_blender_materials=True,
                                   always_extract_bitmaps=False, decorator_lod=1, permutations=()):
-    """Attach the same cached render preview used by scenario object markers."""
+    """Attach a cached render preview to a game instance marker or decorator cloud."""
+    is_cloud = utils.is_decorator_cloud(ob)
     tag_path_rel = utils.relative_path(ob.nwo.marker_game_instance_tag_name)
     tag_path_full = Path(utils.get_tags_path(), tag_path_rel)
     variant = ob.nwo.marker_game_instance_tag_variant_name.lower()
@@ -8619,6 +8626,9 @@ def import_game_instance_geometry(context, ob, *, use_mips=True, build_blender_m
     collection = importer.get_cached_game_object_collection(tag_path_rel, preview_variant, permutations=permutations,
                                                             customization=importer.mcc_signature, decorator_lod=preview_lod,
                                                             decorator_materials=preview_materials)
+    if is_cloud and collection is not None and not collection.all_objects:
+        collection = None
+
     with read_only_tags(), import_mips(use_mips):
         if collection is not None:
             if preview_materials and always_extract_bitmaps:
@@ -8626,6 +8636,9 @@ def import_game_instance_geometry(context, ob, *, use_mips=True, build_blender_m
         else:
             starting_objects, starting_collections = set(bpy.data.objects), set(bpy.data.collections)
             starting_materials, starting_meshes = set(bpy.data.materials), set(bpy.data.meshes)
+            if is_cloud:
+                selected_objects = set(context.selected_objects)
+                active_object = context.view_layer.objects.active
             try:
                 suffix = 'Marker'
                 if tag_suffix == '.prefab':
@@ -8642,6 +8655,8 @@ def import_game_instance_geometry(context, ob, *, use_mips=True, build_blender_m
                     raise ValueError(f'No model tag for game object: {tag_path_rel}')
 
                 merged = merge_collection(collection, suffix=suffix)
+                if is_cloud and not merged.all_objects:
+                    raise ValueError('The selected decorator type has no preview geometry')
                 context.scene.collection.children.unlink(collection)
                 setup_materials(context, importer, starting_materials, merged.all_objects,
                                 build_blender_materials, always_extract_bitmaps)
@@ -8655,6 +8670,19 @@ def import_game_instance_geometry(context, ob, *, use_mips=True, build_blender_m
                 bpy.data.batch_remove((set(bpy.data.objects) - starting_objects)
                                       | (set(bpy.data.collections) - starting_collections))
                 raise
+            finally:
+                if is_cloud:
+                    current_selection = set(context.selected_objects)
+                    for selected in current_selection - selected_objects:
+                        selected.select_set(False)
+                    for selected in selected_objects - current_selection:
+                        selected.select_set(True)
+                    context.view_layer.objects.active = active_object
+
+    if is_cloud:
+        if add_decorator_cloud_instancer(ob, collection) is None:
+            raise ValueError('The Instanced Decorators node group is unavailable')
+        return collection
 
     ob.instance_type = 'COLLECTION'
     ob.instance_collection = collection
@@ -8667,7 +8695,7 @@ def import_game_instance_geometry(context, ob, *, use_mips=True, build_blender_m
 class NWO_ImportGameInstanceTag(bpy.types.Operator):
     bl_idname = "nwo.import_game_instance_tag"
     bl_label = "Import Game Tag"
-    bl_description = "Imports the tag referenced by this game instance marker and sets as the visual representation for the marker"
+    bl_description = "Import the referenced model for this game instance marker or decorator cloud"
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
@@ -8675,16 +8703,10 @@ class NWO_ImportGameInstanceTag(bpy.types.Operator):
         if not utils.poll_project(cls):
             return False
         ob = context.object
-        if ob is None or ob.type != 'EMPTY':
-            return False
-        
-        if not ob.nwo.marker_game_instance_tag_name.strip():
-            return False
-        
-        suffix = Path(ob.nwo.marker_game_instance_tag_name).suffix.lower()
-        
-        return suffix == ".prefab" or suffix or '.decorator_set' in suffix in OBJECT_TAG_EXTS
-    
+        if utils.is_decorator_cloud(ob):
+            return context.mode == 'OBJECT' and ob.is_editable
+        return ob is not None and ob.type == 'EMPTY' and bool(Path(ob.nwo.marker_game_instance_tag_name).suffix)
+
     always_extract_bitmaps: bpy.props.BoolProperty(
         name="Always Extract Bitmaps",
         description="By default existing tiff files will be used for shaders. Checking this option means the bitmaps will always be re-extracted regardless if they exist or not",

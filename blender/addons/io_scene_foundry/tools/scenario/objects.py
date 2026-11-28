@@ -1,5 +1,6 @@
 """Scenario Object export, refresh and child-scenario selection."""
-from collections import defaultdict
+from collections import Counter, defaultdict
+from dataclasses import replace
 from pathlib import Path
 from math import pi
 from types import SimpleNamespace
@@ -13,7 +14,8 @@ from ...props.scenario_objects import authored_options, expansion_property
 from ...tags.backend import read_only_tags
 from ...tags.scenario import ScenarioDocument
 from ...tags.scenario_objects import (ObjectExport, object_types, object_fields, native_field,
-    placement_path, placement_identifier, replace_objects, authoring_property, supports_child_scenarios, bsp_references, object_identifier)
+    placement_path, placement_identifier, replace_objects, authoring_property, supports_child_scenarios,
+    bsp_references, context_block, object_identifier)
 from .targets import scenario_targets
 
 SCENARIO_OBJECT = '_connected_geometry_marker_type_scenario_object'
@@ -45,7 +47,32 @@ def gather_scenario_objects(context, *, object_scope=None):
     return objects
 
 
-def object_placement(ob, game, scenario):
+def _imported_scenario_object_name(ob):
+    imported = ob.nwo.get('scenario_object_imported_name')
+    if imported and ob.name == imported['display']:
+        return imported['tag']
+    return ob.name
+
+
+def _remember_scenario_object_name(nwo, point):
+    # Blender object names are global, while tag names are local to a scenario.
+    display_name = nwo.id_data.name
+    if point.unique_name and display_name != point.name:
+        nwo['scenario_object_imported_name'] = {'display': display_name, 'tag': point.name}
+    else:
+        nwo.pop('scenario_object_imported_name', None)
+
+
+def _scenario_object_names(objects):
+    names = {ob.name: _imported_scenario_object_name(ob) for ob in objects if ob.nwo.scenario_object_unique_name}
+    counts = Counter(names.values())
+    # Preserve name collisions between tags. Within one tag, keep Blender's
+    # unique names if the source itself used the same name on multiple rows.
+    return {display: tag if counts[tag] == 1 and tag not in names else display
+            for display, tag in names.items()}
+
+
+def object_placement(ob, game, scenario, *, names=None):
     matrix = scenario_object_export_matrix(ob, game)
     scale = ob.matrix_world.to_scale()
     if game != 'halo1' and max(abs(value) for value in scale) - min(abs(value) for value in scale) > 0.0001:
@@ -58,7 +85,10 @@ def object_placement(ob, game, scenario):
         origin = next((i for i, row in enumerate(scenario.block(scenario.tag.root(), 'structure bsps'))
                        if (ref := scenario.reference(row, 'structure bsp')) is not None and ref.ShortName == region), -1)
     parent = ob.parent
-    parent_name = parent.name if game not in {'halo1', 'halo2'} and parent is not None and parent.nwo.marker_type == SCENARIO_OBJECT else ''
+    parent_name = ''
+    if game not in {'halo1', 'halo2'} and parent is not None and parent.nwo.marker_type == SCENARIO_OBJECT:
+        parent_name = (names.get(parent.name, _imported_scenario_object_name(parent))
+                       if names is not None else parent.name)
     if parent_name and parent.nwo.scenario_child_scenario != nwo.scenario_child_scenario:
         raise ValueError(f'{ob.name}: scenario object attachments must use the same scenario')
     position, rotation, _ = matrix.decompose()
@@ -81,13 +111,31 @@ def object_placement(ob, game, scenario):
         # a derived preview and must never become a placement transform.
         position, euler, scale = Vector((0,0,0)), Euler((0,0,0)), Vector((1,1,1))
     from .node_poses import staged
-    return ObjectExport(nwo.scenario_object_type, ob.name, utils.relative_path(nwo.marker_game_instance_tag_name.strip()),
+    name = names.get(ob.name, ob.name) if names is not None else ob.name
+    return ObjectExport(nwo.scenario_object_type, name, utils.relative_path(nwo.marker_game_instance_tag_name.strip()),
         tuple(position), (euler.z, -euler.y, euler.x), abs(scale.x), nwo.scenario_object_unique_name,
         authored_options(nwo, game), origin_bsp=origin, mirrored=False if managed_attachment else placement.determinant() < 0,
         parent_name=parent_name, editor_folder=nwo.scenario_editor_folder,
         identifier=ObjectIdentifier.decode(getattr(nwo, 'scenario_object_identifier', '')) if game != 'halo1' else None,
         source_scenario=getattr(nwo, 'scenario_object_source_scenario', ''),
         node_orientations=staged(nwo) if game == 'reach' else None)
+
+
+def _clear_missing_device_groups(scenario, placements, warnings):
+    if not placements:
+        return
+    group_count = len(context_block(scenario, 'device groups'))
+    for point in placements:
+        missing = {}
+        for field in object_fields(scenario.game, point.block):
+            if field.index_block != 'device groups':
+                continue
+            index = point.options.get(field.path, -1)
+            if index != -1 and not 0 <= index < group_count:
+                missing[field.path] = -1
+                warnings.append(f'{point.name}: {field.path[-1]} index {index} is missing from '
+                                f'{scenario.path}. Exported with no group assigned to this field.')
+        yield replace(point, options=point.options | missing) if missing else point
 
 
 def export_scenario_objects(*, context=None, objects=None, scenario_path=None, tags_root=None, game=None,
@@ -112,6 +160,7 @@ def export_scenario_objects(*, context=None, objects=None, scenario_path=None, t
                 raise ValueError(f'{ob.name}: use Make Instances Real before exporting; each scenario placement needs its own saved object ID')
             owners.add(owner)
     updates = []
+    warnings = []
     with scenario_targets(objects, scenario_path=scenario_path or utils.get_asset_tag('.scenario', True),
             tags_root=tags_root or utils.get_tags_path(), game=game, include_existing_children=True) as targets:
         ids = set()
@@ -125,16 +174,22 @@ def export_scenario_objects(*, context=None, objects=None, scenario_path=None, t
                             if identity is not None:
                                 ids.add(identity.uid)
                                 keys.add(identity.key)
-        prepared = [(scenario, objects_, [object_placement(ob, game, scenario) for ob in objects_])
-                    for scenario, objects_ in targets]
+        prepared = []
+        for scenario, objects_ in targets:
+            names = _scenario_object_names(objects_)
+            points = [object_placement(ob, game, scenario, names=names) for ob in objects_]
+            prepared.append((scenario, objects_, points))
         preserved = {p.identifier.uid for _, _, points in prepared for p in points if p.identifier is not None}
         for scenario, objects_, points in prepared:
+            points = _clear_missing_device_groups(scenario, points, warnings)
             identities = replace_objects(scenario, points, enabled, ids, preserved, reserved_identifiers=keys)
             updates.extend((ob.nwo, identity, scenario.path) for ob, identity in zip(objects_, identities))
     # Store newly allocated IDs only after the tag transaction has succeeded.
     for nwo, identity, source in updates:
         nwo.scenario_object_identifier = identity.encode() if identity is not None else ''
         nwo.scenario_object_source_scenario = source if identity is not None else ''
+    for warning in warnings:
+        utils.print_warning(warning)
     from ..haloscript_dropped_placements import exported
     exported(objects)
     return len(objects)
@@ -152,6 +207,7 @@ def apply_object_properties(nwo, point, game):
     nwo.scenario_object_type = point.block
     nwo.marker_game_instance_tag_name = point.definition
     nwo.scenario_object_unique_name = point.unique_name
+    _remember_scenario_object_name(nwo, point)
     nwo.scenario_object_identifier = point.identifier.encode() if point.identifier is not None else ''
     nwo.scenario_object_source_scenario = point.source_scenario if point.identifier is not None else ''
     nwo.scenario_editor_folder = point.editor_folder
@@ -465,6 +521,7 @@ def refresh_scenario_objects(context, *, scenario_path=None, tags_root=None, gam
                 ob.name = f'Foundry Placement {ob.session_uid}'
         for ob, point in zip(generated, points):
             ob.name = point.name
+            _remember_scenario_object_name(ob.nwo, point)
         if game == 'reach':
             from . import object_edits
             object_edits.accept_refresh(context.scene, scenario_path, tags_root, baselines, group_snapshot)

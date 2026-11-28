@@ -57,7 +57,8 @@ from ..legacy.import_info import FRAME_PREFIXES
 from ..legacy.lighting import jms_emissive_unsupported
 from ..legacy.references import ASS_GAMES, ass_game_object_extensions, ass_reference_name, ass_reference_prefix
 from ..legacy.writers import VERSIONS, TextWriter, hierarchy, legacy_bone_order, node_checksum, write_jms, write_ass
-from ..legacy.halo1_skeleton import Halo1Skeleton, node_records, validate_animation_skeleton
+from ..legacy.halo1_graph_repair import repair_animation_graph
+from ..legacy.halo1_skeleton import Halo1Skeleton, node_records, preserve_animation_graph, validate_animation_skeleton
 from ..legacy.halo2_lods import share_lods as share_halo2_lods, validate_sources as validate_halo2_lods
 from ..legacy.halo2_animation import skeleton_output as animation_skeleton, validate_existing_sources as validate_animation_sources
 from ..legacy.halo2_jmi import validate_sources as validate_halo2_jmi, validate_output as validate_halo2_jmi_output
@@ -270,7 +271,7 @@ class LegacyExportScene(ExportScene):
             self.virtual_scene.configure_weight_compression('ass' if use_ass else 'jms')
         super().create_virtual_tree()
 
-    def prepare_legacy_skeleton(self):
+    def prepare_legacy_skeleton(self, animation_only=False):
         self.bones = []
         self.halo1_skeleton = None
         skeleton = self.virtual_scene.skeleton_model
@@ -283,7 +284,7 @@ class LegacyExportScene(ExportScene):
             }
             parents = {name: parent if parent in by_name else None for name, parent in parents.items()}
             if self.target_game == 'halo1':
-                self.halo1_skeleton = self.halo1_source_skeleton(parents)
+                self.halo1_skeleton = self.halo1_source_skeleton(parents, animation_only)
             order = ([node[0] for node in self.halo1_skeleton.nodes] if self.halo1_skeleton
                      else legacy_bone_order(parents))
             self.bones = [by_name[name] for name in order]
@@ -297,7 +298,7 @@ class LegacyExportScene(ExportScene):
 
     def export_legacy(self, single_animation=False):
         halo3_decorator = self.target_game in {'halo3', 'halo3odst'} and self.asset_type.name == 'DECORATOR_SET'
-        self.prepare_legacy_skeleton()
+        self.prepare_legacy_skeleton(single_animation or self.asset_type.name in {'ANIMATION', 'SINGLE_ANIMATION'})
         if self.target_game == 'halo1' and self.bones and not single_animation and not self.has_blend_animations():
             self.validate_preserved_halo1_animations()
         grouped = defaultdict(list)
@@ -794,6 +795,9 @@ class LegacyExportScene(ExportScene):
         from .halo2_scenario import scenario_preservation as halo2_scenario_preservation
         from .halo3_scenario import scenario_preservation as halo3_scenario_preservation
         preservation = nullcontext()
+        if self.target_game == 'halo1' and (single_animation or self.asset_type.name in {'ANIMATION', 'SINGLE_ANIMATION'}):
+            destination = Path(self.tags_dir, self.asset_path_relative, self.asset_name).with_suffix('.model_animations')
+            preservation = preserve_animation_graph(destination)
         quad_only = False
         if self.target_game == 'halo2' and self.asset_type.name == 'DECORATOR_SET':
             destination = Path(self.tags_dir, self.asset_path_relative, self.asset_name).with_suffix('.decorator_set')
@@ -844,7 +848,10 @@ class LegacyExportScene(ExportScene):
         if self.target_game == 'halo2' and self.asset_type.name in {'MODEL', 'SKY', 'MULTI_MODEL'}:
             validate_halo2_lods(Path(self.asset_path, 'render'))
         halo1_tool_options = {}
+        halo1_animation_reference = None
         if self.target_game == 'halo1':
+            if animation_only:
+                halo1_animation_reference = self.halo1_reference_skeleton(animation_only=True)
             if self.asset_type.name == 'SCENARIO':
                 sources = []
                 for source in sorted(Path(self.asset_path, 'models').glob('*.jms')):
@@ -1144,6 +1151,10 @@ class LegacyExportScene(ExportScene):
         graph_path = Path(self.tags_dir, self.asset_path_relative,
                           self.asset_name).with_suffix('.' + graph_extension)
         if import_animations:
+            if halo1_animation_reference and self.export_settings.export_mode == 'FULL':
+                # All selected sources were just written in the target order. A
+                # differently ordered seed graph can cause Tool to reject them.
+                self.check_halo1_animation_graph(graph_path, halo1_animation_reference, repair=True)
             from ..legacy.halo3_animation_ik import TemplateIk
             from ..legacy.halo3_animation_bounds import TemplateNodeBounds
             template = getattr(self.scene_settings, 'template_model_animation_graph', '').strip()
@@ -1192,6 +1203,10 @@ class LegacyExportScene(ExportScene):
                     print(f'--- Restored geometry bounds for {changed_bounds} animation graph node(s)')
         elif self.target_game == 'halo1' and graph_path.is_file():
             self.write_animation_compression(graph_path, single_animation)
+        if halo1_animation_reference:
+            self.check_halo1_animation_graph(
+                graph_path, halo1_animation_reference,
+                repair=not import_animations or self.export_settings.export_mode == 'FULL')
         if import_animations and self.target_game in {'halo3', 'halo3odst'}:
             self.write_classic_animation_settings(graph_path, single_animation)
         if import_animations or (self.scene_settings.blend_screens_from_blender
@@ -1200,7 +1215,7 @@ class LegacyExportScene(ExportScene):
         if self.target_game == 'halo1':
             if import_animations:
                 self.write_vehicle_suspension(graph_path)
-            if graph_path.is_file():
+            if graph_path.is_file() and not animation_only:
                 self.validate_halo1_animation_skeleton()
         if self.asset_type.name in {'MODEL', 'SKY', 'MULTI_MODEL'}:
             self.write_object_tags()
@@ -1280,51 +1295,66 @@ class LegacyExportScene(ExportScene):
                    and (self.target_game != 'halo1' or len(animation.name) < 32)
                    for animation in animations)
 
-    def halo1_source_skeleton(self, parents):
-        """An unchanged imported hierarchy keeps its tag's indices and traversal."""
-        template = getattr(self.scene_settings, 'template_render_model', '').strip()
+    def halo1_template_reference(self, field):
+        for kind in self.supported_object_tag_types:
+            template = getattr(self.scene_settings, 'template_' + kind, '').strip()
+            if not template or not getattr(self.scene_settings, 'output_' + kind, False):
+                continue
+            path = Path(self.tags_dir, utils.relative_path(template))
+            if path.is_file():
+                with TagDocument(path, tags_root=self.tags_dir, game='halo1', must_exist=True) as tag:
+                    reference = tag.reference(tag.tag.root(), field)
+                    if reference:
+                        return reference.RelativePathWithExtension
+        return ''
+
+    def halo1_graph_reference_path(self):
+        path = Path(self.tags_dir, self.asset_path_relative, self.asset_name).with_suffix('.model_animations')
+        if path.is_file():
+            return path
+        template = (self.scene_settings.template_model_animation_graph.strip()
+                    or self.halo1_template_reference('animation graph'))
+        return Path(self.tags_dir, utils.relative_path(template)) if template else path
+
+    def halo1_reference_skeleton(self, animation_only):
+        """Use the render model when available. Standalone graphs can supply their own node table."""
+        template = self.scene_settings.template_render_model.strip()
         if not template and self.main_armature:
             template = self.main_armature.nwo.node_order_source.strip()
-        if not template:
-            for kind in self.supported_object_tag_types:
-                object_template = getattr(self.scene_settings, 'template_' + kind, '').strip()
-                if not object_template or not getattr(self.scene_settings, 'output_' + kind, False):
-                    continue
-                path = Path(self.tags_dir, utils.relative_path(object_template))
-                if path.is_file():
-                    with TagDocument(path, tags_root=self.tags_dir, game='halo1', must_exist=True) as tag:
-                        reference = tag.reference(tag.tag.root(), 'model')
-                        if reference:
-                            template = reference.RelativePathWithExtension
-                            break
-        path = (Path(self.tags_dir, utils.relative_path(template)) if template else
-                Path(self.tags_dir, self.asset_path_relative, self.asset_name).with_suffix('.' + self.halo1_model_type))
-        if not path.is_file():
+        template = template or self.halo1_template_reference('model')
+        model_path = Path(self.tags_dir, self.asset_path_relative, self.asset_name).with_suffix('.' + self.halo1_model_type)
+        if template:
+            template_path = Path(self.tags_dir, utils.relative_path(template))
+            if template_path.is_file():
+                model_path = template_path
+        if model_path.is_file():
+            with TagDocument(model_path, tags_root=self.tags_dir, game='halo1', must_exist=True) as tag:
+                return tag.path, Halo1Skeleton.from_document(tag)
+
+        if animation_only:
+            graph_path = self.halo1_graph_reference_path()
+            if graph_path.is_file():
+                with TagDocument(graph_path, tags_root=self.tags_dir, game='halo1', must_exist=True) as graph:
+                    if skeleton := Halo1Skeleton.from_graph(graph):
+                        return graph.path, skeleton
+        return None
+
+    def halo1_source_skeleton(self, parents, animation_only):
+        reference = self.halo1_reference_skeleton(animation_only)
+        if reference is None:
             return None
-        with TagDocument(path, tags_root=self.tags_dir, game='halo1', must_exist=True) as tag:
-            source = Halo1Skeleton.from_document(tag)
-        return source if source.matches_parents(parents) else None
+        path, skeleton = reference
+        if skeleton.matches_parents(parents):
+            return skeleton
+        if animation_only:
+            raise ExportCancelled(
+                f'The exported Halo 1 armature does not match the node hierarchy in {path}. '
+                'Use the matching armature or set Original Render Model to the model this graph will animate.')
+        return None
 
     def validate_preserved_halo1_animations(self):
         """Reject changed skeletons before overwriting model/intermediate files."""
-        path = Path(self.tags_dir, self.asset_path_relative, self.asset_name).with_suffix('.model_animations')
-        if not path.is_file():
-            template = getattr(self.scene_settings, 'template_model_animation_graph', '').strip()
-            if not template:
-                for kind in self.supported_object_tag_types:
-                    object_template = getattr(self.scene_settings, 'template_' + kind, '').strip()
-                    if not object_template or not getattr(self.scene_settings, 'output_' + kind, False):
-                        continue
-                    object_path = Path(self.tags_dir, utils.relative_path(object_template))
-                    if object_path.is_file():
-                        with TagDocument(object_path, tags_root=self.tags_dir, game='halo1', must_exist=True) as tag:
-                            reference = tag.reference(tag.tag.root(), 'animation graph')
-                            if reference:
-                                template = reference.RelativePathWithExtension
-                                break
-            if not template:
-                return
-            path = Path(self.tags_dir, utils.relative_path(template))
+        path = self.halo1_graph_reference_path()
         if not path.is_file():
             return
         nodes = [jms.Node(b.name, self.bone_parents[b.name], jms.Transform((0, 0, 0, 1), (0, 0, 0)))
@@ -1334,6 +1364,23 @@ class LegacyExportScene(ExportScene):
                  hierarchy(nodes, halo1=True, maya_order=self.export_settings.legacy_maya_order))
         with TagDocument(path, tags_root=self.tags_dir, game='halo1', must_exist=True) as graph:
             validate_animation_skeleton(graph, [(n.name, n.parent, n.child, n.sibling) for n in nodes], checksum)
+
+    def check_halo1_animation_graph(self, path, reference, *, repair=False):
+        if not path.is_file():
+            return
+        reference_path, skeleton = reference
+        with TagDocument(path, tags_root=self.tags_dir, game='halo1', must_exist=True) as graph:
+            try:
+                repaired = repair and repair_animation_graph(graph, skeleton)
+                validate_animation_skeleton(graph, skeleton.nodes, skeleton.checksum)
+            except ExportCancelled as exc:
+                if repair:
+                    raise ExportCancelled(f'Cannot align {graph.path} with {reference_path}. {exc}') from exc
+                raise ExportCancelled(
+                    f'{graph.path} is incompatible with {reference_path}. '
+                    'Check Original Render Model and run Full Export with All Animations.') from exc
+        if repaired:
+            print(f'--- Matched Halo 1 animation graph nodes to {reference_path}')
 
     def validate_halo1_animation_skeleton(self, model_path=None, animation_path=None):
         """Never silently accept a template graph with incompatible node indices."""

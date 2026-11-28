@@ -402,7 +402,7 @@ def _compact_metadata(document, resource, old, origins, baseline, changed, *, sc
                     owned.add(name.value)
                 entry = name_field.as_block()[name.value]
                 type_field, index_field = name_metadata(entry, document.game)
-                type_field.set(native_object_type(document.game, source_name))
+                type_field.set(native_object_type(document.game, source_name, row if document.game == 'halo3odst' else None))
                 index_field.set(index)
 
 
@@ -806,16 +806,19 @@ def _sync_resource(document, resource, is_changed, per_bsp, baseline, partitione
         old_palette = original.root().field(CREATURE_PALETTE).as_block()
         append_creature_palette(palette, ((i, row) for i, row in enumerate(old_palette) if _object_palette_key(row) not in primary))
     if salts is not None and object_resource:
-        from .scenario_objects import native_object_type
+        from .scenario_objects import object_type_indices
+        salt_fields = []
         for field in target.fields():
             block = SALT_BLOCKS.get(field.clean_name)
             if field.clean_name == 'next object id salt':
                 block = next((source_name for name, source_name in OBJECT_BLOCKS.items()
                               if target.field(name) is not None), None)
             if block is not None and block != 'light volumes':
-                index = native_object_type(document.game, block)
-                salt = salts.as_array()[index].field('salt').value
-                field.set(max(salt, field.value) if paired_placements else salt)
+                salt_fields.append((field, block))
+        type_indices = object_type_indices(document, {block for _, block in salt_fields})
+        for field, block in salt_fields:
+            salt = salts.as_array()[type_indices[block]].field('salt').value
+            field.set(max(salt, field.value) if paired_placements else salt)
 
     _compact_metadata(document, resource, original, origins, baseline, changed, resource_tails=resource_tails)
     updated = resource.tag.write_to_bytes() != original.write_to_bytes()
