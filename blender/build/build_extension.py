@@ -301,11 +301,11 @@ def collect_required_wheels(wheels_dir: Path) -> list[str]:
     return selected
 
 
-def live_view_enabled(addon_root: Path) -> bool:
-    return runpy.run_path(str(addon_root / 'features.py'))['LIVE_VIEW']
+def read_build_features(addon_root: Path) -> dict:
+    return runpy.run_path(str(addon_root / 'features.py'))
 
 
-def excluded_native_paths(live_view: bool) -> tuple[str, ...]:
+def excluded_package_paths(*, live_view: bool, mantini_standalone: bool) -> tuple[str, ...]:
     paths = (
         '/native/gpu_fixture*.dll',
         '/native/masks_test*.exe',
@@ -318,10 +318,12 @@ def excluded_native_paths(live_view: bool) -> tuple[str, ...]:
             '/native/foundry_game_depth*',
             '/native/foundry_game_gpu.dll',
         )
+    if not mantini_standalone:
+        paths += ('/resources/Mantini/',)
     return paths
 
 
-def render_manifest(version: str, wheel_files: list[str], *, live_view: bool) -> str:
+def render_manifest(version: str, wheel_files: list[str], *, live_view: bool, mantini_standalone: bool) -> str:
     wheel_lines = "\n".join(
         (
             f'  "./wheels/{wheel_name}",'
@@ -334,7 +336,7 @@ def render_manifest(version: str, wheel_files: list[str], *, live_view: bool) ->
         '/.git/',
         '__pycache__/',
         '*.blend[0-9]*',
-        *excluded_native_paths(live_view),
+        *excluded_package_paths(live_view=live_view, mantini_standalone=mantini_standalone),
     )
     exclude_lines = ',\n'.join(f'  "{pattern}"' for pattern in excluded_paths)
     return (
@@ -402,7 +404,10 @@ def main() -> int:
         version = DEFAULT_MANIFEST_VERSION
 
     version = to_manifest_version(version)
-    manifest_contents = render_manifest(version, wheel_files, live_view=live_view_enabled(addon_root))
+    features = read_build_features(addon_root)
+    manifest_contents = render_manifest(
+        version, wheel_files, live_view=features['LIVE_VIEW'], mantini_standalone=features['MANTINI_STANDALONE'],
+    )
     manifest_path.write_text(manifest_contents, encoding="utf-8", newline="\n")
 
     print(f"Wrote {manifest_path} with {len(wheel_files)} wheel entries.")

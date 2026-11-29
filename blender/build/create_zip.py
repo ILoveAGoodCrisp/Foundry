@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from build_extension import excluded_native_paths, live_view_enabled
+from build_extension import excluded_package_paths, read_build_features
 
 def main():
     # Get relevant paths
@@ -15,8 +15,9 @@ def main():
     extension_path = Path(sln_dir_path, "blender", "addons", "io_scene_foundry")
 
     # Background editing-kit jobs use the window guard even with Live View disabled.
-    live_view = live_view_enabled(extension_path)
-    native_excludes = excluded_native_paths(live_view)
+    features = read_build_features(extension_path)
+    live_view = features['LIVE_VIEW']
+    excluded_paths = excluded_package_paths(live_view=live_view, mantini_standalone=features['MANTINI_STANDALONE'])
     capture_build = [sys.executable, str(sln_dir_path / 'blender/build_game_view_capture.py')]
     if not live_view:
         capture_build.append('--window-guard-only')
@@ -44,6 +45,8 @@ def main():
                 d for d in dirs
                 if not d.startswith("_")
                 and d != "__pycache__"
+                and not any(fnmatchcase(f'/{(dir_path / d).relative_to(extension_path).as_posix()}/', pattern)
+                            for pattern in excluded_paths)
             ]
 
             for file in files:
@@ -53,7 +56,7 @@ def main():
                     continue
 
                 relative_path = file_path.relative_to(extension_path)
-                if any(fnmatchcase('/' + relative_path.as_posix(), pattern) for pattern in native_excludes):
+                if any(fnmatchcase('/' + relative_path.as_posix(), pattern) for pattern in excluded_paths):
                     continue
                 archive_path = Path("io_scene_foundry") / relative_path
                 zip.write(file_path, archive_path)
