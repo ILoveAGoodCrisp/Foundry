@@ -4,6 +4,9 @@
 # The TagTest capture loader was quarantined by Microsoft Defender.
 LIVE_VIEW = False
 
+# Controls the standalone Mantini bundle and its Blender launcher.
+MANTINI_STANDALONE = False
+
 # Ship TagTest Live View as a gameplay preview while live editing is in development.
 TAGTEST_LIVE_VIEW_EDITING = False
 

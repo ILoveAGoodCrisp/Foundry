@@ -1,6 +1,7 @@
 """Build and verify the Windows Foundry extension ZIP with Mantini included."""
 
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 from zipfile import ZipFile
@@ -42,6 +43,8 @@ def verify_archive(archive, addon, files):
 
 
 def main():
+    if not runpy.run_path(str(ADDON / 'features.py'))['MANTINI_STANDALONE']:
+        raise SystemExit('Foundry builds currently exclude Mantini. Use mantini/build.ps1 for a standalone build.')
     build(('--bundle',))
     files = bundle_files(BUNDLE)
     subprocess.run([sys.executable, str(ROOT / 'blender/build/create_zip.py')], check=True, cwd=ROOT)

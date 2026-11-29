@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "io_scene_foundry"
-version = "2.0.0"
+version = "2.0.1"
 name = "Foundry"
 tagline = "Halo MCC asset import and export pipeline"
 maintainer = "Crisp"
@@ -36,5 +36,6 @@ paths_exclude_pattern = [
   "/native/scale_test*.exe",
   "/native/foundry_game_capture*.exe",
   "/native/foundry_game_depth*",
-  "/native/foundry_game_gpu.dll"
+  "/native/foundry_game_gpu.dll",
+  "/resources/Mantini/"
 ]

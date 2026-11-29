@@ -1,7 +1,6 @@
 Mantini
 
-In Blender, open Foundry > Tools > Game and Cache Tools and click Launch
-Mantini. To launch separately, open Mantini.exe with its runtime folder.
+Open Mantini.exe with its runtime folder.
 
 For live preview, choose a scenario in Map Setup and launch TagTest from
 Mantini. Live features require a verified TagTest build. Help > Game Support

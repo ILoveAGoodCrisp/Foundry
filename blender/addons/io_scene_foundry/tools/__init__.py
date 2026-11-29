@@ -2,6 +2,8 @@
 
 import bpy
 
+from .. import features
+
 from .decorator_exporter import NWO_OT_DecoratorCloudToInstances, NWO_OT_ExportDecorators, NWO_OT_GetDecoratorTypes
 from .decorator_cloud import NWO_OT_CreateDecoratorCloud
 from .airprobe_exporter import NWO_OT_ExportAirprobes
@@ -82,7 +84,6 @@ from .get_tag_list import NWO_GetTagsList, NWO_MT_ShaderTags, NWO_TagExplore
 from .halo_launcher import NWO_HaloLauncher_Data, NWO_HaloLauncher_Foundation, NWO_HaloLauncher_Granny, NWO_HaloLauncher_Sapien, NWO_HaloLauncher_TagTest, NWO_HaloLauncher_Tags, NWO_OpenFoundationTag
 from .shader_builder import NWO_ListMaterialShaders, NWO_Shader_BuildSingle, NWO_ShaderPropertiesGroup
 from .halo_launcher import NWO_HaloLauncherPropertiesGroup, NWO_MaterialGirl
-from .mantini_launcher import NWO_OT_LaunchMantini
 from .imposter_farm import NWO_ImposterBSP, NWO_OT_InstanceImposterGenerate
 from .object_imposter import NWO_OT_ObjectImposterGenerate
 from .file_split import NWO_OT_FileAggregate, NWO_OT_FileSplit, NWO_OT_OpenLinkedCollection
@@ -151,7 +152,6 @@ classes = (
     NWO_HaloLauncher_Tags,
     NWO_HaloLauncher_Sapien,
     NWO_HaloLauncher_TagTest,
-    NWO_OT_LaunchMantini,
     NWO_HaloLauncher_Granny,
     NWO_ExportBitmapsSingle,
     NWO_OT_ReloadImages,
@@ -338,6 +338,11 @@ classes = (
     NWO_OT_InstancerToInstance,
     NWO_OT_ExportBMF,
 )
+
+if features.MANTINI_STANDALONE:
+    from .mantini_launcher import NWO_OT_LaunchMantini
+
+    classes += (NWO_OT_LaunchMantini,)
 
 def register():
     current_preview.register()

@@ -1106,7 +1106,7 @@ class FoundryPreferences(AddonPreferences):
     )
     sidebar_icons_only: BoolProperty(
         name="Sidebar Icons Only",
-        description="Show only icons in the Foundry, HaloScript and Mantini sidebars; disable to show panel names beside them",
+        description="Show only icons in the Foundry and HaloScript sidebars; disable to show panel names beside them",
         default=False,
         update=update_sidebar_icons_only,
     )

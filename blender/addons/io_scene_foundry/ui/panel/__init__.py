@@ -6,7 +6,7 @@ from ...icons import get_icon_id
 from ...animation_events import CUSTOM_OBJECT_FUNCTION, EVENT_TYPE_WRINKLE_MAP, object_function_identifier
 from ...tags.animation_names import REACH_PLUS_GAMES
 
-from ... import constants
+from ... import constants, features
 from ... import utils
 from ... import sidebar
 from ... import game_capabilities as capabilities
@@ -5262,7 +5262,8 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         if utils.supports_game_feature('megalo'):
             col.operator("nwo.build_megalo_variants", text="Build Megalo Variants", icon='FILE_SCRIPT')
         col.operator("nwo.launch_mcc", icon_value=get_icon_id("tag_test"))
-        col.operator("nwo.launch_mantini", icon='ARMATURE_DATA')
+        if features.MANTINI_STANDALONE:
+            col.operator("nwo.launch_mantini", icon='ARMATURE_DATA')
         if bpy.ops.nwo.open_mod_folder.poll():
             col.operator("nwo.open_mod_folder", icon='FILE_FOLDER')
         
