@@ -232,11 +232,11 @@ def tag_to_nodes(corinth: bool, mat: bpy.types.Material, tag_path: str, always_e
     if 'foundry_material_conversion_error' in mat:
         del mat['foundry_material_conversion_error']
     shader = None
-    if corinth:
+    shader_type = Path(tag_path).suffix[1:].casefold()
+    if shader_type == 'material':
         with MaterialTag(path=tag_path) as shader:
             shader.to_nodes(mat, always_extract_bitmaps, layout=False)
     else:
-        shader_type = Path(tag_path).suffix[1:]
         match shader_type:
             case 'shader_black':
                 with ShaderBlackTag(path=tag_path) as shader:

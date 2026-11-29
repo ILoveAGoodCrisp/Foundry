@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from math import isfinite
 from collections import defaultdict
 from .backend import TagDocument
+from .halo2_physics import compound_children as halo2_compound_children
 from .halo2_physics import polyhedron_vertices as halo2_polyhedron_vertices
 from .halo3_physics import authoring_vertices as halo3_authoring_vertices
 
@@ -54,8 +55,11 @@ class PhysicsDocument(TagDocument):
                 global_material=override.value if override is not None else ''))
         return materials
 
+    def uses_mass_points(self):
+        return self.tag.root().field('mass points') is not None
+
     def primitive_bodies(self, *, include_serialized=False):
-        if self.game == 'halo1':
+        if self.uses_mass_points():
             return self._halo1_mass_points()
         if self.game == 'halo2':
             return self._halo2_primitive_bodies()
@@ -236,6 +240,7 @@ class PhysicsDocument(TagDocument):
         # lanes omitted from its polyhedron vertices. Other shape decoding is
         # unchanged; these points already use the shared builder's tag units.
         polyhedra = halo2_polyhedron_vertices(self)
+        compounds = halo2_compound_children(self)
         root = self.tag.root()
         bodies = list(self.block(root, 'rigid bodies'))
         regions = list(self.block(root, 'regions'))
@@ -267,8 +272,19 @@ class PhysicsDocument(TagDocument):
             if len(raw) >= 60 and mass is not None and mass.offset == 60:
                 kind = int.from_bytes(raw[56:58], 'little', signed=True)
                 shape = int.from_bytes(raw[58:60], 'little', signed=True)
-                if shape >= 0:
-                    owners[(kind, shape)].append(index)
+                pending = [(kind, shape)] if shape >= 0 else []
+                visited = set()
+                while pending:
+                    reference = pending.pop()
+                    if reference in visited:
+                        continue
+                    visited.add(reference)
+                    if reference[0] in {14, 15}:
+                        if reference not in compounds:
+                            raise ValueError('Halo 2 compound physics shape reference is out of range')
+                        pending.extend(compounds[reference])
+                    else:
+                        owners[reference].append(index)
         kinds = {'sphere': (0, 'spheres'), 'pill': (1, 'pills'),
                  'box': (2, 'boxes'), 'polyhedron': (4, 'polyhedra')}
         indices = defaultdict(int)
@@ -283,43 +299,37 @@ class PhysicsDocument(TagDocument):
                 raise PhysicsShapesUnsupported('Halo 2 decoded physics shape order is not recognized')
             candidates = owners.get((kind, shape_index))
             if not candidates:
-                # Compound shapes can hide their child references. A unique
-                # body on the decoded node is safe; guessing between bodies
-                # would silently apply another permutation's identity/settings.
+                # Older body layouts may not expose the shape reference.
+                # Use the decoded node only when it identifies one body.
                 candidates = by_node.get(int(value['node_index']), [])
-            if len(candidates) != 1:
-                raise PhysicsShapesUnsupported(
-                    f'Cannot uniquely identify the Halo 2 body for {value["name"]!r}')
-            node, region, permutation = identities[candidates[0]]
+                if len(candidates) != 1:
+                    raise PhysicsShapesUnsupported(
+                        f'Cannot uniquely identify the Halo 2 body for {value["name"]!r}')
             material_index = int(value['material_index'])
             material_name = value['material']
             material = (None if material_name is None else
                         SimpleNamespace(index=material_index, name=str(material_name)))
-            record = SimpleNamespace(**value)
+            record = dict(value)
             # The H2 flat-shape decoder returns dimensions in centimeters. The
             # shared Shape.from_native builders expect meters and convert them
             # to Foundry's centimeter coordinates themselves.
-            record.radius *= 0.01
-            record.translation = tuple(component * 0.01 for component in record.translation)
-            if record.kind == 'box':
-                record.half_extents = tuple(component * 0.01 for component in record.half_extents)
-            elif record.kind == 'pill':
-                record.bottom = tuple(component * 0.01 for component in record.bottom)
-                record.top = tuple(component * 0.01 for component in record.top)
-            elif record.kind == 'polyhedron':
-                record.offset, record.vertices = polyhedra[shape_index]
-            record.material_index = material_index
-            record.material = material
-            record.node_index = node
-            record.bone = nodes[node] if node >= 0 else None
-            # Tool retains authored body settings by node/region/permutation
-            # identity in an active template or existing output physics tag.
-            record.region = region
-            record.permutation = permutation
-            record.friction = 0.0
-            record.restitution = 0.0
-            record.havok = None
-            result.append(record)
+            record['radius'] *= 0.01
+            record['translation'] = tuple(component * 0.01 for component in record['translation'])
+            if value['kind'] == 'box':
+                record['half_extents'] = tuple(component * 0.01 for component in value['half_extents'])
+            elif value['kind'] == 'pill':
+                record['bottom'] = tuple(component * 0.01 for component in value['bottom'])
+                record['top'] = tuple(component * 0.01 for component in value['top'])
+            elif value['kind'] == 'polyhedron':
+                record['offset'], record['vertices'] = polyhedra[shape_index]
+            # Each rigid body contributes its own node and permutation, even
+            # when several bodies share a reference to the same shape.
+            record.update(material_index=material_index, material=material,
+                          friction=0.0, restitution=0.0, havok=None)
+            for node, region, permutation in dict.fromkeys(identities[i] for i in candidates):
+                record.update(node_index=node, bone=nodes[node] if node >= 0 else None,
+                              region=region, permutation=permutation)
+                result.append(SimpleNamespace(**record))
         return result
 
     def _havok_properties(self, body):
@@ -431,7 +441,7 @@ class PhysicsDocument(TagDocument):
                 for i in range(offset, offset + count)]
 
     def constraints(self):
-        if self.game == 'halo1':
+        if self.uses_mass_points():
             return []
         nodes = [self.value(e, 'name') for e in self.block(self.tag.root(), 'nodes')]
         result = []

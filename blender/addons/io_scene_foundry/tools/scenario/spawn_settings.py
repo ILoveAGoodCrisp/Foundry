@@ -121,8 +121,9 @@ def edit_for(context, path, root, *, include_unchanged=False):
                         for kind, table in zip(tags.OBJECTS, draft.object_tables))
     requisitions = (tuple(requisition_palette.item_value(row) for row in draft.requisitions)
                     if draft.requisition_ready and previous.requisitions is not None else None)
-    catalogue = (forge.value(draft.forge) if draft.forge.ready and previous.forge is not None
-                 and previous.forge.compatibility is not None else None)
+    catalogue = previous.forge
+    if draft.forge.ready and catalogue is not None and catalogue.compatibility is not None:
+        catalogue = forge.value(draft.forge)
     world = (tags.World(draft.local_north, draft.sea_level, draft.altitude_cap)
              if previous.world is not None else None)
     campaign = None

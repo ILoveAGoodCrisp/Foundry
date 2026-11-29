@@ -14,6 +14,10 @@ import struct
 import numpy as np
 
 
+class SingularAnimationReference(ValueError):
+    """Playback is decodable, but the reference scale cannot be inverted."""
+
+
 @dataclass
 class AuthoringResource:
     # Component order matches Tool's flags: rotation, translation, scale.
@@ -184,11 +188,15 @@ def recover_reference(defaults, static_reference, parents, resource, parent_refe
     static_reference = np.asarray(static_reference, dtype=float)
     for c, (lo, hi) in enumerate(((3, 7), (0, 3), (7, 8))):
         reference[known[:, c], lo:hi] = static_reference[known[:, c], lo:hi]
+    if np.any(np.abs(reference[known[:, 2], 7]) < 1e-8):
+        raise SingularAnimationReference('Animation reference contains a zero scale')
     targets = {parents[node]: np.asarray(value, dtype=float) for node, value in parent_references.items()
                if parents[node] >= 0}
     origins = {node: 'parent_reference' for node in targets}
     targets.update(resource.reference_object)
     origins.update({node: 'retained_reference' for node in resource.reference_object})
+    if any(abs(target[7]) < 1e-8 for target in targets.values()):
+        raise SingularAnimationReference('Animation object-space reference contains a zero scale')
     # A known local child and its absolute anchor also identify its parent's
     # absolute frame. Walk upward to close gaps in retained track membership.
     for _ in parents:
@@ -256,7 +264,7 @@ def authoring_pose(native_pose: dict, parents: list[int], resource: AuthoringRes
     reference[:, 3:7] = qnormalize(reference[:, 3:7])
     frames[..., 3:7] = qnormalize(frames[..., 3:7])
     if np.any(np.abs(reference[:, 7]) < 1e-8):
-        raise ValueError('Animation reference contains a zero scale')
+        raise SingularAnimationReference('Animation reference contains a zero scale')
     order = hierarchy_order(parents)
     mask = resource.animated
     if mask.shape != (count, 3):

@@ -141,6 +141,10 @@ class ModelDocument(TagDocument):
         return str(Path(root) / reference.RelativePathWithExtension) if root else reference.Filename
 
     def get_model_paths(self, optional_tag_root=None, override_type=None):
+        if self.game == 'halo1':
+            # Halo 1's .model and .gbxmodel both contain the render geometry.
+            render = self.reference_from_path(self.path)
+            return self.reference_filename(render, optional_tag_root), '', '', ''
         return (self.get_render_model(optional_tag_root, override_type),
                 *(self.reference_filename(reference.Path, optional_tag_root) for reference in
                   (self.reference_collision_model, self.reference_animation, self.reference_physics_model)))

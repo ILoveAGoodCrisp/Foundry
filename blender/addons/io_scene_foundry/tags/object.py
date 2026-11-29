@@ -52,7 +52,7 @@ class ObjectDocument(TagDocument):
         for _ in range(4):
             if struct.field('model') is not None:
                 return struct
-            for name in ('object', 'unit', 'item', 'device'):
+            for name in ('object', 'unit', 'item', 'device', 'entity'):
                 if struct.field(name) is not None:
                     struct = self.nested(struct, name)
                     break

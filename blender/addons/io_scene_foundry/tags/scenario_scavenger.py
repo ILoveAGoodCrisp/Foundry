@@ -53,14 +53,20 @@ def name_rows(document):
 
 
 def rows(document):
+    root = document.tag.root()
+    if root.field(BLOCK) is None:
+        return None
     return tuple(Link(str(document.value(row, 'exported name') or ''), document.value(row, TARGET))
-                 for row in document.block(document.tag.root(), BLOCK))
+                 for row in document.block(root, BLOCK))
 
 
 def catalog(document):
+    links = rows(document)
+    if links is None:
+        return None
     names = name_rows(document)
     links = tuple(replace(link, object_id=names[link.slot][2]) if 0 <= link.slot < len(names) else link
-                  for link in rows(document))
+                  for link in links)
     return Catalog(links, names)
 
 
@@ -106,6 +112,10 @@ def stage(document, before, edit):
     if before is None and edit is None:
         return None
     current = rows(document)
+    if current is None:
+        if edit is not None:
+            raise ValueError('This scenario tag layout does not support scavenger-hunt links.')
+        return None
     if edit is not None:
         baseline, wanted = edit
         if current != tuple(Link(link.name, link.slot) for link in baseline):

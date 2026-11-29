@@ -73,8 +73,8 @@ def load(context, path, root, *, reload=False, discard=False):
     if not discard and protects(context, path, root, reload):
         raise ValueError('Save scavenger-hunt edits or confirm discarding them before reloading.')
     data = tags.read(path, root)
-    draft.source, draft.root = identity
-    apply_catalog(draft, data)
+    draft.source, draft.root = identity if data is not None else ('', '')
+    apply_catalog(draft, data if data is not None else tags.Catalog((), ()))
     dirty(context.scene)
 
 

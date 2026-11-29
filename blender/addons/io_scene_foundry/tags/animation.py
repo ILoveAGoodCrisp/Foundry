@@ -38,6 +38,7 @@ from .cinematic_import import cinematic_animation_shots
 from ..tags.animation_resource import (
     AnimationCodecType,
     AnimationData,
+    AnimationResourceBoundsError,
     BinaryReader,
     CurveCodec,
     DefaultAnimationNode,
@@ -49,7 +50,9 @@ from ..tags.animation_resource import (
     append_final_frame,
 )
 from ..tags.source_tag_resource import read_model_animation_graph_resources
-from .animation_authoring import authoring_pose, recover_reference, read_authoring_resource, source_metadata
+from .animation_authoring import (
+    SingularAnimationReference, authoring_pose, recover_reference, read_authoring_resource, source_metadata,
+)
 from ..tags.render_model_blender import RenderModelTag
 from .. import import_transform
 from ..legacy.jma import Node
@@ -58,6 +61,7 @@ from ..constants import IK_INFLUENCE_ROUNDING_TOLERANCE
 
 tolerance = 1e-6
 INT16_NORMALIZED_MAX = 0x7FFF
+UNCOMPRESSED_EVENT_TRACK_VERSION = 0xFF
 
 EVENT_TYPE_FRAME = "_connected_geometry_animation_event_type_frame"
 EVENT_TYPE_IMPORT = "_connected_geometry_animation_event_type_import"
@@ -1252,6 +1256,34 @@ class AnimationTag(AnimationGraphTag):
 
         return values
 
+    @staticmethod
+    def _read_uncompressed_event_track(data, track, sample_format):
+        """Decode the 0xff event section, whose tracks contain float samples."""
+        reader = BinaryReader(data)
+        reader.read_u8()  # Uncompressed section marker.
+        tracks = reader.read_u8()
+        reader.read_u16()
+        metadata = reader.read_u32()
+        offsets = reader.read_u32()
+        samples_start = offsets + tracks * 4
+        if not 12 <= metadata <= metadata + tracks * 2 <= offsets <= samples_start <= len(data):
+            raise AnimationResourceBoundsError('Invalid uncompressed animation event section tables')
+        if not 0 <= track < tracks:
+            raise AnimationResourceBoundsError('Uncompressed animation event track index is out of range')
+
+        frame_count = struct.unpack_from('<H', data, metadata + track * 2)[0]
+        record_offsets = struct.unpack_from(f'<{tracks}I', data, offsets)
+        start = record_offsets[track]
+        limit = min((offset for offset in record_offsets if offset > start), default=len(data))
+        limit = min(limit, len(data))
+        end = start + frame_count * struct.calcsize(sample_format)
+        if not samples_start <= start <= end <= limit:
+            raise AnimationResourceBoundsError('Uncompressed animation event samples are truncated')
+        samples = list(struct.iter_unpack(sample_format, memoryview(data)[start:end]))
+        if any(not math.isfinite(value) for sample in samples for value in sample):
+            raise AnimationResourceBoundsError('Uncompressed animation event samples are non-finite')
+        return samples
+
     def _decode_embedded_scalar_event_curve(self, curve_data, data_index, expected_frame_count=0):
         if not curve_data or data_index is None or data_index < 0 or len(curve_data) < 20:
             return None
@@ -1412,6 +1444,16 @@ class AnimationTag(AnimationGraphTag):
             "track_count": track_count,
         }
 
+    @staticmethod
+    def _read_embedded_curve_keys(reader, codec, key_count, flags):
+        if flags & 1:
+            return []
+        keyframes = codec._read_curve_keyframe_data(key_count, reader)
+        if (len(keyframes) < 2 or keyframes[-1] < codec.frame_count - 1
+                or any(left >= right for left, right in zip(keyframes, keyframes[1:]))):
+            raise AnimationResourceBoundsError('Animation curve keys do not cover the requested frames')
+        return keyframes
+
     def _decode_embedded_rotation_curve_track(self, curve_data, data_index, expected_frame_count=0):
         if data_index is None or data_index < 0:
             return None
@@ -1434,7 +1476,7 @@ class AnimationTag(AnimationGraphTag):
         flags = reader.read_u8()
         reader.read_u8()
         reader.read_s16()
-        keyframes = codec._read_curve_keyframe_data(key_count, reader) if (flags & 1) == 0 else []
+        keyframes = self._read_embedded_curve_keys(reader, codec, key_count, flags)
         return [value.copy() for value in codec._read_curve_rotations(reader, keyframes, flags)]
 
     def _decode_embedded_translation_curve_track(self, curve_data, data_index, expected_frame_count=0, apply_scale_100=True):
@@ -1463,7 +1505,7 @@ class AnimationTag(AnimationGraphTag):
         offset_y = reader.read_f32()
         offset_z = reader.read_f32()
         scale = reader.read_f32()
-        keyframes = codec._read_curve_keyframe_data(key_count, reader) if (flags & 1) == 0 else []
+        keyframes = self._read_embedded_curve_keys(reader, codec, key_count, flags)
         return [
             value.copy()
             for value in codec._read_curve_translations(
@@ -1502,7 +1544,7 @@ class AnimationTag(AnimationGraphTag):
         reader.read_u16()
         offset = reader.read_f32()
         scale = reader.read_f32()
-        keyframes = codec._read_curve_keyframe_data(key_count, reader) if (flags & 1) == 0 else []
+        keyframes = self._read_embedded_curve_keys(reader, codec, key_count, flags)
         return [float(value) for value in codec._read_curve_scales(reader, keyframes, flags, offset, scale)]
 
     def _decode_ik_weight_curve(self, tag_animation, data_index, expected_frame_count=0):
@@ -1513,6 +1555,8 @@ class AnimationTag(AnimationGraphTag):
         if not curve_data:
             return None
 
+        if curve_data[0] == UNCOMPRESSED_EVENT_TRACK_VERSION:
+            return [value for (value,) in self._read_uncompressed_event_track(curve_data, data_index, '<f')]
         return self._decode_embedded_scale_curve_track(curve_data, data_index, expected_frame_count)
 
     def _decode_ik_effector_transform(self, tag_animation, data_index, expected_frame_count=0):
@@ -1522,6 +1566,11 @@ class AnimationTag(AnimationGraphTag):
         curve_data, _ = self._read_animation_resource_section_data(tag_animation, "ik_chain_event_data")
         if not curve_data:
             return None
+
+        if curve_data[0] == UNCOMPRESSED_EVENT_TRACK_VERSION:
+            samples = self._read_uncompressed_event_track(curve_data, data_index, '<8f')
+            return [(Vector((x, y, z)) * 100.0, Quaternion((qw, qx, qy, qz)).normalized(), scale)
+                    for qx, qy, qz, qw, x, y, z, scale in samples]
 
         rotations = self._decode_embedded_rotation_curve_track(curve_data, data_index, expected_frame_count)
         translations = self._decode_embedded_translation_curve_track(curve_data, data_index + 1, expected_frame_count)
@@ -1561,7 +1610,11 @@ class AnimationTag(AnimationGraphTag):
         if not curve_data:
             return None
 
-        translations = self._decode_embedded_translation_curve_track(curve_data, data_index, expected_frame_count)
+        if curve_data[0] == UNCOMPRESSED_EVENT_TRACK_VERSION:
+            translations = [Vector(value) * 100.0 for value in
+                            self._read_uncompressed_event_track(curve_data, data_index, '<3f')]
+        else:
+            translations = self._decode_embedded_translation_curve_track(curve_data, data_index, expected_frame_count)
         if translations is None:
             return None
 
@@ -2252,41 +2305,19 @@ class AnimationTag(AnimationGraphTag):
         ik_effector_curve_cache = {}
         ik_pole_curve_cache = {}
 
-        def curve_values(data_index, frame_count):
+        def curve_values(cache, decoder, description, data_index, frame_count):
             if data_index < 0:
                 return None
-            cache_key = data_index
-            if cache_key not in scalar_curve_cache:
-                scalar_curve_cache[cache_key] = self._decode_scalar_event_curve(tag_animation, data_index, max(int(frame_count), 0))
-            return scalar_curve_cache[cache_key]
-
-        def ik_weight_values(data_index, frame_count):
-            if data_index < 0:
-                return None
-            cache_key = (data_index, max(int(frame_count), 0))
-            if cache_key not in ik_weight_curve_cache:
-                ik_weight_curve_cache[cache_key] = self._decode_ik_weight_curve(tag_animation, data_index, cache_key[1])
-                
-            # print("IK WEIGHTS", ik_weight_curve_cache[cache_key])
-            return ik_weight_curve_cache[cache_key]
-
-        def ik_effector_values(data_index, frame_count):
-            if data_index < 0:
-                return None
-            cache_key = (data_index, max(int(frame_count), 0))
-            if cache_key not in ik_effector_curve_cache:
-                ik_effector_curve_cache[cache_key] = self._decode_ik_effector_transform(tag_animation, data_index , cache_key[1])
-            # print("IK EFFECTOR", ik_weight_curve_cache[cache_key])
-            return ik_effector_curve_cache[cache_key]
-
-        def ik_pole_values(data_index, frame_count):
-            if data_index < 0:
-                return None
-            cache_key = (data_index, max(int(frame_count), 0))
-            if cache_key not in ik_pole_curve_cache:
-                ik_pole_curve_cache[cache_key] = self._decode_ik_pole_point(tag_animation, data_index, cache_key[1])
-            # print("IK POLE", ik_weight_curve_cache[cache_key])
-            return ik_pole_curve_cache[cache_key]
+            key = data_index, max(int(frame_count), 0)
+            if key not in cache:
+                try:
+                    cache[key] = decoder(tag_animation, *key)
+                except AnimationResourceBoundsError as error:
+                    utils.print_warning(
+                        f'{self.path}: {tag_animation.name.tag_name}: {description} '
+                        f'curve {data_index} is unavailable: {error}')
+                    cache[key] = None
+            return cache[key]
 
         tag_events = []
 
@@ -2325,7 +2356,8 @@ class AnimationTag(AnimationGraphTag):
                     "start_frame": element.SelectField("start frame").Data,
                     "frame_count": frame_count,
                     "default_value": element.SelectField("default value").Data,
-                    "values": curve_values(data_index, frame_count),
+                    "values": curve_values(scalar_curve_cache, self._decode_scalar_event_curve,
+                                           "scalar event", data_index, frame_count),
                     "object_function_name": function_name,
                 }
             )
@@ -2354,12 +2386,15 @@ class AnimationTag(AnimationGraphTag):
                     "start_frame": 0,
                     "frame_count": frame_count,
                     "default_value": 1,
-                    "values": ik_weight_values(data_index, frame_count),
+                    "values": curve_values(ik_weight_curve_cache, self._decode_ik_weight_curve,
+                                           "IK weight", data_index, frame_count),
                     "ik_chain": chain_name,
                     "ik_target_usage": usage_name,
                     "ik_game_marker_name": element.SelectField("proxy marker").GetStringData(),
-                    "ik_effector_transforms": ik_effector_values(effector_transform_index, frame_count),
-                    "ik_pole_transforms": ik_pole_values(pole_point_index, frame_count),
+                    "ik_effector_transforms": curve_values(ik_effector_curve_cache, self._decode_ik_effector_transform,
+                                                           "IK effector", effector_transform_index, frame_count),
+                    "ik_pole_transforms": curve_values(ik_pole_curve_cache, self._decode_ik_pole_point,
+                                                       "IK pole", pole_point_index, frame_count),
                 }
             )
             
@@ -2377,7 +2412,8 @@ class AnimationTag(AnimationGraphTag):
                     "start_frame": element.SelectField("start frame").Data,
                     "frame_count": frame_count,
                     "default_value": element.SelectField("default value").Data,
-                    "values": curve_values(data_index, frame_count),
+                    "values": curve_values(scalar_curve_cache, self._decode_scalar_event_curve,
+                                           "scalar event", data_index, frame_count),
                     "wrinkle_map_face_region": utils.formalise_string(region_name),
                 }
             )
@@ -4104,16 +4140,24 @@ class AnimationTag(AnimationGraphTag):
                                                    tag_animation.resource_group_member, len(defaults))
                 resource_cache[index] = resource
         recovery = None
+        singular_reference = False
         if (not runtime_replacement and resource is not None
                 and tag_animation.animation_type in (AnimationType.OVERLAY, AnimationType.REPLACEMENT)):
             references = {}
             for node, translation, rotation, scale, *_ in self._object_space_parent_transform_targets(tag_animation):
                 references[node] = (*[v / 100.0 for v in translation], rotation.x, rotation.y, rotation.z, rotation.w, scale)
-            recovery = recover_reference(pose_defaults, self._static_authoring_reference(tag_animation, pose_defaults),
-                                         [node.parent_index for node in defaults], resource, references)
+            try:
+                recovery = recover_reference(
+                    pose_defaults, self._static_authoring_reference(tag_animation, pose_defaults),
+                    [node.parent_index for node in defaults], resource, references)
+            except SingularAnimationReference as error:
+                utils.print_warning(f'{tag_animation.name.tag_name}: {error}. Importing the runtime pose.')
+                singular_reference = True
         selected_base_animation = None
         base_animation = None
-        if tag_animation.animation_type in (AnimationType.OVERLAY, AnimationType.REPLACEMENT) and (recovery is None or not recovery[1].all()):
+        if (not singular_reference
+                and tag_animation.animation_type in (AnimationType.OVERLAY, AnimationType.REPLACEMENT)
+                and (recovery is None or not recovery[1].all())):
             selected_base_animation = self._best_overlay_base_animation(
                 tag_animation, graph, all_tag_animations)
             if selected_base_animation is not None:
@@ -4142,24 +4186,33 @@ class AnimationTag(AnimationGraphTag):
             self._imported_authoring_metadata = {}
         legacy_replacement = (self.game in {'halo2', 'halo3', 'halo3odst'}
                               and tag_animation.animation_type == AnimationType.REPLACEMENT)
-        if runtime_replacement:
+        if runtime_replacement or singular_reference:
             # Keep the object-space parent records on the copy used for playback.
             # The native decoder evaluates them in the graph's own convention.
             native_pose = animation_pose(index, pose_defaults)
             if resource is not None:
                 native_pose['animated_node_flags'] = resource.animated.tolist()
         elif legacy_replacement:
-            from ..legacy.halo2_replacement import read_channels, reference_pose, authoring_pose as legacy_authoring_pose
+            from ..legacy.halo2_replacement import (
+                ReplacementReferenceConflict, read_channels, reference_pose, authoring_pose as legacy_authoring_pose,
+            )
             flags = read_channels(decode_tag, index, len(defaults))
             corrections = [(node, (*[v / 100.0 for v in translation], rotation.x, rotation.y, rotation.z, rotation.w, scale))
                            for node, translation, rotation, scale, *_ in self._object_space_parent_transform_targets(tag_animation)]
             native_pose = (self._authoring_decode_tag().animation_pose(index, pose_defaults)
                            if corrections else animation_pose(index, pose_defaults))
+            editable_reference = True
             if preview_frames is None or restore_replacement_reference:
                 # Without a moving base, use the authored parent reference
                 # for the inactive channels of the standalone replacement.
-                native_pose = legacy_authoring_pose(native_pose, flags, [node.parent_index for node in defaults], corrections)
-            if preview_frames is None:
+                try:
+                    native_pose = legacy_authoring_pose(
+                        native_pose, flags, [node.parent_index for node in defaults], corrections)
+                except ReplacementReferenceConflict as error:
+                    utils.print_warning(f'{tag_animation.name.tag_name}: {error}. Importing the runtime pose.')
+                    native_pose = animation_pose(index, pose_defaults)
+                    editable_reference = False
+            if preview_frames is None and editable_reference:
                 native_pose, adjusted = reference_pose(native_pose, flags)
                 self._imported_authoring_metadata[index] = {
                     'version': 1, 'game': self.game, 'animation_type': 'replacement',
@@ -4171,8 +4224,14 @@ class AnimationTag(AnimationGraphTag):
             native_pose['animated_node_flags'] = flags
         elif resource is not None and tag_animation.animation_type in (AnimationType.OVERLAY, AnimationType.REPLACEMENT):
             native_pose = self._authoring_decode_tag().animation_pose(index, pose_defaults)
-            native_pose = self._reconstruct_authoring_pose(tag_animation, native_pose, defaults, resource, recovery,
-                                                          selected_base_animation.name.tag_name if selected_base_animation else None)
+            try:
+                native_pose = self._reconstruct_authoring_pose(
+                    tag_animation, native_pose, defaults, resource, recovery,
+                    selected_base_animation.name.tag_name if selected_base_animation else None)
+            except SingularAnimationReference as error:
+                utils.print_warning(f'{tag_animation.name.tag_name}: {error}. Importing the runtime pose.')
+                native_pose = animation_pose(index, pose_defaults)
+                native_pose['animated_node_flags'] = resource.animated.tolist()
         else:
             native_pose = animation_pose(index, pose_defaults)
             if resource is not None:
@@ -4842,11 +4901,20 @@ class AnimationTag(AnimationGraphTag):
 
                     self._set_imported_animation_type(tag_animation, blender_animation, node_names, target_game)
 
-                transforms = self._animation_transforms(
-                    tag_animation, defaults, overlay_defaults, native_nodes, graph, shared_static_codec,
-                    native_resource_cache, native_animation_cache, tag_animations, preview_frames=preview_frames,
-                    restore_replacement_reference=(legacy_parent_corrections and bool(preview_corrections)
-                                                   and preview_base is None))
+                try:
+                    transforms = self._animation_transforms(
+                        tag_animation, defaults, overlay_defaults, native_nodes, graph, shared_static_codec,
+                        native_resource_cache, native_animation_cache, tag_animations, preview_frames=preview_frames,
+                        restore_replacement_reference=(legacy_parent_corrections and bool(preview_corrections)
+                                                       and preview_base is None))
+                except (ValueError, struct.error) as error:
+                    if preview:
+                        raise
+                    self.scene_nwo.animations.remove(len(self.scene_nwo.animations) - 1)
+                    animations.pop()
+                    pca_animations.pop(source_name.tag_name, None)
+                    utils.print_warning(f'{self.path}: skipping animation {animation_name!r}: {error}')
+                    continue
                 if preview and not transforms:
                     raise ValueError(f'{animation_name} has no decoded frames to preview')
                 frame_end = max(transforms, default=imported_frame_count)

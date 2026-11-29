@@ -13,7 +13,7 @@ import numpy as np
 from .bitmap_tiff import rgba_tiff_bytes
 from .. import utils
 from ..bitmap_color_space import DATA, LINEAR_REC709, SRGB, SRGB_IDS, bitmap_color_space_id, set_bitmap_color_space
-from ..bitmap_usage import resolve_bitmap_usage
+from ..bitmap_usage import resolve_bitmap_usage, set_image_bitmap_type
 
 
 def _input(socket):
@@ -367,7 +367,7 @@ class DataTextureBaker:
             image.nwo.filepath = str(path.relative_to(self.directory))
             image.nwo.source_name = path.name
             target_usage = resolve_bitmap_usage(name, usage, self.game or utils.get_game(use_external=False))
-            image.nwo.bitmap_type = 'usage:default' if target_usage == 'default' else target_usage
+            set_image_bitmap_type(image, target_usage)
         image['foundry_channel_conversion'] = True
         if relative is not None:
             image['foundry_source_bitmap_path'] = str(relative)

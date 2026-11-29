@@ -51,6 +51,10 @@ def read_channels(tag, index, count):
     return flags
 
 
+class ReplacementReferenceConflict(ValueError):
+    """Stored corrections cannot define one editable reference pose."""
+
+
 def authoring_pose(pose, flags, parents, corrections):
     """Rebuild the editable reference before runtime JMRX parent correction.
 
@@ -79,8 +83,11 @@ def authoring_pose(pose, flags, parents, corrections):
         if value.shape != (8,) or not np.isfinite(value).all() or value[7] <= 0:
             raise ValueError('Replacement correction has an invalid reference transform')
         value[3:7] = qnormalize(value[3:7])
-        if target in targets and not np.allclose(targets[target], value, atol=1e-7, rtol=0):
-            raise ValueError('Replacement corrections disagree about their boundary reference')
+        if (previous := targets.get(target)) is not None:
+            if np.allclose(previous[[0, 1, 2, 7]], value[[0, 1, 2, 7]], atol=1e-7, rtol=0) and (
+                    _same_rotation(previous[3:7], value[3:7])):
+                continue
+            raise ReplacementReferenceConflict('Replacement corrections disagree about their boundary reference')
         targets[target] = value
     world = np.empty_like(reference)
     for node in hierarchy_order(parents):

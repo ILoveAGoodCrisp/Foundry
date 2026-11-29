@@ -18,6 +18,14 @@ def draft_for(context):
     return getattr(context.scene, 'nwo_spawn_settings', None)
 
 
+def editable(draft):
+    if not draft or not draft.source or not draft.forge.ready:
+        return False
+    from .spawn_settings import baseline
+    catalogue = baseline(draft.baseline).forge
+    return catalogue is not None and catalogue.compatibility is not None
+
+
 def changed(self, _context):
     from .spawn_settings import dirty
     dirty(self.id_data)
@@ -122,8 +130,7 @@ class NWO_OT_ForgeRow(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        draft = draft_for(context)
-        return bool(draft and draft.source and draft.forge.ready)
+        return editable(draft_for(context))
 
     def execute(self, context):
         draft = draft_for(context)
@@ -230,10 +237,16 @@ class NWO_PT_ForgeCatalogue(bpy.types.Panel):
         return bool(draft and draft.forge.ready)
 
     def draw(self, context):
-        forge = draft_for(context).forge
+        draft = draft_for(context)
+        forge = draft.forge
+        can_edit = editable(draft)
         layout = self.layout
-        layout.prop(forge, 'budget')
-        layout.prop(forge, 'origin')
+        if not can_edit:
+            layout.label(text='Forge catalogue is read-only for this scenario layout.', icon='INFO')
+        settings = layout.column()
+        settings.enabled = can_edit
+        settings.prop(forge, 'budget')
+        settings.prop(forge, 'origin')
         parent = forge
         for depth, title in enumerate(('Categories', 'Entries', 'Object Variants')):
             panel = layout.box()
@@ -241,29 +254,36 @@ class NWO_PT_ForgeCatalogue(bpy.types.Panel):
             branch = BRANCHES[depth]
             row = panel.row()
             row.template_list('NWO_UL_ForgeRows', branch, parent, branch, parent, 'index', rows=3)
-            controls = row.column(align=True)
             item = selected(parent, branch)
-            for action, icon in (('ADD', 'ADD'), ('REMOVE', 'REMOVE'), ('DUPLICATE', 'DUPLICATE'),
-                                 ('UP', 'TRIA_UP'), ('DOWN', 'TRIA_DOWN')):
-                if action == 'ADD' or item is not None:
-                    operator = controls.operator('nwo.forge_row', text='', icon=icon)
-                    operator.action, operator.depth = action, depth
+            if can_edit:
+                controls = row.column(align=True)
+                for action, icon in (('ADD', 'ADD'), ('REMOVE', 'REMOVE'), ('DUPLICATE', 'DUPLICATE'),
+                                     ('UP', 'TRIA_UP'), ('DOWN', 'TRIA_DOWN')):
+                    if action == 'ADD' or item is not None:
+                        operator = controls.operator('nwo.forge_row', text='', icon=icon)
+                        operator.action, operator.depth = action, depth
             if item is None:
                 return
-            panel.prop(item, 'name')
+            details = panel.column(align=True)
+            details.enabled = can_edit
+            details.prop(item, 'name')
             if depth < 2:
-                panel.prop(item, 'version')
+                if can_edit:
+                    details.prop(item, 'version')
                 if depth == 0:
-                    panel.prop(item, 'hidden')
+                    details.prop(item, 'hidden')
                 else:
-                    panel.prop(item, 'maximum')
-                    panel.prop(item, 'price')
+                    details.prop(item, 'maximum')
+                    details.prop(item, 'price')
             else:
-                tag = panel.row(align=True)
-                tag.operator('nwo.forge_tag', text=Path(item.tag_path).name or 'Choose Object Tag', icon='FILEBROWSER')
-                if item.tag_path:
-                    tag.operator('nwo.forge_tag', text='', icon='X').clear = True
-                panel.prop(item, 'model')
+                if can_edit:
+                    tag = details.row(align=True)
+                    tag.operator('nwo.forge_tag', text=Path(item.tag_path).name or 'Choose Object Tag', icon='FILEBROWSER')
+                    if item.tag_path:
+                        tag.operator('nwo.forge_tag', text='', icon='X').clear = True
+                else:
+                    details.prop(item, 'tag_path', text='Object Tag')
+                details.prop(item, 'model')
             parent = item
 
 

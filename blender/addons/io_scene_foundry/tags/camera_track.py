@@ -68,7 +68,8 @@ class CameraTrackTag(CameraTrackDocument):
     def to_blender_animation(self, context: bpy.types.Context, animation_scale=1, *, camera=None):
         control_points = self.get_control_points()
         if not control_points:
-            raise ValueError(f'Camera track has no control points: {self.path}')
+            utils.print_warning(f'Camera track has no control points: {self.path}')
+            return camera, None
         track_name = os.path.splitext(os.path.basename(self.path))[0]
         camera_ob = camera if camera is not None else utils.get_camera_track_camera(context)
         if camera_ob is None:

@@ -1786,7 +1786,8 @@ class CinematicCameraDocument(TagDocument):
         shots = []
         for shot in self.block(self.tag.root(), 'shots'):
             records = []
-            for element in self.block(shot, 'lighting'):
+            lighting_field = shot.field('lighting')
+            for element in (() if lighting_field is None else self.block(shot, 'lighting')):
                 reference = self.reference(element, 'lighting')
                 subject = self.value(element, 'subject')
                 if reference is None or not 0 <= subject < object_count:
@@ -1846,6 +1847,7 @@ class CinematicCameraDocument(TagDocument):
         root = self.tag.root()
         actors = [self.value(row, 'name') for row in self.block(root, 'objects')]
         return [[self._clip_plane_signature(row, actors) for row in self.block(shot, 'clip')]
+                if shot.field('clip') is not None else []
                 for shot in self.block(root, 'shots')]
 
     def object_function_shots(self):
@@ -1854,7 +1856,8 @@ class CinematicCameraDocument(TagDocument):
         shots = []
         for shot in self.block(self.tag.root(), 'shots'):
             records = []
-            for element in self.block(shot, 'object functions'):
+            function_field = shot.field('object functions')
+            for element in (() if function_field is None else self.block(shot, 'object functions')):
                 index = self.value(element, 'object')
                 name = objects[index] if 0 <= index < len(objects) else ''
                 function = self.value(element, 'function name')

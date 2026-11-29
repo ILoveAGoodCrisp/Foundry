@@ -1,6 +1,7 @@
 """Blender graph operations shared by game adapters."""
 import bpy
 
+from ...bitmap_usage import set_image_bitmap_type
 from ..material_bitmap_mapping import DataTextureBaker, _uv_transform
 from .model import Expression, TextureSample, UnsupportedMaterial
 
@@ -160,7 +161,8 @@ class GraphBuilder:
         node.image.name = source.image.name + ' (converted reflection)'
         if hasattr(node.image, 'nwo'):
             node.image.nwo.filepath = ''
-            node.image.nwo.bitmap_type = 'usage:default' if self.game in {'halo1', 'halo2'} else 'Cube Map (Reflection Map)'
+            usage = 'default' if self.game in {'halo1', 'halo2'} else 'Cube Map (Reflection Map)'
+            set_image_bitmap_type(node.image, usage)
             if self.game in {'halo1', 'halo2'}:
                 node.image.nwo.bitmap_shape = 'cube'
         node.projection = source.projection

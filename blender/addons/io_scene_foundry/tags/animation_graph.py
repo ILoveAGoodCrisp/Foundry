@@ -1001,12 +1001,13 @@ class AnimationGraphTag(BlenderTag, TagDocument):
     def pca_import_data(self) -> AnimationGraphPcaData:
         field = self._definitions().field('pca data')
         pca_data = None if field is None else field.as_struct()
-        if pca_data is None:
+        if pca_data is None or pca_data.field('pca animation') is None:
             return AnimationGraphPcaData(None, {})
         path = self.reference(pca_data, 'pca animation')
         groups: dict[int, str] = {}
         mesh_index = 0
-        for element in self.block(pca_data, 'PCA Groups'):
+        groups_field = pca_data.field('PCA Groups')
+        for element in (() if groups_field is None else self.block(pca_data, 'PCA Groups')):
             mesh_count = int(self.value(element, 'Desired Mesh Count'))
             if mesh_count < 1:
                 continue
@@ -1591,22 +1592,9 @@ class AnimationGraphTag(BlenderTag, TagDocument):
         return value.partition('{')[0].strip().replace('_', ' ')
 
     def _event_reference(self, element: blam_tags.TagStruct, kind: str):
-        from .frame_event_list import FrameEventListTag, Reference
+        from .frame_event_list import read_event_reference
 
-        reference = Reference()
-        path = self.reference(element, kind)
-        reference.tag = path.RelativePathWithExtension if path is not None else ''
-        flags = self.required_field(element, 'flags')
-        options = flags.options()
-        available = set() if options is None else set(options.names)
-        for attribute, flag_name in FrameEventListTag.reference_flags:
-            setattr(reference, attribute,
-                    flags.get_flag(flag_name) if flag_name in available else False)
-        if self.corinth:
-            model = self.reference(element, 'model')
-            reference.model_tag = model.RelativePathWithExtension if model is not None else ''
-            reference.variant = str(self.value(element, 'variant'))
-        return reference
+        return read_event_reference(self, element, kind)
 
     def inline_events(self) -> dict[str, list[AnimationEvent]]:
         from .frame_event_list import (

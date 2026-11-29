@@ -26,7 +26,7 @@ class PhysicsTag(BlenderTag, PhysicsDocument):
         try:
             records = self.primitive_bodies(include_serialized=True)
             records = select_model_records(records, variant)
-            if self.game == 'halo1' and armature is not None:
+            if self.uses_mass_points() and armature is not None:
                 self._resolve_halo1_bones(records, armature)
             shapes = []
             for record in records:

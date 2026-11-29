@@ -258,10 +258,9 @@ def update_native_parameters(source, profile):
 def store_imported_assignments(actor, scene, assignments):
     """Keep native tag data in the blend even if preview lamps are disabled."""
     rows = actor.nwo.cinematic_authored_lighting
-    imported = []
+    first = len(rows)
     for assignment in assignments:
         row = rows.add()
-        imported.append(row)
         row.scene = scene
         row.shot = assignment.shot_index + 1
         row.persist = assignment.persist
@@ -269,4 +268,5 @@ def store_imported_assignments(actor, scene, assignments):
         row.source_data = assignment.source.to_json()
         row.settings = json.dumps(profile_from_native(assignment.source))
     actor.nwo.cinematic_lighting = 'AUTHORED' if rows else 'NONE'
-    return imported
+    # Adding a row can relocate the collection and invalidate earlier RNA references.
+    return [rows[index] for index in range(first, len(rows))]

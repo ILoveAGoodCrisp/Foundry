@@ -13,6 +13,7 @@ ORIGIN = 'sandbox origin point'
 BUDGET = 'sandbox budget'
 BLOCK = 'map variant palettes'
 COMPATIBILITY = 'map variant palettes compatibility'
+VERSION = 'minimum thorage version'
 LIMITS = (16, 256, 32)
 METADATA = struct.Struct('<4f')
 CRC_ROW = struct.Struct('<Ii8x32s')
@@ -85,12 +86,17 @@ def read(document):
     for row in document.block(root, BLOCK):
         entries = []
         for entry in document.block(row, 'entries'):
-            values = tuple(entry.field(field).value for field in ('maximum allowed', 'price per instance', 'minimum thorage version'))
-            entries.append(Entry(entry.field('name').value or '', *values,
+            version = entry.field(VERSION)
+            entries.append(Entry(entry.field('name').value or '', document.value(entry, 'maximum allowed'),
+                                 document.value(entry, 'price per instance'), version.value if version is not None else 0,
                                  tuple(read_variant(document, v) for v in entry.field('variants').as_block())))
-        palettes.append(Palette(row.field('name').value or '', row.raw[4], row.field('minimum thorage version').value, tuple(entries)))
-    compatibility = tuple(tuple(record.raw for record in row.field('crcs').as_block())
-                          for row in document.block(root, COMPATIBILITY))
+        version = row.field(VERSION)
+        palettes.append(Palette(row.field('name').value or '', row.raw[4],
+                                version.value if version is not None else 0, tuple(entries)))
+    compatibility = None
+    if root.field(COMPATIBILITY) is not None:
+        compatibility = tuple(tuple(record.raw for record in row.field('crcs').as_block())
+                              for row in document.block(root, COMPATIBILITY))
     return Forge(tuple(root.field(ORIGIN).value.to_array()), root.field(BUDGET).value, tuple(palettes), compatibility)
 
 
@@ -252,13 +258,13 @@ def stage(document, before, after):
         row = rows[rows.paste(len(rows), originals[extra]) if extra else rows.add()]
         row.field('name').set(category.name)
         row.field('flags').set_flag('hidden', bool(category.flags & 1))
-        row.field('minimum thorage version').set(category.version)
+        row.field(VERSION).set(category.version)
         entries = row.field('entries').as_block()
         entries.clear()
         for item in category.entries:
             entry = entries[entries.add()]
             for name, value in (('name', item.name), ('maximum allowed', item.maximum),
-                                ('price per instance', item.price), ('minimum thorage version', item.version)):
+                                ('price per instance', item.price), (VERSION, item.version)):
                 entry.field(name).set(value)
             variants = entry.field('variants').as_block()
             for variant in item.variants:

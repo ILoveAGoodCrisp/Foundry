@@ -49,6 +49,10 @@ def _signed_int16(value: int) -> int:
     value &= 0xFFFF
     return value - 0x10000 if value & 0x8000 else value
 
+class AnimationResourceBoundsError(ValueError):
+    """A stored animation curve references bytes outside its resource."""
+
+
 class BinaryReader:
     def __init__(self, data: bytes):
         self.data = data
@@ -59,7 +63,7 @@ class BinaryReader:
 
     def seek(self, offset: int):
         if offset < 0 or offset > len(self.data):
-            raise ValueError(f"Seek out of range: {offset}")
+            raise AnimationResourceBoundsError(f"Seek out of range: {offset}")
         self.offset = offset
 
     def skip(self, size: int):
@@ -69,7 +73,7 @@ class BinaryReader:
         size = struct.calcsize(fmt)
         end = self.offset + size
         if end > len(self.data):
-            raise ValueError("Unexpected end of animation resource data")
+            raise AnimationResourceBoundsError("Unexpected end of animation resource data")
         values = struct.unpack_from(fmt, self.data, self.offset)
         self.offset = end
         return values[0] if len(values) == 1 else values

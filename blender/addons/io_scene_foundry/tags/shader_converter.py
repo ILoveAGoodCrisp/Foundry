@@ -1645,12 +1645,21 @@ class ShaderTag(BlenderTag, TagDocument):
         blender_material.nwo.use_texture_camera = bool(feed_parameters)
         if feed_parameters:
             blender_material.nwo.texture_camera_parameter = ', '.join(feed_parameters)
-        self._get_info(self.reference_material_shader.Path if self.corinth else self.definition.Path)
+        is_material = self.system_path.suffix.casefold() == '.material'
+        definition = self.reference_material_shader if is_material else self.definition
+        definition_path = definition.Path if definition is not None else None
+        if definition_path and not self.path_exists(definition_path):
+            utils.print_warning(
+                f'{self.path}: missing shader definition {definition_path.RelativePathWithExtension}. '
+                'Building a preview from the parameters stored on the tag.')
+            definition_path = None
+        self._get_info(definition_path)
         from .halo3_shader_io import render_method_family
         family = render_method_family(self)
-        has_group = self.group_supported and (
-            self.game not in {'halo3', 'halo3odst'}
-            or family in self.h3_group_families
+        has_group = self.group_supported and definition_path is not None and (
+            is_material or not self.corinth and (
+                self.game not in {'halo3', 'halo3odst'} or family in self.h3_group_families
+            )
         )
         if has_group:
             if self.game in {'halo3', 'halo3odst'}:
@@ -1667,11 +1676,11 @@ class ShaderTag(BlenderTag, TagDocument):
         from ..tools.texture_source import migrate_material
         migrate_material(blender_material)
         
-        if self.corinth:
+        if is_material:
             from ..tools.wrinkle_tension import setup_material_users
             setup_material_users(blender_material)
 
-        if not self.corinth:
+        if not is_material:
             flags = self._native_root.SelectField("Struct:render_method[0]/WordFlags:shader flags")
             if flags is not None and flags.TestBit("only render for shields"):
                 utils.material_add_shield(blender_material, arrange_nodes=False)

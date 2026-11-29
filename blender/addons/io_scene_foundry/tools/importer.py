@@ -3438,9 +3438,10 @@ class NWO_Import(bpy.types.Operator):
                 "-----------------------------------------------------------------------\n"
             )
         
-        if failed:
+        if failed and bpy.ops.ed.undo_push.poll():
             bpy.ops.ed.undo_push()
-            bpy.ops.ed.undo()
+            if bpy.ops.ed.undo.poll():
+                bpy.ops.ed.undo()
         
         clear_cache()
         utils.clear_external_project()
@@ -4625,8 +4626,9 @@ class NWOImporter:
         camera = utils.get_camera_track_camera(self.context)
         for file in paths:
             camera, action = self.import_camera_track(file, animation_scale, camera=camera)
-            cameras.append(camera)
-            actions.append(action)
+            if action is not None:
+                cameras.append(camera)
+                actions.append(action)
         
         return cameras, actions
             
@@ -4681,6 +4683,12 @@ class NWOImporter:
 
         return imported_objects, imported_animations
     
+    def _available_model_component(self, path):
+        if path and not Path(self.tags_dir, path).is_file():
+            utils.print_warning(f'Model component is missing: {path}')
+            return ''
+        return path
+
     def import_models(self, paths, existing_armature):
         imported_objects = []
         imported_animations = []
@@ -4708,17 +4716,18 @@ class NWOImporter:
                     else:
                         model_collection = bpy.data.collections.new(model.tag_path.ShortName)
                     self.scene_collection.children.link(model_collection)
-                    if render:
+                    armature = existing_armature
+                    if render := self._available_model_component(render):
                         render_objects, armature = self.import_render_model(render, model_collection, existing_armature, allowed_region_permutations,
                             allowed_instance_names=model.get_variant_instance_names(self.tag_variant, self.tag_state),
                             unused_instance_names=model.get_unused_instance_names(render))
                         store_variant_default(armature, render_objects, model, selection)
                         imported_objects.extend(render_objects)
-                    if collision and self.tag_collision:
+                    if self.tag_collision and self._available_model_component(collision):
                         imported_objects.extend(self.import_collision_model(collision, armature, model_collection, allowed_region_permutations))
-                    if physics and self.tag_physics:
+                    if self.tag_physics and self._available_model_component(physics):
                         imported_objects.extend(self.import_physics_model(physics, armature, model_collection, allowed_region_permutations))
-                    if animation and self.tag_animation:
+                    if self.tag_animation and self._available_model_component(animation):
                         print("Importing Animations")
                         imported_animations.extend(self.import_animation_graph(animation, armature, render))
                         
@@ -5102,8 +5111,7 @@ class NWOImporter:
                                     utils.print_warning("Weapon has no first-person model for the selected character")
                                     uses_fp_arms = False
                                 
-                            # possible compass driver = abs(var/pi / (2*pi))
-                            if render:
+                            if render := self._available_model_component(render):
                                 render_objects, armature = self.import_render_model(render, model_collection, None if weapon_parent is not None or vehicle_biped is not None else existing_armature, allowed_region_permutations, allow_control_rig=(not uses_fp_arms and not pose),
                                     allowed_instance_names=(mcc_appearance.instance_names if mcc_appearance is not None else
                                         None if uses_fp_arms else model.get_variant_instance_names(temp_variant, self.tag_state)),
@@ -5189,11 +5197,11 @@ class NWOImporter:
                                             for prop in prop_names:
                                                 self._add_id_prop_driver(ob, armature, prop)
                                                                                 
-                            if not is_game_object and collision and self.tag_collision:
+                            if not is_game_object and self.tag_collision and self._available_model_component(collision):
                                 imported_file_objects.extend(self.import_collision_model(collision, armature, model_collection, allowed_region_permutations))
-                            if not is_game_object and physics and self.tag_physics:
+                            if not is_game_object and self.tag_physics and self._available_model_component(physics):
                                 imported_file_objects.extend(self.import_physics_model(physics, armature, model_collection, allowed_region_permutations))
-                            if not is_game_object and animation and self.tag_animation:
+                            if not is_game_object and self.tag_animation and self._available_model_component(animation):
                                 print("Importing Animation Graph")
                                 imported_animations.extend(self.import_animation_graph(
                                     animation, armature, render, additional_render_models=fp_default_models,
@@ -5870,6 +5878,9 @@ class NWOImporter:
 
     def import_animation_graph(self, file, armature, render, return_animations=False, additional_render_models=(),
                                source_object=None, *, cinematic=False):
+        if armature is None:
+            utils.print_warning(f'Skipping animation graph {file}: a render-model armature is required')
+            return ([], []) if return_animations else []
         source_files = [
             path for path in self.import_info_sources_for_tag(file)
             if Path(path).suffix.lower() in legacy_animation_formats
@@ -6627,18 +6638,16 @@ class NWOImporter:
                     with ScenarioStructureBspTag(path=mover.tag_path) as bsp:
                         bvh = bsp.scenario_import_bvh(sky_index)
             return bsp_objects, bvh
-        bsp_objects = []
-        collection = bpy.data.collections.get(bsp_name)
-        if collection is not None and collection.nwo.type != 'region':
-            collection = None
-        if collection is None:
-            collection = bpy.data.collections.new(bsp_name)
-            if scenario_collection is None:
-                self.scene_collection.children.link(collection)
-            else:
-                scenario_collection.children.link(collection)
         with utils.TagImportMover(self.tags_dir, file) as mover:
-            with ScenarioStructureBspTag(path=mover.tag_path) as bsp:
+            with ScenarioStructureBspTag(path=mover.tag_path, raise_on_error=False, hide_prints=True) as bsp:
+                if not bsp.valid:
+                    utils.print_warning(f'Could not import BSP {file}: {bsp.error}')
+                    return [], None
+                collection = bpy.data.collections.get(bsp_name)
+                if collection is None or collection.nwo.type != 'region':
+                    collection = bpy.data.collections.new(bsp_name)
+                    parent = self.scene_collection if scenario_collection is None else scenario_collection
+                    parent.children.link(collection)
                 bsp_objects, game_objects, bvh = bsp.to_blend_objects(
                     collection, self.tag_bsp_render_only, info_path, self.tag_bsp_import_geometry,
                     self.tag_import_lights, always_get_structure_collision, sky_index,
