@@ -1,4 +1,4 @@
-// Windows Graphics Capture bridge. Frames stay in memory; no game injection.
+// Live View depth bridge loader and window colour capture.
 #define NOMINMAX
 #include <windows.h>
 #include <dwmapi.h>
@@ -14,7 +14,6 @@
 #include <cstdio>
 #include <cstdint>
 #include <tlhelp32.h>
-#include "window_guard.h"
 
 static int load_bridge(DWORD pid, const wchar_t* path) {
     HANDLE process=OpenProcess(PROCESS_CREATE_THREAD|PROCESS_QUERY_INFORMATION|PROCESS_VM_OPERATION|PROCESS_VM_WRITE|PROCESS_VM_READ,FALSE,pid);
@@ -71,10 +70,6 @@ struct Header { uint32_t magic, version, sequence, width, height, bytes; };
 static_assert(sizeof(Header) == 24);
 
 int wmain(int argc, wchar_t** argv) {
-    if(argc==4 && wcscmp(argv[1],L"--window-restore")==0)
-        return restoreGuardWindow(wcstoul(argv[2],nullptr,10),reinterpret_cast<HWND>(static_cast<uintptr_t>(_wcstoui64(argv[3],nullptr,10))));
-    if(argc==6 && wcscmp(argv[1],L"--window-guard")==0)
-        return guardWindow(wcstoul(argv[2],nullptr,10),wcstoul(argv[3],nullptr,10),argv[4],argv[5]);
     if(argc==4 && wcscmp(argv[1],L"--load-depth")==0) return load_bridge(wcstoul(argv[2],nullptr,10),argv[3]);
     if (argc != 7) return 2;
     try {

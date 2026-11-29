@@ -49,10 +49,10 @@ class Visibility:
         self.kernel,self.user=windows_api()
         self.user.ShowWindowAsync.argtypes=[W.HWND,C.c_int];self.user.ShowWindowAsync.restype=W.BOOL
         folder=Path(helper_folder) if helper_folder else Path(__file__).resolve().parents[1]/'native'
-        bits=getattr(getattr(process,'image',None),'bits',64)
-        helper=folder/('foundry_game_capture_x86.exe' if bits==32 else 'foundry_game_capture.exe')
+        helper=folder/'foundry_game_window_guard.exe'
         self.helper=helper
-        if not helper.is_file():raise FileNotFoundError('Rebuild the Game View capture helpers to enable hidden windows')
+        if not helper.is_file():
+            raise FileNotFoundError('Build the window guard with blender/build_game_view_capture.py --window-guard-only')
         name='Local\\FoundryGameWindow_'+uuid.uuid4().hex
         try:
             self.mapping=mmap.mmap(-1,HEADER.size,tagname=name)
@@ -64,7 +64,7 @@ class Visibility:
             end=time.monotonic()+2
             while self.state()[5]==0:
                 self.check()
-                if time.monotonic()>end:raise RuntimeError('The window recovery helper did not start; rebuild Game View helpers')
+                if time.monotonic()>end:raise RuntimeError('The window recovery helper did not start')
                 time.sleep(.005)
             process._game_view_visibility=self
             if hidden:self.set_hidden(True)

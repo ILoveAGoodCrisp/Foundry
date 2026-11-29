@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import runpy
 import subprocess
 import sys
 from pathlib import Path
@@ -300,7 +301,27 @@ def collect_required_wheels(wheels_dir: Path) -> list[str]:
     return selected
 
 
-def render_manifest(version: str, wheel_files: list[str]) -> str:
+def live_view_enabled(addon_root: Path) -> bool:
+    return runpy.run_path(str(addon_root / 'features.py'))['LIVE_VIEW']
+
+
+def excluded_native_paths(live_view: bool) -> tuple[str, ...]:
+    paths = (
+        '/native/gpu_fixture*.dll',
+        '/native/masks_test*.exe',
+        '/native/profile_test*.exe',
+        '/native/scale_test*.exe',
+    )
+    if not live_view:
+        paths += (
+            '/native/foundry_game_capture*.exe',
+            '/native/foundry_game_depth*',
+            '/native/foundry_game_gpu.dll',
+        )
+    return paths
+
+
+def render_manifest(version: str, wheel_files: list[str], *, live_view: bool) -> str:
     wheel_lines = "\n".join(
         (
             f'  "./wheels/{wheel_name}",'
@@ -309,6 +330,13 @@ def render_manifest(version: str, wheel_files: list[str]) -> str:
         )
         for index, wheel_name in enumerate(wheel_files)
     )
+    excluded_paths = (
+        '/.git/',
+        '__pycache__/',
+        '*.blend[0-9]*',
+        *excluded_native_paths(live_view),
+    )
+    exclude_lines = ',\n'.join(f'  "{pattern}"' for pattern in excluded_paths)
     return (
         'schema_version = "1.0.0"\n'
         "\n"
@@ -339,9 +367,7 @@ def render_manifest(version: str, wheel_files: list[str]) -> str:
         "\n"
         "[build]\n"
         "paths_exclude_pattern = [\n"
-        '  "/.git/",\n'
-        '  "__pycache__/",\n'
-        '  "*.blend[0-9]*"\n'
+        f"{exclude_lines}\n"
         "]\n"
     )
 
@@ -376,7 +402,7 @@ def main() -> int:
         version = DEFAULT_MANIFEST_VERSION
 
     version = to_manifest_version(version)
-    manifest_contents = render_manifest(version=version, wheel_files=wheel_files)
+    manifest_contents = render_manifest(version, wheel_files, live_view=live_view_enabled(addon_root))
     manifest_path.write_text(manifest_contents, encoding="utf-8", newline="\n")
 
     print(f"Wrote {manifest_path} with {len(wheel_files)} wheel entries.")

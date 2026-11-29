@@ -1,7 +1,8 @@
 """Build-time feature switches, intentionally absent from user preferences."""
 
 # Controls registration of the Live View engine, operators, shortcuts and UI.
-LIVE_VIEW = True
+# The TagTest capture loader was quarantined by Microsoft Defender.
+LIVE_VIEW = False
 
 # Ship TagTest Live View as a gameplay preview while live editing is in development.
 TAGTEST_LIVE_VIEW_EDITING = False

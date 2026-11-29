@@ -1,8 +1,12 @@
+from fnmatch import fnmatchcase
 from zipfile import ZipFile, ZIP_DEFLATED
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
+
+from build_extension import excluded_native_paths, live_view_enabled
 
 def main():
     # Get relevant paths
@@ -10,9 +14,13 @@ def main():
     sln_dir_path = abs_file.parent.parent.parent
     extension_path = Path(sln_dir_path, "blender", "addons", "io_scene_foundry")
 
-    # The live viewport ships its capture helper; rebuild from checked-in source.
-    import subprocess
-    subprocess.run([sys.executable, str(sln_dir_path / 'blender/build_game_view_capture.py')], check=True)
+    # Background editing-kit jobs use the window guard even with Live View disabled.
+    live_view = live_view_enabled(extension_path)
+    native_excludes = excluded_native_paths(live_view)
+    capture_build = [sys.executable, str(sln_dir_path / 'blender/build_game_view_capture.py')]
+    if not live_view:
+        capture_build.append('--window-guard-only')
+    subprocess.run(capture_build, check=True)
     subprocess.run([sys.executable, str(sln_dir_path / 'blender/build_crash_report.py')], check=True)
 
     # Store the package's build time, not a launch time or installed file mtime.
@@ -44,7 +52,10 @@ def main():
                 if file_path.suffix == ".pyc" or re.search(r"\.blend\d+$", file, re.IGNORECASE):
                     continue
 
-                archive_path = Path("io_scene_foundry") / file_path.relative_to(extension_path)
+                relative_path = file_path.relative_to(extension_path)
+                if any(fnmatchcase('/' + relative_path.as_posix(), pattern) for pattern in native_excludes):
+                    continue
+                archive_path = Path("io_scene_foundry") / relative_path
                 zip.write(file_path, archive_path)
                 
     print(f"Zipped Blender Extension to {zip_path}")

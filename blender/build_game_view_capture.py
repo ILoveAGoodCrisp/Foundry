@@ -6,9 +6,14 @@ import subprocess
 import tempfile
 
 
-def build(output=None, *, test=False, profile=False, probe=False, arch='all'):
-    if arch=='all':
-        for target in ('x64','x86'):build(output,test=test,profile=profile,probe=probe,arch=target)
+def build(output=None, *, test=False, profile=False, probe=False, arch='all', window_guard_only=False):
+    if window_guard_only:
+        if arch == 'x86' or test or profile or probe:
+            raise ValueError('The window guard is an x64 build with no capture options')
+        arch = 'x64'
+    if arch == 'all':
+        for target in ('x64', 'x86'):
+            build(output, test=test, profile=profile, probe=probe, arch=target)
         return
     root = Path(__file__).resolve().parent.parent
     vswhere = Path(os.environ.get('ProgramFiles(x86)', r'C:\Program Files (x86)')) / 'Microsoft Visual Studio/Installer/vswhere.exe'
@@ -29,8 +34,19 @@ def build(output=None, *, test=False, profile=False, probe=False, arch='all'):
     with tempfile.TemporaryDirectory(prefix='capture-', dir=build_root) as temp:
         # A fixed batch file handles the compiler environment. All paths are quoted.
         script = Path(temp) / 'build.cmd'
-        script.write_text(f'@echo off\ncall "{install}\\VC\\Auxiliary\\Build\\{vcvars}" >nul\n'
-            f'if errorlevel 1 exit /b 1\ncl /nologo /std:c++20 /EHsc /O2 /MT /W4 '
+        setup = (
+            f'@echo off\ncall "{install}\\VC\\Auxiliary\\Build\\{vcvars}" >nul\n'
+            'if errorlevel 1 exit /b 1\n'
+        )
+        if arch == 'x64' and not (profile or probe):
+            setup += (
+                'cl /nologo /std:c++20 /EHsc /O2 /MT /W4 '
+                f'"{root / "native/game_view_capture/window_guard.cpp"}" '
+                f'/Fe:"{output / "foundry_game_window_guard.exe"}" /link user32.lib\n'
+                'if errorlevel 1 exit /b 1\n'
+            )
+        capture = '' if window_guard_only else (
+            'cl /nologo /std:c++20 /EHsc /O2 /MT /W4 '
             f'"{root / "native/game_view_capture/main.cpp"}" '
             f'/Fe:"{output / ("foundry_game_capture"+suffix+".exe")}" '
             '/link d3d11.lib dxgi.lib dwmapi.lib windowsapp.lib user32.lib\n'
@@ -50,10 +66,15 @@ def build(output=None, *, test=False, profile=False, probe=False, arch='all'):
                f'/Fe:"{output / ("scale_test"+suffix+".exe")}" /link d3d11.lib d3dcompiler.lib\n'
                f'if errorlevel 1 exit /b 1\n"{output / ("scale_test"+suffix+".exe")}"\n'
                f'if errorlevel 1 exit /b 1\ncl /nologo /std:c++20 /EHsc /O2 /MT /W4 /LD "{root / "native/game_view_capture/gpu_fixture.cpp"}" '
-               f'/Fe:"{output / ("gpu_fixture"+suffix+".dll")}" /link /IMPLIB:"{Path(temp) / "gpu_fixture.lib"}" d3d11.lib d3dcompiler.lib dxgi.lib\n' if test else ''), encoding='utf-8')
+               f'/Fe:"{output / ("gpu_fixture"+suffix+".dll")}" /link /IMPLIB:"{Path(temp) / "gpu_fixture.lib"}" d3d11.lib d3dcompiler.lib dxgi.lib\n' if test else '')
+        )
+        script.write_text(setup + capture, encoding='utf-8')
         subprocess.run(['cmd.exe', '/d', '/c', str(script)], cwd=temp, check=True)
-    shutil.copyfile(root/'native/game_view_capture/vendor/minhook/LICENSE.txt', output/'foundry_game_depth.LICENSE.txt')
-    print(output / ('foundry_game_capture'+suffix+'.exe'))
+    if window_guard_only:
+        print(output / 'foundry_game_window_guard.exe')
+    else:
+        shutil.copyfile(root/'native/game_view_capture/vendor/minhook/LICENSE.txt', output/'foundry_game_depth.LICENSE.txt')
+        print(output / ('foundry_game_capture'+suffix+'.exe'))
 
 
 if __name__ == '__main__':
@@ -64,5 +85,7 @@ if __name__ == '__main__':
     parser.add_argument('--profile', action='store_true', help='Enable opt-in native CPU timing (requires --output)')
     parser.add_argument('--probe', action='store_true', help='Inspect camera buffers in owned development sessions (requires --output)')
     parser.add_argument('--arch', choices=('all','x64','x86'), default='all', help='Helper architectures to build')
+    parser.add_argument('--window-guard-only', action='store_true', help='Build only the window guard used by background editing-kit tools')
     args=parser.parse_args()
-    build(args.output, test=args.test, profile=args.profile, probe=args.probe, arch=args.arch)
+    build(args.output, test=args.test, profile=args.profile, probe=args.probe, arch=args.arch,
+          window_guard_only=args.window_guard_only)
