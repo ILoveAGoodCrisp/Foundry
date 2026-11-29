@@ -365,8 +365,10 @@ class FrameEventListTag(BlenderTag, TagDocument):
         path = self.reference(element, kind)
         reference.tag = path.RelativePathWithExtension if path else ''
         flags = self.required_field(element, 'flags')
+        available = set(flags.options().names)
         for attr, bit in self.reference_flags:
-            setattr(reference, attr, flags.get_flag(bit))
+            if bit in available:
+                setattr(reference, attr, flags.get_flag(bit))
         if self.corinth:
             path = self.reference(element, 'model')
             reference.model_tag = path.RelativePathWithExtension if path else ''
