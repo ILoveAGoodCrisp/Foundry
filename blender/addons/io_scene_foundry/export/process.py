@@ -348,7 +348,9 @@ class ExportScene:
         self.ob_halo_data = {}
         # self.disabled_collections = set()
         self.current_frame = self.context.scene.frame_current
+        self.current_subframe = self.context.scene.frame_subframe
         self.current_animation = None
+        self.control_rig_settings = {}
         # self.action_map = {}
         self.current_mode = self.context.mode
         self.data_remap = {}
@@ -388,6 +390,15 @@ class ExportScene:
         self.object_scope = None
 
     def ready_scene(self, collection_view_layer=None, *, object_scope=None):
+        if self.asset_type in {AssetType.MODEL, AssetType.ANIMATION}:
+            rigs = {track.object for animation in self.scene_settings.animations for track in animation.action_tracks
+                    if track.action is not None and not track.is_shape_key_action
+                    and track.object is not None and track.object.type == 'ARMATURE'}
+            for rig in rigs:
+                settings = rig.pose.bones.get('CTRL_settings')
+                if settings is not None and settings.keys():
+                    self.control_rig_settings[rig] = settings.id_properties_ensure().to_dict()
+
         self.object_scope = (utils.export_object_scope(self.context, self.scene_settings)
                              if object_scope is None else object_scope)
         # Annoying but need to loop all instancers and set them to not instance if they are intended as markers
@@ -2322,6 +2333,49 @@ class ExportScene:
             if armature_mods is not None:
                 utils.unmute_armature_mods(armature_mods)
             
+    def restore_control_rig_settings(self):
+        for rig, values in self.control_rig_settings.items():
+            settings = rig.pose.bones.get('CTRL_settings')
+            if settings is None:
+                continue
+            current = settings.id_properties_ensure().to_dict()
+            if current != values:
+                for name, value in values.items():
+                    if name not in current or current[name] != value:
+                        settings[name] = value
+                rig.update_tag()
+
+    @contextmanager
+    def sampled_animation_tracks(self, animation):
+        try:
+            for track in animation.action_tracks:
+                if track.object and track.action:
+                    slot_id = ""
+                    if track.action.slots:
+                        if track.action.slots.active:
+                            slot_id = track.action.slots.active.identifier
+                        else:
+                            slot_id = track.action.slots[0].identifier
+
+                    if track.is_shape_key_action:
+                        if track.object.type == 'MESH' and track.object.data.shape_keys and track.object.data.shape_keys.animation_data:
+                            track.object.data.shape_keys.animation_data.last_slot_identifier = slot_id
+                            track.object.data.shape_keys.animation_data.action = track.action
+                    else:
+                        if track.object.animation_data:
+                            track.object.animation_data.last_slot_identifier = slot_id
+                            track.object.animation_data.action = track.action
+                        if track.object.data and track.object.data.animation_data:
+                            track.object.data.animation_data.last_slot_identifier = slot_id
+                            track.object.data.animation_data.action = track.action
+            utils.restore_animation_pose(animation, self.context)
+            if animation == self.current_animation:
+                # Edits made since the last animation switch live on the rig.
+                self.restore_control_rig_settings()
+            yield
+        finally:
+            utils.clear_animation(animation)
+
     def sample_animations(self, single_animation=False):
         if self.asset_type not in {AssetType.MODEL, AssetType.ANIMATION, AssetType.SINGLE_ANIMATION} or not self.virtual_scene.skeleton_node:
             return
@@ -2424,32 +2478,10 @@ class ExportScene:
                     utils.update_job_count(process, "", 0, num_animations)
                     for idx, animation in enumerate(valid_animations):
                         shape_key_objects = [ob for anim, l in self.pca_objects.items() if anim == animation for ob in l]
-                        for track in animation.action_tracks:
-                            if track.object and track.action:
-                                slot_id = ""
-                                if track.action.slots:
-                                    if track.action.slots.active:
-                                        slot_id = track.action.slots.active.identifier
-                                    else:
-                                        slot_id = track.action.slots[0].identifier
-
-                                if track.is_shape_key_action:
-                                    if track.object.type == 'MESH' and track.object.data.shape_keys and track.object.data.shape_keys.animation_data:
-                                        track.object.data.shape_keys.animation_data.last_slot_identifier = slot_id
-                                        track.object.data.shape_keys.animation_data.action = track.action
-                                else:
-                                    if track.object.animation_data:
-                                        track.object.animation_data.last_slot_identifier = slot_id
-                                        track.object.animation_data.action = track.action
-                                    if track.object.data and track.object.data.animation_data:
-                                        track.object.data.animation_data.last_slot_identifier = slot_id
-                                        track.object.data.animation_data.action = track.action
-                                
-                        utils.restore_animation_pose(animation, self.context)
-                        controls, vector_events = self.create_event_objects(animation)
-                        self.virtual_scene.add_animation(animation, controls=controls, shape_key_objects=shape_key_objects, vector_events=vector_events)
+                        with self.sampled_animation_tracks(animation):
+                            controls, vector_events = self.create_event_objects(animation)
+                            self.virtual_scene.add_animation(animation, controls=controls, shape_key_objects=shape_key_objects, vector_events=vector_events)
                         self.exported_animations.append(animation)
-                        utils.clear_animation(animation)
                         utils.update_job_count(process, "", idx, num_animations)
                     utils.update_job_count(process, "", num_animations, num_animations)
             else:
@@ -2461,41 +2493,21 @@ class ExportScene:
                         if sample_active_animation:
                             self.active_animation = animation.name.strip().lower()
                         shape_key_objects = [ob for anim, l in self.pca_objects.items() if anim == animation for ob in l]
-                        for track in animation.action_tracks:
-                            if track.object and track.action:
-                                slot_id = ""
-                                if track.action.slots:
-                                    if track.action.slots.active:
-                                        slot_id = track.action.slots.active.identifier
-                                    else:
-                                        slot_id = track.action.slots[0].identifier
-
-                                if track.is_shape_key_action:
-                                    if track.object.type == 'MESH' and track.object.data.shape_keys and track.object.data.shape_keys.animation_data:
-                                        track.object.data.shape_keys.animation_data.last_slot_identifier = slot_id
-                                        track.object.data.shape_keys.animation_data.action = track.action
-                                else:
-                                    if track.object.animation_data:
-                                        track.object.animation_data.last_slot_identifier = slot_id
-                                        track.object.animation_data.action = track.action
-                                    if track.object.data and track.object.data.animation_data:
-                                        track.object.data.animation_data.last_slot_identifier = slot_id
-                                        track.object.data.animation_data.action = track.action
-                        utils.restore_animation_pose(animation, self.context)
-                        if sample_active_animation:
-                            print("--- Sampling Active Animation ", end="")
-                            with utils.Spinner():
+                        with self.sampled_animation_tracks(animation):
+                            if sample_active_animation:
+                                print("--- Sampling Active Animation ", end="")
+                                with utils.Spinner():
+                                    controls, vector_events = self.create_event_objects(animation)
+                                    self.virtual_scene.add_animation(animation, controls=controls, shape_key_objects=shape_key_objects, vector_events=vector_events)
+                                print(" ", end="")
+                            else:
                                 controls, vector_events = self.create_event_objects(animation)
                                 self.virtual_scene.add_animation(animation, controls=controls, shape_key_objects=shape_key_objects, vector_events=vector_events)
-                            print(" ", end="")
-                        else:
-                            controls, vector_events = self.create_event_objects(animation)
-                            self.virtual_scene.add_animation(animation, controls=controls, shape_key_objects=shape_key_objects, vector_events=vector_events)
                     else:
                         self.virtual_scene.add_animation(animation, sample=False)
-                        
+                        utils.clear_animation(animation)
+
                     self.exported_animations.append(animation)
-                    utils.clear_animation(animation)
         finally:
             if armature_mods is not None:
                 utils.unmute_armature_mods(armature_mods)
@@ -3213,7 +3225,8 @@ class ExportScene:
         if self.asset_type == AssetType.CINEMATIC:
             self.context.scene.frame_current = self.current_frame
         else:
-            self.context.scene.frame_set(self.current_frame)
+            self.context.scene.frame_set(self.current_frame, subframe=self.current_subframe)
+        self.restore_control_rig_settings()
                 
         utils.restore_mode(self.current_mode)
         

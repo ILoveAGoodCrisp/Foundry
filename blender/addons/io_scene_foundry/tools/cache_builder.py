@@ -915,7 +915,6 @@ class NWO_OT_CacheBuild(bpy.types.Operator):
         utils.clear_output()
         if scene_nwo_export.show_output:
             utils.show_output()
-            scene_nwo_export.show_output = False
         
 
         reexport = force_asset_export or (self.rexport_scenario and own_asset)

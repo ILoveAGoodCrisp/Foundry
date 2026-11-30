@@ -25,12 +25,14 @@ class NWO_EnvironmentObjectID(PropertyGroup):
 
 
 def _merge_pose_panel_flags(self, value, is_set):
-    # Saved selections and pins used separate bits for the right foot and each hand.
+    # Map saved selections and pins from the former separate tabs.
     if value & 4:
         value |= 2
     if value & (8 | 16):
         value |= 32
-    return value & ~(4 | 8 | 16)
+    if value & 128:
+        value |= 1
+    return value & ~(4 | 8 | 16 | 128)
 
 
 def _animation_type_items(self, context):
@@ -3753,7 +3755,7 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
     rig_pose_hand_l_expanded: bpy.props.BoolProperty(default=True, options=set())
     rig_pose_hand_r_expanded: bpy.props.BoolProperty(default=True, options=set())
     rig_pose_look_expanded: bpy.props.BoolProperty(default=False, options=set())
-    rig_pose_follow_expanded: bpy.props.BoolProperty(default=False, options=set())
+    rig_pose_follow_expanded: bpy.props.BoolProperty(default=True, options=set())
     rig_pose_other_expanded: bpy.props.BoolProperty(default=False, options=set())
     camera_shot_properties_expanded: bpy.props.BoolProperty(default=True, options=set())
     camera_screen_effect_expanded: bpy.props.BoolProperty(default=True, options=set())

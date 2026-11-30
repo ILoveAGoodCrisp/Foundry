@@ -1395,26 +1395,6 @@ class NWO_HaloExportPropertiesGroup(bpy.types.PropertyGroup):
     #     options=set(),
     # )
 
-    # def get_show_output(self):
-    #     global is_blender_startup
-    #     if is_blender_startup:
-    #         print("Startup check")
-    #         is_blender_startup = False
-    #         file_path = os.path.join(bpy.app.tempdir, "foundry_output.txt")
-    #         if file_exists(file_path):
-    #             with open(file_path, "r") as f:
-    #                 state = f.read()
-
-    #             if state == "True":
-    #                 return True
-    #             else:
-    #                 return False
-
-    #     return self.get("show_output", False)
-
-    # def set_show_output(self, value):
-    #     self["show_output"] = value
-    
     preserve_non_asset_bsps: bpy.props.BoolProperty(
         name="Preserve Non-Asset BSPs",
         description="Keep existing scenario BSP references that are not part of this asset when exporting",
@@ -1427,16 +1407,11 @@ class NWO_HaloExportPropertiesGroup(bpy.types.PropertyGroup):
         default=True,
     )
 
-    def update_show_output(self, context):
-        utils.foundry_output_state = self.show_output
-
     show_output: bpy.props.BoolProperty(
         name="Open Output on Export",
         description="Select whether the Foundry Output window should open at export",
+        default=True,
         options=set(),
-        # get=get_show_output,
-        # set=set_show_output,
-        update=update_show_output,
     )
 
     # keep_fbx: bpy.props.BoolProperty(

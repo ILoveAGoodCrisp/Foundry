@@ -404,7 +404,6 @@ class NWO_OT_Lightmap(bpy.types.Operator):
         utils.clear_output()
         if scene_nwo_export.show_output:
             utils.show_output()  # open Foundry Output so users can see progress
-            scene_nwo_export.show_output = False
 
         return foundry_output.OutputOperation("Lightmapping").run(
             self._lightmap, scenario_path, scene_nwo_export, halo1, is_corinth, asset_type)

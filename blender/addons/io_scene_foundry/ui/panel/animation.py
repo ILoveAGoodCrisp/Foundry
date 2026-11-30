@@ -1763,10 +1763,6 @@ class NWO_OT_AnimationsExportChildBlends(bpy.types.Operator):
         )
 
     @staticmethod
-    def _show_console():
-        utils.show_output()
-
-    @staticmethod
     def _child_blend_paths(scene_nwo):
         unique_paths = {}
         missing_paths = {}
@@ -1801,7 +1797,8 @@ class NWO_OT_AnimationsExportChildBlends(bpy.types.Operator):
             return {'CANCELLED'}
 
         utils.clear_output()
-        self._show_console()
+        if utils.get_export_props().show_output:
+            utils.show_output()
         output = foundry_output.OutputOperation("Child Animation Export")
         return output.run(self._export_children, blend_paths, missing_paths, output)
 
@@ -1817,7 +1814,6 @@ class NWO_OT_AnimationsExportChildBlends(bpy.types.Operator):
             "scene = next((scene for scene in bpy.data.scenes if scene.nwo.is_main_scene), bpy.context.scene); "
             "scene.nwo_export.export_mode = 'GRANNY'; "
             "scene.nwo_export.export_animations = 'ALL'; "
-            "scene.nwo_export.show_output = False; "
             "result = bpy.ops.nwo.export_scene(); "
             "assert 'FINISHED' in result, f'Child export did not finish: {result}'"
         )

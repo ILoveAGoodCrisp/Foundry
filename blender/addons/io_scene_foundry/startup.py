@@ -64,11 +64,6 @@ def load_projects():
     return projects
 
 @persistent
-def load_set_output_state(dummy):
-    utils.foundry_output_state = utils.get_export_props().show_output
-
-
-@persistent
 def unlink_imported_instance_proxies(import_context):
     """Keep transferred proxies as mesh dependencies outside scene collections."""
     for item in import_context.import_items:
@@ -177,7 +172,6 @@ def initialize_foundry(context):
     """Apply the same scene setup for explicit launch and project creation."""
     load_handler(context)
     initialize_scene_defaults(utils.get_scene_props().id_data)
-    load_set_output_state(context)
     if context.space_data and context.space_data.type == 'VIEW_3D':
         context.space_data.show_region_ui = True
     bpy.app.timers.register(utils.set_foundry_panel_active, first_interval=0.01)

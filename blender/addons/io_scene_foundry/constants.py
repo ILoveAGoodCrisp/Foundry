@@ -22,11 +22,10 @@ FORCED_SHADER_PERMUTATION = "Forced Shader Permutation"
 IK_INFLUENCE_ROUNDING_TOLERANCE = 1.0e-4
 
 POSE_CONTROL_PANEL_ITEMS = (
-    ('ik', 'IK / FK', 'Blend between inverse and forward kinematics', 'CON_KINEMATIC', 1),
+    ('ik', 'IK / FK', 'Blend between inverse and forward kinematics, adjust follow and twist', 'CON_KINEMATIC', 1),
     ('feet', 'Feet', 'Foot roll, planting and contact controls', 'CON_LOCLIKE', 2),
     ('hands', 'Hands', 'Hand attachment, finger posing and finger follow', 'VIEW_PAN', 32),
     ('look', 'Look & Weapon', 'Head and eye tracking, look follow and weapon controls', 'VIEWZOOM', 64),
-    ('follow', 'Follow & Twist', 'Root follow, pole follow and limb twist', 'CON_CHILDOF', 128),
     ('other', 'Other Controls', 'Additional rig controls', 'PROPERTIES', 256),
     ('collections', 'Bone Collections', 'Select and show bone collections', 'GROUP_BONE', 512),
 )

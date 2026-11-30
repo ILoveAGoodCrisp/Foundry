@@ -78,8 +78,6 @@ zero_vector = Vector.Fill(3, 0)
 ##GLOBALS##
 ###########
 
-foundry_output_state = True
-
 _external_project: ExternalProject | None = None
 
 hit_target = False
@@ -2093,6 +2091,8 @@ def clear_output():
 
 
 def show_output():
+    if bpy.app.background:
+        return False
     return foundry_output.show()
 
 

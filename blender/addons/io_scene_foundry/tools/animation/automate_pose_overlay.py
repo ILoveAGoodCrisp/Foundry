@@ -887,7 +887,6 @@ class NWO_OT_ConvertLegacyPoseOverlays(bpy.types.Operator):
         scene_nwo_export = utils.get_export_props()
         if scene_nwo_export.show_output:
             utils.show_output()  # open Foundry Output so users can see progress
-            scene_nwo_export.show_output = False
             
         return foundry_output.OutputOperation("Pose Overlay Conversion").run(
             self._convert, scene, nwo, armature, pedestal, pitch, yaw, aim)

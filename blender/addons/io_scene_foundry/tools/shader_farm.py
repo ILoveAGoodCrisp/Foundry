@@ -166,7 +166,6 @@ class NWO_FarmShaders(bpy.types.Operator):
         scene_nwo_export = utils.get_export_props()
         if scene_nwo_export.show_output:
             utils.show_output()
-            scene_nwo_export.show_output = False
         return foundry_output.OutputOperation(f"{tag_type} Farm").run(self._farm, corinth, tag_type)
 
     def _farm(self, corinth, tag_type):

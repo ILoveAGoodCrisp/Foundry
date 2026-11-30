@@ -8,7 +8,9 @@ from mathutils import Matrix, Vector
 from ... import utils
 from . import create_rig as rig
 from . import (settings_control_name, foot_roll_control_bone_name, foot_roll_target_bone_name,
-               foot_roll_heel_bone_name, foot_roll_pivot_bone_name, is_control_bone_name)
+               foot_roll_heel_bone_name, foot_roll_pivot_bone_name, is_control_bone_name,
+               head_track_prop_name, eye_track_prop_name, gun_control_prop_name,
+               head_control_name, look_control_name, gun_control_name, ik_constraint_name)
 from .first_person_offhand import NWO_OT_RemoveFirstPersonOffhand, NWO_OT_SetFirstPersonOffhand
 from .first_person_poses import NWO_MT_FirstPersonPose, NWO_OT_ApplyFirstPersonPose, first_person_pose_available
 from .enhancements import (SPACE_NAMES, space_property, side_suffix,
@@ -563,6 +565,94 @@ class NWO_OT_GripPose(bpy.types.Operator):
         return {'FINISHED'}
 
 
+def pose_control_bones(arm, prop_name):
+    bones = arm.pose.bones
+    control_name = {
+        head_track_prop_name: head_control_name,
+        eye_track_prop_name: look_control_name,
+        gun_control_prop_name: gun_control_name,
+    }.get(prop_name)
+    if control_name and control_name in bones:
+        return [bones[control_name]]
+
+    ik_targets = [bones.get('IK_' + fk.name[3:]) for fk in rig.fk_bones_from_ik_prop(arm, prop_name)]
+    ik_targets = [bone for bone in ik_targets if bone is not None]
+    if ik_targets:
+        return ik_targets
+
+    targets = []
+    for bone in rig.settings_prop_affected_pose_bones(arm, prop_name):
+        if prop_name.startswith('Pole twist '):
+            ik = bone.constraints.get(ik_constraint_name)
+            if ik is not None and ik.type == 'IK' and ik.pole_target == arm:
+                bone = bones.get(ik.pole_subtarget) or bone
+        elif bone.name.startswith('CTRL_MCH_grip_'):
+            # Grip drivers rotate hidden helpers which are copied by the FK fingers.
+            bone = bones.get('FK_' + bone.name.removeprefix('CTRL_MCH_grip_'))
+        if bone is not None and not bone.bone.get('foundry_mechanism'):
+            targets.append(bone)
+    return targets or [bones[settings_control_name]]
+
+
+class NWO_OT_SelectPoseControlBones(bpy.types.Operator):
+    bl_idname = 'nwo.select_pose_control_bones'
+    bl_label = 'Select Pose Control Bones'
+    bl_description = 'Select the bones associated with this pose control'
+    bl_options = {'INTERNAL', 'UNDO'}
+
+    prop_name: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    bone_name: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    @classmethod
+    def poll(cls, context):
+        arm = context.object
+        return bool(arm and arm.type == 'ARMATURE' and arm.mode in {'OBJECT', 'POSE'}
+                    and settings_control_name in arm.pose.bones)
+
+    @classmethod
+    def description(cls, context, properties):
+        return f'Select {properties.bone_name}' if properties.bone_name else cls.bl_description
+
+    def execute(self, context):
+        arm = context.object
+        if self.bone_name:
+            bone = arm.pose.bones.get(self.bone_name)
+            if bone is None:
+                return {'CANCELLED'}
+            targets = [bone]
+        else:
+            if self.prop_name not in arm.pose.bones[settings_control_name]:
+                return {'CANCELLED'}
+            targets = pose_control_bones(arm, self.prop_name)
+
+        if arm.mode != 'POSE' and 'FINISHED' not in bpy.ops.object.mode_set(mode='POSE'):
+            return {'CANCELLED'}
+
+        for bone in targets:
+            bone.hide = False
+            collections = bone.bone.collections
+            if collections and not any(collection.is_visible_effectively for collection in collections):
+                collection = collections[0]
+                if arm.data.collections.is_solo_active:
+                    collection.is_solo = True
+                else:
+                    while collection is not None:
+                        collection.is_visible = True
+                        collection = collection.parent
+
+        selected = set(targets)
+        for bone in arm.pose.bones:
+            bone.select = bone in selected
+        arm.data.bones.active = targets[0].bone
+        return {'FINISHED'}
+
+
+def draw_pose_control_select(layout, *, prop_name='', bone_name=''):
+    op = layout.operator('nwo.select_pose_control_bones', text='', icon='RESTRICT_SELECT_OFF')
+    op.prop_name = prop_name
+    op.bone_name = bone_name
+
+
 class NWO_MT_ControlRigLimb(bpy.types.Menu):
     bl_label = 'IK / FK'
 
@@ -633,6 +723,7 @@ def draw_hand_attachment(layout, arm, side):
     row = layout.row(align=True)
     row.label(text='IK: '+SPACE_NAMES[max(0, min(value, 4))])
     row.operator('nwo.hand_space', text='Attach…').side = side
+    draw_pose_control_select(row, bone_name=hand.name)
 
 
 def draw_foot_controls(layout, arm):
@@ -655,17 +746,26 @@ def draw_foot_controls(layout, arm):
             continue
         for control, prop in controls:
             if prop in settings:
-                body.prop(settings, f'["{prop}"]', text='Foot IK', slider=True)
-            col = body.column(align=True)
-            col.enabled = settings.get(prop, 0.) > 0
-            col.prop(control, 'rotation_euler', index=2, text='Roll')
-            for name in ('Bank', 'Heel Swivel', 'Toe Swivel', 'Toe Bend'):
-                if name in control:
-                    col.prop(control, f'["{name}"]', text=name)
-            body.operator('nwo.foot_contact_setup', text='Contact Setup…').limb = prop
+                row = body.row(align=True)
+                row.prop(settings, f'["{prop}"]', text='Foot IK', slider=True)
+                draw_pose_control_select(row, prop_name=prop)
+            for name in ('Roll', 'Bank', 'Heel Swivel', 'Toe Swivel', 'Toe Bend'):
+                if name != 'Roll' and name not in control:
+                    continue
+                row = body.row(align=True)
+                value = row.row(align=True)
+                value.enabled = settings.get(prop, 0.) > 0
+                if name == 'Roll':
+                    value.prop(control, 'rotation_euler', index=2, text=name)
+                else:
+                    value.prop(control, f'["{name}"]', text=name)
+                draw_pose_control_select(row, bone_name=control.name)
+            row = body.row(align=True)
+            row.operator('nwo.foot_contact_setup', text='Contact Setup…').limb = prop
+            draw_pose_control_select(row, bone_name=control.name)
 
 
 classes=(NWO_OT_ControlLimb,NWO_OT_HandSpace,NWO_OT_PlantFoot,
          NWO_OT_ControlPose,NWO_OT_FootSetup,NWO_OT_GripPose,NWO_OT_ApplyFirstPersonPose,
-         NWO_OT_SetFirstPersonOffhand,NWO_OT_RemoveFirstPersonOffhand,
+         NWO_OT_SetFirstPersonOffhand,NWO_OT_RemoveFirstPersonOffhand,NWO_OT_SelectPoseControlBones,
          NWO_MT_ControlRigLimb,NWO_MT_ControlRigPose,NWO_MT_FirstPersonPose)

@@ -122,7 +122,6 @@ class NWO_OT_OpenFoundryWindow(bpy.types.Operator):
             if not startup.load_handler_complete:
                 with context.temp_override(window=window, area=area):
                     startup.load_handler(None)
-                    startup.load_set_output_state(None)
             area.tag_redraw()
             bpy.app.timers.register(partial(_select_foundry_tab, window, _PANEL_CATEGORIES[self.panel]),
                                     first_interval=0.1)

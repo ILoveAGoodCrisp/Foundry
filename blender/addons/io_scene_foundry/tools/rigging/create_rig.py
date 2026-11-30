@@ -19,6 +19,7 @@ from ...tools.rigging import (
     gun_control_prop_name,
     gun_copy_transforms_constraint_name,
     choose_eye_bone_names,
+    compact_arm_pole_position,
     find_deform_pose_bone_name_by_suffix,
     find_deform_pose_bone_names_by_suffix,
     get_head_driver_bone_name,
@@ -34,6 +35,7 @@ from ...tools.rigging import (
     is_control_bone_name,
     is_finger_ik_chain_source_name,
     is_finger_ik_source_name,
+    is_halo1_first_person_armature,
     is_hand_ik_source_name,
     is_hoof_ik_endpoint,
     look_control_name,
@@ -1624,7 +1626,7 @@ def settings_prop_has_fcurve(arm: bpy.types.Object, prop_name: str) -> bool:
     data_path = settings_prop_data_path(prop_name)
     return any(fcurve.data_path == data_path for fcurve in fcurves)
 
-POSE_BONE_DATA_PATH_RE = re.compile(r'pose\.bones\["([^"]+)"\]')
+POSE_BONE_DATA_PATH_RE = re.compile(r'pose\.bones\["((?:[^"\\]|\\.)+)"\]')
 
 def control_rig_bone_category(bone_name: str) -> str | None:
     if bone_name.startswith("IK_"):
@@ -1656,7 +1658,7 @@ def remove_control_rig_transform_fcurves(
         if match is None:
             continue
 
-        bone_name = match.group(1)
+        bone_name = bpy.utils.unescape_identifier(match.group(1))
         if bone_names is not None and bone_name not in bone_names:
             continue
         if control_rig_bone_category(bone_name) not in categories:
@@ -1820,7 +1822,7 @@ def settings_prop_affected_pose_bones(arm: bpy.types.Object, prop_name: str) -> 
 
         match = POSE_BONE_DATA_PATH_RE.search(fcurve.data_path)
         if match is not None:
-            affected_names.append(match.group(1))
+            affected_names.append(bpy.utils.unescape_identifier(match.group(1)))
 
     return [
         arm.pose.bones[name]
@@ -1869,7 +1871,7 @@ def ik_bake_frames(context, arm: bpy.types.Object, action: bpy.types.Action | No
     return list(range(start, end + 1))
 
 def pose_bone_transform_paths(bone_name: str) -> tuple[str, ...]:
-    prefix = f'pose.bones["{bone_name}"].'
+    prefix = f'pose.bones["{bpy.utils.escape_identifier(bone_name)}"].'
     return (
         f"{prefix}location",
         f"{prefix}rotation_euler",
@@ -1879,7 +1881,7 @@ def pose_bone_transform_paths(bone_name: str) -> tuple[str, ...]:
     )
 
 def settings_prop_data_path(prop_name: str) -> str:
-    return f'pose.bones["{settings_control_name}"]["{prop_name}"]'
+    return f'pose.bones["{settings_control_name}"]["{bpy.utils.escape_identifier(prop_name)}"]'
 
 def fcurve_keyframes(fcurves) -> set[float]:
     frames = set()
@@ -1930,10 +1932,11 @@ def pose_pole_position_for_ik_context(arm: bpy.types.Object | None, fkb: bpy.typ
     # Match the solver's calibrated angle in the current pose, including roll
     # around straight rest chains.
     con = pose_ik_constraint(fkb)
-    if con is None:
-        return pole_position
-
-    return compensate_pose_pole_position_for_ik_angle(chain[0], fkb, pole_position, con.pole_angle)
+    if con is not None:
+        pole_position = compensate_pose_pole_position_for_ik_angle(chain[0], fkb, pole_position, con.pole_angle)
+    if is_hand_ik_source_name(fkb.name) and is_halo1_first_person_armature(arm):
+        pole_position = compact_arm_pole_position(chain[0].head, mid.head, fkb.head, pole_position)
+    return pole_position
 
 def pose_ik_constraint(pbone: bpy.types.PoseBone) -> bpy.types.Constraint | None:
     fallback = None

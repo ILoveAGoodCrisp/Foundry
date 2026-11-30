@@ -1316,8 +1316,22 @@ class LegacyExportScene(ExportScene):
                     or self.halo1_template_reference('animation graph'))
         return Path(self.tags_dir, utils.relative_path(template)) if template else path
 
+    def halo1_graph_reference_skeleton(self):
+        path = self.halo1_graph_reference_path()
+        if path.is_file():
+            with TagDocument(path, tags_root=self.tags_dir, game='halo1', must_exist=True) as graph:
+                if skeleton := Halo1Skeleton.from_graph(graph):
+                    return graph.path, skeleton
+        return None
+
     def halo1_reference_skeleton(self, animation_only):
-        """Use the render model when available. Standalone graphs can supply their own node table."""
+        """Find the tag that defines node order for this export."""
+        first_person = animation_only and self.scene_settings.asset_animation_type == 'first_person'
+        if first_person:
+            # The first-person graph contains the combined arms and weapon hierarchy.
+            if reference := self.halo1_graph_reference_skeleton():
+                return reference
+
         template = self.scene_settings.template_render_model.strip()
         if not template and self.main_armature:
             template = self.main_armature.nwo.node_order_source.strip()
@@ -1331,12 +1345,8 @@ class LegacyExportScene(ExportScene):
             with TagDocument(model_path, tags_root=self.tags_dir, game='halo1', must_exist=True) as tag:
                 return tag.path, Halo1Skeleton.from_document(tag)
 
-        if animation_only:
-            graph_path = self.halo1_graph_reference_path()
-            if graph_path.is_file():
-                with TagDocument(graph_path, tags_root=self.tags_dir, game='halo1', must_exist=True) as graph:
-                    if skeleton := Halo1Skeleton.from_graph(graph):
-                        return graph.path, skeleton
+        if animation_only and not first_person:
+            return self.halo1_graph_reference_skeleton()
         return None
 
     def halo1_source_skeleton(self, parents, animation_only):
@@ -1347,9 +1357,11 @@ class LegacyExportScene(ExportScene):
         if skeleton.matches_parents(parents):
             return skeleton
         if animation_only:
+            setting = ('the Animation tag template' if Path(path).suffix == '.model_animations'
+                       else 'Original Render Model')
             raise ExportCancelled(
                 f'The exported Halo 1 armature does not match the node hierarchy in {path}. '
-                'Use the matching armature or set Original Render Model to the model this graph will animate.')
+                f'Use the matching armature or check {setting}.')
         return None
 
     def validate_preserved_halo1_animations(self):

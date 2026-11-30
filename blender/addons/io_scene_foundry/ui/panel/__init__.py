@@ -375,6 +375,8 @@ def pose_control_sections(arm):
             keys = [key for group in group_names for key in groups.get(group, ())]
             if keys:
                 sections[name] = keys
+        if 'follow' in sections:
+            sections.setdefault('ik', [])
         if any(pb.bone.get('foundry_foot_roll') == 'control' for pb in arm.pose.bones):
             sections['feet'] = []
         hand_keys = [key for group in ('Hand Posing', 'Finger IK', 'Finger Curl', 'Finger IK Follow')
@@ -2388,7 +2390,8 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
 
     def draw_armature_pose_controls(self, box: bpy.types.UILayout, arm: bpy.types.Object):
         from ...tools.rigging.animator import (
-            draw_animator_tools, draw_foot_controls, draw_hand_attachment, draw_pose_section, hand_properties,
+            draw_animator_tools, draw_foot_controls, draw_hand_attachment, draw_pose_control_select,
+            draw_pose_section, hand_properties,
         )
         context = self.context
         state = context.scene.nwo
@@ -2434,6 +2437,7 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                     op = prop_row.operator('nwo.bake_ik_control', text='', icon='FILE_REFRESH')
                     op.prop_name = key
                     op.direction = 'TOGGLE'
+                draw_pose_control_select(prop_row, prop_name=key)
 
         for name, label, _, _, _ in items:
             if name not in active:
@@ -2451,7 +2455,13 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                 self.draw_bone_collections(body, arm)
                 continue
             body.operator_context = 'INVOKE_DEFAULT'
-            if name == 'feet':
+            if name == 'ik':
+                draw_properties(body, sections[name])
+                if follow_keys := sections.get('follow'):
+                    follow = draw_pose_section(body, 'follow', 'Follow & Twist')
+                    if follow is not None:
+                        draw_properties(follow, follow_keys)
+            elif name == 'feet':
                 body.operator('nwo.plant_foot', text='Plant Foot…')
                 draw_foot_controls(body, arm)
             elif name == 'hands':

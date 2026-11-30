@@ -2541,7 +2541,6 @@ class NWO_Import(bpy.types.Operator):
 
             if not self.place_at_mouse and scene_nwo_export.show_output:
                 utils.show_output()  # open Foundry Output so users can see progress
-                scene_nwo_export.show_output = False
             cancel_monitor = foundry_output.CancelMonitor()
             try:
                 cancel_monitor.start()

@@ -905,6 +905,7 @@ class HaloRig:
         )
         self.rig_pose = self.rig_ob.pose
         self.bones_with_fk_controllers.update(face_controls)
+        compact_arm_poles = is_halo1_first_person_armature(self.rig_ob)
         
         deform_fk_mapping = {}
         fk_ik_mapping = {}
@@ -997,8 +998,11 @@ class HaloRig:
                             continue
 
                         pole_target = edit_bones.get(pt_name)
+                        # Existing keys depend on the pole's generated rest position.
                         if pole_target is None:
                             pole_target = edit_bones.new(pt_name)
+                            if compact_arm_poles and is_hand_ik_source_name(fkb_name):
+                                pole_target["foundry_compact_pole"] = True
 
                         pole_target.parent = None
                         pole_target.use_connect = False
@@ -1199,6 +1203,8 @@ class HaloRig:
                     continue
 
                 pole_target = self.rig_data.edit_bones.new(ikb.name.replace("IK_", "PT_"))
+                if compact_arm_poles and is_hand_ik_source_name(fkb.name):
+                    pole_target["foundry_compact_pole"] = True
                 place_limb_pole(pole_target, fkb)
                 pole_target.parent = None
                 
@@ -2147,9 +2153,39 @@ def _limb_pole_bones(end: bpy.types.EditBone):
     mid = end.parent.parent if is_hoof_ik_endpoint(end) else end.parent
     return mid.parent, mid
 
+def is_halo1_first_person_armature(arm: bpy.types.Object | None) -> bool:
+    if arm is None or not arm.nwo.node_order_source.lower().endswith(".gbxmodel"):
+        return False
+
+    from ..first_person_weapon import _character_name
+
+    return bool(_character_name(arm))
+
+
+def compact_arm_pole_position(shoulder: Vector, elbow: Vector, wrist: Vector, pole: Vector) -> Vector:
+    axis = wrist - shoulder
+    if axis.length < 1e-6:
+        return pole
+
+    axis.normalize()
+    radial = pole - shoulder
+    radial -= axis * radial.dot(axis)
+    if radial.length < 1e-6:
+        return pole
+
+    # Stay in the calibrated bend plane and retain clearance even for a straight arm.
+    radial.normalize()
+    projection = shoulder + axis * (elbow - shoulder).dot(axis)
+    clearance = max((elbow - shoulder).length, (wrist - elbow).length) * 0.15
+    return projection + radial * (max(0.0, (elbow - projection).dot(radial)) + clearance)
+
+
 def place_limb_pole(pole: bpy.types.EditBone, end: bpy.types.EditBone):
     root, mid = _limb_pole_bones(end)
-    pole.head = calculate_pole_position(root, mid, end, behind=is_hoof_ik_endpoint(end))
+    position = calculate_pole_position(root, mid, end, behind=is_hoof_ik_endpoint(end))
+    if pole.get("foundry_compact_pole"):
+        position = compact_arm_pole_position(root.head, mid.head, end.head, position)
+    pole.head = position
     pole.tail = pole.head + mid.y_axis.normalized() * max(mid.length * 0.35, 0.01)
 
 def update_ik_pole_angles(edit_bones, fk_ik_mapping):
