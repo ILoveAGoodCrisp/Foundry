@@ -85,15 +85,6 @@ hands_ignore_gun_prop_name = "Hands ignore gun"
 legacy_hands_follow_gun_prop_name = "Hands follow gun"
 legacy_pole_target_follow_ik_prop_name = "Pole Target Follow IK"
 
-reach_fp_ik_fix_render_models = frozenset({
-    r"objects\characters\spartans\fp\fp.render_model",
-    r"objects\characters\elite\fp\fp.render_model",
-})
-
-
-def needs_reach_fp_ik_fix(tag_path: str) -> bool:
-    return str(tag_path).replace("/", "\\").lower() in reach_fp_ik_fix_render_models
-
 hock_bone_suffixes = ("horselink", "hock", "cannon", "cannon_bone")
 hoof_bone_suffixes = ("foot", "hoof")
 
@@ -240,12 +231,12 @@ class HaloRig:
         
         self.bones_with_fk_controllers = set()
     
-    def build_and_apply_control_shapes(self, pedestal=None, pitch=None, yaw=None, aim_control=None, aim_control_only=False, reverse_control=False, reach_fp_fix=False, constraints_only=False, *, shapes_only=False):
+    def build_and_apply_control_shapes(self, pedestal=None, pitch=None, yaw=None, aim_control=None, aim_control_only=False, reverse_control=False, constraints_only=False, *, shapes_only=False):
         if pedestal is None:
             pedestal = utils.get_pose_bone(self.rig_ob, pedestal_name)
         elif isinstance(pedestal, str):
             pedestal = self.rig_ob.pose.bones.get(pedestal)
-        shape_scale, pedestal_translation = root_control_shape_transform(self.rig_ob, pedestal, reach_fp_fix, fallback_scale=self.shape_scale)
+        shape_scale, pedestal_translation = root_control_shape_transform(self.rig_ob, pedestal, fallback_scale=self.shape_scale)
         if not aim_control_only:
             if pedestal is not None and (not shapes_only or pedestal.custom_shape is None):
                 shape_ob = bpy.data.objects.get(pedestal_shape_name)
@@ -264,11 +255,7 @@ class HaloRig:
                 pedestal.custom_shape_transform = None
                 pedestal.use_custom_shape_bone_size = False
                 
-                pedestal.custom_shape_rotation_euler = Vector((
-                    radians(-90) if reach_fp_fix else 0.0,
-                    0.0,
-                    0.0,
-                ))
+                pedestal.custom_shape_rotation_euler = (0.0, 0.0, 0.0)
                 
                 # if wireframe:
                 #     self.rig_data.bones[pedestal.name].show_wire = True
@@ -341,11 +328,7 @@ class HaloRig:
                     aim_control.custom_shape_scale_xyz = Vector((1, 1, 1)) * shape_scale
                     aim_control.use_custom_shape_bone_size = False
 
-                    aim_control.custom_shape_rotation_euler = Vector((
-                        0.0,
-                        0.0,
-                        radians(90) if reach_fp_fix else 0.0,
-                    ))
+                    aim_control.custom_shape_rotation_euler = (0.0, 0.0, 0.0)
 
                     # if wireframe:
                     #     self.rig_data.bones[aim_control.name].show_wire = True
@@ -355,11 +338,7 @@ class HaloRig:
                     pitch.custom_shape = shape_ob
                     pitch.custom_shape_scale_xyz = Vector((0.2, 0.2, 0.2)) * shape_scale
                     pitch.use_custom_shape_bone_size = False
-                    pitch.custom_shape_rotation_euler = Vector((
-                        0.0 if reach_fp_fix else radians(90),
-                        0.0,
-                        0.0,
-                    ))
+                    pitch.custom_shape_rotation_euler = (radians(90), 0.0, 0.0)
 
                     # if wireframe:
                     #     self.rig_data.bones[pitch.name].show_wire = True
@@ -370,11 +349,7 @@ class HaloRig:
                     yaw.custom_shape_scale_xyz = Vector((0.2, 0.2, 0.2)) * shape_scale
                     yaw.use_custom_shape_bone_size = False
 
-                    yaw.custom_shape_rotation_euler = Vector((
-                        radians(90) if reach_fp_fix else 0.0,
-                        0.0,
-                        0.0,
-                    ))
+                    yaw.custom_shape_rotation_euler = (0.0, 0.0, 0.0)
 
                     # if wireframe:
                     #     self.rig_data.bones[yaw.name].show_wire = True
@@ -392,12 +367,6 @@ class HaloRig:
                 #     var.targets[0].data_path = '["_invert_control_aim"]'
                 #     driver.expression = var.name if invert else f"not {var.name}"
                     
-                if reach_fp_fix:
-                    pitch_con_bone = yaw
-                    yaw_con_bone = pitch
-                else:
-                    pitch_con_bone = pitch
-                    yaw_con_bone = yaw
                 
                 if aim_control:
                     utils.clear_constraints(aim_control)
@@ -439,12 +408,8 @@ class HaloRig:
                 con.max_x = 0
                 con.use_limit_x = True
                 con.use_limit_y = True
-                if reach_fp_fix:
-                    con.min_x = radians(-90)
-                    con.max_x = radians(90)
-                else:
-                    con.min_y = radians(-90)
-                    con.max_y = radians(90)
+                con.min_y = radians(-90)
+                con.max_y = radians(90)
                 con.euler_order = 'YXZ'
                 con.use_transform_limit = True
                 con.owner_space = 'LOCAL'
@@ -454,7 +419,7 @@ class HaloRig:
                     self.rig_ob.nwo.invert_control_aim = True
                     con = aim_control.constraints.new('COPY_ROTATION')
                     con.target = self.rig_ob
-                    con.subtarget = pitch_con_bone.name
+                    con.subtarget = pitch.name
                     con.use_x = False
                     con.use_z = False
                     con.target_space = 'LOCAL_OWNER_ORIENT'
@@ -462,7 +427,7 @@ class HaloRig:
                     
                     con = aim_control.constraints.new('COPY_ROTATION')
                     con.target = self.rig_ob
-                    con.subtarget = yaw_con_bone.name
+                    con.subtarget = yaw.name
                     con.use_x = False
                     con.use_y = False
                     con.target_space = 'LOCAL_OWNER_ORIENT'
@@ -471,7 +436,7 @@ class HaloRig:
                 # When invert false
                 else:
                     self.rig_ob.nwo.invert_control_aim = False
-                    con = pitch_con_bone.constraints.new('COPY_ROTATION')
+                    con = pitch.constraints.new('COPY_ROTATION')
                     con.target = self.rig_ob
                     con.subtarget = aim_control.name
                     con.use_x = False
@@ -479,7 +444,7 @@ class HaloRig:
                     con.target_space = 'LOCAL_OWNER_ORIENT'
                     con.owner_space = 'LOCAL'
                     
-                    con = yaw_con_bone.constraints.new('COPY_ROTATION')
+                    con = yaw.constraints.new('COPY_ROTATION')
                     con.target = self.rig_ob
                     con.subtarget = aim_control.name
                     con.use_x = False
@@ -488,7 +453,7 @@ class HaloRig:
                     con.owner_space = 'LOCAL'
                     
                     # constraint to handle gimbal lock scenario where X becomes our yaw
-                    con = yaw_con_bone.constraints.new('TRANSFORM')
+                    con = yaw.constraints.new('TRANSFORM')
                     con.target = self.rig_ob
                     con.subtarget = aim_control.name
                     con.map_from = 'ROTATION'
@@ -636,7 +601,6 @@ class HaloRig:
             halo_free.is_visible = True
             halo_helpers.is_visible = False
             halo_face.is_visible = False
-            settings_collection.is_visible = False
             # pedestal_collection.is_visible = True
             # aim_collection.is_visible = True
 
@@ -738,10 +702,7 @@ class HaloRig:
                 gun_bone = edit_bones.get(gun_pose_bone_name)
                 if gun_bone is not None:
                     gun_control = ensure_control_bone(edit_bones, gun_control_name)
-                    copy_edit_bone_transform(gun_control, gun_bone)
-                    gun_control.parent = root
-                    gun_control.use_connect = False
-                    gun_control.use_deform = False
+                    place_gun_control(gun_control, gun_bone, root)
 
             if root is not None and (head_control is not None or look_control is not None or gun_control is not None):
                 ensure_settings_control_bone(edit_bones, root, self.scale)
@@ -800,10 +761,7 @@ class HaloRig:
                 gun_bone = edit_bones.get(gun_pose_bone_name)
                 gun_control = edit_bones.get(gun_control_name)
                 if gun_bone is not None and gun_control is not None:
-                    copy_edit_bone_transform(gun_control, gun_bone)
-                    gun_control.parent = root
-                    gun_control.use_connect = False
-                    gun_control.use_deform = False
+                    place_gun_control(gun_control, gun_bone, root)
 
             bpy.ops.object.mode_set(mode='OBJECT', toggle=False)
             self.rig_pose = self.rig_ob.pose
@@ -883,12 +841,7 @@ class HaloRig:
             )
 
         gun_control = self.rig_pose.bones.get(gun_control_name)
-        if gun_control is not None:
-            gun_shape = get_or_create_shape(pole_vector_shape_name, pole_vector_shape_vert_coords, pole_vector_shape_edges)
-            apply_control_shape(gun_control, gun_shape, control_shape_scale, 'THEME04', use_bone_size=False)
-            if settings_control is not None:
-                ensure_gun_control_props(settings_control)
-        elif settings_control is not None:
+        if gun_control is None and settings_control is not None:
             remove_settings_prop(settings_control, hands_ignore_gun_prop_name)
             remove_settings_prop(settings_control, legacy_hands_follow_gun_prop_name)
 
@@ -939,30 +892,12 @@ class HaloRig:
                         add_settings_control_prop_driver(con, self.rig_ob, eye_track_prop_name)
                     self.bones_with_fk_controllers.add(eye_name)
 
-        if gun_pose_bone_name and gun_control is not None:
-            gun_bone = self.rig_pose.bones.get(gun_pose_bone_name)
-            root_bone = self.rig_pose.bones[0] if len(self.rig_pose.bones) else None
-            if gun_bone is not None:
-                clear_matching_constraints(
-                    gun_bone,
-                    gun_copy_transforms_constraint_name,
-                    'COPY_TRANSFORMS',
-                    self.rig_ob,
-                    gun_control_name,
-                )
-                if gun_bone != root_bone:
-                    con = cast(bpy.types.Constraint, gun_bone.constraints.new('COPY_TRANSFORMS'))
-                    con.name = gun_copy_transforms_constraint_name
-                    con.target = self.rig_ob
-                    con.subtarget = gun_control_name
-                    con.target_space = 'WORLD'
-                    con.owner_space = 'WORLD'
-                    con.influence = 0.0
-                    if settings_control is not None:
-                        add_settings_control_prop_driver(con, self.rig_ob, gun_control_prop_name)
-                    self.bones_with_fk_controllers.add(gun_pose_bone_name)
-        
-    def build_fk_ik_rig(self, reverse_controls=False, constraints_only=False, reach_fp_ik_fix=False, *, hoof_upgrades=(), upgrade_face=False):
+        if gun_control is not None:
+            gun_bone = self.rig_pose.bones.get(gun_pose_bone_name) if gun_pose_bone_name else None
+            if bind_gun_control(self.rig_ob, gun_bone, gun_control, settings_control, control_shape_scale):
+                self.bones_with_fk_controllers.add(gun_bone.name)
+
+    def build_fk_ik_rig(self, reverse_controls=False, constraints_only=False, *, hoof_upgrades=(), upgrade_face=False):
         """Generates an FK/IK skeleton for the halo rig"""
         face_controls = build_face_controls(
             self.rig_ob, self.forward, reverse=reverse_controls,
@@ -1069,7 +1004,7 @@ class HaloRig:
                         pole_target.use_connect = False
                         pole_target.use_deform = False
 
-                        place_limb_pole(pole_target, fkb, root, reach_fp_ik_fix)
+                        place_limb_pole(pole_target, fkb)
 
                         fk_ik_mapping[fkb_name] = ik_name, pt_name, 0.0
                         ik_bone_names.append(ik_name)
@@ -1264,7 +1199,7 @@ class HaloRig:
                     continue
 
                 pole_target = self.rig_data.edit_bones.new(ikb.name.replace("IK_", "PT_"))
-                place_limb_pole(pole_target, fkb, root, reach_fp_ik_fix)
+                place_limb_pole(pole_target, fkb)
                 pole_target.parent = None
                 
                 fk_ik_mapping[fkb.name] = ikb.name, pole_target.name, 0.0
@@ -1568,15 +1503,13 @@ HaloRig.build_and_apply_control_shapes = control_rig_build_in_rest_position(Halo
 HaloRig.build_fk_ik_rig = control_rig_build_in_rest_position(HaloRig.build_fk_ik_rig)
 HaloRig.apply_halo_bone_shape = control_rig_build_in_rest_position(HaloRig.apply_halo_bone_shape)
 
-def ensure_imported_control_shapes(armature: bpy.types.Object, pedestal: bpy.types.PoseBone | None = None, *, reach_fp_fix: bool | None = None):
+def ensure_imported_control_shapes(armature: bpy.types.Object, pedestal: bpy.types.PoseBone | None = None):
     """Fill in missing pedestal and aim shapes without editing the rig."""
     if armature.pose is None:
         return
     if pedestal is None:
         pedestal = armature.pose.bones.get(armature.nwo.biped_controller_bone)
-        if pedestal is not None:
-            reach_fp_fix = False
-        else:
+        if pedestal is None:
             pedestal = utils.get_pose_bone(armature, pedestal_name)
     aim_control = armature.pose.bones.get(armature.nwo.control_aim)
     if aim_control is None:
@@ -1586,12 +1519,10 @@ def ensure_imported_control_shapes(armature: bpy.types.Object, pedestal: bpy.typ
     if not any(bone is not None and bone.custom_shape is None for bone in (pedestal, aim_control, pitch, yaw)):
         return
 
-    if reach_fp_fix is None:
-        reach_fp_fix = needs_reach_fp_ik_fix(armature.nwo.node_order_source)
     rig = HaloRig(has_pose_bones=True)
     rig.rig_ob = armature
     rig.build_and_apply_control_shapes(pedestal=pedestal, pitch=pitch, yaw=yaw, aim_control=aim_control,
-                                       reach_fp_fix=reach_fp_fix, shapes_only=True)
+                                       shapes_only=True)
 
 def fk_ik_chain_count(fkb: bpy.types.PoseBone):
     if is_hoof_ik_endpoint(fkb):
@@ -2212,31 +2143,13 @@ def calculate_pole_position(root_bone: bpy.types.EditBone, mid_bone: bpy.types.E
     dist = max((b - a).length, (c - b).length) * distance_scale
     return projection - pole_dir * dist if behind else b + pole_dir * dist
 
-def calculate_lateral_pole_position(rig_root: bpy.types.EditBone, root_bone: bpy.types.EditBone, mid_bone: bpy.types.EditBone, end_bone: bpy.types.EditBone, distance_scale=1.25):
-    chain_axis = end_bone.head - root_bone.head
-    pole_dir = root_bone.head - rig_root.head
-
-    if chain_axis.length >= 1e-6:
-        chain_axis.normalize()
-        pole_dir -= chain_axis * pole_dir.dot(chain_axis)
-
-    if pole_dir.length < 1e-6:
-        return calculate_pole_position(root_bone, mid_bone, end_bone, distance_scale)
-
-    pole_dir.normalize()
-    dist = max((mid_bone.head - root_bone.head).length, (end_bone.head - mid_bone.head).length) * distance_scale
-    return mid_bone.head + pole_dir * dist
-
 def _limb_pole_bones(end: bpy.types.EditBone):
     mid = end.parent.parent if is_hoof_ik_endpoint(end) else end.parent
     return mid.parent, mid
 
-def place_limb_pole(pole: bpy.types.EditBone, end: bpy.types.EditBone, rig_root: bpy.types.EditBone, reach_fp_ik_fix: bool):
+def place_limb_pole(pole: bpy.types.EditBone, end: bpy.types.EditBone):
     root, mid = _limb_pole_bones(end)
-    if rig_root is not None and reach_fp_ik_fix and "_hand." in end.name:
-        pole.head = calculate_lateral_pole_position(rig_root, root, mid, end)
-    else:
-        pole.head = calculate_pole_position(root, mid, end, behind=is_hoof_ik_endpoint(end))
+    pole.head = calculate_pole_position(root, mid, end, behind=is_hoof_ik_endpoint(end))
     pole.tail = pole.head + mid.y_axis.normalized() * max(mid.length * 0.35, 0.01)
 
 def update_ik_pole_angles(edit_bones, fk_ik_mapping):
@@ -2425,15 +2338,14 @@ def fit_shape_to_bounds(pbone: bpy.types.PoseBone, bounds: tuple[Vector, Vector]
     pbone.use_custom_shape_bone_size = False
     pbone.custom_shape_transform = None
 
-def root_control_shape_transform(arm: bpy.types.Object, pedestal: bpy.types.PoseBone | None = None, reach_fp_fix=False, *, fallback_scale=1.0) -> tuple[float, Vector]:
+def root_control_shape_transform(arm: bpy.types.Object, pedestal: bpy.types.PoseBone | None = None, *, fallback_scale=1.0) -> tuple[float, Vector]:
     """Derive a shared footprint-based multiplier for pedestal and aim shapes.
 
     The pedestal template's circular portion has unit radius; its arrow extends
     beyond that circle. Size the circle to 1.5 times the largest mesh half-extent
     in its display plane, rather than fitting the arrow or using character height.
     """
-    rotation = Euler((radians(-90) if reach_fp_fix else 0.0, 0.0, 0.0)).to_matrix()
-    frame = (pedestal.bone.matrix_local if pedestal is not None else Matrix.Identity(4)) @ rotation.to_4x4()
+    frame = pedestal.bone.matrix_local if pedestal is not None else Matrix.Identity(4)
     inverse = frame.inverted_safe()
     bounds = {}
     for _, vertices, matrix in rig_mesh_vertices(arm):
@@ -2456,7 +2368,7 @@ def root_control_shape_transform(arm: bpy.types.Object, pedestal: bpy.types.Pose
         radius = max(size.length, pedestal.bone.length if pedestal is not None else 1.0) * 0.5
     center = (minimum + maximum) * 0.5
     center.z = minimum.z - radius * 0.05
-    return radius * 1.5, rotation @ center
+    return radius * 1.5, center
 
 def fit_control_shapes_to_mesh(arm: bpy.types.Object, deform_fk_mapping: dict[str, str], fk_ik_mapping: dict):
     frames = {}
@@ -3061,6 +2973,35 @@ def ensure_look_control_props(
         )
     else:
         remove_settings_prop(settings_bone, eye_track_prop_name)
+
+def place_gun_control(control, gun, root):
+    copy_edit_bone_transform(control, gun)
+    control.parent = root
+    control.use_connect = False
+    control.use_deform = False
+
+
+def bind_gun_control(arm, gun, control, settings, shape_scale=None):
+    if shape_scale is not None:
+        shape = get_or_create_shape(pole_vector_shape_name, pole_vector_shape_vert_coords, pole_vector_shape_edges)
+        apply_control_shape(control, shape, shape_scale, 'THEME04', use_bone_size=False)
+    if settings is not None:
+        ensure_gun_control_props(settings)
+    if gun is None:
+        return False
+    clear_matching_constraints(gun, gun_copy_transforms_constraint_name, 'COPY_TRANSFORMS', arm, control.name)
+    if gun == arm.pose.bones[0]:
+        return False
+    constraint = gun.constraints.new('COPY_TRANSFORMS')
+    constraint.name = gun_copy_transforms_constraint_name
+    constraint.target = arm
+    constraint.subtarget = control.name
+    constraint.target_space = constraint.owner_space = 'WORLD'
+    constraint.influence = 0.0
+    if settings is not None:
+        add_settings_control_prop_driver(constraint, arm, gun_control_prop_name)
+    return True
+
 
 def ensure_gun_control_props(settings_bone: bpy.types.PoseBone):
     remove_settings_prop(settings_bone, legacy_hands_follow_gun_prop_name)

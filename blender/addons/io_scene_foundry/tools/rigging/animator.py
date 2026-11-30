@@ -9,6 +9,8 @@ from ... import utils
 from . import create_rig as rig
 from . import (settings_control_name, foot_roll_control_bone_name, foot_roll_target_bone_name,
                foot_roll_heel_bone_name, foot_roll_pivot_bone_name, is_control_bone_name)
+from .first_person_offhand import NWO_OT_RemoveFirstPersonOffhand, NWO_OT_SetFirstPersonOffhand
+from .first_person_poses import NWO_MT_FirstPersonPose, NWO_OT_ApplyFirstPersonPose, first_person_pose_available
 from .enhancements import (SPACE_NAMES, space_property, side_suffix,
                            hand_properties, finger_chains, finger_label, shape_snapshot, restore_custom_controls)
 
@@ -571,35 +573,25 @@ class NWO_MT_ControlRigPose(bpy.types.Menu):
         layout.operator('nwo.plant_foot', text='Plant Foot…')
         layout.operator('nwo.grip_pose', text='Hand Poses…')
         layout.operator('nwo.foot_contact_setup', text='Foot Contact Setup…')
-
-
-class NWO_MT_ControlRigKeys(bpy.types.Menu):
-    bl_label = 'Pose Keyframes'
-
-    def draw(self, context):
-        layout = self.layout
-        layout.operator_context = 'INVOKE_DEFAULT'
-        layout.operator('nwo.keyframe_control_rig_settings', text='Key Pose Controls')
-        layout.separator()
-        layout.operator('nwo.clear_pose_control_keyframes', text='Clear Pose Control Keys')
-        layout.operator('nwo.clear_control_rig_keyframes', text='Clear Control Rig Keys…')
+        if first_person_pose_available(context.object):
+            layout.menu('NWO_MT_FirstPersonPose', icon='POSE_HLT')
 
 
 def draw_animator_tools(layout, arm):
     """Expose frequent pose actions directly in the dedicated sidebar."""
     layout.operator_context = 'INVOKE_DEFAULT'
     row = layout.row(align=True)
-    for mode, label in (('MATCH', 'Match'), ('SWITCH', 'Switch & Key'), ('BAKE', 'Bake Range')):
-        row.operator('nwo.control_limb', text=label).operation = mode
-    row = layout.row(align=True)
     row.operator('nwo.control_pose', text='Reset Selected').operation = 'RESET'
     row.operator('nwo.control_pose', text='Mirror Pose').operation = 'SWAP'
     row = layout.row(align=True)
     row.operator('nwo.control_pose', text='Left → Right').operation = 'L_TO_R'
     row.operator('nwo.control_pose', text='Right → Left').operation = 'R_TO_L'
-    row = layout.row(align=True)
-    row.operator('nwo.keyframe_control_rig_settings', text='Key Pose Controls', icon='KEY_HLT')
-    row.menu('NWO_MT_ControlRigKeys', text='Keyframes')
+    keyframes = layout.column(align=True)
+    keyframes.operator('nwo.keyframe_control_rig_settings', text='Key Pose Controls', icon='KEY_HLT')
+    keyframes.operator('nwo.clear_pose_control_keyframes', text='Clear Pose Control Keys')
+    keyframes.operator('nwo.clear_control_rig_keyframes', text='Clear Control Rig Keys…')
+    if first_person_pose_available(arm):
+        layout.menu('NWO_MT_FirstPersonPose', icon='POSE_HLT')
 
 
 def draw_pose_section(layout, name, label):
@@ -659,5 +651,6 @@ def draw_foot_controls(layout, arm):
 
 
 classes=(NWO_OT_ControlLimb,NWO_OT_HandSpace,NWO_OT_PlantFoot,
-         NWO_OT_ControlPose,NWO_OT_FootSetup,NWO_OT_GripPose,
-         NWO_MT_ControlRigLimb,NWO_MT_ControlRigPose,NWO_MT_ControlRigKeys)
+         NWO_OT_ControlPose,NWO_OT_FootSetup,NWO_OT_GripPose,NWO_OT_ApplyFirstPersonPose,
+         NWO_OT_SetFirstPersonOffhand,NWO_OT_RemoveFirstPersonOffhand,
+         NWO_MT_ControlRigLimb,NWO_MT_ControlRigPose,NWO_MT_FirstPersonPose)
