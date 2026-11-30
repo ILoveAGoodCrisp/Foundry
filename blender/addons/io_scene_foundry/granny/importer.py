@@ -18,7 +18,7 @@ from .. import import_transform, utils
 from ..bitmap_color_space import SRGB, set_bitmap_color_space
 from ..export import export_info as enums
 from ..granny_import import GrannyReader, UnsupportedGrannyFormat
-from ..granny_import.native import NativeDecompressor, supported_platform
+from ..granny_import.native import NativeDecompressor, arm64_platform, supported_platform
 
 
 def properties(props):
@@ -1240,6 +1240,8 @@ def read_gr2(owner, path, animations=False):
     try:
         return reader.read(path, **options)
     except UnsupportedGrannyFormat as error:
+        if arm64_platform():
+            raise RuntimeError(f'{error}. The full Granny compatibility reader requires x64 Blender.') from error
         if not supported_platform():
             raise RuntimeError(str(error)) from error
         try:
@@ -1453,13 +1455,16 @@ def animation_action(owner, data, armature, name, frame_start=1):
         matrix.translation = Vector(track['positions'][frame]) * scalar
         return matrix
 
-    def bake_transform(track, prefix, target, group_name):
+    def bake_transform(track, prefix, target, group_name, suffix=None):
         # Allocate each curve once instead of repeatedly inserting and updating
         # growing keyframe arrays. Rest transforms are constant across samples.
         samples = np.empty((count, 10), dtype=np.float32)
         previous = None
         for frame in range(count):
-            location, rotation, scale = (prefix @ local_transform(track, frame)).decompose()
+            matrix = prefix @ local_transform(track, frame)
+            if suffix is not None:
+                matrix = matrix @ suffix
+            location, rotation, scale = matrix.decompose()
             if previous is not None:
                 rotation.make_compatible(previous)
             previous = rotation
@@ -1483,6 +1488,7 @@ def animation_action(owner, data, armature, name, frame_start=1):
         if root_track is not None:
             armature.rotation_mode = 'QUATERNION'
             bake_transform(root_track, old_object_basis @ root_inverse, armature, 'Armature')
+        source_basis = import_transform.source_bone_basis(armature.pose.bones)
         for bone in armature.pose.bones:
             track = mapped.get(bone.name)
             if track is None:
@@ -1493,8 +1499,12 @@ def animation_action(owner, data, armature, name, frame_start=1):
             prefix = rest.inverted_safe()
             if bone.parent is None and not object_root:
                 prefix = prefix @ import_transform.rotation_matrix(scene_nwo)
+            suffix = None
+            if bone in source_basis:
+                parent_basis, suffix = source_basis[bone]
+                prefix = prefix @ parent_basis
             bone.rotation_mode = 'QUATERNION'
-            bake_transform(track, prefix, bone, bone.name)
+            bake_transform(track, prefix, bone, bone.name, suffix)
         action.use_fake_user = True
         action.use_frame_range = True
         action.frame_start = frame_start
