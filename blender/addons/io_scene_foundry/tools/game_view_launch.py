@@ -14,12 +14,13 @@ _owners = {}
 
 class Settings:
     enable_haloscript=True
-    run_game_scripts=False
     run_in_background=True
     start_mouse_unlocked=True
     use_play=False
     game_default='custom'
-    def __init__(self,source):self.source=source
+    def __init__(self,source,*,gameplay_preview):
+        self.source=source
+        self.run_game_scripts=gameplay_preview and source.run_game_scripts
     def __getattr__(self,name):return getattr(self.source,name)
 
 
@@ -134,8 +135,7 @@ def close_tool(session):
         request_tool_close(session.pid)
 
 
-def close_owned_host(session):
-    """Discard a Live View preview before replacing it; never save stale tags."""
+def _replaceable_host_handle(session):
     if not getattr(session, 'live_view', False):
         raise ValueError('Only a Live View host launched by Foundry can be replaced')
     process = session.process
@@ -146,6 +146,13 @@ def close_owned_host(session):
         raise ValueError('The engine connection has already closed')
     if process_handle and process.poll() is None and not _can_discard_host(session):
         raise ValueError('The revealed Live View host may contain editor changes. Close it from its own window.')
+    return process_handle
+
+
+def close_owned_host(session):
+    """Discard a Live View preview before replacing it; never save stale tags."""
+    process_handle = _replaceable_host_handle(session)
+    process = session.process
     if process_handle:
         # The session worker closes its handle when the child exits. Keep an
         # independent handle alive until the single-instance mutex is released.
@@ -164,14 +171,21 @@ def close_owned_host(session):
 
 
 def restart_sapien(context, view, filepath):
-    from . import game_view, haloscript
+    from . import game_view, haloscript, haloscript_scripts
     if not features.REACH_SAPIEN_LIVE_VIEW:
         raise ValueError('Reach Sapien Live View is temporarily disabled.')
     if game_view._live is not view or not game_view.sapien_session(view.session):
         raise ValueError('The Sapien Live View changed before reload')
     if haloscript._busy(view.session.pid):
         raise ValueError('Wait for the current editor command before reloading')
+    if _pending is not None or haloscript_scripts._job is not None:
+        raise ValueError('Finish the current launch or script compilation before reloading')
+    project = utils.get_project()
+    if project is None or project.game != 'reach' or reach_remote._project_key(project.project_path) != view.session.project_path:
+        raise ValueError('Select the Reach project used by this Sapien session before reloading')
+    remote_quick.scenario_tag(utils.get_tags_path(), str(filepath))
     window, area, region, session = view.window, view.area, view.region, view.session
+    _replaceable_host_handle(session)
     game_view.stop('Reloading Sapien…')
     close_owned_host(session)
     with context.temp_override(window=window, area=area, region=region):
@@ -179,6 +193,12 @@ def restart_sapien(context, view, filepath):
     if result != {'RUNNING_MODAL'}:
         raise RuntimeError('Sapien Live View could not restart')
     return _pending.session
+
+
+def sapien_needs_reload(view):
+    controller = getattr(view, 'sapien_sync', None)
+    return bool(features.REACH_SAPIEN_LIVE_VIEW and controller and not controller.closed
+                and (controller.failed or view.session.info().state in {'disconnected', 'reconnecting'}))
 
 
 def bar_scenario(*, browse=False):
@@ -211,13 +231,23 @@ def bar_scenario(*, browse=False):
 
 def draw_launch_settings(layout, context, *, show_game_settings=True,show_host=True,show_camera=True,host=None):
     wm=context.window_manager
-    game=utils.get_game();host=wm.nwo_game_view_host if host is None or host=='DEFAULT' else host
+    if host is None:
+        from . import game_view
+        view = game_view._live
+        if view is not None:
+            host = 'SAPIEN' if game_view.sapien_session(view.session) else 'TAGTEST'
+            show_host = False
+    game = utils.get_game()
+    if host is None or host == 'DEFAULT':
+        host = wm.nwo_game_view_host
     sapien = features.REACH_SAPIEN_LIVE_VIEW and game == 'reach' and host == 'SAPIEN'
     if show_host and game == 'reach' and features.REACH_SAPIEN_LIVE_VIEW:
         layout.prop(wm, 'nwo_game_view_host')
     if show_game_settings:
         settings = utils.get_launcher_props()
         layout.prop(settings, 'difficulty')
+        if not sapien and not features.TAGTEST_LIVE_VIEW_EDITING:
+            layout.prop(settings, 'run_game_scripts', text='Run Game Scripts')
         if utils.project_game_for_mcc(context) in EVENT_FILTER_GAMES:
             layout.prop(settings, 'filter_debug_events')
     if sapien:
@@ -341,7 +371,8 @@ class NWO_OT_GameViewLaunch(bpy.types.Operator):
             self.source=source
             self.expected=source.replace('\\','/').removesuffix('.scenario').casefold()
             filepath=str(Path(tags_root)/source)
-            settings=Settings(utils.get_launcher_props())
+            settings=Settings(utils.get_launcher_props(),gameplay_preview=not editing)
+            self.run_game_scripts=settings.run_game_scripts
             self.difficulty = settings.difficulty
             self.coop_players = min(settings.coop_players, COOP_PLAYER_LIMITS.get(project.game, 4))
             wm=context.window_manager
@@ -431,13 +462,13 @@ class NWO_OT_GameViewLaunch(bpy.types.Operator):
                 self.startup_future.result()
                 self.startup_future = None
                 if not self.load_sent:
-                    changes = remote_quick.toggle_changes(self.project[1], 'RUN_GAME_SCRIPTS', False)
+                    changes = remote_quick.toggle_changes(self.project[1], 'RUN_GAME_SCRIPTS', self.run_game_scripts)
                     haloscript_toggle.state.record_changes(self.session, self.scripts_connection, changes)
             if self.scripts_connection is None:
-                # A user-managed init file may have left scripts enabled.
-                # Set the value before any fallback scenario load or handoff.
+                # Reapply the launch setting before any fallback scenario load
+                # in case the engine read a user-managed init file.
                 self.scripts_connection = info.connections
-                expression = remote_quick.command(self.project[1], 'RUN_GAME_SCRIPTS', enabled=False)
+                expression = remote_quick.command(self.project[1], 'RUN_GAME_SCRIPTS', enabled=self.run_game_scripts)
                 self.startup_future = self.session.submit(expression)
                 return {'RUNNING_MODAL'}
             try:token=(self.session.process.model_context(),info.connections)
@@ -518,4 +549,29 @@ class NWO_OT_GameViewLaunchCancel(bpy.types.Operator):
         return {'FINISHED'}
 
 
-classes=(NWO_OT_GameViewLaunch,NWO_OT_GameViewLaunchCancel)
+class NWO_OT_GameViewRestartSapien(bpy.types.Operator):
+    bl_idname = 'nwo.game_view_restart_sapien'
+    bl_label = 'Reload Sapien'
+    bl_description = 'Restart the hidden Sapien session from its saved tag and sync the current Blender draft'
+
+    @classmethod
+    def poll(cls, context):
+        from . import game_view
+        view = game_view._live
+        controller = getattr(view, 'sapien_sync', None)
+        return bool(features.REACH_SAPIEN_LIVE_VIEW and controller and not controller.closed
+                    and context.window == view.window and context.scene == view.scene)
+
+    def execute(self, context):
+        from . import game_view
+        view = game_view._live
+        controller = view.sapien_sync
+        try:
+            restart_sapien(context, view, controller.root / controller.source)
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+classes=(NWO_OT_GameViewLaunch,NWO_OT_GameViewLaunchCancel,NWO_OT_GameViewRestartSapien)

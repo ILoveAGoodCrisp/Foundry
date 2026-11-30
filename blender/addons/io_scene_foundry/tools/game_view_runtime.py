@@ -407,7 +407,11 @@ class NWO_OT_RuntimeObjects(bpy.types.Operator):
         from .game_view import gameplay_preview
         from .haloscript import _selected
         try:
-            return not gameplay_preview(_selected(context))
+            session = _selected(context)
+            if gameplay_preview(session):
+                return False
+            return _tracker is not None or (runtime_objects.supported(session)
+                                            and session.info().state == 'connected')
         except (OSError, ValueError):
             return _tracker is not None
 

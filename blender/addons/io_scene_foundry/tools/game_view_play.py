@@ -300,7 +300,7 @@ def sapien_spawn_shortcut(context,event):
 class NWO_OT_GameViewPlayToggle(bpy.types.Operator):
     bl_idname='nwo.game_view_play_toggle'
     bl_label='Toggle Play Game'
-    bl_description='Switch between editing and playing in Live View; hold Xbox View/Back + Menu/Start to toggle with a controller'
+    bl_description='Toggle player controls in Live View. Hold Xbox View/Back + Menu/Start to toggle with a controller'
     @classmethod
     def poll(cls,context):
         return (active() and context.area==_active.area) or NWO_OT_GameViewPlay.poll(context)

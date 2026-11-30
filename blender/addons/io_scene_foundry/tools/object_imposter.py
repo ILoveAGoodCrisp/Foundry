@@ -7,7 +7,7 @@ import time
 import bpy
 
 from ..game import object_imposter as capture, reach_model, reach_remote, remote_farm
-from .. import utils
+from .. import foundry_output, utils
 from ..game.reach_remote_patch import Image, resolve_tool
 from . import tag_farm
 
@@ -48,6 +48,7 @@ class ObjectImposterRun:
         self._logs = []
         self.process = None
         self.commands = []
+        self.completed_commands = 0
         self.original_output = self._output_stamp()
         tag_farm._jobs[self.key] = self
         try:
@@ -123,6 +124,7 @@ class ObjectImposterRun:
         finally:
             self.process = None
         self._check()
+        self.completed_commands += 1
 
     def _work(self):
         error = None
@@ -251,24 +253,34 @@ class NWO_OT_ObjectImposterGenerate(tag_farm.FarmOperator, bpy.types.Operator):
             source = capture.source_for(utils.get_tags_path(), self.filepath, utils.get_game())
             utils.clear_output()
             if utils.get_export_props().show_output: utils.show_output()
-            run = ObjectImposterRun(source)
-            return self.start_capture(context, run, run)
+            output = foundry_output.OutputOperation("Object Imposter Build")
+            return output.run(self._start, context, source, output)
         except (OSError, ValueError, RuntimeError) as exc:
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
 
+    def _start(self, context, source, output):
+        foundry_output.operation_stage("Preparing object imposter", 0.05, 0.98)
+        run = ObjectImposterRun(source)
+        return self.start_capture(context, run, run, output)
+
     def modal(self, context, event):
         entry = tag_farm._operators.get(id(self))
         if entry is None: return {'CANCELLED'}
-        run = entry[1]
-        if event.type == 'ESC':
+        _, run, _, _, output = entry
+        if event.type == 'ESC' or (event.type == 'TIMER' and output.cancel_requested()):
             run.cancel()
             return {'RUNNING_MODAL'}
         if event.type != 'TIMER': return {'PASS_THROUGH'}
         if context.area: context.area.header_text_set(run.status + ' — Esc to cancel')
+        fraction = 0.05 + 0.9 * run.completed_commands / len(run.commands)
+        output.update_status(run.status, fraction=fraction)
         if not run.future.done(): return {'PASS_THROUGH'}
         tag_farm._remove(id(self))
         if context.area: context.area.header_text_set(None)
+        return output.run(self._finish_object, context, run, output)
+
+    def _finish_object(self, context, run, output):
         try:
             run.future.result()
             self.report({'INFO'}, f'Object imposter generated: {run.source.output.name}')
@@ -288,7 +300,10 @@ class NWO_OT_ObjectImposterGenerate(tag_farm.FarmOperator, bpy.types.Operator):
                     self.report({'WARNING'}, f'Imposter generated, but could not open the tag: {exc}')
             return {'FINISHED'}
         except Exception as exc:
-            self.report({'WARNING'} if run.cancelled.is_set() else {'ERROR'}, str(exc))
+            cancelled = run.cancelled.is_set()
+            self.report({'WARNING'} if cancelled else {'ERROR'}, str(exc))
+            if cancelled:
+                output.finish("cancelled")
             return {'CANCELLED'}
         finally:
             run.release()

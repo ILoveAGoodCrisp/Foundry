@@ -405,6 +405,8 @@ class NWO_OT_HaloScriptQuickAction(_HaloScriptOperation, bpy.types.Operator):
     squad: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
     destination: bpy.props.EnumProperty(name='Destination', items=haloscript_quick.destination_items,
         options={'SKIP_SAVE'})
+    sound_class: bpy.props.EnumProperty(name='Channel Family', items=remote_quick.AUDIO_CHANNEL_CLASSES,
+        default='ALL', options={'SKIP_SAVE'})
 
     @classmethod
     def poll(cls, context):
@@ -430,6 +432,9 @@ class NWO_OT_HaloScriptQuickAction(_HaloScriptOperation, bpy.types.Operator):
         self._invoked_session = _selected(context)
         if self.use_panel_settings:
             return self.execute(context)
+        if self.action in remote_quick.AUDIO_FILTER_ACTIONS:
+            title = 'Show Channel Family' if self.action == 'AUDIO_FILTER_SHOW' else 'Hide Channel Family'
+            return context.window_manager.invoke_props_dialog(self, width=340, title=title, confirm_text='Apply')
         if self.action.startswith('BOOKMARK_') or self.action == 'SWITCH':
             if self.action == 'SWITCH':
                 self.scenario = haloscript_quick.default_scenario()
@@ -443,6 +448,8 @@ class NWO_OT_HaloScriptQuickAction(_HaloScriptOperation, bpy.types.Operator):
             if getattr(self, '_destination_error', ''):
                 self.layout.label(text=self._destination_error[:80], icon='ERROR')
             self.layout.label(text='Use the scenario loaded in the selected tool')
+        elif self.action in remote_quick.AUDIO_FILTER_ACTIONS:
+            self.layout.prop(self, 'sound_class')
         else:
             self.layout.prop(self, 'slot')
 
@@ -503,7 +510,7 @@ class NWO_OT_HaloScriptQuickAction(_HaloScriptOperation, bpy.types.Operator):
                             props.speed if self.action == 'SPEED' else props.gravity),
                     slot=self.slot, pid=session.pid, destination=destination,
                     scenario=source, difficulty=props.difficulty, players=props.coop_players, squad=squad,
-                    insertion_point=props.insertion_point)
+                    insertion_point=props.insertion_point, sound_class=self.sound_class)
                 if self.action in remote_quick.CAMERA_MODE_ACTIONS:
                     _release_camera_control(context, session.pid)
                 timeout = 60.0 if self.action == 'SWITCH' else 30.0 if self.action in {'CORE_SAVE', 'CORE_LOAD'} else 12.0 if self.action == 'SAVE' else 5.0
@@ -1465,14 +1472,12 @@ def _draw_panel_content(layout, context, session, busy, panel):
         layout.separator()
         haloscript_quick.draw(layout, context, session, busy)
     elif panel == 'OBJECTS':
-        from .scenario import object_authoring
         if not preview:
+            from .scenario import object_authoring
             object_authoring.draw(layout, context)
-        haloscript_model.draw(layout, context, session, busy)
-        object_type = haloscript_model.selected_object_type(context, session)
-        is_device = object_type in reach_model.DEVICE_TYPES
-        if is_device:
-            haloscript_device.draw(layout, context, session, busy)
+            haloscript_model.draw(layout, context, session, busy)
+            if haloscript_model.selected_object_type(context, session) in reach_model.DEVICE_TYPES:
+                haloscript_device.draw(layout, context, session, busy)
         haloscript_model.draw_debug(layout, context, session, busy)
     elif panel == 'TRANSFORMS':
         haloscript_transform.draw(layout, context, session, busy)

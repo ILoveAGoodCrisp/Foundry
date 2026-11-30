@@ -536,6 +536,10 @@ class View:
                 # Recheck after construction; loading can race a UI tick.
                 if (self.stream.context, self.stream.connections) != token: return False
             previous_map = self.map
+            if getattr(self, 'sapien_sync', None) is not None and token != (self.map, self.connections):
+                from ..game.sapien_edit_status import ReloadRequired
+                changed = 'connection' if token[1] != self.connections else 'loaded scenario'
+                self.sapien_sync.fail(ReloadRequired(f'The Sapien {changed} changed. Reload Sapien to resume editing.'))
             self.map, self.connections = token
             if self.map != previous_map:
                 self.scenario_stamp = self.read_scenario_stamp()
@@ -548,6 +552,8 @@ class View:
             self.started_at = self.last_frame = time.monotonic()
             if gameplay_preview(self.session):
                 self.message = 'Level changed' if self.map != previous_map else 'Reconnected'
+            elif self.sapien_sync is not None:
+                self.message = 'Reload Sapien to resume editing' if self.sapien_sync.failed else 'Reconnected'
             else:
                 self.message = ('Reconnected; restoring object links' if self.editing_scenario()
                                 else 'Level changed; object links are waiting for their original scenario')
@@ -2076,6 +2082,8 @@ def draw_button(layout, session, busy=False):
         row.operator('nwo.game_view_launch_cancel',text='Cancel Launch',icon='CANCEL')
     elif _live is not None:
         row.operator('nwo.game_view', text='Stop Live View', icon='PAUSE', depress=True)
+        if game_view_launch.sapien_needs_reload(_live):
+            row.operator('nwo.game_view_restart_sapien', icon='FILE_REFRESH')
     elif supported_session(session):
         label = 'Blender View' if gameplay_preview(session) else 'Editor View'
         row.operator('nwo.game_view', text=label, icon='VIEW3D').camera_source = 'BLENDER'
@@ -2192,7 +2200,7 @@ def draw_performance(layout,context):
 class NWO_PT_GameViewSettings(bpy.types.Panel):
     bl_idname = 'NWO_PT_GameViewSettings'
     bl_label = 'Live View Settings'
-    bl_description = 'Set up Live View launch, camera and object sync options'
+    bl_description = 'Set up Live View launch and viewport options'
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'HEADER'
     bl_ui_units_x = 18
@@ -2202,13 +2210,16 @@ class NWO_PT_GameViewSettings(bpy.types.Panel):
         try: session = haloscript._selected(context)
         except (OSError, ValueError): session = None
         if _live is None:self.layout.operator('nwo.game_view_launch',icon='PLAY')
+        elif getattr(_live, 'sapien_sync', None) is not None:
+            self.layout.operator('nwo.game_view_restart_sapien', icon='FILE_REFRESH')
         draw_camera_controls(self.layout, context, session)
         draw_edit_settings(self.layout, context, session)
         from .game_view_play import shortcut_label
         self.layout.separator()
         self.layout.label(text='Play: '+shortcut_label(context)+' / Esc to release')
         self.layout.label(text='Xbox: hold View + Menu to toggle')
-        if sapien_session(session):self.layout.label(text='Sapien: Ctrl+Q also places the player at camera')
+        if features.REACH_SAPIEN_LIVE_VIEW and sapien_session(session):
+            self.layout.label(text='Sapien: Ctrl+Q also places the player at camera')
 
 
 def draw_camera_controls(layout, context, session):

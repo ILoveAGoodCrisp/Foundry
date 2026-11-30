@@ -29,6 +29,7 @@ class Sampler:
         self.rejected = None
         self.rejection = ''
         self.error = ''
+        self.retry_at = 0.
         self.layout_pending = False
 
     def acknowledged(self, error):
@@ -54,6 +55,11 @@ class Sampler:
         c = self.controller; writer = c.state.get('placements')
         if writer is None: return
         scene = c.view.scene
+        now = time.monotonic()
+        if getattr(self.error, 'waits_for_scenery_playback', False) and now >= self.retry_at:
+            self.sent = None
+            self.dirty = True
+            self.retry_at = now + 2.
         signature = len(scene.objects), scene.get(ui.LEDGER)
         path = self.path
         if signature != self.signature:
@@ -69,7 +75,7 @@ class Sampler:
             self.layout_pending = not writer.matches_layout(state.get('layout'), state.get('revision'))
             if self.layout_pending:
                 self.error = LAYOUT_PENDING
-        if not self.dirty or time.monotonic() < self.due: return
+        if not self.dirty or now < self.due: return
         if context.window and any(op.bl_idname.startswith('TRANSFORM_OT_') for op in context.window.modal_operators): return
         self.dirty = False
         try:

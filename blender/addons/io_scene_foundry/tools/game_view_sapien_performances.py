@@ -19,8 +19,10 @@ class Sampler:
     def tick(self, context):
         now = time.monotonic()
         deferred = any(message in self.error for message in ('Finish the running instance', 'Finish the running performances',
+                       'Wait for the running performance to leave',
                        'point set is missing', 'point is missing', 'unresolved point',
-                       'objective is missing', 'task is missing', 'unresolved objective'))
+                       'objective is missing', 'task is missing', 'unresolved objective',
+                       'scenery action’s named placement is missing'))
         retry = deferred and now >= self.retry_at
         if not self.dirty and not retry:
             return None

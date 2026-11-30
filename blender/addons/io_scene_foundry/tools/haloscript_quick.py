@@ -382,6 +382,7 @@ _sections_actions = {
     'Rendering': ('LIGHTS_ON', 'LIGHTS_OFF', 'RENDER_STRUCTURE', 'RENDER_INSTANCES', 'RENDER_SKY'),
     'World Physics': ('COLLISION_RAYS', 'PHYSICS_DEBUG', 'HAVOK_STATS'),
     'Set Dressing': remote_quick.SET_DRESSING_DIAGNOSTICS,
+    'Audio': (*remote_quick.AUDIO_DIAGNOSTICS, *remote_quick.AUDIO_FILTER_ACTIONS),
     **remote_quick.BSP_DIAGNOSTICS,
     'Cheat Actions': tuple(action for action in remote_quick.CHEAT_ACTIONS
         if 'CAMOUFLAGE' not in action and not any(remote_quick.toggle_read(game, action) for game in remote_quick.GAMES)),
@@ -402,6 +403,7 @@ _section_descriptions = {
     'Rendering': 'Show or hide lights, level geometry and sky',
     'World Physics': 'Inspect physics and collision in the level',
     'Set Dressing': 'Inspect decorator bounds and control set dressing visibility',
+    'Audio': 'Inspect acoustic sectors, active sounds, listeners and reverb',
     'Cheat Actions': 'Run one-off cheats in the game',
     'Camouflage': 'Give or remove active camouflage',
     'Game Camera': 'Switch game cameras or move the player to the camera',
@@ -413,6 +415,7 @@ _section_descriptions = {
     'Perception & Targets': 'Inspect AI sight, hearing and targets',
     'Combat & Firing': 'Show firing positions, aiming and combat ranges',
     'Navigation & Hints': 'Show AI navigation sectors, links and hints',
+    'Mission AI': 'Inspect squad patrols, formations and Thespian performances',
 }
 _section_labels = {
     'Portals & Visibility': 'Visibility', 'Instanced Geometry': 'Instances',
@@ -649,7 +652,7 @@ def draw_display(layout, context, session, busy):
     controls = _controls(layout, session, busy)
     game = _game(session)
     _action(controls, game, 'DEBUGGING')
-    _sections(controls, game, ('HUD & View', 'Rendering', 'World Physics', 'Set Dressing'))
+    _sections(controls, game, ('HUD & View', 'Rendering', 'World Physics', 'Set Dressing', 'Audio'))
     box = controls.box()
     box.label(text='Scenario Geometry')
     box = box.column(align=True)

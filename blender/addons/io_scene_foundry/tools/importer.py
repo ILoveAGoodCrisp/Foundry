@@ -53,6 +53,7 @@ from ..tags.sky_blender import SkyTag
 
 from .animation.generate_frames import FrameGenerator
 
+from ..legacy.biped_controller import ensure_controller
 from ..legacy.jma import JMA
 from ..legacy.import_info import add_shader_path, bsp_game_object_paths, bsp_shader_paths
 from ..ui.panel.cinematic import bake_vis_to_keyframes
@@ -75,8 +76,9 @@ from ..tags.detail_mip_fade import import_mips
 from ..tags.camera_track import CameraTrackTag
 from ..tags.collision_blender import CollisionTag
 from ..tools.clear_duplicate_materials import clear_duplicate_materials
+from ..tools.first_person_weapon import first_person_weapon_paths, record_first_person_weapon
 from ..tools.property_apply import apply_props_material, apply_props_material_data, apply_prefix_bulk
-from ..tools.rigging import HaloRig, aim_pitch_name, aim_yaw_name, needs_reach_fp_ik_fix, pedestal_name
+from ..tools.rigging import HaloRig, aim_pitch_name, aim_yaw_name, ensure_imported_control_shapes, pedestal_name
 from ..tools.rigging.create_rig import bake_imported_actions_to_control_rig
 from ..tools.shader_finder import find_shaders
 from ..tools.shader_reader import tag_to_nodes
@@ -106,6 +108,9 @@ from .import_mesh import make_mesh_editable
 from functools import partial, wraps
 
 IMPORT_DIALOG_WIDTH = 600
+BIPED_CONTROLLER_NAME = "Add Biped Controller"
+BIPED_CONTROLLER_DESCRIPTION = "Add a controller bone for editing root motion in Halo CE through Halo 3: ODST"
+UNIT_TAG_EXTENSIONS = ('.biped', '.vehicle', '.giant')
 
 def _hand_marker_names(marker_names, side):
     """Recognize spaced and underscored hand names, including species suffixes."""
@@ -322,6 +327,7 @@ legacy_animation_formats = '.jmm', '.jma', '.jmt', '.jmz', '.jmv', '.jmw', '.jmo
 legacy_poop_prefixes = '%', '+', '-', '?', '!', '>', '*', '&', '^', '<', '|',
 legacy_frame_prefixes = "frame_", "frame ", "bip_", "bip ", "b_", "b "
 DECORATOR_INSTANCER_GROUP = "Instanced Decorators"
+DECORATOR_INSTANCER_VERSION = 3
 _REACH_DECORATOR_PREVIEW_VERSION = 1  # Resolve instance names in each render model.
 DECORATOR_ATTR_NORMAL = "normal"
 DECORATOR_ATTR_INFO = "decorator_info"
@@ -609,11 +615,25 @@ def draw_animation_graph_import_options(operator, layout, corinth):
     col.prop(operator, "graph_import_events")
     col.prop(operator, "graph_import_ik_chains")
 
+def draw_biped_controller_option(operator, layout):
+    project = utils.get_project()
+    if project is not None and project.game in LEGACY_GAMES:
+        layout.prop(operator, "add_biped_controller")
+
+
 def draw_graph_import_options(operator, layout, corinth):
-    animation_column, graph_column = import_options_columns(layout)
+    animation_column, graph_column = import_options_columns(
+        layout, two_columns=not operator.graph_import_as_camera)
     animation = import_options_box(animation_column, "Animations")
+    animation.prop(operator, "graph_import_as_camera")
     animation.prop(operator, "tag_animation_filter", text="Filter")
+    if operator.graph_import_as_camera:
+        return
+
     animation.prop(operator, "graph_import_animations")
+    controller = animation.row()
+    controller.enabled = operator.graph_import_animations
+    draw_biped_controller_option(operator, controller)
     draw_animation_conversions(operator, animation)
     row = animation.row()
     row.enabled = operator.graph_import_animations
@@ -734,6 +754,7 @@ def draw_model_tag_import_sections(operator, layout, corinth, show_template=True
     rig_box = import_options_box(model_column, "Rigging")
     rig_box.prop(operator, "reuse_armature")
     rig_box.prop(operator, "build_control_rig")
+    draw_biped_controller_option(operator, rig_box)
 
     reimport_box = import_options_box(model_column, "Game Reimport")
     reimport_box.prop(operator, "setup_as_asset", text="Set Up Scene as Export Asset")
@@ -813,6 +834,26 @@ def draw_scenario_import_sections(operator, layout, corinth, show_template=True,
     view_box.prop(operator, "always_extract_bitmaps")
 
 
+def reach_fp_arm_render_models(game, tags_directory):
+    if game != 'reach' or not tags_directory:
+        return set()
+
+    tags_root = Path(tags_directory).resolve()
+    paths = {tags_root / 'objects' / 'characters' / character / 'fp' / 'fp.render_model'
+             for character in ('spartans', 'elite')}
+    with GlobalsTag(path=tags_root / 'globals' / 'globals.globals',
+                    raise_on_error=False, hide_prints=True) as globals_tag:
+        if globals_tag.valid:
+            for index in (0, 1):
+                try:
+                    references = globals_tag.get_fp_arms_references(index)
+                except (TypeError, ValueError):
+                    continue
+                if references:
+                    paths.add(Path(references[0].Filename).resolve())
+    return paths
+
+
 def draw_render_model_import_sections(operator, layout):
     draw_import_template(operator, layout)
     if operator.has_variants:
@@ -827,6 +868,13 @@ def draw_render_model_import_sections(operator, layout):
     rig = import_options_box(core_column if operator.import_type == 'sky' else viewing_column, "Rigging")
     rig.prop(operator, "reuse_armature")
     rig.prop(operator, "build_control_rig")
+    draw_biped_controller_option(operator, rig)
+    if getattr(operator, 'has_reach_fp_arms', False):
+        row = rig.row()
+        row.enabled = not operator.reuse_armature
+        row.prop(operator, "align_reach_fp_arms")
+        if operator.align_reach_fp_arms and not operator.reuse_armature:
+            rig.label(text="Leave off for game reimport", icon='INFO')
     if operator.import_type == 'sky':
         animations = import_options_box(viewing_column, "Animations")
         animations.prop(operator, "tag_animation")
@@ -1058,13 +1106,41 @@ def _set_modifier_attribute_input(mod: bpy.types.NodesModifier, node_group: bpy.
     mod.id_data.update_tag()
     return True
 
-def add_decorator_cloud_instancer(cloud: bpy.types.Object, game_object_collection: bpy.types.Collection):
-    group = utils.add_node_from_resources("geometry_nodes", DECORATOR_INSTANCER_GROUP)
+def _decorator_instancer_group():
+    name = DECORATOR_INSTANCER_GROUP
+    group = utils.add_node_from_resources("geometry_nodes", name)
+    if group is None or group.get('nwo_decorator_version', 0) >= DECORATOR_INSTANCER_VERSION:
+        return group
+    for candidate in bpy.data.node_groups:
+        if ((candidate.name == name or candidate.name.startswith(f"{name}."))
+                and candidate.get('nwo_decorator_version', 0) >= DECORATOR_INSTANCER_VERSION):
+            return candidate
+
+    # Load beside an older group in saved files so its modifiers can be upgraded individually.
+    resource = Path(utils.MATERIAL_RESOURCES, "geometry_nodes.blend")
+    if resource.is_file():
+        link = group.library is None and utils.get_prefs().link_resource_nodes
+        with bpy.data.libraries.load(str(resource), link=link) as (source, destination):
+            if name in source.node_groups:
+                destination.node_groups = [name]
+        if destination.node_groups:
+            updated = destination.node_groups[0]
+            if updated is not None and updated.get('nwo_decorator_version', 0) >= DECORATOR_INSTANCER_VERSION:
+                return updated
+
+
+def add_decorator_cloud_instancer(cloud: bpy.types.Object, game_object_collection: bpy.types.Collection,
+                                  *, surface: bpy.types.Object | None = None):
+    mod = next((mod for mod in cloud.modifiers if mod.type == 'NODES' and mod.node_group is not None
+                and mod.node_group.get('nwo_decorator_version', 0) >= 2), None)
+    if mod is not None and mod.node_group.get('nwo_decorator_version', 0) >= DECORATOR_INSTANCER_VERSION:
+        group = mod.node_group
+    else:
+        group = _decorator_instancer_group()
     identifier = _modifier_input_identifier(group, "Object") if group is not None else None
     if identifier is None:
         return None
 
-    mod = next((mod for mod in cloud.modifiers if mod.type == 'NODES' and mod.node_group == group), None)
     new_modifier = mod is None
     if new_modifier:
         mod = cloud.modifiers.new(DECORATOR_INSTANCER_GROUP, 'NODES')
@@ -1076,6 +1152,16 @@ def add_decorator_cloud_instancer(cloud: bpy.types.Object, game_object_collectio
         _set_modifier_input(mod, group, "Keep Surface", cloud.type == 'MESH')
         _set_modifier_input(mod, group, "Align Rotation", True)
         _set_modifier_attribute_input(mod, group, "Scale", DECORATOR_ATTR_SCALE)
+    elif mod.node_group != group:
+        # Stable socket identifiers preserve the existing values and attribute bindings.
+        mod.node_group = group
+
+    if surface is not None:
+        _set_modifier_input(mod, group, "Surface", surface)
+        layers = surface.data.uv_layers
+        uv = next((layer for layer in layers if layer.active_render), layers.active)
+        if uv is not None:
+            _set_modifier_input(mod, group, "UV Map", uv.name)
 
     object_input = _modifier_property_input(mod, identifier)
     if object_input is None:
@@ -1982,6 +2068,13 @@ class NWO_Import(bpy.types.Operator):
         description="Will reuse the main blend scene armature for this model instead of importing a new one",
         default=False,
     )
+    align_reach_fp_arms: bpy.props.BoolProperty(
+        name="Align FP Arms for Animation",
+        description="Aligns the Reach first-person arm skeleton and meshes for animation authoring. "
+                    "Leave off when preparing the arms for reimport into Reach to preserve the original rest pose",
+        default=False,
+        options={'SKIP_SAVE'},
+    )
     tag_render: bpy.props.BoolProperty(
         name="Import Render Geometry",
         default=True,
@@ -2230,6 +2323,11 @@ class NWO_Import(bpy.types.Operator):
         description="Filter for the animations to import. Animations that don't contain the specified strings (space or colon delimited) will be skipped"
     )
     
+    graph_import_as_camera: bpy.props.BoolProperty(
+        name="Import as Camera",
+        description="Animate a camera from the root bone of each imported animation",
+        options={'SKIP_SAVE'},
+    )
     graph_import_animations: bpy.props.BoolProperty(
         name="Import Animations",
         default=True,
@@ -2344,12 +2442,21 @@ class NWO_Import(bpy.types.Operator):
         default=True,
     )
     
+    add_biped_controller: bpy.props.BoolProperty(
+        name=BIPED_CONTROLLER_NAME,
+        description=BIPED_CONTROLLER_DESCRIPTION,
+        options={'SKIP_SAVE'},
+    )
+
     def execute(self, context):
         if self.show_import_options:
             if not self.filepath and not self.files:
                 self.report({'WARNING'}, 'No files to import')
                 return {'CANCELLED'}
             filepath = self.filepath or str(Path(self.directory, self.files[0].name))
+            controller_option = {}
+            if self.properties.is_property_set("add_biped_controller"):
+                controller_option["add_biped_controller"] = self.add_biped_controller
             result = bpy.ops.nwo.import_from_drop(
                 'INVOKE_DEFAULT',
                 filepath=filepath,
@@ -2360,6 +2467,7 @@ class NWO_Import(bpy.types.Operator):
                 source_data_directory=self.source_data_directory,
                 source_project_id=self.source_project_id,
                 from_file_browser=True,
+                **controller_option,
             )
             return {'CANCELLED'} if 'CANCELLED' in result else {'FINISHED'}
 
@@ -2453,6 +2561,8 @@ class NWO_Import(bpy.types.Operator):
                     scope_list = self.scope.split(',')
                     
                 importer = NWOImporter(context, filepaths, scope_list)
+                if self.properties.is_property_set("add_biped_controller"):
+                    importer.add_biped_controller = self.add_biped_controller
                 if self.use_mcc_customization:
                     importer.configure_mcc_customization()
                 if importer.for_cinematic:
@@ -2681,10 +2791,16 @@ class NWO_Import(bpy.types.Operator):
                     if self.reuse_armature:
                         existing_armature = utils.get_rig_prioritize_active(context)
                     
+                    fp_arm_models = set()
+                    if self.align_reach_fp_arms and not self.reuse_armature:
+                        fp_arm_models = reach_fp_arm_render_models(importer.game, importer.tags_dir)
                     imported_render_objects = []
                     for file in render_model_files:
-                        print(f'Importing Render Model Tag: {Path(file).with_suffix("").name} ')
-                        render_model_objects, armature = importer.import_render_model(file, context.scene.collection, existing_armature, set(), skip_print=True)
+                        path = Path(file)
+                        print(f'Importing Render Model Tag: {path.stem} ')
+                        render_model_objects, armature = importer.import_render_model(
+                            file, context.scene.collection, existing_armature, set(), skip_print=True,
+                            align_reach_fp_arms=bool(fp_arm_models and path.resolve() in fp_arm_models))
                         imported_render_objects.extend(render_model_objects)
                         
                     imported_objects.extend(imported_render_objects)
@@ -2722,6 +2838,29 @@ class NWO_Import(bpy.types.Operator):
                     if sky_animations and set_animation_index:
                         scene_nwo.active_animation_index = len(scene_nwo.animations) - 1
                     
+                elif 'animation' in importer.extensions and self.graph_import_as_camera:
+                    cameras = []
+                    for file in importer.sorted_filepaths['animation']:
+                        with utils.TagImportMover(importer.tags_dir, file) as mover:
+                            with AnimationTag(path=mover.tag_path) as graph:
+                                camera = graph.to_camera(importer.scene_collection, self.tag_animation_filter)
+                        if camera is None:
+                            warning = f'{Path(file).name}: no matching root animation could be imported'
+                            utils.print_warning(warning)
+                            self.report({'WARNING'}, warning)
+                        else:
+                            cameras.append(camera)
+                    if cameras:
+                        imported_objects.extend(cameras)
+                        context.scene.camera = cameras[-1]
+                        context.scene.render.fps = 30
+                        context.scene.render.fps_base = 1
+                        utils.deselect_all_objects()
+                        context.scene.camera.select_set(True)
+                        utils.set_active_object(context.scene.camera)
+                        if set_animation_index:
+                            scene_nwo.active_animation_index = len(scene_nwo.animations) - 1
+
                 elif 'animation' in importer.extensions:
                     importer.tag_animation_filter = self.tag_animation_filter
                     importer.graph_import_animations = self.graph_import_animations
@@ -2732,41 +2871,43 @@ class NWO_Import(bpy.types.Operator):
                     importer.graph_import_ik_chains = self.graph_import_ik_chains
                     animation_files = importer.sorted_filepaths['animation']
                     imported_animations = []
-                    if context.object and context.object.type == 'ARMATURE':
-                        existing_armature = context.object
-                    else:
-                        existing_armature = utils.get_rig_prioritize_active(context)
-                    if existing_armature is None:
-                        utils.print_warning("No armature found, cannot import animations. Ensure you have the appropriate armature for this animation graph import and selected")
-                    else:
-                        arm_pose = existing_armature.data.pose_position
-                        existing_armature.data.pose_position = 'REST'
-                        context.view_layer.update()
-                        good_to_go = True
-                        render_model = existing_armature.nwo.node_order_source
-                        if not render_model.strip():
-                            # try own asset
-                            render_model = utils.get_asset_render_model()
-                            if render_model is None:
-                                utils.print_warning(f"Armature [{existing_armature.name}] has no render model set. Set this in Foundry object properties")
-                                good_to_go = False
-                                
-                        if good_to_go:
-                            full_render_path = Path(utils.get_tags_path(), utils.relative_path(render_model))
-                            # if not full_render_path.exists():
-                            #     utils.print_warning(f"Armature [{existing_armature.name}] has invalid render model set (it does not exist) [{full_render_path}]")
-                            #     good_to_go = False
-                        
-                        if good_to_go:
-                            for file in animation_files:
-                                print(f'Importing Animation Tag: {Path(file).with_suffix("").name} ')
-                                imported_animations.extend(importer.import_animation_graph(file, existing_armature, full_render_path))
-                            
-                        if imported_animations and set_animation_index:
-                            scene_nwo.active_animation_index = len(scene_nwo.animations) - 1
-                                    
-                        existing_armature.data.pose_position = arm_pose
-                    
+                    existing_armature = utils.get_rig_prioritize_active(context)
+                    for file in animation_files:
+                        graph_name = Path(file).name
+                        print(f'Importing Animation Tag: {graph_name}')
+                        graph_armature = existing_armature
+                        graph_skeleton = None
+                        full_render_path = None
+                        if graph_armature is None:
+                            graph_armature, graph_skeleton = importer.create_animation_graph_armature(file)
+                            if graph_armature is None:
+                                warning = f'{graph_name}: no skeleton nodes available to create an armature'
+                            else:
+                                imported_objects.append(graph_armature)
+                                warning = (f'{graph_name}: no armature found. Created an approximate armature '
+                                           'from the animation graph. Use the original model armature for an exact match.')
+                            utils.print_warning(warning)
+                            self.report({'WARNING'}, warning)
+                            if graph_armature is None:
+                                continue
+                        else:
+                            render_model = (graph_armature.nwo.node_order_source.strip()
+                                            or utils.get_asset_render_model())
+                            if render_model:
+                                full_render_path = Path(utils.get_tags_path(), utils.relative_path(render_model))
+
+                        arm_pose = graph_armature.data.pose_position
+                        graph_armature.data.pose_position = 'REST'
+                        try:
+                            context.view_layer.update()
+                            imported_animations.extend(importer.import_animation_graph(
+                                file, graph_armature, full_render_path, graph_skeleton=graph_skeleton))
+                        finally:
+                            graph_armature.data.pose_position = arm_pose
+
+                    if imported_animations and set_animation_index:
+                        scene_nwo.active_animation_index = len(scene_nwo.animations) - 1
+
                 if 'scenario' in importer.extensions:
                     importer.tag_zone_set = self.tag_zone_set
                     importer.tag_bsp = self.tag_bsp if self.tag_bsp != 'all_bsps' else ''
@@ -3848,6 +3989,7 @@ class NWOImporter:
         self.graph_import_events = False
         self.graph_import_ik_chains = False
         self.import_fp_arms = FPARMS.NONE
+        self.add_biped_controller = None
         # self.to_cursor_objects = set()
         self.tag_variant = ""
         self.mcc_interface = None
@@ -4270,6 +4412,13 @@ class NWOImporter:
         self.mcc_signature = customization_signature(self.mcc_interface)
         utils.print_tag(f'MCC customisation: {source}')
 
+    def should_add_biped_controller(self, file, *, first_person=False, source_object=None):
+        if self.game not in LEGACY_GAMES:
+            return False
+        if self.add_biped_controller is not None:
+            return self.add_biped_controller
+        return default_biped_controller_for_import(file, first_person=first_person, source_object=source_object)
+
     def register_control_rig_actions(self, armature: bpy.types.Object, actions):
         if armature is not None and actions:
             self.control_rig_action_batches.append((armature, list(actions)))
@@ -4281,7 +4430,7 @@ class NWOImporter:
         from .animation.generate_blend_screen_poses import (
             ensure_legacy_aim_control, generate_imported_screen_controls)
         if self.build_control_rig:
-            ensure_legacy_aim_control(armature)
+            ensure_legacy_aim_control(armature, add_biped_controller=False)
         if not armature.nwo.control_aim:
             return 0
         actions = set(actions)
@@ -4717,10 +4866,13 @@ class NWOImporter:
                         model_collection = bpy.data.collections.new(model.tag_path.ShortName)
                     self.scene_collection.children.link(model_collection)
                     armature = existing_armature
+                    add_controller = self.should_add_biped_controller(
+                        file, first_person=is_first_person_path(animation))
                     if render := self._available_model_component(render):
                         render_objects, armature = self.import_render_model(render, model_collection, existing_armature, allowed_region_permutations,
                             allowed_instance_names=model.get_variant_instance_names(self.tag_variant, self.tag_state),
-                            unused_instance_names=model.get_unused_instance_names(render))
+                            unused_instance_names=model.get_unused_instance_names(render),
+                            add_biped_controller=add_controller)
                         store_variant_default(armature, render_objects, model, selection)
                         imported_objects.extend(render_objects)
                     if self.tag_collision and self._available_model_component(collision):
@@ -4729,7 +4881,8 @@ class NWOImporter:
                         imported_objects.extend(self.import_physics_model(physics, armature, model_collection, allowed_region_permutations))
                     if self.tag_animation and self._available_model_component(animation):
                         print("Importing Animations")
-                        imported_animations.extend(self.import_animation_graph(animation, armature, render))
+                        imported_animations.extend(self.import_animation_graph(
+                            animation, armature, render, add_biped_controller=add_controller))
                         
                     if self.tag_import_lights and self.corinth:
                         path = model.get_lighting_info()
@@ -4759,7 +4912,7 @@ class NWOImporter:
         if any(bone.name.startswith(("FK_", "IK_", "PT_", "CTRL_")) for bone in armature.data.bones):
             if self.target_game in LEGACY_GAMES:
                 from .animation.generate_blend_screen_poses import ensure_legacy_aim_control
-                ensure_legacy_aim_control(armature)
+                ensure_legacy_aim_control(armature, add_biped_controller=False)
             return
 
         pedestal = None
@@ -4777,7 +4930,6 @@ class NWOImporter:
                 yaw = bone.name
 
         uses_aim_bones = pitch is not None or yaw is not None
-        reach_fp_fix = needs_reach_fp_ik_fix(armature.nwo.node_order_source)
 
         utils.deselect_all_objects()
         armature.select_set(True)
@@ -4797,15 +4949,53 @@ class NWOImporter:
         rig.rig_pose = armature.pose
         rig.build_bones(pedestal=pedestal, pitch=pitch, yaw=yaw)
         if uses_pedestal or uses_aim_bones:
-            rig.build_and_apply_control_shapes(reach_fp_fix=reach_fp_fix, reverse_control=False)
+            rig.build_and_apply_control_shapes(reverse_control=False)
         rig.apply_halo_bone_shape()
-        rig.build_fk_ik_rig(reverse_controls=False, reach_fp_ik_fix=reach_fp_fix)
+        rig.build_fk_ik_rig(reverse_controls=False)
         rig.generate_bone_collections()
         if self.target_game in LEGACY_GAMES:
             from .animation.generate_blend_screen_poses import ensure_legacy_aim_control
-            ensure_legacy_aim_control(armature)
-    
-    def _merge_fp_armatures(self, armature, fp_armature, fp_objects, graph_nodes):
+            ensure_legacy_aim_control(armature, add_biped_controller=False)
+
+    def _align_reach_fp_arms(self, armature, objects):
+        # Reach's arms bind facing Halo +Y, while the weapon and its animation
+        # graph face +X. Keep the arm geometry and its skeleton in the same space.
+        base = utils.get_pose_bone(armature, 'base')
+        side = import_transform.direction((0, 1, 0), self.scene_nwo)
+        if base is None or base.bone.matrix_local.to_3x3().col[0].dot(side) < 0.999:
+            return
+
+        angle = radians(-90)
+        rotation = import_transform.axis_rotation(angle)
+        self.context.view_layer.update()
+        world_rotation = armature.matrix_world @ rotation @ armature.matrix_world.inverted_safe()
+        placements = {ob: world_rotation @ ob.matrix_world for ob in objects}
+
+        # Apply the rotation to the edit matrices so their rolls survive Blender's join.
+        # The pedestal and aim bones also need a quarter turn about their own forward axis.
+        basis = Matrix.Rotation(angle, 4, 'X')
+        if armature.data.users > 1:
+            armature.data = armature.data.copy()
+        utils.deselect_all_objects()
+        utils.set_active_object(armature)
+        armature.select_set(True)
+        bpy.ops.object.mode_set(mode='EDIT', toggle=False)
+        for bone in armature.data.edit_bones:
+            matrix = rotation @ bone.matrix
+            name = utils.remove_node_prefix(bone.name).lower()
+            if name in {pedestal_name, aim_pitch_name, aim_yaw_name} and bone.y_axis.z > 0.999:
+                matrix = matrix @ basis
+                bone[import_transform.SOURCE_BONE_X_ROTATION] = angle
+            bone.matrix = matrix
+        bpy.ops.object.mode_set(mode='OBJECT', toggle=False)
+        for bone in armature.pose.bones:
+            if import_transform.SOURCE_BONE_X_ROTATION in bone.bone:
+                bone.custom_shape = None
+        return placements
+
+    def _merge_fp_armatures(self, armature, fp_armature, fp_objects, graph_nodes, *, reach_arms=False):
+        fp_placements = self._align_reach_fp_arms(fp_armature, fp_objects) if reach_arms else None
+
         # Shared roots (for example pedestal) must remain a single bone so the
         # animation graph and mesh vertex groups agree after Blender's join.
         utils.deselect_all_objects()
@@ -4853,8 +5043,10 @@ class NWOImporter:
                 bone.parent = None
         bpy.ops.object.mode_set(mode='OBJECT', toggle=False)
 
+        if fp_placements is not None:
+            self.context.view_layer.update()
         for ob in fp_objects:
-            world = ob.matrix_world.copy()
+            world = fp_placements[ob] if fp_placements is not None else ob.matrix_world.copy()
             ob.parent = armature
             ob.matrix_world = world
             if ob.type == 'MESH':
@@ -4862,7 +5054,8 @@ class NWOImporter:
                     if modifier.type == 'ARMATURE':
                         modifier.object = armature
 
-    def _import_fp_arms(self, armature, animation, scene_collection, source_tag_root):
+    def _import_fp_arms(self, armature, render, animation, scene_collection, source_tag_root,
+                        weapon_collection, *, add_biped_controller=False):
         globals_path = Path(source_tag_root) / "globals" / "globals.globals"
         if not globals_path.is_file():
             utils.print_warning(f"Couldn't find globals tag [{globals_path}], cannot import FP arms")
@@ -4888,6 +5081,7 @@ class NWOImporter:
                     fp_collection, True, self.tag_markers, scene_collection, None,
                     allowed_fp_region_permutations, no_io=True,
                     build_control_rig=False, selected_lod=self.render_lod)
+                reach_arms = render_model.game == 'reach'
         if fp_armature is None:
             utils.print_warning("FP arms tag has no skeleton")
             return fp_objects, None, None
@@ -4900,10 +5094,15 @@ class NWOImporter:
             with utils.TagImportMover(self.tags_dir, animation) as mover:
                 with AnimationGraphTag(path=mover.tag_path) as graph:
                     graph_nodes = graph.nodes()
-        self._merge_fp_armatures(armature, fp_armature, fp_objects, graph_nodes)
+        arm_names = fp_armature.data.bones.keys()
+        weapon_names = armature.data.bones.keys()
+        self._merge_fp_armatures(armature, fp_armature, fp_objects, graph_nodes, reach_arms=reach_arms)
+        record_first_person_weapon(armature, self.import_fp_arms, weapon_collection, render, arm_names, weapon_names)
         armature.name = fp_arm_name
         utils.unlink(armature)
         fp_collection.objects.link(armature)
+        if add_biped_controller:
+            ensure_controller(armature, add_shape=False)
         for name, value in fp_arm_props.items():
             setattr(armature.nwo, name, value)
         change_colors = None
@@ -4911,6 +5110,7 @@ class NWOImporter:
             with ObjectTag(path=tp_unit_path) as unit:
                 change_colors = unit.get_change_colors()
         self.build_imported_control_rig(armature)
+        ensure_imported_control_shapes(armature)
         self._create_fp_game_camera(fp_collection, armature, utils.get_pose_bone(armature, "camera_control"), fp_camera_fov)
         return fp_objects, fp_arms_path, change_colors
 
@@ -5096,12 +5296,9 @@ class NWOImporter:
                                 
                             uses_fp_arms = not (is_game_object or for_instance_conversion) and self.import_fp_arms.value and obj.tag_path.Extension == "weapon"
                             if uses_fp_arms:
-                                fp_index = self.import_fp_arms.value - 1
-                                fp_model = obj.get_fp_model(fp_index)
-                                fp_graph = obj.get_fp_animation(fp_index)
-                                if fp_model is not None and Path(fp_model.Filename).is_file():
-                                    render = fp_model.Filename
-                                    animation = fp_graph.Filename if fp_graph is not None and Path(fp_graph.Filename).is_file() else ''
+                                fp_model, fp_graph = first_person_weapon_paths(obj, self.import_fp_arms)
+                                if fp_model:
+                                    render, animation = fp_model, fp_graph
                                     allowed_region_permutations = set()
                                     # Third-person collision and physics use another skeleton.
                                     collision = physics = ''
@@ -5111,11 +5308,13 @@ class NWOImporter:
                                     utils.print_warning("Weapon has no first-person model for the selected character")
                                     uses_fp_arms = False
                                 
+                            add_controller = self.should_add_biped_controller(file, first_person=uses_fp_arms)
                             if render := self._available_model_component(render):
                                 render_objects, armature = self.import_render_model(render, model_collection, None if weapon_parent is not None or vehicle_biped is not None else existing_armature, allowed_region_permutations, allow_control_rig=(not uses_fp_arms and not pose),
                                     allowed_instance_names=(mcc_appearance.instance_names if mcc_appearance is not None else
                                         None if uses_fp_arms else model.get_variant_instance_names(temp_variant, self.tag_state)),
-                                    unused_instance_names=None if uses_fp_arms else model.get_unused_instance_names(render))
+                                    unused_instance_names=None if uses_fp_arms else model.get_unused_instance_names(render),
+                                    add_biped_controller=add_controller and not uses_fp_arms)
                                 store_variant_default(armature, render_objects, model,
                                                       temp_variant if mcc_appearance is not None else selection)
                                 if mcc_appearance is not None and mcc_appearance.material_overrides:
@@ -5145,7 +5344,8 @@ class NWOImporter:
                                 
                                 if uses_fp_arms and armature is not None:
                                     fp_objects, fp_arms_path, fp_change_colors = self._import_fp_arms(
-                                        armature, animation, scene_collection, source_tag_root)
+                                        armature, render, animation, scene_collection, source_tag_root, model_collection,
+                                        add_biped_controller=add_controller)
                                     render_objects.extend(fp_objects)
                                     if fp_change_colors is not None:
                                         change_colors = fp_change_colors
@@ -5153,6 +5353,8 @@ class NWOImporter:
                                         fp_default_models = (fp_arms_path,)
                                         self.fp_arms_imported = True
                                     else:
+                                        if add_controller:
+                                            ensure_controller(armature)
                                         self.build_imported_control_rig(armature)
 
                                 imported_file_objects.extend(render_objects)
@@ -5205,7 +5407,7 @@ class NWOImporter:
                                 print("Importing Animation Graph")
                                 imported_animations.extend(self.import_animation_graph(
                                     animation, armature, render, additional_render_models=fp_default_models,
-                                    source_object=file))
+                                    source_object=file, add_biped_controller=add_controller))
                                 
                             if self.tag_import_lights and self.corinth:
                                 path = model.get_lighting_info()
@@ -5642,11 +5844,28 @@ class NWOImporter:
  
         return imported_objects
             
-    def import_render_model(self, file, model_collection, existing_armature, allowed_region_permutations, skip_print=False, allow_control_rig=True, *, allowed_instance_names=None, unused_instance_names=None):
+    def import_render_model(self, file, model_collection, existing_armature, allowed_region_permutations,
+                            skip_print=False, allow_control_rig=True, *, allowed_instance_names=None,
+                            unused_instance_names=None, align_reach_fp_arms=False, add_biped_controller=None):
+        if add_biped_controller is None:
+            add_biped_controller = self.should_add_biped_controller(file)
+        align_reach_fp_arms = align_reach_fp_arms and self.game == 'reach' and existing_armature is None
         before = set(bpy.data.objects)
         objects, armature = self._import_render_model(
             file, model_collection, existing_armature, allowed_region_permutations,
-            skip_print, allow_control_rig, allowed_instance_names=allowed_instance_names)
+            skip_print, allow_control_rig and not align_reach_fp_arms, allowed_instance_names=allowed_instance_names,
+            add_biped_controller=add_biped_controller)
+        if align_reach_fp_arms and armature is not None:
+            imported_parts = set(objects) - before - {armature}
+            placements = self._align_reach_fp_arms(
+                armature, (ob for ob in imported_parts if ob.parent not in imported_parts))
+            if placements:
+                self.context.view_layer.update()
+                for ob, matrix in placements.items():
+                    ob.matrix_world = matrix
+            if allow_control_rig:
+                self.build_imported_control_rig(armature)
+            ensure_imported_control_shapes(armature)
         if self.game == 'reach' and unused_instance_names:
             from ..tags.instance_activity import disable_unused_instances
             count = disable_unused_instances(
@@ -5655,7 +5874,9 @@ class NWOImporter:
                 utils.print_bullet(f'Kept {count} unused instance(s) editable with Export disabled')
         return objects, armature
 
-    def _import_render_model(self, file, model_collection, existing_armature, allowed_region_permutations, skip_print=False, allow_control_rig=True, *, allowed_instance_names=None):
+    def _import_render_model(self, file, model_collection, existing_armature, allowed_region_permutations,
+                             skip_print=False, allow_control_rig=True, *, allowed_instance_names=None,
+                             add_biped_controller=False):
         # Attachments and biped weapons need model markers even when
         # standalone marker import is disabled.
         mcc_gear = self.game == 'halo3' and self.mcc_interface is not None and self.mcc_interface.get('BackpackIndex', 'CustomizationItem_None') != 'CustomizationItem_None'
@@ -5670,7 +5891,8 @@ class NWOImporter:
                     tag_objects, armature = render_model.to_blend_objects(
                         collection, False, import_markers, model_collection,
                         existing_armature, allowed_region_permutations,
-                        build_control_rig=self.build_control_rig and allow_control_rig)
+                        build_control_rig=self.build_control_rig and allow_control_rig,
+                        add_biped_controller=add_biped_controller)
                     shader_paths = {}
                     for record in render_model.render_materials():
                         reference = record.render_method
@@ -5708,7 +5930,8 @@ class NWOImporter:
                     tag_objects, armature = render_model.to_blend_objects(
                         collection, False, import_markers, model_collection,
                         existing_armature, allowed_region_permutations,
-                        build_control_rig=self.build_control_rig and allow_control_rig)
+                        build_control_rig=self.build_control_rig and allow_control_rig,
+                        add_biped_controller=add_biped_controller)
                     tag_objects.extend(render_model.skylights_to_blender(collection))
                     shader_paths = {}
                     for record in render_model.render_materials():
@@ -5745,7 +5968,8 @@ class NWOImporter:
                             ob.visible_shadow = False
             return tag_objects + source_objects, armature
         if source_files:
-            objects = self.import_jms_files(source_files, 'model', parent_collection=model_collection)
+            objects = self.import_jms_files(source_files, 'model', parent_collection=model_collection,
+                                            add_biped_controller=add_biped_controller)
             armature = next((ob for ob in objects if ob.type == 'ARMATURE'), existing_armature)
             if armature is not None and self.game != 'halo1':
                 armature.nwo.node_order_source = utils.relative_path(file)
@@ -5763,7 +5987,7 @@ class NWOImporter:
         with utils.TagImportMover(self.tags_dir, file) as mover:
             with RenderModelTag(path=mover.tag_path) as render_model:
                 render_model_objects, armature = render_model.to_blend_objects(collection, self.tag_render, import_markers, model_collection, existing_armature, allowed_region_permutations, self.from_vert_normals, build_control_rig=self.build_control_rig and allow_control_rig, selected_lod=self.render_lod,
-                    allowed_instance_names=allowed_instance_names)
+                    allowed_instance_names=allowed_instance_names, add_biped_controller=add_biped_controller)
                 render_model_objects.extend(render_model.skylights_to_blender(collection))
                 sky_data = render_model.sky_data()
                 if sky_data.is_sky or sky_data.lights:
@@ -5794,7 +6018,8 @@ class NWOImporter:
                         with RenderModelTag(path=mover.tag_path) as render_model:
                             skeleton_objects, armature = render_model.to_blend_objects(
                                 model_collection, False, False, model_collection,
-                                build_control_rig=False)
+                                build_control_rig=False,
+                                add_biped_controller=self.should_add_biped_controller(render_path))
                             objects.extend(skeleton_objects)
                     self._standalone_model_armatures[render_path] = armature
         import_geometry = self.import_collision_model if kind == 'collision_model' else self.import_physics_model
@@ -5876,11 +6101,29 @@ class NWOImporter:
                     graph.cinematic_events_to_blender(actor.armature, actor.identifier, actor.cameras,
                                                       scene_data.shot_frames, scene_data.blender_scene.frame_end)
 
+    def create_animation_graph_armature(self, file):
+        with utils.TagImportMover(self.tags_dir, file) as mover:
+            with AnimationTag(path=mover.tag_path) as graph:
+                metadata = graph.import_metadata()
+                if not metadata.nodes:
+                    return None, None
+                name = Path(file).stem
+                armature = bpy.data.objects.new(name, bpy.data.armatures.new(name))
+                self.scene_collection.objects.link(armature)
+                utils.deselect_all_objects()
+                armature.select_set(True)
+                utils.set_active_object(armature)
+                return armature, graph.build_graph_skeleton(armature, metadata)
+
     def import_animation_graph(self, file, armature, render, return_animations=False, additional_render_models=(),
-                               source_object=None, *, cinematic=False):
+                               source_object=None, *, cinematic=False, graph_skeleton=None, add_biped_controller=None):
         if armature is None:
             utils.print_warning(f'Skipping animation graph {file}: a render-model armature is required')
             return ([], []) if return_animations else []
+        if add_biped_controller is None:
+            first_person, owner = animation_controller_context(self.scene_nwo, armature)
+            add_biped_controller = self.should_add_biped_controller(
+                file, first_person=first_person, source_object=source_object or owner)
         source_files = [
             path for path in self.import_info_sources_for_tag(file)
             if Path(path).suffix.lower() in legacy_animation_formats
@@ -5903,7 +6146,7 @@ class NWOImporter:
                         graph.compression_to_blender()
                         compression_choices = graph.animation_compressions()
             imported_animation_start = len(self.scene_nwo.animations)
-            actions = self.import_jma_files(source_files, armature)
+            actions = self.import_jma_files(source_files, armature, add_biped_controller=add_biped_controller)
             animations = list(self.scene_nwo.animations[imported_animation_start:])
             choices_by_name = {
                 name.replace(':', ' ').casefold(): screen
@@ -5975,6 +6218,8 @@ class NWOImporter:
                             convert_animation_names=self.convert_animations,
                             target_game=self.target_game,
                             cinematic=cinematic,
+                            graph_skeleton=graph_skeleton,
+                            add_biped_controller=add_biped_controller,
                         )
                         if result is not None:
                             actions, animations, pca_animations, pca_groups, pca_path = result
@@ -6002,6 +6247,8 @@ class NWOImporter:
                             convert_animation_names=self.convert_animations,
                             target_game=self.target_game,
                             cinematic=cinematic,
+                            graph_skeleton=graph_skeleton,
+                            add_biped_controller=add_biped_controller,
                         )
                         if result is not None:
                             actions, animations = result
@@ -7048,7 +7295,8 @@ class NWOImporter:
 
     def import_jms_files(self, jms_files, legacy_type, *, tag_armature=None,
                          parent_collection=None, geometry_only=False, allowed_region_permutations=(), shader_paths=None,
-                         render_only=False, validate_tag_bones=False, game_object_paths=(), model_instance_scopes=None, allowed_instance_names=None):
+                         render_only=False, validate_tag_bones=False, game_object_paths=(),
+                         model_instance_scopes=None, allowed_instance_names=None, add_biped_controller=None):
         """Import JMS and ASS natively, with conversion inside each adapter."""
         from ..legacy.jms_importer import JMSImporter, import_jms
         from ..legacy.ass_importer import ASSImporter, import_ass
@@ -7077,9 +7325,12 @@ class NWOImporter:
                                       allowed_region_permutations=allowed_region_permutations, shader_paths=shader_paths,
                                       import_info_kind=import_info_kind, render_only=render_only or self.for_cinematic, **reference_options))
             else:
+                add_controller = (self.should_add_biped_controller(path) if add_biped_controller is None
+                                  else add_biped_controller)
                 objects.extend(reader(self, path, legacy_type, parent_collection=parent_collection,
                                       allowed_region_permutations=allowed_region_permutations, shader_paths=shader_paths,
-                                      import_info_kind=import_info_kind, render_only=render_only or self.for_cinematic, **reference_options))
+                                      import_info_kind=import_info_kind, render_only=render_only or self.for_cinematic,
+                                      add_biped_controller=add_controller, **reference_options))
         for source in prepared:
             objects.extend(source.build())
         self.emissive_meshes.update(ob.data for ob in objects if ob.type == 'MESH'
@@ -7193,7 +7444,7 @@ class NWOImporter:
 
 # Legacy Animation importer
 ######################################################################
-    def import_jma_files(self, jma_files, arm):
+    def import_jma_files(self, jma_files, arm, *, add_biped_controller=None):
         """Imports all legacy animation files supplied"""
         if not jma_files:
             return []
@@ -7209,8 +7460,11 @@ class NWOImporter:
                 for bone in arm.pose.bones:
                     bone.matrix_basis = IDENTITY_MATRIX
                 self.context.view_layer.update()
+                first_person, owner = animation_controller_context(self.scene_nwo, arm)
                 for path in jma_files:
-                    self.import_legacy_animation(path, arm)
+                    add_controller = (self.should_add_biped_controller(path, first_person=first_person, source_object=owner)
+                                      if add_biped_controller is None else add_biped_controller)
+                    self.import_legacy_animation(path, arm, add_biped_controller=add_controller)
             finally:
                 utils.unmute_armature_mods(muted_armature_deforms)
                 
@@ -7220,7 +7474,7 @@ class NWOImporter:
             self.register_control_rig_actions(arm, self.actions)
             return self.actions
             
-    def import_legacy_animation(self, path, arm):
+    def import_legacy_animation(self, path, arm, *, add_biped_controller):
         path = Path(path)
         # existing_animations = bpy.data.actions[:]
         extension = path.suffix.strip('.')
@@ -7231,7 +7485,8 @@ class NWOImporter:
         print(f"--- {anim_name}")
         jma = JMA()
         jma.from_file(path)
-        action = jma.to_armature_action(arm)
+        action = jma.to_armature_action(
+            arm, add_biped_controller=add_biped_controller if self.game in LEGACY_GAMES else None)
         if action is not None:
             action.name = anim_name
             self.actions.append(action)
@@ -7273,6 +7528,44 @@ class NWOImporter:
                     set_animation_enum(animation, 'animation_type', 'replacement')
                     set_animation_enum(animation, 'animation_space', 'local')
                         
+def is_first_person_path(path):
+    if not path:
+        return False
+    path = Path(path)
+    for part in (*path.parent.parts, path.stem):
+        name = re.sub(r'[- :]', '_', part.casefold())
+        if (name in {'fp', 'first_person'} or name.startswith(('fp_', 'first_person_'))
+                or name.endswith(('_fp', '_first_person'))):
+            return True
+    return False
+
+
+def default_biped_controller_for_import(file, *, first_person=False, source_object=None):
+    path = Path(file)
+    owner = Path(source_object or path)
+    if first_person or owner.suffix.lower() in UNIT_TAG_EXTENSIONS:
+        return True
+    if path.suffix.lower() in OBJECT_TAG_EXTS:
+        return False
+    if is_first_person_path(path) or any(owner.with_suffix(ext).is_file() for ext in UNIT_TAG_EXTENSIONS):
+        return True
+    if path.suffix.lower() in {'.model_animations', '.model_animation_graph'}:
+        with read_only_tags(), AnimationGraphTag(path=path, raise_on_error=False, hide_prints=True) as graph:
+            if graph.valid:
+                names = graph.animation_names()
+                return bool(names) and all(is_first_person_path(name) for name in names)
+    return False
+
+
+def animation_controller_context(scene_nwo, armature):
+    first_person = scene_nwo.asset_type == 'animation' and scene_nwo.asset_animation_type == 'first_person'
+    if armature is None:
+        return first_person, None
+    render = armature.nwo.node_order_source
+    owner = armature.get('foundry_source_object_tag') or (Path(utils.get_tags_path(), render) if render else None)
+    return first_person or is_first_person_path(render), owner
+
+
 class NWO_OT_ImportFromDrop(bpy.types.Operator):
     bl_idname = "nwo.import_from_drop"
     bl_label = "Foundry Importer"
@@ -7361,6 +7654,13 @@ class NWO_OT_ImportFromDrop(bpy.types.Operator):
         name="Reuse Scene Armature",
         description="Will reuse the main blend scene armature for this model instead of importing a new one",
         default=False,
+    )
+    align_reach_fp_arms: bpy.props.BoolProperty(
+        name="Align FP Arms for Animation",
+        description="Aligns the Reach first-person arm skeleton and meshes for animation authoring. "
+                    "Leave off when preparing the arms for reimport into Reach to preserve the original rest pose",
+        default=False,
+        options={'SKIP_SAVE'},
     )
     tag_render: bpy.props.BoolProperty(
         name="Import Render Geometry",
@@ -7651,6 +7951,11 @@ class NWO_OT_ImportFromDrop(bpy.types.Operator):
         description="Import object tag attachments. Currently supports lights and cheap lights"
     )
     
+    graph_import_as_camera: bpy.props.BoolProperty(
+        name="Import as Camera",
+        description="Animate a camera from the root bone of each imported animation",
+        options={'SKIP_SAVE'},
+    )
     graph_import_animations: bpy.props.BoolProperty(
         name="Import Animations",
         default=True,
@@ -7810,11 +8115,28 @@ class NWO_OT_ImportFromDrop(bpy.types.Operator):
         default=True,
     )
 
+    def _get_add_biped_controller(self, value, is_set):
+        if is_set:
+            return value
+        return (self.biped_controller_default
+                or (self.filepath.lower().endswith('.weapon') and self.import_fp_arms not in {'', 'NONE'}))
+
+    biped_controller_default: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    add_biped_controller: bpy.props.BoolProperty(
+        name=BIPED_CONTROLLER_NAME,
+        description=BIPED_CONTROLLER_DESCRIPTION,
+        get_transform=_get_add_biped_controller,
+        options={'SKIP_SAVE'},
+    )
+
     @classmethod
     def poll(cls, context):
         return NWO_Import.poll(context)
     
     def execute(self, context):
+        controller_option = {}
+        if self.properties.is_property_set("add_biped_controller"):
+            controller_option["add_biped_controller"] = self.add_biped_controller
         if getattr(self, 'import_type', '') == 'source_folders':
             if not self.source_tags_directory:
                 self.report({'WARNING'}, 'Choose the Source Tags Folder for these files')
@@ -7828,11 +8150,15 @@ class NWO_OT_ImportFromDrop(bpy.types.Operator):
                 source_tags_directory=self.source_tags_directory,
                 source_data_directory=self.source_data_directory,
                 from_file_browser=self.from_file_browser,
+                **controller_option,
             )
             return {'CANCELLED'} if 'CANCELLED' in result else {'FINISHED'}
 
         keywords = self.as_keywords()
         keywords.pop("import_template", None)
+        keywords.pop("biped_controller_default", None)
+        keywords.pop("add_biped_controller", None)
+        keywords.update(controller_option)
         keywords.pop("from_file_browser", None)
         if keywords.pop("from_asset_wizard", False):
             keywords["place_at_mouse"] = False
@@ -7886,7 +8212,27 @@ class NWO_OT_ImportFromDrop(bpy.types.Operator):
         self.has_variants = False
         self.has_permutations = False
         self.has_zone_sets = False
+        self.has_reach_fp_arms = False
         self.import_type = 'sidecar' if Path(self.filepath).name.lower() == 'sidecar.xml' or Path(self.filepath).name.lower().endswith('.sidecar.xml') else Path(self.filepath).suffix[1:].lower()
+        self.biped_controller_default = False
+        controller_import = (
+            suffix in OBJECT_TAG_EXTS or suffix in AI_TAG_EXTENSIONS or suffix in legacy_model_formats
+            or suffix in legacy_animation_formats or self.import_type in {
+                'model', 'render_model', 'gbxmodel', 'sky', 'model_animation_graph', 'model_animations',
+                'collision_model', 'model_collision_geometry', 'physics_model', 'physics'})
+        project = utils.get_project() if controller_import else None
+        if project is not None and project.game in LEGACY_GAMES:
+            first_person, owner = False, None
+            if suffix in legacy_animation_formats or self.import_type in {'model_animation_graph', 'model_animations'}:
+                first_person, owner = animation_controller_context(scene_nwo, utils.get_rig_prioritize_active(context))
+            self.biped_controller_default = default_biped_controller_for_import(
+                self.filepath, first_person=first_person, source_object=owner)
+        if self.import_type == 'render_model':
+            if project is not None:
+                fp_arm_models = reach_fp_arm_render_models(project.game, project.tags_directory)
+                if fp_arm_models:
+                    paths = [Path(self.filepath), *(Path(self.directory, file.name) for file in self.files)]
+                    self.has_reach_fp_arms = any(path.resolve() in fp_arm_models for path in paths)
         if not self.from_asset_wizard:
             set_default_import_template(self)
         if self.force_no_setup_as_asset:
@@ -7971,6 +8317,8 @@ class NWO_OT_ImportFromDrop(bpy.types.Operator):
                         project = utils.get_project(scene_nwo.scene_project)
                         try:
                             object_path = resolve_ai_import(object_path, project.tags_directory, project.game).unit.Filename
+                            if project.game in LEGACY_GAMES:
+                                self.biped_controller_default = default_biped_controller_for_import(object_path)
                         except (ValueError, FileNotFoundError) as error:
                             self.report({'WARNING'}, str(error))
                             utils.clear_external_project()
@@ -8078,6 +8426,7 @@ class NWO_OT_ImportFromDrop(bpy.types.Operator):
                 core_column, viewing_column = import_options_columns(layout)
                 core = import_options_box(core_column, 'Core')
                 draw_import_mesh_options(self, core)
+                draw_biped_controller_option(self, core)
                 draw_material_import_options(self, viewing_column)
             case "scenario":
                 draw_scenario_import_sections(
@@ -8117,6 +8466,7 @@ class NWO_OT_ImportFromDrop(bpy.types.Operator):
                 core = import_options_box(core_column, 'Core')
                 draw_import_mesh_options(self, core)
                 core.row(align=True).prop(self, "legacy_type", expand=True)
+                draw_biped_controller_option(self, core)
                 draw_material_import_options(self, viewing_column)
             case 'particle_model' | 'polyart_asset' | 'structure_design' | 'scenario_structure_lighting_info':
                 core_column, viewing_column = import_options_columns(layout)
@@ -8129,6 +8479,7 @@ class NWO_OT_ImportFromDrop(bpy.types.Operator):
                 animation = import_options_box(layout, 'Animations')
                 animation.prop(self, "generate_frames")
                 draw_animation_conversions(self, animation, enabled=True)
+                draw_biped_controller_option(self, animation)
             case _:
                 draw_import_mesh_options(self, import_options_box(layout, 'Core'))
 
@@ -8462,17 +8813,10 @@ def setup_materials(context: bpy.types.Context, importer: NWOImporter, starting_
             find_shaders(new_materials)
                 
     if build_materials:
-        if utils.is_corinth(context):
-            print('Building Blender materials from material tags')
-        else:
-            print('Building Blender materials from shader tags')
-
         processed_shader_paths = {}
-
         material_count = len(new_materials)
-        progress_label = "--- Building Blender materials"
         for index, mat in enumerate(new_materials):
-            utils.update_job_count(progress_label, "", index, material_count)
+            foundry_output.operation_progress(index, material_count)
             if not mat.users:
                 bpy.data.materials.remove(mat)
                 continue
@@ -8522,7 +8866,7 @@ def setup_materials(context: bpy.types.Context, importer: NWOImporter, starting_
                                 break
         
         if material_count:
-            utils.update_job_count(progress_label, "", material_count, material_count)
+            foundry_output.operation_progress(material_count, material_count)
 
         # Geometry and cached shader copies now exist. Resolve water UV names
         # before binding object drivers, including reused water materials.
@@ -8615,7 +8959,8 @@ def setup_materials(context: bpy.types.Context, importer: NWOImporter, starting_
 
 
 def import_game_instance_geometry(context, ob, *, use_mips=True, build_blender_materials=True,
-                                  always_extract_bitmaps=False, decorator_lod=1, permutations=()):
+                                  always_extract_bitmaps=False, decorator_lod=1, permutations=(),
+                                  decorator_surface=None):
     """Attach a cached render preview to a game instance marker or decorator cloud."""
     is_cloud = utils.is_decorator_cloud(ob)
     tag_path_rel = utils.relative_path(ob.nwo.marker_game_instance_tag_name)
@@ -8689,7 +9034,7 @@ def import_game_instance_geometry(context, ob, *, use_mips=True, build_blender_m
                     context.view_layer.objects.active = active_object
 
     if is_cloud:
-        if add_decorator_cloud_instancer(ob, collection) is None:
+        if add_decorator_cloud_instancer(ob, collection, surface=decorator_surface) is None:
             raise ValueError('The Instanced Decorators node group is unavailable')
         return collection
 

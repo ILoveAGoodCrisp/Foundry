@@ -4,6 +4,7 @@ Authored choices stay in Blender; attachment preview poses are derived. RNA is s
 reads/transactions and tag validation run on the existing serialized worker.
 """
 from collections import Counter
+from concurrent.futures import CancelledError
 from pathlib import Path
 import json
 import time
@@ -233,6 +234,7 @@ class Controller:
 
     def close(self):
         self.closed = True
+        self.decorators.cancel_sync()
         self.decorators.cancel_rebuild()
         if self.future is not None: self.future.cancel()
         import bpy
@@ -344,6 +346,9 @@ class Controller:
                     self.players.error = result.get('player_error', '')
                     self.decals.error = result.get('decal_error', '')
                     self.decorators.error = result.get('decorator_error', '')
+                    if result.get('decorator_superseded'):
+                        self.decorators.sync_superseded()
+                        self.readiness.features['decorators'] = Status(Phase.APPLYING)
                     self.flocks.error = result.get('flock_error', '')
                     self.neuticles.error = result.get('neuticle_error', '')
                     self.lights.error = result.get('light_error', '')
@@ -440,6 +445,26 @@ class Controller:
         if ceiling_collision is not None and boundaries is None:
             boundaries = self.boundaries.sent
         zone_sets = self.zone_sets.tick(context)
+        if zone_sets is None and triggers is not None and self.zone_sets.dirty:
+            # Sample a pending zone draft before publishing any transition
+            # names that may already refer to that draft.
+            self.triggers.dirty = True
+            self.triggers.sent = triggers = None
+        changed_transition_targets = False
+        if zone_sets is not None:
+            from ..tags.scenario_zone_sets import renames
+            edit, action, undo = zone_sets
+            writer = self.state.get('zone_sets')
+            loaded = writer.current if writer is not None and writer.accepted is not None else edit.before
+            changed_transition_targets = bool(renames(loaded, edit.after))
+            if changed_transition_targets and self.triggers.dirty:
+                self.zone_sets.dirty = True
+                self.zone_sets.sent = zone_sets = None
+                self.zone_sets.action = action
+                self.zone_sets.undo |= undo
+                changed_transition_targets = False
+            elif changed_transition_targets and triggers is None and not self.triggers.error:
+                triggers = self.triggers.sent
         designer_zones = self.designer_zones.tick(context)
         patrols = self.patrols.tick(context)
         air_hints = self.air_hints.tick(context)
@@ -682,6 +707,7 @@ class Controller:
         pending_placements = self.placements.error
         pending_ai = self.ai.last_error
         pending_objective = self.objective_error
+        check_decorator_cancel = self.decorators.begin_sync() if decorators is not None else None
         def apply(client, deadline):
             statuses = []
             ai_error = pending_ai if ai_catalog is None else ''
@@ -700,6 +726,7 @@ class Controller:
             player_error = pending_players if players is None else ''
             decal_error = pending_decals if decals is None else ''
             decorator_error = pending_decorators if decorators is None else ''
+            decorator_superseded = False
             flock_error = pending_flocks if flocks is None else ''
             neuticle_error = pending_neuticles if neuticles is None else ''
             light_error = pending_lights if lights is None else ''
@@ -727,10 +754,13 @@ class Controller:
                 from ..game.sapien_objective_tree import PendingEdit
                 from ..game.sapien_sync_native import DataChanged
                 from ..game.sapien_triggers import AnchorPending
+                from ..game.sapien_performances import SceneryReferencePending, SceneryPlaybackPending
                 try: statuses.append(state['placements'].apply(placements, deadline, physics_moves=physics_moves, edited_ids=edited_ids))
                 except (PendingEdit, DataChanged) as exc:
                     placement_error = issue(exc, 'Object placements pending: ')
                     placement_error.waits_for_trigger = isinstance(exc, AnchorPending)
+                    placement_error.waits_for_performance = isinstance(exc, SceneryReferencePending)
+                    placement_error.waits_for_scenery_playback = isinstance(exc, SceneryPlaybackPending)
             if scavenger is not None:
                 from ..game.sapien_scavenger import Scavenger
                 from ..game.sapien_objective_tree import PendingEdit
@@ -812,8 +842,11 @@ class Controller:
                 from ..game.sapien_objective_tree import PendingEdit
                 from ..game.sapien_sync_native import DataChanged
                 try:
+                    check_decorator_cancel()
                     if 'decorators' not in state:state['decorators']=Decorators(session,root,source,deadline)
-                    statuses.append(state['decorators'].apply(decorators,deadline))
+                    statuses.append(state['decorators'].apply(decorators, deadline, check_cancel=check_decorator_cancel))
+                except CancelledError:
+                    decorator_superseded = True
                 except (PendingEdit, DataChanged) as exc:decorator_error=edit_issue(exc)
             if neuticles is not None:
                 from ..game.sapien_neuticles import Neuticles
@@ -976,17 +1009,17 @@ class Controller:
                     else: state['ai'].apply(ai_updates, ai_catalog, deadline)
                 except (PendingEdit, DataChanged) as exc:
                     ai_error = issue(exc, 'AI placement pending: ')
-            from ..game.sapien_dependencies import zones_first
+            from ..game.sapien_dependencies import ZoneOrder, zone_order
             from ..game.sapien_objective_tree import PendingEdit
-            dw=state.get('designer_zones')
-            dependency_error=''
-            try:early_zones=zones_first(designer_zones[0] if designer_zones else None,zone_sets[0] if zone_sets else None,dw.current if dw else None)
-            except PendingEdit as exc:
-                early_zones=False;dependency_error=str(exc)
-            def apply_zones():
-                nonlocal zone_set_error,zone_blocked
+            from ..game.sapien_sync_native import DataChanged
+            dw = state.get('designer_zones')
+            order = zone_order(designer_zones[0] if designer_zones else None, zone_sets[0] if zone_sets else None,
+                               dw.current if dw else None)
+            joint_triggers = changed_transition_targets and triggers is not None and not state.get('trigger_bind_error')
+
+            def apply_zones(designer_update=None):
+                nonlocal zone_set_error, zone_blocked, trigger_error
                 from ..game.sapien_zone_sets import ZoneSets
-                from ..game.sapien_objective_tree import PendingEdit
                 try:
                     if 'zone_sets' not in state:state['zone_sets'] = ZoneSets(session, root, source, deadline, state.get('triggers'))
                     edit, action, undo = zone_sets
@@ -994,29 +1027,47 @@ class Controller:
                         desired = {row.uid: row.name for row in edit.after.sets}
                         if any(desired.get(row.uid) != row.name for row in edit.before.sets):
                             raise PendingEdit('Resolve the pending triggers and reload Live View before renaming or removing zone sets.')
-                    zone_blocked=bool(designer_error) and not early_zones
+                    zone_blocked = bool(designer_error) and order == ZoneOrder.DESIGNERS_FIRST
                     if zone_blocked:raise PendingEdit('Apply pending designer-zone changes first.')
+                    if changed_transition_targets and trigger_error and not joint_triggers:
+                        raise PendingEdit('Resolve the pending trigger edits before changing their zone sets.')
                     dw = state.get('designer_zones')
-                    names = (tuple('' if r.deleted else r.name for r in designer_zones[0].after.rows) if early_zones else
-                             tuple('' if r.deleted else r.name for r in dw.current.rows) if dw else None)
-                    statuses.append(state['zone_sets'].apply(edit, deadline, action=action, client=client, undo=undo, designer_names=names))
+                    catalog = designer_zones[0].after if order != ZoneOrder.DESIGNERS_FIRST else dw.current if dw else None
+                    names = tuple('' if r.deleted else r.name for r in catalog.rows) if catalog is not None else None
+                    statuses.append(state['zone_sets'].apply(edit, deadline, action=action, client=client, undo=undo,
+                        designer_names=names, designer_update=designer_update,
+                        trigger_edit=triggers if joint_triggers else None, placements=state.get('placements')))
                     if dw:dw.query(deadline)
-                except PendingEdit as exc:zone_set_error = issue(exc, 'Zone sets pending: ')
-            if early_zones:apply_zones()
+                except (PendingEdit, DataChanged) as exc:
+                    zone_set_error = issue(exc, 'Zone sets pending: ')
+                    if joint_triggers:
+                        from ..game.sapien_triggers import AnchorPending
+                        trigger_error = issue(exc, 'Trigger volumes pending: ')
+                        trigger_error.waits_for_placement = isinstance(exc, AnchorPending)
+                    if designer_update is not None:
+                        raise
+
+            if order == ZoneOrder.ZONES_FIRST:apply_zones()
             if designer_zones is not None:
                 from ..game.sapien_designer_zones import DesignerZones
-                from ..game.sapien_objective_tree import PendingEdit
                 try:
-                    if dependency_error:raise PendingEdit(dependency_error)
-                    designer_blocked=bool(placement_error or ai_error or early_zones and zone_set_error)
+                    designer_blocked = bool(placement_error or ai_error or order == ZoneOrder.ZONES_FIRST and zone_set_error)
                     if designer_blocked:raise PendingEdit('Finish pending object/AI palette edits before assigning designer-zone contents.')
                     if 'designer_zones' not in state:state['designer_zones'] = DesignerZones(session, root, source, state['placements'], deadline)
                     edit, action, undo = designer_zones
                     statuses.append(state['designer_zones'].apply(edit, client, deadline, action=action, undo=undo,
-                                                                 zone_edit=zone_sets[0] if zone_sets else None))
-                except PendingEdit as exc:designer_error = issue(exc, 'Designer zones pending: ')
-            if zone_sets is not None and not early_zones:apply_zones()
-            if triggers is not None and not state.get('trigger_bind_error'):
+                        zone_edit=zone_sets[0] if zone_sets else None,
+                        pending_triggers=triggers.pending_changes() if joint_triggers else None,
+                        publish_zones=apply_zones if order == ZoneOrder.JOINT else None))
+                except (PendingEdit, DataChanged) as exc:
+                    designer_error = issue(exc, 'Designer zones pending: ')
+                    if order == ZoneOrder.JOINT and not zone_set_error:
+                        zone_set_error = issue(exc, 'Zone sets pending: ')
+                        zone_blocked = True
+            if zone_sets is not None and order == ZoneOrder.DESIGNERS_FIRST:apply_zones()
+            if joint_triggers and zone_set_error and not trigger_error:
+                trigger_error = issue(zone_set_error, 'Trigger volumes pending: ')
+            if triggers is not None and not joint_triggers and not state.get('trigger_bind_error'):
                 from ..game.sapien_objective_tree import PendingEdit
                 from ..game.sapien_sync_native import DataChanged
                 from ..game.sapien_triggers import AnchorPending
@@ -1113,12 +1164,15 @@ class Controller:
                         retry_flocks=triggers is not None and not trigger_error and flocks is None,
                         retry_triggers=triggers is None and placements is not None and not placement_error
                                        and getattr(trigger_error, 'waits_for_placement', False),
-                        retry_placements=triggers is not None and not trigger_error
-                                         and getattr(placement_error, 'waits_for_trigger', False),
+                        retry_placements=(triggers is not None and not trigger_error
+                                          and getattr(placement_error, 'waits_for_trigger', False)
+                                          or performances is not None and not performance_error
+                                          and getattr(placement_error, 'waits_for_performance', False)),
                         cubemap_error=cubemap_error, airprobe_error=airprobe_error, boundary_error=boundary_error, scavenger_error=scavenger_error, location_error=location_error, spawn_settings_error=spawn_settings_error, sky_error=sky_error, title_error=title_error, performance_error=performance_error,
                         ceiling_serial=ceiling_collision.serial if ceiling_collision else None,
                         ceiling_error=ceiling_error, ceiling_accepted=ceiling_accepted,
                         wetness_request=wetness, wetness_error=wetness_error,
+                        decorator_superseded=decorator_superseded,
                         decorator_error=decorator_error, decal_error=decal_error, flock_error=flock_error, neuticle_error=neuticle_error, light_error=light_error, script_point_error=script_point_error, mission_error=mission_error, player_error=player_error, zone_set_error=zone_set_error, designer_error=designer_error, patrol_error=patrol_error, air_error=air_error, cue_error=cue_error,
                         retry_objectives=bool(cues is not None and not cue_error and objective is not None
                                               and getattr(objective_error, 'phase', Phase.PENDING) == Phase.PENDING

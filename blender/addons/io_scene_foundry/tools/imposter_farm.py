@@ -2,9 +2,8 @@
 
 import bpy
 import os
-import time
 from ..game import farm_validation, instance_imposter
-from .. import utils
+from .. import foundry_output, utils
 from contextlib import ExitStack
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -80,8 +79,9 @@ class ImposterFarm:
         total = sum(map(len, sources_by_bsp.values()))
         if not total:
             return "No valid imposter source files to process. " + '; '.join(self.warnings)
+        foundry_output.operation_stage("Processing imposters", 0.05, 0.75)
         cpu_count = multiprocessing.cpu_count()
-        h2amp = utils.get_game() == 'halo2a'
+        h2amp= utils.get_game() == 'halo2a'
         native_parallel = h2amp and total > cpu_count
         workers = 1 if native_parallel else min(cpu_count, total)
         completed, failed = 0, set()
@@ -156,6 +156,7 @@ class ImposterFarm:
             except Exception as exc:
                 self.warning(names[index], 'tag build failed', exc)
 
+        foundry_output.operation_stage("Building instance imposter definition tags", 0.75, 0.98)
         utils.update_job_count("--- Building Instance Imposter Definition Tags", "", 0, total)
         with ThreadPoolExecutor(max_workers=min(cpu_count, total)) as executor:
             futures = {executor.submit(job): index for index, job in build_jobs}
@@ -237,11 +238,16 @@ class NWO_OT_InstanceImposterGenerate(FarmOperator, bpy.types.Operator):
         if scene_nwo_export.show_output:
             utils.show_output()  # open Foundry Output so users can see progress
             print(f"►►► IMPOSTER FARM ◄◄◄")
+        output = foundry_output.OutputOperation("Imposter Farm")
+        return output.run(self._run_farm, context, farm, selected, output)
+
+    def _run_farm(self, context, farm, selected, output):
         self._farm = farm
         if self.launch_game:
             try:
+                foundry_output.operation_stage("Capturing imposters", 0.05, 0.65)
                 run = farm.start_capture(self.clear_imposter_cache, selected)
-                return self.start_capture(context, farm, run)
+                return self.start_capture(context, farm, run, output)
             except (OSError, ValueError, RuntimeError) as exc:
                 self.report({'ERROR'}, str(exc))
                 return {'CANCELLED'}
@@ -252,16 +258,13 @@ class NWO_OT_InstanceImposterGenerate(FarmOperator, bpy.types.Operator):
             return {'CANCELLED'}
 
     def finish_farm(self):
-        start = time.perf_counter()
-        message = self._farm.process_imposter()
+        start = 0.65 if self.launch_game else 0.0
+        with foundry_output.operation_range(start, 1.0):
+            message = self._farm.process_imposter()
         if message:
             self.report({'WARNING'}, message)
             utils.print_warning("\n Imposter farm cancelled")
             return {"CANCELLED"}
-        end = time.perf_counter()
-        print("\n-----------------------------------------------------------------------")
-        print(f"Imposters generated in {utils.human_time(end - start, True)}")
-        print("-----------------------------------------------------------------------")
         count = len(self._farm.completed_bsps)
         self.report_completion(f'Imposters generated for {count} BSP' + ('s' if count != 1 else ''))
         return {"FINISHED"}

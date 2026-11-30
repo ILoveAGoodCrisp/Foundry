@@ -2,12 +2,11 @@
 
 import bpy
 import os
-import time
 
 from ..tags.bitmap import BitmapTag
 from ..tags.scenario import ScenarioMetadataTag
 from ..tags.scenario_cubemaps import registration_point
-from .. import utils
+from .. import foundry_output, utils
 from pathlib import Path
 
 from .tag_farm import FarmOperator, FarmRun, scenario_path
@@ -64,8 +63,10 @@ class CubemapFarm:
             cubemaps = [Cubemap(*position) for position in positions]
             print("\n--- Fixing up cubemap bitmap checksums")
                 
-            for bsp_index, _, bitmap_reference in bitmap_references:
-                bitmap_path = Path(bitmap_reference.Filename)
+            total = len(bitmap_references)
+            for index, (bsp_index, _, bitmap_reference) in enumerate(bitmap_references):
+                foundry_output.operation_progress(index, total)
+                bitmap_path= Path(bitmap_reference.Filename)
                 if bitmap_path.exists():   
                     with BitmapTag(path=bitmap_path) as bitmap:
                         bitmap_cubemap_indices = index_map.get(bsp_index, None)
@@ -75,7 +76,8 @@ class CubemapFarm:
                             current_cubemap_index = bitmap_cubemap_indices[bitmap_index]
                             registration_points[bitmap_index] = cubemaps[current_cubemap_index].checksum_pair
                         bitmap.set_registration_points(registration_points)
-                        
+            foundry_output.operation_progress(total, total)
+
         return ""
                 
     def _bsp_cubemap_index_map(self) -> dict:
@@ -135,28 +137,30 @@ class NWO_OT_Cubemap(FarmOperator, bpy.types.Operator):
         if scene_nwo_export.show_output:
             utils.show_output()  # open Foundry Output so users can see progress
             print(f"►►► CUBEMAP FARM ◄◄◄")
+        output = foundry_output.OutputOperation("Cubemap Farm")
+        return output.run(self._run_farm, context, farm, output)
+
+    def _run_farm(self, context, farm, output):
         self._farm = farm
         try:
             farm.ensure_cubemap_points()
             if self.launch_game:
+                foundry_output.operation_stage("Capturing cubemaps", 0.05, 0.65)
                 run = farm.start_capture()
-                return self.start_capture(context, farm, run)
+                return self.start_capture(context, farm, run, output)
             return self.finish_farm()
         except Exception as exc:
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
 
     def finish_farm(self):
-        start = time.perf_counter()
+        start = 0.65 if self.launch_game else 0.05
+        foundry_output.operation_stage("Writing cubemap bitmaps", start, 0.98)
         message = self._farm.write_cubemap_bitmaps()
         if message:
             self.report({'WARNING'}, message)
             utils.print_warning("\n Cubemap farm cancelled")
             return {"CANCELLED"}
-        end = time.perf_counter()
-        print("\n-----------------------------------------------------------------------")
-        print(f"Cubemaps generated in {utils.human_time(end - start, True)}")
-        print("-----------------------------------------------------------------------")
         self.report({'INFO'}, 'Cubemaps generated')
         return {"FINISHED"}
     

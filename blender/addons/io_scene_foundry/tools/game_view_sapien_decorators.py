@@ -8,7 +8,7 @@ from ..game.sapien_edit_status import Phase
 from .game_view_sapien_decals import Sampler as Base
 
 
-def changed(self=None,context=None,*,scene=None,object_ids=None):
+def changed(self=None,context=None,*,scene=None,object_ids=None,authored=False):
     from . import game_view
     controller=getattr(game_view._live,'sapien_sync',None)
     sampler=getattr(controller,'decorators',None)
@@ -18,19 +18,41 @@ def changed(self=None,context=None,*,scene=None,object_ids=None):
         else:sampler.objects.update(object_ids)
         sampler.dirty=True;sampler.due=time.monotonic()+.2
         sampler.cancel_rebuild()
+        if authored:
+            sampler.cancel_sync()
 
 
 class Sampler(Base):
     def __init__(self, controller):
+        self.sync_cancel = None
         self.rebuild_cancel = None
         self.rebuild_edit = None
         self.rebuild_warning = ''
         super().__init__(controller)
 
     def restore(self):
+        self.cancel_sync()
         self.cancel_rebuild()
         self.rebuild_warning = ''
         super().restore()
+
+    def begin_sync(self):
+        cancelled = self.sync_cancel = Event()
+
+        def check_cancel():
+            if cancelled.is_set():
+                raise CancelledError('A newer Blender decorator draft is waiting.')
+
+        return check_cancel
+
+    def cancel_sync(self):
+        if self.sync_cancel is not None:
+            self.sync_cancel.set()
+
+    def sync_superseded(self):
+        # Resample even if the latest draft equals the cancelled request.
+        self.sent = None
+        self.dirty = True
 
     def can_rebuild(self):
         controller = self.controller

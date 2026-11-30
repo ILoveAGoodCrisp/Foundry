@@ -269,7 +269,7 @@ class NWO_OT_CreateDecoratorCloud(bpy.types.Operator):
             return {'CANCELLED'}
         try:
             from .importer import import_game_instance_geometry
-            import_game_instance_geometry(context, cloud)
+            import_game_instance_geometry(context, cloud, decorator_surface=source)
         except Exception as exc:
             # The placements remain useful and exportable if preview assets are missing.
             self.report({'WARNING'}, f'Created cloud, but could not load its preview: {exc}')
