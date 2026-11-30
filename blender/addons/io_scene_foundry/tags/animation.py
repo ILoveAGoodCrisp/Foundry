@@ -507,6 +507,8 @@ class AnimationTag(AnimationGraphTag):
         metadata: AnimationGraphImportMetadata,
         model: RenderModelTag | None = None,
         additional_models=(),
+        *,
+        recover_missing=False,
     ):
         graph_node_names = [node.name for node in metadata.nodes]
         identity_translation = Vector((0.0, 0.0, 0.0))
@@ -611,7 +613,7 @@ class AnimationTag(AnimationGraphTag):
                 node_data = stripped_graph_nodes.get(utils.remove_node_prefix(name))
             if node_data is None:
                 if utils.remove_node_prefix(name) != 'camera_control':
-                    missing_nodes.append(name)
+                    missing_nodes.append(index)
                 translation = identity_translation.copy()
                 quaternion = identity_rotation.copy()
                 scale = 1.0
@@ -653,11 +655,65 @@ class AnimationTag(AnimationGraphTag):
         #     utils.print_warning(f"Animation import could not match {len(graph_fallback_nodes)} graph nodes to render model defaults. Falling back to additional node data for those nodes.")
         if graph_name_mismatches:
             utils.print_warning(f"Animation import found {len(graph_name_mismatches)} additional node data entries whose names do not match the skeleton node at the same index. Using index order for graph defaults.")
+        if missing_nodes and recover_missing:
+            reference = self._graph_skeleton_reference(defaults)
+            if reference is not None:
+                for index in missing_nodes:
+                    node = defaults[index]
+                    tx, ty, tz, qx, qy, qz, qw, scale = reference[index]
+                    node.translation = Vector((tx, ty, tz)) * 100.0
+                    node.rotation = Quaternion((qw, qx, qy, qz))
+                    node.scale = scale
+                    overlay_defaults[index] = replace(node)
+                missing_nodes.clear()
         if missing_nodes:
             source = "render model or additional node data" if model is not None else "additional node data"
             utils.print_warning(f"Animation import could not match {len(missing_nodes)} graph nodes to {source} defaults. Missing nodes will use identity transforms.")
 
         return defaults, nodes, overlay_defaults
+
+    def _graph_skeleton_reference(self, defaults: list[DefaultAnimationNode]):
+        animations = [animation for animation in self.get_animations()
+                      if animation.frame_count > 0 and animation.composite_index < 0
+                      and animation.animation_type in (AnimationType.BASE, AnimationType.NONE)]
+        animations.sort(key=lambda animation: (animation.name.state != 'idle',
+                                               animation.name.mode not in {'stand', 'combat'}))
+        decode = self.tag.animation_pose_classic if self.game == 'halo1' else self.tag.animation_pose
+        native_defaults = [self._native_default_tuple(node) for node in defaults]
+        for animation in animations:
+            try:
+                frames = decode(animation.index, native_defaults)['frames']
+            except (ValueError, struct.error):
+                continue
+            if frames and len(frames[0]) == len(defaults):
+                utils.print_bullet(f'Using the first frame of {animation.name.data_name} for missing skeleton transforms')
+                return frames[0]
+
+    def build_graph_skeleton(self, armature: bpy.types.Object, metadata: AnimationGraphImportMetadata):
+        skeleton = self._build_default_animation_nodes(metadata, recover_missing=True)
+        defaults, nodes, _ = skeleton
+        local_matrices = {
+            node: import_transform.armature_bone_matrix(
+                Matrix.LocRotScale(
+                    default.translation,
+                    default.rotation.inverted() if self.game == 'halo1' else default.rotation,
+                    Vector.Fill(3, default.scale)),
+                root=node.parent is None)
+            for node, default in zip(nodes, defaults)
+        }
+        world_cache = {}
+        bpy.ops.object.mode_set(mode='EDIT')
+        try:
+            edit_bones = [armature.data.edit_bones.new(node.name) for node in nodes]
+            length = 5 * import_transform.scale_factor()
+            for bone, node in zip(edit_bones, nodes):
+                if node.parent is not None:
+                    bone.parent = edit_bones[node.parent_index]
+                bone.length = length
+                bone.matrix = self._node_world_matrix(node, local_matrices, world_cache)
+        finally:
+            bpy.ops.object.mode_set(mode='OBJECT')
+        return skeleton
 
     def _serialized_tag_bytes(self):
         cache = getattr(self, "_native_serialized_tag_bytes", None)
@@ -4710,6 +4766,89 @@ class AnimationTag(AnimationGraphTag):
                 blender_animation.active_animation_node_index = len(blender_animation.animation_nodes) - 1
 
 
+    def to_camera(self, collection: bpy.types.Collection, animation_filter: str) -> bpy.types.Object | None:
+        from .camera_track import camera_correction_matrix
+
+        metadata = self.import_metadata()
+        if not metadata.nodes:
+            utils.print_warning(f'{self.path}: animation graph has no skeleton nodes')
+            return None
+        self._native_node_usages = metadata.node_usages
+        defaults, _, overlay_defaults = self._build_default_animation_nodes(metadata, recover_missing=True)
+        root_index = next((index for index, node in enumerate(defaults) if node.parent_index < 0), None)
+        if root_index is None:
+            utils.print_warning(f'{self.path}: animation graph has no root node')
+            return None
+
+        animations = self.get_animations()
+        graph = self.to_dict(animations)
+        resource_cache = {}
+        animation_cache = {}
+        animation_filter = animation_filter.replace(' ', ':').casefold()
+        scene_rotation = import_transform.rotation_matrix(self.scene_nwo).to_quaternion()
+        scene_scale = import_transform.scale_factor(self.scene_nwo)
+        camera_rotation = camera_correction_matrix.to_quaternion()
+        camera = None
+        for animation in animations:
+            if (animation.frame_count < 1 or animation.composite_index >= 0
+                    or animation_filter not in animation.name.tag_name.casefold()):
+                continue
+            name = animation.name.data_name
+            try:
+                data = self._build_animation(
+                    animation, defaults, overlay_defaults, graph, None, resource_cache, animation_cache, animations)
+            except (ValueError, struct.error) as error:
+                utils.print_warning(f'{self.path}: skipping camera animation {name!r}: {error}')
+                continue
+            if not data.frame_count or root_index >= data.node_count:
+                continue
+            if camera is None:
+                camera_name = f'{self.tag_path.ShortName}_camera'
+                camera_data = bpy.data.cameras.new(camera_name)
+                camera_data.display_size = 50 * scene_scale
+                camera_data.clip_end = 1000
+                camera = bpy.data.objects.new(camera_name, camera_data)
+                camera.rotation_mode = 'QUATERNION'
+                collection.objects.link(camera)
+                camera.animation_data_create()
+
+            utils.print_step(name)
+            action = bpy.data.actions.new(name)
+            slot = action.slots.new('OBJECT', camera.name)
+            action.use_fake_user = True
+            action.use_frame_range = True
+            action.frame_start = 1
+            action.frame_end = data.frame_count
+            fcurves = utils.get_fcurves(action, slot)
+            curves = [fcurves.new(data_path=path, index=index)
+                      for path, size in (('location', 3), ('rotation_quaternion', 4))
+                      for index in range(size)]
+            previous_rotation = None
+            for frame, (translation, rotation) in enumerate(
+                    zip(data.translations[root_index], data.rotations[root_index]), start=1):
+                location = scene_rotation @ (translation * scene_scale)
+                rotation = (scene_rotation @ rotation @ camera_rotation).normalized()
+                if previous_rotation is not None:
+                    rotation.make_compatible(previous_rotation)
+                previous_rotation = rotation
+                for curve, value in zip(curves, (*location, *rotation)):
+                    point = curve.keyframe_points.insert(frame, value, options={'FAST'})
+                    point.interpolation = 'LINEAR'
+            for curve in curves:
+                curve.update()
+
+            entry = self.scene_nwo.animations.add()
+            entry.name = name
+            entry.frame_start = 1
+            entry.frame_end = data.frame_count
+            track = entry.action_tracks.add()
+            track.object = camera
+            track.action = action
+            camera.animation_data.action = action
+            camera.animation_data.action_slot = slot
+
+        return camera
+
     def to_blender(
         self,
         render_model: str,
@@ -4728,6 +4867,8 @@ class AnimationTag(AnimationGraphTag):
         additional_render_models=(),
         cinematic=False,
         *,
+        graph_skeleton=None,
+        add_biped_controller=False,
         preview_name: str | None = None,
         preview_base_name: str = '',
         preview_skip_final_base_frame: bool = False,
@@ -4744,7 +4885,8 @@ class AnimationTag(AnimationGraphTag):
         if metadata is None:
             raise ValueError('Native animation graph metadata is required')
         self._skeleton_decode_source = None
-        render_model_path = self._resolve_render_model_path(render_model, armature, preview=preview)
+        render_model_path = (self._resolve_render_model_path(render_model, armature, preview=preview)
+                             if graph_skeleton is None else None)
         if not metadata.nodes and self.block_animations.Elements.Count:
             if render_model_path is None:
                 raise ValueError('Animation graph has no skeleton nodes and no model tag was found')
@@ -4764,23 +4906,21 @@ class AnimationTag(AnimationGraphTag):
         self._biped_controller_node = None
         self._biped_controller_frames = {}
         reach_bones = None
-        if preview:
-            if self.game in {'halo1', 'halo2', 'halo3', 'halo3odst'}:
-                from ..legacy.biped_controller import controller_bone
-                controller = controller_bone(armature)
-                if controller is not None:
-                    self._biped_controller_node = Node(controller.name)
-        elif convert_to_reach:
+        if not preview and convert_to_reach:
             from ..tools.animation.legacy_import import prepare_reach_skeleton
             reach_bones = prepare_reach_skeleton(armature)
             if metadata.nodes and metadata.nodes[0].name != reach_bones['pedestal']:
                 self._reach_pedestal_node = Node(reach_bones['pedestal'])
                 self._reach_pedestal_rest = armature.data.bones[reach_bones['pedestal']].matrix_local.copy()
         elif (self.game in {'halo1', 'halo2', 'halo3', 'halo3odst'}
-              and not convert_to_legacy and target_game in {'', self.game}):
-            from ..legacy.biped_controller import ensure_controller
-            self._biped_controller_node = Node(ensure_controller(armature))
-        elif armature is not None:
+              and not convert_to_legacy and (preview or target_game in {'', self.game} or add_biped_controller)):
+            from ..legacy.biped_controller import controller_bone, ensure_controller
+            controller = controller_bone(armature)
+            if add_biped_controller and not preview:
+                self._biped_controller_node = Node(ensure_controller(armature))
+            elif controller is not None:
+                self._biped_controller_node = Node(controller.name)
+        if not preview and armature is not None and self._biped_controller_node is None:
             from ..tools.rigging import ensure_imported_control_shapes
             ensure_imported_control_shapes(armature)
         actions = []
@@ -4802,8 +4942,10 @@ class AnimationTag(AnimationGraphTag):
             model = stack.enter_context(model_context)
             additional_models = [stack.enter_context(RenderModelTag(path=path))
                                  for path in additional_render_models]
-            defaults, native_nodes, overlay_defaults = self._build_default_animation_nodes(
-                metadata, model, additional_models)
+            if graph_skeleton is None:
+                graph_skeleton = self._build_default_animation_nodes(
+                    metadata, model, additional_models, recover_missing=model is None and not preview)
+            defaults, native_nodes, overlay_defaults = graph_skeleton
             shared_static_codec = None
             native_resource_cache = {}
             native_animation_cache = {}
@@ -5181,6 +5323,25 @@ class AnimationTag(AnimationGraphTag):
                 bone_base_matrices[bone] = bone.parent.matrix.inverted_safe() @ bone.matrix
             else:
                 bone_base_matrices[bone] = bone.matrix
+
+        source_basis = import_transform.source_bone_basis(armature.pose.bones)
+        if source_basis:
+            # Express each decoded matrix in the corrected bone and parent axes.
+            rebased_nodes = {node: source_basis[node.pose_bone] for node in valid_nodes
+                             if node.pose_bone in source_basis}
+
+            def rebase_frames(frames):
+                result = {}
+                for frame, pose in frames.items():
+                    result[frame] = pose | {
+                        node: parent_basis @ pose[node] @ bone_basis
+                        for node, (parent_basis, bone_basis) in rebased_nodes.items() if node in pose
+                    }
+                return result
+
+            transforms = rebase_frames(transforms)
+            if base_transforms:
+                base_transforms = rebase_frames(base_transforms)
 
         node_indices = {node: index for index, node in enumerate(nodes)}
         node_usages = node_usages or {}
