@@ -4,7 +4,7 @@
 
 ## Requirements
 - Blender 5.3 or above
-- Windows (Please note Linux users can run Blender through Wine. Windows Arm is supported provided you run the x64 version of Blender)
+- Windows x64 and ARM. Linux users can run Windows Blender through Wine.
 - One or more of the Halo MCC Editing Kits
 
 To install the afformentioned editing kits, you must own the respective MCC title on Steam.
@@ -40,6 +40,7 @@ Foundry only needs to be installed once. Thereafter, you can use Blender to down
 - Soul - Creation of Blender Material Nodes for Halo models
 - [Abstract Ingenuity](https://github.com/Abstract-Ingenuity) - Insight into Halo animation data and debugging
 - [Enash](https://github.com/EnashMods) - Guidance on tag animation resource extraction
+- [ShmeeGrim](https://github.com/TheGrimDealer) - Instanced Decorators Geometry Node improvements
 
 ## Special Thanks
 Testing and reporting bugs:
