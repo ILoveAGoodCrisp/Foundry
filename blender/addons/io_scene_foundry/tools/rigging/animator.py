@@ -482,6 +482,8 @@ def apply_grip(context,arm,side,preset,key=False):
     if preset.startswith('SAVED:'):
         saved=json.loads(arm.get('foundry_grip_poses','{}')).get(preset[6:])
         if not saved: raise ValueError('Saved grip no longer exists')
+        if 'hands' in saved:
+            saved = saved['hands'][side]
         for name,values in saved['bones'].items():
             dest=name[:-2]+'.'+side
             if dest in arm.pose.bones:
@@ -518,7 +520,9 @@ class NWO_OT_GripPose(bpy.types.Operator):
     bl_idname='nwo.grip_pose'
     bl_label='Hand Poses'
     bl_options={'REGISTER','UNDO'}
-    side: bpy.props.EnumProperty(name='Hand',items=[('L','Left',''),('R','Right','')])
+    side: bpy.props.EnumProperty(name='Hand', items=[
+        ('L', 'Left', ''), ('R', 'Right', ''), ('BOTH', 'Both', 'Apply or save the pose for both hands'),
+    ])
     operation: bpy.props.EnumProperty(name='Action',items=[('APPLY','Apply',''),('SAVE','Save Current',''),('DELETE','Delete Saved','')])
     preset: bpy.props.EnumProperty(name='Pose',items=grip_items)
     pose_name: bpy.props.StringProperty(name='Name',default='My Grip')
@@ -533,16 +537,27 @@ class NWO_OT_GripPose(bpy.types.Operator):
     def execute(self,context):
         arm=context.object
         saved=json.loads(arm.get('foundry_grip_poses','{}'))
+        both = self.side == 'BOTH'
+        sides = ('L', 'R') if both else (self.side,)
+        if both and self.operation != 'DELETE' and not all(hand_properties(arm, side) for side in sides):
+            self.report({'WARNING'}, 'Both hands need supported finger controls')
+            return {'CANCELLED'}
         if self.operation=='SAVE':
-            if not self.pose_name.strip(): return {'CANCELLED'}
-            saved[self.pose_name.strip()]=capture_grip(arm,self.side)
+            name = self.pose_name.strip()
+            if not name: return {'CANCELLED'}
+            if both:
+                saved[name] = {'hands': {side: capture_grip(arm, side) for side in sides}}
+            else:
+                saved[name] = capture_grip(arm, self.side)
             arm['foundry_grip_poses']=json.dumps(saved)
         elif self.operation=='DELETE':
             if not self.preset.startswith('SAVED:'):
                 self.report({'WARNING'},'Choose a saved pose'); return {'CANCELLED'}
             saved.pop(self.preset[6:],None); arm['foundry_grip_poses']=json.dumps(saved)
         else:
-            try: apply_grip(context,arm,self.side,self.preset,self.insert_keys)
+            try:
+                for side in sides:
+                    apply_grip(context, arm, side, self.preset, self.insert_keys)
             except ValueError as error:
                 self.report({'WARNING'},str(error)); return {'CANCELLED'}
         return {'FINISHED'}
