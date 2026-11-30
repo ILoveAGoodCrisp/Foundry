@@ -1,0 +1,20 @@
+<Project>
+  <PropertyGroup Condition="'$(MSBuildProjectFullPath)' == '$(MSBuildThisFileDirectory)Foundry.csproj'">
+    <FoundryArm64 Condition="'$(FoundryArm64)' == '' and '$(Configuration)' == 'Release'">true</FoundryArm64>
+    <_FoundryArmWheelsDir Condition="'$(FoundryArmWheelsDir)' == ''">$(MSBuildProjectDirectory)\output\arm64-wheels</_FoundryArmWheelsDir>
+    <_FoundryArmWheelsDir Condition="'$(FoundryArmWheelsDir)' != ''">$(FoundryArmWheelsDir)</_FoundryArmWheelsDir>
+  </PropertyGroup>
+  <Target Name="PrepareFoundryArm64Wheels" BeforeTargets="PreBuildEvent"
+          Condition="'$(MSBuildProjectFullPath)' == '$(MSBuildThisFileDirectory)Foundry.csproj' and '$(DesignTimeBuild)' != 'true' and '$(FoundryArm64)' == 'true'">
+    <Exec WorkingDirectory="$(MSBuildProjectDirectory)"
+          Command="python &quot;$(MSBuildProjectDirectory)\scripts\build_foundry_arm64.py&quot; ensure-wheels --blam-tags=&quot;$(FoundryBlamTagsSource)&quot; --python-libs=&quot;$(FoundryArmPythonLibDir)&quot; --output &quot;$(_FoundryArmWheelsDir)\.&quot;" />
+  </Target>
+  <Target Name="PackageFoundryForWindowsArm64" AfterTargets="PreBuildEvent"
+          Condition="'$(MSBuildProjectFullPath)' == '$(MSBuildThisFileDirectory)Foundry.csproj' and '$(DesignTimeBuild)' != 'true' and '$(FoundryArm64)' != 'false'">
+    <ItemGroup>
+      <_FoundryArmWheel Include="$(_FoundryArmWheelsDir)\blam_tags-*-win_arm64.whl;$(_FoundryArmWheelsDir)\foundry_granny-*-win_arm64.whl" />
+    </ItemGroup>
+    <Exec Condition="'$(FoundryArm64)' == 'true' or '$(FoundryArmWheelsDir)' != '' or '@(_FoundryArmWheel)' != ''" WorkingDirectory="$(MSBuildProjectDirectory)"
+          Command="python &quot;$(MSBuildProjectDirectory)\scripts\build_foundry_arm64.py&quot; package --arm-wheels &quot;$(_FoundryArmWheelsDir)\.&quot; --output &quot;$(MSBuildProjectDirectory)\site\api\v1\extensions&quot;" />
+  </Target>
+</Project>
