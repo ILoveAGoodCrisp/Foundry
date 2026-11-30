@@ -1,5 +1,6 @@
 """Explicit export modes, separate from whether a Granny DLL is loaded."""
 from enum import Enum
+import sysconfig
 from .model import ExportDataError
 
 
@@ -33,6 +34,8 @@ def backend_for_export(legacy, settings=None, override=None):
     backend = ExportBackend(value)
     if bool(legacy) != (backend is ExportBackend.LEGACY):
         raise ExportDataError('The selected export backend is incompatible with this project')
+    if backend.uses_native and sysconfig.get_platform() == 'win-arm64':
+        raise ExportDataError('The Original GR2 writer requires x64 Blender. Select Auto, Rust or Python.')
     return backend
 
 
