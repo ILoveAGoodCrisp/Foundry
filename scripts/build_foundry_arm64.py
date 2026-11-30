@@ -104,7 +104,7 @@ def build_wheels(blam_tags, output, python_libs=None, distributions=ARM64_WHEELS
     platform = sysconfig.get_platform()
     if platform not in {'win-arm64', 'win-amd64'} or sys.version_info[:2] != BLENDER_PYTHON:
         raise ValueError('Run the wheels command with Windows Python 3.13')
-    x64_wheels = select_wheels(ADDON / 'wheels', 'win_amd64')
+    x64_wheels = select_wheels(ADDON / 'wheels', 'win_amd64', distributions=ARM64_WHEELS)
     versions = wheel_versions(x64_wheels)
     cross_compile = platform == 'win-amd64'
     if cross_compile:
@@ -158,7 +158,8 @@ def build_wheels(blam_tags, output, python_libs=None, distributions=ARM64_WHEELS
 
 
 def ensure_wheels(blam_tags, output, python_libs=None):
-    versions = wheel_versions(select_wheels(ADDON / 'wheels', 'win_amd64'))
+    x64_wheels = select_wheels(ADDON / 'wheels', 'win_amd64', distributions=ARM64_WHEELS)
+    versions = wheel_versions(x64_wheels)
     missing = []
     for name in ARM64_WHEELS:
         try:
@@ -184,13 +185,13 @@ def build_codec_helper(output, build):
     subprocess.run(['cmd.exe', '/d', '/c', str(script)], cwd=build, env=env, check=True)
 
 
-def package(blender, arm_wheel_directory, output):
+def package(blender, arm_wheel_directory, output, *, version=None, build_native=False):
     x64_wheels = select_wheels(ADDON / 'wheels', 'win_amd64')
     arm_wheels = select_wheels(arm_wheel_directory, 'win_arm64', wheel_versions(x64_wheels))
     build_extension = runpy.run_path(str(ROOT / 'blender/build/build_extension.py'))
     source_manifest = tomllib.loads((ADDON / 'blender_manifest.toml').read_text(encoding='utf-8'))
     build_features = build_extension['read_build_features'](ADDON)
-    manifest = build_extension['render_manifest'](source_manifest['version'],
+    manifest = build_extension['render_manifest'](version or source_manifest['version'],
         [wheel.name for wheel in x64_wheels + arm_wheels], live_view=build_features['LIVE_VIEW'],
         mantini_standalone=build_features['MANTINI_STANDALONE'])
     platforms = ', '.join(f'"{platform}"' for _, platform in WINDOWS_WHEELS.values())
@@ -202,12 +203,20 @@ def package(blender, arm_wheel_directory, output):
         staged = build / 'io_scene_foundry'
         shutil.copytree(ADDON, staged, ignore=shutil.ignore_patterns('__pycache__', 'wheels', '*.pyc', '*.blend[0-9]*'))
         shutil.copy2(ROOT / 'LICENSE', staged)
+        shutil.copy2(ROOT / 'README.md', staged)
         (staged / 'blender_manifest.toml').write_text(manifest, encoding='utf-8', newline='\n')
         (staged / 'wheels').mkdir()
         for wheel in x64_wheels + arm_wheels:
             shutil.copy2(wheel, staged / 'wheels' / wheel.name)
-        (staged / 'native').mkdir(exist_ok=True)
-        build_codec_helper(staged / 'native' / CODEC_HELPER, build)
+        native = staged / 'native'
+        native.mkdir(exist_ok=True)
+        if build_native:
+            capture_build = [sys.executable, str(ROOT / 'blender/build_game_view_capture.py'), '--output', str(native)]
+            if not build_features['LIVE_VIEW']:
+                capture_build.append('--window-guard-only')
+            subprocess.run(capture_build, check=True)
+            subprocess.run([sys.executable, str(ROOT / 'blender/build_crash_report.py'), '--output', str(native)], check=True)
+        build_codec_helper(native / CODEC_HELPER, build)
         metadata = runpy.run_path(str(staged / 'build_metadata.py'))
         metadata['write_build_metadata'](staged)
         result = build / 'release'
@@ -235,6 +244,8 @@ def main():
     release.add_argument('--blender', default='blender', help='Blender executable or path (default: blender on PATH)')
     release.add_argument('--arm-wheels', type=Path, required=True)
     release.add_argument('--output', type=Path, required=True)
+    release.add_argument('--version', help='Override the version from the source extension manifest')
+    release.add_argument('--build-native', action='store_true', help='Rebuild the window and crash-report helpers')
     args = parser.parse_args()
     try:
         if args.command in {'wheels', 'ensure-wheels'}:
@@ -246,9 +257,10 @@ def main():
             blender = shutil.which(args.blender)
             if blender is None:
                 raise FileNotFoundError(f'Blender executable not found: {args.blender}')
-            package(blender, args.arm_wheels.resolve(), args.output.resolve())
+            package(blender, args.arm_wheels.resolve(), args.output.resolve(),
+                    version=args.version, build_native=args.build_native)
     except (BadZipFile, KeyError, OSError, ValueError, subprocess.CalledProcessError) as error:
-        parser.exit(1, f'{error}\n')
+        parser.exit(1, f'Foundry ARM64 build error: {error}\n')
 
 
 if __name__ == '__main__':
