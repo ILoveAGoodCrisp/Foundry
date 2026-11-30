@@ -8,7 +8,7 @@ from ..animation_events import (OBJECT_FUNCTION_ITEMS, WRINKLE_FACE_REGIONS,
                                 frame_event_items_for_game, object_function_identifier)
 from ..constants import get_named_color, POSE_CONTROL_PANEL_ITEMS
 
-from ..tools.asset_types import asset_type_items
+from ..tools.asset_types import ANIMATION_GRAPH_TYPES, asset_type_items
 from ..icons import get_icon_id
 from .. import utils
 from ..runtime_state import scene_boolean
@@ -3330,10 +3330,7 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
     asset_animation_type: bpy.props.EnumProperty(
         name="Animation Type",
         options=set(),
-        items=[
-            ("first_person", "First Person", "For creating a first person animation graph"),
-            ("standalone", "Standalone", "For creating a standalone animation graph, e.g. for use in a vingette"),
-        ]
+        items=ANIMATION_GRAPH_TYPES,
     )
 
     forward_direction: bpy.props.EnumProperty(
