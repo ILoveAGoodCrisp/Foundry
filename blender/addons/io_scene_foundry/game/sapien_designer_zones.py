@@ -1,18 +1,30 @@
 """Guarded live designer definitions; resource/object refresh is explicit."""
 from copy import copy, deepcopy
+from dataclasses import dataclass
 from pathlib import Path
 import struct
+from typing import Callable
 
 from .sapien_authoring import Memory
 from .sapien_objective_tree import Layout, PendingEdit
 from .sapien_script_point_sets import Staging
 from .sapien_mission import references
+from .sapien_staging import Arena
 from . import sapien_ai_tree as tree, sapien_sync_native as native
 from ..tags import scenario_designer_zones as tags
 from ..tags.backend import read_only_tags
 from ..tags.scenario import ScenarioDocument
 
 DEFINITION = 'scenario_designer_zone_block'
+
+
+@dataclass(frozen=True)
+class DesignerPublication:
+    guards: list
+    writes: list
+    refresh: bool
+    retiring: int
+    committed: Callable[[bool], None]
 
 
 class DesignerZones(Memory):
@@ -66,7 +78,8 @@ class DesignerZones(Memory):
             self.current = edit.before
         return doc
 
-    def apply(self, edit, client, deadline, *, action=None, undo=False, zone_edit=None):
+    def apply(self, edit, client, deadline, *, action=None, undo=False, zone_edit=None, publish_zones=None,
+              pending_triggers=None):
         self.check();self.query(deadline)
         if self.accepted == edit and not action and not undo:return ''
         try:
@@ -74,7 +87,8 @@ class DesignerZones(Memory):
             if zone_edit:
                 from ..tags import scenario_zone_sets
                 scenario_zone_sets.stage(doc, zone_edit, allow_unbuilt=True,
-                                        designer_names=tuple('' if r.deleted else r.name for r in edit.after.rows))
+                                        designer_names=tuple('' if r.deleted else r.name for r in edit.after.rows),
+                                        pending_triggers=pending_triggers)
             available = self.available(doc)
             loader = self.placements.palette_loader
             tags.stage(doc, edit, available=available)
@@ -100,10 +114,14 @@ class DesignerZones(Memory):
             loader.dependencies.validate(requested, deadline, lambda p: tags.path_key(p) in loader.loaded or
                                          any(tags.path_key(p) in rows[1] for rows in loader.available.values()))
         self.capture(deadline)
+        activated = False
         if changed or removed:
             mapping = {i: None if i >= len(desired.rows) or desired.rows[i].deleted else i for i, r in enumerate(self.current.rows) if not r.deleted}
             retired = sum(1 << i for i, target in mapping.items() if target is None)
-            if retired:
+            if retired and publish_zones is not None:
+                if any((row.required | row.forbidden) & retired for row in zone_edit.after.sets):
+                    raise PendingEdit('A zone set still uses a retired designer zone. Clear that membership before deleting it.')
+            elif retired:
                 zone_addresses, _ = self.block(self.root+0xac, 316, 48)
                 zw = getattr(self.session, 'sapien_authoring_state', {}).get('zone_sets')
                 live_zones = {r.uid for r in zw.current.sets} if zw else None
@@ -118,22 +136,37 @@ class DesignerZones(Memory):
                 node = deepcopy(self.nodes[len(nodes)]);node.strings[0] = ''
                 for path in node.children:node.children[path] = []
                 nodes.append(node)
-            p = self.process;slot = p.sapien_sync_callback+native.SCRATCH
-            header = self.root+0x740;old = p.read(header, 12);p.write(slot, bytes(8)+old[8:])
+            header = self.root + 0x740
+            old = self.process.read(header, 12)
+            arena = Arena(self, capacity=1)
             try:
-                self.staging.operations([(1, slot, len(nodes), 0, 0)], deadline)
-                self.staging.fill([(slot, nodes)], deadline)
-                native.exchange(self.session, self.expected, list(dict(guards).items()), writes+[(header, old, p.read(slot, 12))], deadline,
-                                refresh_designers=bool(content))
-                p.write(slot, old);self.current = desired
-                self.placements.palette_loader.refresh()
+                detached = arena.allocate(len(nodes), 188, old[8:], deadline, limit=32)
+                self.staging.fill([(detached.slot, nodes)], deadline)
+
+                def committed(zone_activated):
+                    nonlocal activated
+                    arena.published(detached, old)
+                    self.current = desired
+                    activated = zone_activated
+
+                publication = DesignerPublication([*guards, *arena.guards],
+                                                  [*writes, (header, old, detached.header)],
+                                                  bool(content), retired, committed)
+                if publish_zones is None:
+                    native.exchange(self.session, self.expected, publication.guards, publication.writes,
+                                    deadline, refresh_designers=publication.refresh)
+                    committed(False)
+                else:
+                    publish_zones(publication)
             finally:
-                if not getattr(p, 'sapien_sync_uncertain', False):self.staging.operations([(1, slot, 0, 0, 0)], deadline)
+                arena.close(deadline)
+            self.placements.palette_loader.refresh()
         if action == 'APPLY' or undo and content:
-            # HS invokes the native designer-zone reconciliation on the engine
-            # update thread; it does not compile any scenario scripts.
-            import time
-            client.request('(designer_zone_sync)', max(.001, deadline-time.monotonic()))
+            # A joint activation has already reconciled the intended mask.
+            # A second designer sync would reload the editor's previous mask.
+            if not activated:
+                import time
+                client.request('(designer_zone_sync)', max(.001, deadline-time.monotonic()))
             self.placements.rebind_poses()
         self.query(deadline);self.capture(deadline);self.accepted = edit
         return 'Designer-zone definitions updated in Sapien.'

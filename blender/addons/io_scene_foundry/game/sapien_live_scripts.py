@@ -255,7 +255,7 @@ class CompiledMemory(Memory):
         addresses, definition = self.rows(self.root + offset, spec)
         live = [(self.name(address, definition), address) for address in addresses]
         saved = list(block(root, 'thespian'))
-        # Blender leaves retired native slots as tombstones until reload.
+        # Unused retired slots have empty names until reuse or reload.
         # Sapien binds performance scripts by name regardless of root order.
         named = {name: address for name, address in live if name}
         disk = {value(row, 'name'): row for row in saved}

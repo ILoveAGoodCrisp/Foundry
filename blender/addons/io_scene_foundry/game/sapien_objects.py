@@ -168,7 +168,7 @@ class Placements(Memory):
         if edit == self.accepted: return ''
         if any(p.identifier is None for p in edit.placements): raise PendingEdit('Assign an identity before syncing a new placement')
         doc = self.baseline(edit)
-        try: edits.stage(doc, edit, check_trigger_anchors=False)
+        try: edits.stage(doc, edit, check_trigger_anchors=False, remap_scenery_actions=False)
         except (ValueError, KeyError, IndexError, FileNotFoundError) as exc: raise PendingEdit(str(exc)) from exc
         for name, (palette, baseline) in self.held_baselines.items():
             if placement_snapshot(doc, name, palette) != baseline:
@@ -190,6 +190,15 @@ class Placements(Memory):
                     raise PendingEdit(f'{point.name} uses its compiled BSP pose. {BSP_POSE}')
         changed, folder_keys = placement_changes(self.model, desired)
         state = getattr(self.session, 'sapien_authoring_state', {})
+        scenery_writes, scenery_guards = (), ()
+        if any(self.model[k].block == 'scenery' for k in changed & self.model.keys()):
+            from .sapien_performances import placement_renames
+            try:
+                scenery_writes, scenery_guards = placement_renames(self, desired, deadline)
+            except PendingEdit:
+                raise
+            except ValueError as exc:
+                raise PendingEdit(str(exc)) from exc
         triggers = state.get('triggers') if changed else None
         if changed and triggers is None and state.get('trigger_bind_error'):
             from .sapien_triggers import guard_unbound_replacement
@@ -323,7 +332,7 @@ class Placements(Memory):
                                  index if point and point.unique_name else -1)
                 touched.add('object names')
         # Capture current native hidden state, keeping unaffected instances.
-        guards, jobs, requests = [*device_plan.guards, *trigger_guards], [], []
+        guards, jobs, requests = [*device_plan.guards, *trigger_guards, *scenery_guards], [], []
         if 'object names' in touched:
             guards.extend(name_guards)
         p = self.process
@@ -373,14 +382,14 @@ class Placements(Memory):
             at = self.root+offset; old = p.read(at, 12)
             jobs.append((name, at, old))
             requests.append((len(nodes[name]), stride, old[8:], block_definition('reach', name)['max_count']))
-        if len(dict(guards))+len(jobs)+len(folder_writes)+len(trigger_writes)+sum(len(self.palettes[desired[k].block][1].get(key(desired[k].definition), (0, 0, ()))[2])
+        if len(dict(guards))+len(jobs)+len(folder_writes)+len(trigger_writes)+len(scenery_writes)+sum(len(self.palettes[desired[k].block][1].get(key(desired[k].definition), (0, 0, ()))[2])
                                          for k in changed if k in desired) > native.MAX_ROWS:
             raise PendingEdit('Too many placement guards for a live transaction; save and reload this edit')
         with ExitStack() as cleanup:
             palette_stage = self.palette_loader.stage(pending_palettes, deadline)
             cleanup.callback(palette_stage.close, deadline)
             guards.extend(palette_stage.guards)
-            if len(dict(guards))+len(jobs)+len(folder_writes)+len(trigger_writes)+len(palette_stage.writes)+sum(len(self.palettes[desired[k].block][1].get(key(desired[k].definition), (0, 0, ()))[2])
+            if len(dict(guards))+len(jobs)+len(folder_writes)+len(trigger_writes)+len(scenery_writes)+len(palette_stage.writes)+sum(len(self.palettes[desired[k].block][1].get(key(desired[k].definition), (0, 0, ()))[2])
                     for k in changed if k in desired) > native.MAX_ROWS:
                 raise PendingEdit('Too many palette guards for a live transaction; save and reload this edit')
             arena = None
@@ -391,7 +400,7 @@ class Placements(Memory):
                 staged = arena.allocate_many(requests, deadline)
                 self.staging.fill([(item.slot, nodes[name]) for item, (name, _, _) in zip(staged, jobs)], deadline)
                 guards.extend(arena.guards)
-            writes = [*palette_stage.writes, *folder_writes, *trigger_writes]
+            writes = [*palette_stage.writes, *folder_writes, *trigger_writes, *scenery_writes]
             staged_by_name = {}
             for item, (name, at, old) in zip(staged, jobs):
                 writes.append((at, old, item.header))

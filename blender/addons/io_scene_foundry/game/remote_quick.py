@@ -144,6 +144,34 @@ SET_DRESSING_DIAGNOSTICS = tuple(action for action, _, _ in _set_dressing_debug)
 for _key, _label, _variable in _set_dressing_debug:
     _toggle(_key, _label, _variable, games=frozenset({'reach'}))
 
+# Reach audio overlays are temporary debugger state. Each control changes only
+# its own global, so hiding an overlay does not affect the other audio views.
+_audio_debug = (
+    ('AUDIO_ACOUSTIC_SECTORS', 'Acoustic Sectors', 'render_debug_acoustic_sectors'),
+    ('AUDIO_ACOUSTICS', 'Acoustic Diagnostics', 'debug_acoustics'),
+    ('AUDIO_DEBUG', 'Sound Diagnostics', 'debug_sound'),
+    ('AUDIO_CHANNELS', 'Sound Channels', 'debug_sound_channels'),
+    ('AUDIO_LOOPING', 'Looping Sounds', 'debug_looping_sound'),
+    ('AUDIO_SPATIALIZED', 'Spatialized Sounds', 'debug_sound_spatialized'),
+    ('AUDIO_LISTENERS', 'Sound Listeners', 'debug_sound_listeners'),
+    ('AUDIO_REVERB', 'Reverb', 'debug_sound_reverb'),
+    ('AUDIO_ENVIRONMENT', 'Sound Environment Parameters', 'debug_sound_environment_parameters'),
+)
+AUDIO_DIAGNOSTICS = tuple(action for action, _, _ in _audio_debug)
+for _key, _label, _variable in _audio_debug:
+    _toggle(_key, _label, _variable, games=frozenset({'reach'}))
+
+# Tokens match substrings in Reach's native sound channel display.
+AUDIO_CHANNEL_CLASSES = (
+    ('ALL', 'All Channels', 'Match every sound class'),
+    ('projectile', 'Projectiles', ''), ('weapon', 'Weapons', ''), ('object', 'Objects', ''),
+    ('particle', 'Particles', ''), ('unit', 'Units', ''), ('unit_dialog', 'Unit Dialogue', ''),
+    ('vehicle', 'Vehicles', ''), ('device', 'Devices', ''), ('music', 'Music', ''),
+    ('ambient', 'Ambience', ''), ('dialog', 'Dialogue', ''), ('surr', 'Surround Tails', ''),
+    ('first', 'First Person', ''),
+)
+AUDIO_FILTER_ACTIONS = ('AUDIO_FILTER_SHOW', 'AUDIO_FILTER_HIDE')
+
 
 # Animation globals from the installed kits' hs_doc.txt files.
 for _key, _label, _variable, _games in (
@@ -276,6 +304,9 @@ def _bsp_prerequisites(game, action):
 
 # Keep the useful diagnostic families compact in the UI. These are boolean
 # globals from each kit's hs_doc; numeric selectors are not boolean toggles.
+_toggle('THESPIAN_DEBUG', 'Thespian Performances', 'debug_performances',
+        games=frozenset({'reach'}), group='GAMEPLAY')
+
 AI_DIAGNOSTICS = {
     'Actors & Behavior': ('AI_CURRENT_STATE', 'AI_DETAILED_STATE', 'AI_VITALITY', 'AI_NAMES',
         'AI_ORDERS', 'AI_BEHAVIOR_SELECTED', 'AI_BEHAVIOR', 'AI_COMMAND_SCRIPTS',
@@ -287,9 +318,10 @@ AI_DIAGNOSTICS = {
         'AI_TARGETS_ALL', 'AI_PROPS', 'AI_PROP_WEB', 'AI_THREATS', 'AI_AUDIBILITY'),
     'Combat & Firing': ('FIRING', 'AI_FIRING_INFO', 'AI_FIRING_INDEX', 'AI_EVALUATIONS',
         'AI_EVALUATIONS_TEXT', 'AI_AIMING', 'AI_SHOOTING', 'AI_BURSTS', 'AI_GRENADES_DEBUG',
-        'AI_DANGER_ZONES', 'AI_COMBAT_RANGE'),
+        'AI_DANGER_ZONES', 'AI_COMBAT_RANGE', 'AI_DYNAMIC_FIRING_POSITIONS'),
     'Navigation & Hints': ('AI_SECTORS', 'AI_SECTOR_BSPS', 'AI_NON_WALKABLE', 'AI_LINKS',
-        'AI_USER_HINTS', 'AI_HINTS', 'AI_HINTS_ALL', 'AI_NAV_HINTS', 'AI_HINTS_DETAILED'),
+        'AI_USER_HINTS', 'AI_HINTS', 'AI_HINTS_ALL', 'AI_NAV_HINTS', 'AI_HINTS_DETAILED', 'AI_FLIGHT_HINTS'),
+    'Mission AI': ('AI_PATROL_ROUTES', 'AI_PATROL_STATE', 'AI_FORMATIONS', 'THESPIAN_DEBUG'),
     'Dialogue': ('AI_SPEECH', 'AI_DIALOGUE', 'AI_DIALOGUE_QUEUE', 'AI_DIALOGUE_RECORDS'),
 }
 for _key, _label, _suffix, _games in (
@@ -334,12 +366,17 @@ for _key, _label, _suffix, _games in (
     ('AI_GRENADES_DEBUG', 'Grenades', 'grenades', GAMES),
     ('AI_DANGER_ZONES', 'Danger Zones', 'danger_zones', GAMES),
     ('AI_COMBAT_RANGE', 'Combat Range', 'combat_range', LATER),
+    ('AI_DYNAMIC_FIRING_POSITIONS', 'Dynamic Firing Positions', 'dynamic_firing_positions', frozenset({'reach'})),
     ('AI_SECTORS', 'Pathfinding Sectors', 'sectors', GAMES - CORINTH),
     ('AI_SECTOR_BSPS', 'Sector BSPs', 'sector_bsps', GAMES - CORINTH),
     ('AI_LINKS', 'Pathfinding Links', 'links', GAMES - CORINTH),
     ('AI_USER_HINTS', 'User Hints', 'user_hints', GAMES),
     ('AI_NAV_HINTS', 'Navigation Hints', 'hints', GAMES),
     ('AI_HINTS_DETAILED', 'Detailed Hints', 'hints_detailed', LATER),
+    ('AI_FLIGHT_HINTS', 'Area Flight Hints', 'area_flight_hints', frozenset({'reach'})),
+    ('AI_PATROL_ROUTES', 'Squad Patrol Routes', 'squad_patrol', frozenset({'reach'})),
+    ('AI_PATROL_STATE', 'Squad Patrol State', 'squad_patrol_state', frozenset({'reach'})),
+    ('AI_FORMATIONS', 'Squad Formations', 'formations', frozenset({'reach'})),
     ('AI_SPEECH', 'Speech', 'speech', GAMES),
     ('AI_DIALOGUE', 'Dialogue', 'dialogue', GAMES),
     ('AI_DIALOGUE_QUEUE', 'Dialogue Queue', 'dialogue_queue', GAMES),
@@ -349,7 +386,7 @@ for _key, _label, _suffix, _games in (
             master=None if _key == 'AI_RENDER' else 'ai_render', games=_games, group='GAMEPLAY')
 
 AI_TOGGLES = frozenset(action for actions in AI_DIAGNOSTICS.values() for action in actions
-                      if action != 'AI_PATHS_ALL') | {'AI_RENDER', 'AI_ALL_ACTORS', 'AI_INACTIVE'}
+                      if _toggle_masters.get(action) == 'ai_render') | {'AI_RENDER', 'AI_ALL_ACTORS', 'AI_INACTIVE'}
 
 
 def _ai_prerequisites(action):
@@ -422,6 +459,10 @@ SPECIAL = {
     'INSERTION_POINT': ('Set Insertion Point', 'SCENARIO', 'Set the game insertion point index', LATER),
     'AI_SELECT': ('Select Squad', 'GAMEPLAY', 'Select a squad from the loaded scenario for AI diagnostics; turns off All Actors', GAMES),
     'AI_SQUAD_ROUTE': ('Show Squad Route', '', 'Show the selected squad’s current and failed paths and destinations', frozenset({'reach'})),
+    'AUDIO_FILTER_SHOW': ('Show Channel Family…', 'DISPLAY',
+                          'Include matching channels in the sound channel display', frozenset({'reach'})),
+    'AUDIO_FILTER_HIDE': ('Hide Channel Family…', 'DISPLAY',
+                          'Exclude matching channels from the sound channel display', frozenset({'reach'})),
     'SCREENSHOT': ('Take Screenshot', '', 'Save a screenshot, optionally importing an image reference into Blender', GAMES),
     'CHEAT_PLAYER_CAMOUFLAGE_ON': ('Enable Active Camouflage (Player 1)', 'CHEATS',
                                   'Give the first player active camouflage', GAMES),
@@ -475,7 +516,8 @@ def toggle_changes(game, action, enabled):
     return changes
 
 
-def command(game, action, *, factor=1.0, slot='1', pid=0, destination='', scenario='', difficulty='normal', players=1, enabled=None, squad='', insertion_point=None):
+def command(game, action, *, factor=1.0, slot='1', pid=0, destination='', scenario='', difficulty='normal',
+            players=1, enabled=None, squad='', insertion_point=None, sound_class='ALL'):
     if not available(game, action):
         raise ValueError('This quick command is not available for the selected game')
     state = toggle_read(game, action)
@@ -489,6 +531,13 @@ def command(game, action, *, factor=1.0, slot='1', pid=0, destination='', scenar
         expression = f'({halo1_debug.GAINS[action][1]} {factor:.9g})'
     elif action == 'INSERTION_POINT':
         expression = insertion_command(insertion_point)
+    elif action in AUDIO_FILTER_ACTIONS:
+        from .reach_model import quote
+        if sound_class not in {key for key, _, _ in AUDIO_CHANNEL_CLASSES}:
+            raise ValueError('Choose a sound channel family.')
+        pattern = '' if sound_class == 'ALL' else sound_class
+        visible = 'true' if action == 'AUDIO_FILTER_SHOW' else 'false'
+        expression = f'(sound_class_show_channel {quote(pattern)} {visible})'
     elif action in AI_TOGGLES or action in BSP_TOGGLES:
         value = ('true' if enabled else 'false') if enabled is not None else f'(not {state})'
         expression = f'(set {state} {value})'

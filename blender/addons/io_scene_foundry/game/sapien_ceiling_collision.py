@@ -22,6 +22,7 @@ DESIGN = 0x73646474
 SUFFIX = '.structure_design'
 CEILING_ROWS = 0x40
 MOPP_ROWS = 0x34
+DESIGN_VARIANT_OVERRIDE = 0x2266284
 
 
 @dataclass
@@ -40,22 +41,48 @@ class Collision:
         self.bindings = {}
         self.preview_files = None
 
-    def targets(self, paths):
+    def targets(self, paths, deadline):
         memory, p = self.memory, self.process
         offset, stride = memory.layout['structure designs']
+        if (offset, stride) != (0x5c, 32):
+            raise PendingEdit('Unverified Reach structure design reference layout.')
         rows, guards = memory.block(memory.root + offset, stride, 128)
         wanted = {key(path).removesuffix(SUFFIX): path for path in paths}
         found = {path: [] for path in paths}
-        for address in rows:
-            reference = p.read(address, 16)
-            group, _, length, datum = struct.unpack('<4I', reference)
-            if group != DESIGN or not length:
-                continue
-            checked = []
-            name = reference_name(memory, reference, checked, group=DESIGN, label='structure design')
-            if name in wanted:
-                found[wanted[name]].append((address, datum))
-                guards.extend(((address, reference), *checked))
+        candidates = []
+        for index, address in enumerate(rows):
+            pair = p.read(address, stride)
+            matches, checked = {}, []
+            for slot in (0, 16):
+                reference = pair[slot:slot + 16]
+                group, _, length, datum = struct.unpack('<4I', reference)
+                if group != DESIGN or not length:
+                    continue
+                name = reference_name(memory, reference, checked, group=DESIGN, label='structure design')
+                if name in wanted and datum != 0xffffffff:
+                    matches[slot] = (wanted[name], address + slot, datum)
+            if matches:
+                candidates.append((index, address, matches))
+                guards.extend(((address, pair), *checked))
+        if not candidates:
+            return found, guards
+
+        # The native selector also considers the seam references and the
+        # editor's design-variant override. Guard both until publication.
+        seam_refs = memory.root + offset + 12
+        variant = p.base + DESIGN_VARIANT_OVERRIDE
+        guards.extend(((seam_refs, p.read(seam_refs, 32)), (variant, p.read(variant, 4))))
+        for start in range(0, len(candidates), 64):
+            batch = candidates[start:start + 64]
+            slots = native.exchange(memory.session, memory.expected, guards, (), deadline, operations=[
+                (native.ACTIVE_CEILING_DESIGN, memory.root, index, address, 0) for index, address, _ in batch
+            ])
+            for slot, (_, _, matches) in zip(slots, batch, strict=True):
+                if slot not in (0, 16):
+                    raise PendingEdit('Sapien returned an unknown structure design reference.')
+                if slot in matches:
+                    path, address, datum = matches[slot]
+                    found[path].append((address, datum))
         return found, guards
 
     def loaded(self, path, datum):
@@ -144,20 +171,16 @@ class Collision:
                 self.source, tags_root=self.tags_root, game='reach', must_exist=True) as scenario:
             protected = {(row.name, row.kind) for row in boundaries.read(scenario).ceilings}
             inspected = set()
-            for row in scenario.block(scenario.tag.root(), 'structure designs'):
-                for field in ('structure design', 'local structure design'):
-                    ref = scenario.reference(row, field)
-                    if ref is None:
-                        continue
-                    path = dependency_path(self.tags_root, ref.RelativePathWithExtension)
-                    if (field == 'structure design' and path in paths) or path in inspected or not path.is_file():
-                        continue
-                    inspected.add(path)
-                    with TagDocument(path, tags_root=path.parent, game='reach', must_exist=True) as design:
-                        for item in design.block(edit.physics(design), edit.CEILINGS):
-                            name = str(design.value(item, 'name') or '')
-                            kind = design.required_field(item, 'type').options().current
-                            protected.add((name, kind))
+            for ref in edit.design_references(scenario):
+                path = dependency_path(self.tags_root, ref.RelativePathWithExtension)
+                if path in paths or path in inspected or not path.is_file():
+                    continue
+                inspected.add(path)
+                with TagDocument(path, tags_root=path.parent, game='reach', must_exist=True) as design:
+                    for item in design.block(edit.physics(design), edit.CEILINGS):
+                        name = str(design.value(item, 'name') or '')
+                        kind = design.required_field(item, 'type').options().current
+                        protected.add((name, kind))
             return protected
 
     def apply(self, drafts, reads, deadline, *, overrides=(), current=lambda: True):
@@ -175,14 +198,16 @@ class Collision:
         memory.check()
         wanted = tuple(self.prepare(drafts, reads))
         paths = tuple(path for path, _, _, _ in wanted)
-        targets, guards = self.targets(paths)
+        targets, guards = self.targets(paths, deadline)
         previous = set()
         identities = {}
         staged = []
         for path, data, collision, _ in wanted:
             owners = {datum for _, datum in targets[path]}
+            if not owners:
+                raise PendingEdit(f'{Path(path).name} is inactive in the current Sapien zone set and design variant.')
             if len(owners) != 1:
-                raise PendingEdit(f'Load a zone set that uses {Path(path).name} before previewing its collision.')
+                raise PendingEdit(f'Sapien loaded multiple copies of {Path(path).name}. Reload Live View before previewing.')
             current, = owners
             binding = self.bindings.get(path) or Binding(current, current, path)
             if binding.active != current:
@@ -199,7 +224,7 @@ class Collision:
 
         if staged:
             # Loading a tag can change the table and invalidate any cached addresses.
-            targets, guards = self.targets(paths)
+            targets, guards = self.targets(paths, deadline)
             writes = []
             for path, binding, target, datum, collision in staged:
                 addresses = targets[path]

@@ -14,6 +14,7 @@ from .sapien_objective_tree import Layout, PendingEdit
 from .sapien_edit_status import RebuildRequired, ReloadRequired
 from .sapien_script_point_sets import Staging
 from .sapien_mission import references
+from .sapien_staging import Arena
 from . import sapien_ai_tree as tree, sapien_sync_native as native
 from ..tags import scenario_zone_sets as tags
 from ..tags.backend import read_only_tags
@@ -91,10 +92,10 @@ class ZoneSets(Memory):
             self.slots = [ids.get(k, k) for k in self.slots];self.current = edit.before
         return base
 
-    def patch_trigger_document(self, doc, ids):
+    def patch_trigger_document(self, doc, ids, *, catalog=None):
         """Let the trigger writer validate names against the authored namespace."""
         rows = block(doc.tag.root(), 'zone sets');rows.clear()
-        for entry in self.current.sets:rows[rows.add()].field('name').set(entry.name)
+        for entry in (catalog or self.current).sets:rows[rows.add()].field('name').set(entry.name)
         if self.triggers:
             names = dict(zip(self.triggers.live_ids, self.triggers.names))
             for uid, row in zip(ids, block(doc.tag.root(), 'trigger volumes')):
@@ -133,15 +134,32 @@ class ZoneSets(Memory):
         self.audibility_preview = True
         return 'Audibility preview enabled for the loaded zone set.'
 
-    def apply(self, edit, deadline, *, action=None, client=None, undo=False, designer_names=None):
+    def restore_activation_mask(self, index, authored, excluded, deadline):
+        try:
+            addresses, guards = self.block(self.root + 0xac, 316, 48)
+            native.exchange(self.session, self.expected, guards,
+                            [(addresses[index] + 0x120, struct.pack('<I', authored | excluded),
+                              struct.pack('<I', authored))], deadline)
+        except Exception:
+            self.process.sapien_sync_uncertain = True
+            raise
+
+    def apply(self, edit, deadline, *, action=None, client=None, undo=False, designer_names=None, designer_update=None,
+              trigger_edit=None, placements=None):
         self.check();self.query()
         if action and action[0] == 'AUDIBILITY':
+            if designer_update is not None or trigger_edit is not None:
+                raise PendingEdit('Apply the zone-set membership before previewing audibility.')
             return self.preview_audibility(client, deadline)
         try:
             base = self.baseline(edit, designer_names)
             doc = copy(self.document);doc._tag = doc.api.TagFile.read_from_bytes(self.documents[base.revision])
-            desired = tags.stage(doc, edit, allow_unbuilt=True, designer_names=designer_names).catalog
+            pending = trigger_edit.pending_changes() if trigger_edit is not None else None
+            desired = tags.stage(doc, edit, allow_unbuilt=True, designer_names=designer_names,
+                                 pending_triggers=pending).catalog
         except ValueError as exc:raise PendingEdit(str(exc)) from exc
+        if designer_update is not None and desired.sets == self.current.sets:
+            raise PendingEdit('The joint designer-zone update needs its replacement membership.')
         self.query()
         old_by_id, desired_by_id = ({r.uid: r for r in c.sets} for c in (self.current, desired))
         if any(row.cinematics != old_by_id[uid].cinematics for uid, row in desired_by_id.items() if uid in old_by_id):
@@ -170,7 +188,18 @@ class ZoneSets(Memory):
                 if undo:activating, target = True, self.active_uid
                 elif not activating:raise PendingEdit('Loaded-set membership is staged. Choose Activate to apply it without an unexpected unload.')
                 replacing_active = True
-        if self.accepted == edit and not action and not undo:return ''
+        retiring = designer_update.retiring if designer_update is not None else 0
+        if self.active_designers & retiring and not activating:
+            raise PendingEdit('Choose Activate to unload the retiring designer zones with their replacement.')
+        excluded = 0
+        if activating:
+            row = desired_by_id[target]
+            names = designer_names if designer_names is not None else desired.designers
+            # Reach can register unnamed native slots on a fresh load too.
+            # Preserve authored masks that already explicitly use such slots.
+            unnamed = sum(1 << i for i, name in enumerate(names) if not name)
+            excluded = (retiring | unnamed) & ~(row.required | row.forbidden)
+        if self.accepted == edit and not action and not undo and designer_update is None:return ''
         self.capture(deadline)
         if desired.sets != self.current.sets:
             desired_slots = self.slots + [r.uid for r in desired.sets if r.uid not in self.slots]
@@ -197,6 +226,11 @@ class ZoneSets(Memory):
                 origin = uid if uid in self.slots else row.template
                 node = deepcopy(self.nodes[self.slots.index(origin)]) if origin in self.slots else tree.from_tag(self.layout, source_rows[uid], DEFINITION)
                 tree.set_fields(self.layout, node, source_rows[uid], ('name', 'name string', *AUTHORED, 'runtime bsp zone flags', 'sruntime tructure design zone flags'))
+                if uid == target and excluded:
+                    # Removing a required bit alone leaves an already-loaded
+                    # optional zone in Reach's active mask. During the switch
+                    # explicitly forbid retiring slots so their state unloads.
+                    struct.pack_into('<I', node.raw, 0x120, row.forbidden | excluded)
                 struct.pack_into('<i', node.raw, 0x128, desired_slots.index(row.previous) if row.previous else -1)
                 prior = old_by_id.get(origin)
                 if prior is None or prior.bsps != row.bsps:
@@ -215,34 +249,71 @@ class ZoneSets(Memory):
             # were checked by the tag planner. Existing trigger geometry stays.
             renamed_triggers = []
             changes = tags.renames(self.current, desired)
+            retired = frozenset(name for name, destination in changes.items() if destination is None)
             if self.triggers and changes:
                 self.triggers.capture()
                 for i, name in enumerate(self.triggers.names):
                     b = tags.triggers.parse(name)
                     if b.kind not in ('PREPARE', 'COMMIT') or b.zone.casefold() not in changes:continue
                     new = changes[b.zone.casefold()]
-                    if new is None:raise PendingEdit(f'Trigger {name} still uses the removed zone set.')
+                    if new is None:
+                        if trigger_edit is None:
+                            raise PendingEdit(f'Trigger {name} still uses the removed zone set.')
+                        continue
                     prefix = name[:name.index(':')+1];name = prefix+new+(':'+b.suffix if ':' in name[len(prefix):] else '')
                     renamed_triggers.append((i, name))
-                self.triggers.staging.intern([n for _, n in renamed_triggers], deadline)
-                for i, name in renamed_triggers:
-                    n = self.triggers.nodes[i];guards.append((n.address, bytes(n.raw[:4])))
-                    writes.append((n.address, bytes(n.raw[:4]), struct.pack('<I', self.triggers.staging.strings[name])))
-            p = self.process;slot = p.sapien_sync_callback+native.SCRATCH
-            header = self.root+0xac;old = p.read(header, 12);p.write(slot, bytes(8)+old[8:])
+                if trigger_edit is None:
+                    self.triggers.staging.intern([n for _, n in renamed_triggers], deadline)
+                    for i, name in renamed_triggers:
+                        n = self.triggers.nodes[i];guards.append((n.address, bytes(n.raw[:4])))
+                        writes.append((n.address, bytes(n.raw[:4]), struct.pack('<I', self.triggers.staging.strings[name])))
+            header = self.root + 0xac
+            old = self.process.read(header, 12)
+            arena = Arena(self, capacity=1)
             try:
-                self.staging.operations([(1, slot, len(nodes), 0, 0)], deadline)
-                self.staging.fill([(slot, nodes)], deadline)
-                native.exchange(self.session, self.expected, list(dict(guards).items()), writes+[(header, old, p.read(slot, 12))], deadline,
-                                refresh_triggers=True, activate_zone=desired_slots.index(target) if activating else None)
-                p.write(slot, old);self.slots = desired_slots;self.current = desired
-                if self.triggers:
+                detached = arena.allocate(len(nodes), 316, old[8:], deadline, limit=48)
+                self.staging.fill([(detached.slot, nodes)], deadline)
+                if designer_update is not None:
+                    guards.extend(designer_update.guards)
+                    writes.extend(designer_update.writes)
+                guards.extend(arena.guards)
+                writes.append((header, old, detached.header))
+                refresh_designers = designer_update is not None and designer_update.refresh
+                active_target = desired_slots.index(target) if activating else None
+
+                def committed():
+                    arena.published(detached, old)
+                    if designer_update is not None:
+                        designer_update.committed(bool(activating))
+                    self.slots, self.current = desired_slots, desired
+
+                if trigger_edit is not None:
+                    from .sapien_triggers import ZonePublication
+                    renamed = {self.triggers.live_ids[i]: name for i, name in renamed_triggers}
+                    publication = ZonePublication(desired, renamed, retired, guards, writes, refresh_designers, active_target, committed)
+                    self.triggers.apply(trigger_edit, deadline, placements=placements, zone_update=publication)
+                else:
+                    native.exchange(self.session, self.expected, guards, writes, deadline, refresh_triggers=True,
+                                    refresh_designers=refresh_designers, activate_zone=active_target)
+                    committed()
+                if excluded:
+                    self.restore_activation_mask(self.slots.index(target), desired_by_id[target].forbidden, excluded, deadline)
+                if self.triggers and trigger_edit is None:
                     for i, name in renamed_triggers:self.triggers.names[i] = name
                     self.triggers.capture();self.triggers.accepted = None
             finally:
-                if not getattr(p, 'sapien_sync_uncertain', False):self.staging.operations([(1, slot, 0, 0, 0)], deadline)
+                arena.close(deadline)
         elif activating:
-            self.staging.operations([(18, self.slots.index(target), 0, 0, 0)], deadline)
+            index = self.slots.index(target)
+            if excluded:
+                row = desired_by_id[target]
+                mask_at = self.nodes[index].address + 0x120
+                native.exchange(self.session, self.expected, self.guards,
+                                [(mask_at, struct.pack('<I', row.forbidden), struct.pack('<I', row.forbidden | excluded))],
+                                deadline, activate_zone=index)
+                self.restore_activation_mask(index, row.forbidden, excluded, deadline)
+            else:
+                self.staging.operations([(18, index, 0, 0, 0)], deadline)
         if action and action[0] == 'PREPARE':
             name = desired_by_id[action[1]].name
             client.request(f'(prepare_to_switch_to_zone_set "{name}")', max(.001, deadline-time.monotonic()))
@@ -251,7 +322,7 @@ class ZoneSets(Memory):
             if self.active_uid != target or self.active_mask != desired_by_id[target].bsps:
                 raise PendingEdit('Sapien could not fully activate the selected BSP membership. Reload Live View before continuing.')
             row = desired_by_id[target]
-            if row.required & ~self.active_designers or row.forbidden & self.active_designers:
+            if row.required & ~self.active_designers or (row.forbidden | excluded) & self.active_designers:
                 raise PendingEdit('Sapien has not finished applying designer-zone membership. Refresh the loaded state before saving.')
             self.visibility()
             if active_before!=target:self.activation_history.append(active_before)

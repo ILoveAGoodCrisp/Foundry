@@ -10,6 +10,7 @@ from .sapien_objective_tree import Layout, PendingEdit
 from .sapien_palettes import AI_CATEGORIES, tag_path
 from ..tags.scenario_ai import block, value
 from ..tags.scenario_performance_points import POINTS, SET
+from ..tags import scenario_performance_scenery as scenery
 
 
 @dataclass(frozen=True)
@@ -21,11 +22,29 @@ class Row:
     selectors: tuple
     reference_ids: tuple = ()
     retired: bool = False
+    scenery_identity: str | None = None
+    explicit_scenery_target: bool = False
 
 
 # Only these fields are external indices. Actor selectors inside a line are
 # local to the performance and have already been repaired by the editor.
 PALETTES = {'Actor type': 'character', 'Weapon type': 'weapon', 'Vehicle type': 'vehicle'}
+LINE_BLOCK = 32
+LINE_WAIT = slice(8, 12)
+POINT_ACTION_BLOCK = 28
+ANIMATION_BLOCK = 40
+SYNC_ACTION_BLOCK = 52
+SCENERY_ACTION_BLOCK = 64
+DIALOGUE_BLOCK = 76
+SOUND_BLOCK = 88
+LIVE_LINE_ACTIONS = {'Point interaction': (POINT_ACTION_BLOCK, 16), 'Animations': (ANIMATION_BLOCK, 28),
+                     'Sync Actions': (SYNC_ACTION_BLOCK, 24), 'Scenery Sync Actions': (SCENERY_ACTION_BLOCK, 32),
+                     'Dialog lines': (DIALOGUE_BLOCK, 8), 'Sounds': (SOUND_BLOCK, 24)}
+LIVE_LINE_ACTION_OFFSETS = frozenset(offset for offset, _ in LIVE_LINE_ACTIONS.values())
+PARTICIPANT_BLOCKS = {SYNC_ACTION_BLOCK: 12, SCENERY_ACTION_BLOCK: 20}
+PARTICIPANT_DEFINITION = 'scenario_performance_line_sync_action_actor_block'
+
+
 def capture(document, editor=None, point_table=None, objective_table=None):
     layout = Layout()
     root = document.tag.root()
@@ -35,6 +54,7 @@ def capture(document, editor=None, point_table=None, objective_table=None):
     sets = tuple(block(groups[0], 'point sets')) if len(groups) else ()
     objectives = tuple(block(root, 'ai objectives'))
     folders = tuple(block(root, 'editor folders'))
+    scenery_targets = None
 
     def named(rows, index):
         if not 0 <= index < len(rows):
@@ -42,7 +62,14 @@ def capture(document, editor=None, point_table=None, objective_table=None):
         return value(rows[index], 'name')
 
     def convert(row, point_set, path):
+        nonlocal scenery_targets
         strings, assets, children, selectors, reference_ids = [], [], [], [], []
+        explicit_scenery = getattr(editor, 'scenery_refs', {}).get(path) if row.name == scenery.STRUCT else None
+        scenery_identity = explicit_scenery
+        if scenery_identity is None and row.name == scenery.STRUCT and (target := value(row, scenery.FIELD)):
+            if scenery_targets is None:
+                scenery_targets = scenery.by_name(document)
+            scenery_identity = scenery_targets.get(target.casefold())
         assignment = objective_table is not None and row.name == 'scenario_performance_task_block_struct'
         ref = editor.task_refs.ref(editor, path) if assignment else None
         target_names = objective_table.name(ref) if ref is not None else None
@@ -98,7 +125,8 @@ def capture(document, editor=None, point_table=None, objective_table=None):
                     objective = value(row, 'objective')
                     tasks = block(objectives[objective], 'tasks') if 0 <= objective < len(objectives) else ()
                     selectors.append((offset, 'task', (named(objectives, objective), named(tasks, index))))
-        return Row(raw, tuple(strings), tuple(children), tuple(assets), tuple(selectors), tuple(reference_ids), retired)
+        return Row(raw, tuple(strings), tuple(children), tuple(assets), tuple(selectors), tuple(reference_ids),
+                   retired, scenery_identity, explicit_scenery is not None)
 
     return tuple(convert(row, value(row, SET), ('thespian', i)) for i, row in enumerate(block(root, 'thespian')))
 
@@ -110,14 +138,16 @@ def walk(row):
             yield from walk(child)
 
 
-def reference_structure_digest(tree, *, include_assignments=True):
+def reference_structure_digest(tree, *, include_assignments=True, include_waits=True, include_line_actions=True):
     """Compare authored trees across point and task index compaction."""
     digest = sha256()
 
-    def visit(node, root=False):
+    def visit(node, root=False, line=False):
         raw = bytearray(node.raw)
         if root:
             raw[44:76] = bytes(32)  # Placement pose already compares separately.
+        if line and not include_waits:
+            raw[LINE_WAIT] = bytes(4)
         references = []
         identities = dict(node.reference_ids)
         for offset, kind, target in node.selectors:
@@ -132,14 +162,16 @@ def reference_structure_digest(tree, *, include_assignments=True):
         for offset, _ in node.assets:
             raw[offset:offset + 16] = bytes(16)
         digest.update(raw)
-        digest.update(repr((node.strings, node.assets, references)).encode())
+        digest.update(repr((node.strings, node.assets, references, node.scenery_identity)).encode())
         for offset, _, children in node.children:
             if not include_assignments and root and offset == 84:
+                continue
+            if not include_line_actions and line and offset in LIVE_LINE_ACTION_OFFSETS:
                 continue
             children = tuple(child for child in children if not child.retired)
             digest.update(struct.pack('<II', offset, len(children)))
             for child in children:
-                visit(child)
+                visit(child, line=root and offset == LINE_BLOCK)
 
     visit(tree, root=True)
     return digest.digest()
@@ -219,8 +251,19 @@ class Bindings:
         return self.index(self.table(kind), target, 'objective' if kind == 'ai objectives' else kind)
 
 
+def row_strings(owner, row):
+    if row.scenery_identity is not None:
+        placements = getattr(owner.session, 'sapien_authoring_state', {}).get('placements')
+        if placements is not None and (row.explicit_scenery_target or row.scenery_identity in placements.slots):
+            point = placements.model.get(row.scenery_identity)
+            if point is None or not point.unique_name:
+                raise PendingEdit('The scenery action’s named placement is missing in Sapien.')
+            return tuple((offset, point.name if offset == 0 else text) for offset, text in row.strings)
+    return row.strings
+
+
 def verify_names(owner, records, deadline):
-    names = {text for row in records for _, text in row.strings}
+    names = {text for row in records for _, text in row_strings(owner, row)}
     for row in records:
         for _, kind, value_ in row.selectors:
             if kind in ('ai objectives', 'task'):
@@ -228,14 +271,39 @@ def verify_names(owner, records, deadline):
     owner.staging.intern(sorted(names), deadline)
 
 
-def fill_row(owner, address, row, arena, bindings, deadline):
-    process, layout = owner.process, owner.layout
+def scalar_values(owner, row, bindings):
     raw = bytearray(row.raw)
-    defaults = process.read(address, len(raw))
-    for offset, string in row.strings:
+    for offset, string in row_strings(owner, row):
         struct.pack_into('<I', raw, offset, owner.staging.strings[string])
     for offset, kind, target in row.selectors:
         struct.pack_into('<h', raw, offset, bindings.resolve(kind, target))
+    return raw
+
+
+def resolve_row(owner, row, bindings):
+    children = tuple((offset, name, tuple(resolve_row(owner, child, bindings) for child in rows))
+                     for offset, name, rows in row.children)
+    return Row(bytes(scalar_values(owner, row, bindings)), (), children, row.assets, ())
+
+
+def stage_reference(owner, address, reference, deadline):
+    reference = tag_path(reference)
+    path = PureWindowsPath(reference)
+    group_name = next(group for group, extension in owner.dependencies.groups.items() if extension == path.suffix[1:])
+    group = owner.document.api.parse_group_tag(group_name)
+    datum = owner.sound_datums[reference]
+    scratch = owner.process.sapien_sync_callback + native.SCRATCH + 0x800
+    owner.process.write(scratch, str(path.with_suffix('')).encode('ascii') + b'\0')
+    owner.staging.operations([(9, address, group, scratch, datum)], deadline)
+    actual_group, _, _, actual_datum = struct.unpack('<4I', owner.process.read(address, 16))
+    if (actual_group, actual_datum) != (group, datum):
+        raise PendingEdit(f'Sapien could not prepare the performance sound reference {reference}.')
+
+
+def fill_row(owner, address, row, arena, bindings, deadline):
+    process, layout = owner.process, owner.layout
+    raw = scalar_values(owner, row, bindings)
+    defaults = process.read(address, len(raw))
     for offset, _, _ in row.children:
         raw[offset:offset+12] = defaults[offset:offset+12]
     # Every tag reference starts with native defaults. Its datum and name
@@ -244,14 +312,8 @@ def fill_row(owner, address, row, arena, bindings, deadline):
         raw[offset:offset+16] = defaults[offset:offset+16]
     arena.write(address, bytes(raw))
     for offset, reference in row.assets:
-        if not reference:
-            continue
-        reference = tag_path(reference)
-        group_name = next(group for group, ext in owner.dependencies.groups.items() if ext == PureWindowsPath(reference).suffix[1:])
-        group = owner.document.api.parse_group_tag(group_name)
-        scratch = process.sapien_sync_callback + native.SCRATCH + 0x800
-        process.write(scratch, str(PureWindowsPath(reference).with_suffix('')).encode('ascii') + b'\0')
-        owner.staging.operations([(9, address+offset, group, scratch, owner.sound_datums[reference])], deadline)
+        if reference:
+            stage_reference(owner, address + offset, reference, deadline)
     for offset, name, children in row.children:
         if not children:
             continue
@@ -260,9 +322,9 @@ def fill_row(owner, address, row, arena, bindings, deadline):
         yield address+offset, children, stride, defaults[offset+8:offset+12], schema['max_count']
 
 
-def fill(owner, address, row, arena, bindings, deadline):
+def fill_rows(owner, pending, arena, bindings, deadline):
     """Batch native allocations by depth, linking only complete payloads."""
-    pending, transfers = [(address, row)], []
+    transfers = []
     while pending:
         jobs = [job for address, row in pending for job in fill_row(owner, address, row, arena, bindings, deadline)]
         blocks = arena.allocate_many(((len(rows), stride, definition, limit)
@@ -273,3 +335,7 @@ def fill(owner, address, row, arena, bindings, deadline):
             transfers.append((header, allocation))
     for header, allocation in reversed(transfers):
         arena.link(header, allocation)
+
+
+def fill(owner, address, row, arena, bindings, deadline):
+    fill_rows(owner, [(address, row)], arena, bindings, deadline)

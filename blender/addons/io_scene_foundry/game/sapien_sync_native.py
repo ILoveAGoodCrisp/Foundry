@@ -25,8 +25,9 @@ STRUCTURE = POSE + 0x1000
 STRUCTURE_CODE_SIZE = 0x2000
 OPERATIONS = STRUCTURE + STRUCTURE_CODE_SIZE
 SCRATCH = OPERATIONS + 0x1000
-VERSION = 70
+VERSION = 71
 REFRESH_ACTIVE_ZONE = 58
+ACTIVE_CEILING_DESIGN = 64
 # Keep the three small helpers in the tail of the executable allocation.
 CLIMB_QUERY = OPERATIONS - 0x700
 CLIMB_MASK = OPERATIONS - 0x600
@@ -445,7 +446,8 @@ def structure_callback(base, memory):
     c.label('next')
     c.emit(bytes.fromhex('85 f6')); c.jump(b'\x0f\x84', 'ok')
     c.emit(bytes.fromhex('8b 03 48 8b 4b 08 48 8b 53 10 4c 8b 43 18 4c 8b 4b 20'))
-    for op, name in ((56, 'wetness_texture'), (57, 'wetness_sample'), (REFRESH_ACTIVE_ZONE, 'refresh_active_zone'), (1, 'resize'), (2, 'clone'), (3, 'copy'), (4, 'string'), (5, 'areas'), (6, 'floor'), (7, 'position'),
+    for op, name in ((56, 'wetness_texture'), (57, 'wetness_sample'), (REFRESH_ACTIVE_ZONE, 'refresh_active_zone'),
+                     (ACTIVE_CEILING_DESIGN, 'active_ceiling_design'), (1, 'resize'), (2, 'clone'), (3, 'copy'), (4, 'string'), (5, 'areas'), (6, 'floor'), (7, 'position'),
                      (8, 'load_tag'), (9, 'reference'), (10, 'loaded_tag'), (11, 'device_query'), (12, 'attachment_query'),
                      (14, 'jump_clearance'), (15, 'climb_query'), (16, 'climb_mask'), (17, 'player_pool'),
                      (18, 'activate_zone'), (19, 'active_bsps'), (20, 'active_designers'), (21, 'patrol_pool'),
@@ -627,6 +629,9 @@ def structure_callback(base, memory):
     c.jump(b'\xe9', 'advance')
     c.label('active_bsps'); c.call(base + 0x4bb590);c.jump(b'\xe9','result')
     c.label('active_designers'); c.call(base + 0x4bb430);c.jump(b'\xe9','result')
+    # Reach resolves a 32-byte design row to its shared or local reference.
+    c.label('active_ceiling_design'); c.call(base + 0x42e630)
+    c.emit(bytes.fromhex('48 2b 43 18')); c.jump(b'\xe9', 'result')
     # Audibility needs the BSP context established inside activation. Reuse
     # the current slot without imposing the designer restrictions of Activate.
     c.label('refresh_active_zone')

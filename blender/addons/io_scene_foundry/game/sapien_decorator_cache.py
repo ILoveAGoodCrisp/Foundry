@@ -3,6 +3,7 @@
 This layer handles native storage only. Authoring validation, stable point IDs,
 dependency loading and projection acceptance belong to the Blender-owned model.
 """
+from concurrent.futures import CancelledError
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import PureWindowsPath
@@ -68,13 +69,15 @@ class Source:
         self.scenario=p.read(owner.root,2136);self.guards.append((owner.root,self.scenario))
         self.header=self.scenario[0x758:0x764]
         groups,guards=owner.block(owner.root+0x758,152,1);self.guards.extend(guards)
+        self.group_address=self.palette_address=0
         self.group=bytes(152);self.palette=b'';self.sets=()
         if not groups:return
-        self.group=p.read(groups[0],152);self.guards.append((groups[0],self.group))
-        at,count,guards=owner.block_data(groups[0]+0x80,36,8);self.guards.extend(guards)
-        self.palette=p.read(at,count*36) if count else b''
-        if self.palette:self.guards.append((at,self.palette))
-        addresses,guards=owner.block(groups[0]+0x8c,28,48);self.guards.extend(guards)
+        self.group_address=groups[0]
+        self.group=p.read(self.group_address,152);self.guards.append((self.group_address,self.group))
+        self.palette_address,count,guards=owner.block_data(self.group_address+0x80,36,8);self.guards.extend(guards)
+        self.palette=p.read(self.palette_address,count*36) if count else b''
+        if self.palette:self.guards.append((self.palette_address,self.palette))
+        addresses,guards=owner.block(self.group_address+0x8c,28,48);self.guards.extend(guards)
         sets=[]
         for address in addresses:
             raw=p.read(address,28);self.guards.append((address,raw))
@@ -84,6 +87,21 @@ class Source:
             if data:self.guards.append((at,data))
             sets.append(Set(path,datum,data))
         self.sets=tuple(sets)
+
+    def acknowledge_brush(self, brush, palette):
+        """Check the scalar write and retain the placement bytes guarded at commit."""
+        process = self.owner.process
+        group = brush + self.group[len(brush):]
+        if (process.read(self.owner.root + 0x758, len(self.header)) != self.header
+                or process.read(self.group_address, len(group)) != group
+                or (palette and process.read(self.palette_address, len(palette)) != palette)):
+            raise PendingEdit('Sapien did not retain the decorator brush options or palettes.')
+        self.owner.check()
+        updates = {self.group_address: group}
+        if palette:
+            updates[self.palette_address] = palette
+        self.guards = [(address, updates.get(address, raw)) for address, raw in self.guards]
+        self.group, self.palette = group, palette
 
 
 def rendered_counts(owner, document, active):
@@ -331,13 +349,14 @@ class BSP:
         pair=a.blob(struct.pack('<2Q',self.root.address+0x280,168),self.tree.scalar_definition,deadline)
         split = self.tree.placement_count > LIGHT_BATCH_INSTANCES
         if check_cancel is not None:check_cancel()
-        self.build(deadline, decorator.GEOMETRY if split else decorator.COMPLETE, initializer=pair.address)
+        self.build(deadline, decorator.GEOMETRY if split else decorator.COMPLETE,
+                   initializer=pair.address, check_cancel=check_cancel)
         if split:
             self.light_batches(deadline,check_cancel=check_cancel)
         self.validate()
         return self
 
-    def build(self, deadline, phase, *, initializer=None):
+    def build(self, deadline, phase, *, initializer=None, check_cancel=None):
         o=self.owner;p=o.process;a=self.arena
         request=p.sapien_sync_callback+native.DECAL_REQUEST
         data=struct.pack('<QIIQQII',self.root.address,self.datum,self.index,self.bsp,self.tree.scenario.address,
@@ -351,8 +370,9 @@ class BSP:
         if initializer is not None:
             operations.insert(0,(34,p.base+geometry.GEOMETRY,initializer,1,0))
         try:
-            result=native.exchange(o.session,o.expected,guards,[],deadline,operations=operations)
-        except (native.DataChanged,PendingEdit):
+            result = native.exchange(o.session, o.expected, guards, [], deadline,
+                                     operations=operations, before_submit=check_cancel)
+        except (native.DataChanged, PendingEdit, CancelledError):
             # Guard rejection precedes both operations. The zeroed resource
             # bytes also stay uninitialized if preparation cannot allocate
             # the comparison snapshot or hits the deadline before submission.
@@ -379,7 +399,7 @@ class BSP:
         batches=tuple(lighting_batches(counts,LIGHT_BATCH_INSTANCES))
         if len(batches)<=1:
             if check_cancel is not None:check_cancel()
-            self.build(deadline,decorator.LIGHT)
+            self.build(deadline, decorator.LIGHT, check_cancel=check_cancel)
             return
 
         # Each callback lights and sorts only the exposed whole subparts. The
@@ -404,7 +424,7 @@ class BSP:
                     struct.pack_into('<2I',scoped,base+0x50,stop-start,shifted)
                     scoped[base+0x24]&=~0x10
                 self.arena.write(address,bytes(scoped))
-                self.build(deadline,decorator.LIGHT)
+                self.build(deadline, decorator.LIGHT, check_cancel=check_cancel)
         except Exception:
             # Cleanup disposes every subpart, including windows already lit.
             if not getattr(p,'sapien_sync_uncertain',False):

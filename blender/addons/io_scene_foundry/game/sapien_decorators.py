@@ -100,15 +100,48 @@ class Decorators(Memory):
             if datum==0xffffffff:raise PendingEdit('Sapien could not load '+path+'; existing decorators remain unchanged.')
             self.loaded[path]=datum;self.assets[path]=asset_signature(self.root_path,path)
 
+    def update_brush(self, model, group, generation, deadline, *, check_cancel=None):
+        """Publish brush and palette scalars into their existing allocation."""
+        source = self.physical
+        if (not self.model.present or not model.present or self.model.sets != model.sets
+                or group[80:128] != source.group[80:128]
+                or len(model.palette) * 36 != len(source.palette)):
+            return False
+
+        # Reach stores 72 bytes of brush options before the generated counts
+        # and shared frame. Palette rows contain a string ID and selectors.
+        brush = bytes(group[:72])
+        palette = self.palette(model, deadline)
+        writes = []
+        for address, old, new, stride in (
+            (source.group_address, source.group[:72], brush, 4),
+            (source.palette_address, source.palette, palette, 36),
+        ):
+            for offset in range(0, len(old), stride):
+                previous = old[offset:offset+stride]
+                desired = new[offset:offset+stride]
+                if previous != desired:
+                    writes.append((address+offset, previous, desired))
+        epochs = self.process.sapien_sync_callback + native.DECORATOR_EPOCHS
+        native.exchange(self.session, self.expected, [*source.guards, (epochs, generation + bytes(64))],
+                        writes, deadline, before_submit=check_cancel)
+        self._published = bool(writes)
+        source.acknowledge_brush(brush, palette)
+        self.generations = generation
+        return True
+
     def rebuild(self,model,deadline,*,geometry=True,active_scope=None,check_cancel=None):
         if check_cancel is not None:check_cancel()
         self.prepare(model,deadline)
         before=self.physical;generation=self.generation()
         streamed = self.streamed_edits(generation)
+        group=bytearray(before.group);group[:128]=model.group
+        struct.pack_into('<2i',group,36,tags.ordinal(model.palette,model.current_palette),tags.ordinal(model.sets,model.current_set))
+        if (not geometry and active_scope is None and not streamed
+                and self.update_brush(model, group, generation, deadline, check_cancel=check_cancel)):
+            return 'Decorator brush palettes and settings updated in Sapien.'
         arena=Arena(self);candidates=[]
         try:
-            group=bytearray(before.group);group[:128]=model.group
-            struct.pack_into('<2i',group,36,tags.ordinal(model.palette,model.current_palette),tags.ordinal(model.sets,model.current_set))
             # A source-only edit keeps the engine's derived pose/cache bytes.
             # Render equality includes the ordered paths and authored poses.
             from ..tags.scenario_decorator_points import cached_rows,changed_bsps
@@ -209,8 +242,10 @@ class Decorators(Memory):
                 self.process.sapien_sync_uncertain = True
             raise
 
-    def apply(self,edit,deadline):
+    def apply(self, edit, deadline, *, check_cancel=None):
         self.check();self._published=False
+        if check_cancel is not None:
+            check_cancel()
         if self.held_resource:
             if tags.values(edit.before) != tags.values(edit.after):
                 raise PendingEdit(LINKED)
@@ -225,7 +260,7 @@ class Decorators(Memory):
                     return ''
                 self.capture(self.model,deadline)
                 if repair:
-                    return self.rebuild(self.model,deadline,geometry=False)
+                    return self.rebuild(self.model, deadline, geometry=False, check_cancel=check_cancel)
                 self.generations = generation
                 return ''
             identities,effective=self.identities.plan(edit.before,edit.after)
@@ -235,7 +270,7 @@ class Decorators(Memory):
             message=''
             if tags.values(effective.after)!=tags.values(self.model) or repair:
                 geometry = tags.render_values(effective.after) != tags.render_values(self.model)
-                message = self.rebuild(effective.after,deadline,geometry=geometry)
+                message = self.rebuild(effective.after, deadline, geometry=geometry, check_cancel=check_cancel)
             elif streamed:
                 self.generations = generation
             self.identities,self.model,self.current,self.accepted=identities,effective.after,edit.after,edit

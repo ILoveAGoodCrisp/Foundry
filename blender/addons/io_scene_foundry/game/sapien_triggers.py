@@ -4,6 +4,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 import struct
 import time
+from typing import Callable
 
 from .sapien_authoring import Memory, root_layout
 from .sapien_objective_tree import Layout, PendingEdit
@@ -25,9 +26,40 @@ class Edit:
     entries: tuple
     volumes: tuple
 
+    def pending_changes(self):
+        present = {key for key, _ in self.volumes}
+        return (tuple(shape for _, shape in self.volumes),
+                tuple(index for key, index in self.entries if index >= 0 and key not in present))
+
+
+@dataclass(frozen=True)
+class ZonePublication:
+    catalog: object
+    renamed: dict
+    retired: frozenset
+    guards: list
+    writes: list
+    refresh_designers: bool
+    activate_zone: int | None
+    committed: Callable[[], None]
+
 
 class AnchorPending(PendingEdit):
     """A placement or trigger change needs its counterpart first."""
+
+
+def read_volume_node(owner, address, guards):
+    raw = owner.process.read(address, 124)
+    node = tree.Node(DEFINITION, bytearray(raw), address=address)
+    # Sapien replaces the generated triangles and bounds during zone loads.
+    # Guard the authored header, shape, outline and editor folder instead.
+    guards.extend(((address, raw[:64]), (address+64, raw[64:80]), (address+122, raw[122:])))
+    rows, points_guards = owner.block(address+68, 20, 65536)
+    guards.extend(points_guards)
+    node.children[('sector points',)] = [tree.read(owner, at, 'trigger_volume_point_block', guards) for at in rows]
+    # The engine postprocess fills these after publishing the authored rows.
+    node.children[('runtime triangles',)] = []
+    return node
 
 
 def guard_unbound_replacement(placements, desired, changed):
@@ -173,7 +205,7 @@ class Triggers(Memory):
 
     def capture(self):
         rows, guards = self.block(self.root+0x280, 124, 1024)
-        self.nodes = [tree.read(self, at, DEFINITION, guards) for at in rows]
+        self.nodes = [read_volume_node(self, at, guards) for at in rows]
         self.guards = list(dict(guards).items())
         self.origins.update({k: deepcopy(n) for k, n in zip(self.live_ids, self.nodes)})
 
@@ -198,12 +230,13 @@ class Triggers(Memory):
         doc = copy(self.document); doc._tag = doc.api.TagFile.read_from_bytes(data)
         return doc, ids[:]
 
-    def apply(self, edit, deadline, *, placements=None):
+    def apply(self, edit, deadline, *, placements=None, zone_update=None):
         self.check()
         native.require_ready(self.process)
-        if edit == self.accepted: return ''
+        if edit == self.accepted and zone_update is None: return ''
         doc, ids = self.baseline(edit)
-        if hasattr(self, 'zone_sets'):self.zone_sets.patch_trigger_document(doc, ids)
+        if hasattr(self, 'zone_sets'):
+            self.zone_sets.patch_trigger_document(doc, ids, catalog=zone_update.catalog if zone_update else None)
         entries = dict(edit.entries)
         indices = [i for i in entries.values() if i >= 0]
         if len(indices) != len(set(indices)) or any(i >= len(ids) for i in indices):
@@ -221,6 +254,11 @@ class Triggers(Memory):
         missing = {i for i, k in enumerate(ids) if k in managed and k not in desired}
         shapes = [replace(shape, index=ids.index(k) if k in ids else -1) for k, shape in pairs]
         try:
+            if zone_update is not None:
+                zones = tuple(row.name for row in zone_update.catalog.sets)
+                for key, shape in pairs:
+                    if key in zone_update.renamed:
+                        tags.behaviour.validate(shape.name, zones)
             resolver, anchor_guards = self.live_anchors(placements, desired, deadline)
             tags.stage_boxes(doc, None, tags.volume_revision(doc, None), shapes, missing, live_anchors=resolver)
         except PendingEdit:
@@ -240,14 +278,30 @@ class Triggers(Memory):
                 tree.set_fields(self.layout, node, row, ('name', 'type', 'forward', 'up', 'position', 'extents', 'z sink',
                                                          'object name', 'runtime node index', 'node name'))
                 if old: node.children[('sector points',)] = [tree.from_tag(self.layout, r, 'trigger_volume_point_block') for r in block(row, 'sector points')]
+            elif zone_update is not None and key in zone_update.renamed:
+                node.strings[0] = zone_update.renamed[key]
             anchor_nodes.append(node.strings.get(8, old_anchors.get(key, '')))
             nodes.append(node)
+        if zone_update is not None:
+            names = [zone_update.renamed.get(key, name) if key not in desired else name for key, name in zip(keys, names)]
+            for name in names:
+                behaviour = tags.behaviour.parse(name)
+                if behaviour.kind in ('PREPARE', 'COMMIT') and behaviour.zone.casefold() in zone_update.retired:
+                    raise PendingEdit(f'Trigger {name} still uses the removed zone set.')
         if (keys == self.live_ids and names == self.names and anchor_nodes == self.anchor_nodes
                 and all(authored(a) == authored(b) for a, b in zip(self.nodes, nodes))):
+            if zone_update is not None:
+                native.exchange(self.session, self.expected, [*self.guards, *zone_update.guards], zone_update.writes,
+                                deadline, refresh_triggers=True, refresh_designers=zone_update.refresh_designers,
+                                activate_zone=zone_update.activate_zone)
+                zone_update.committed()
             self.aliases.update(keys_for)
             self.accepted = edit
             return ''
-        refs, ref_guards = self.references.plan(keys)
+        # With unchanged indices, the scenario and compiled trigger selectors
+        # still target the same volumes. Avoid guarding the live script pool
+        # for an unrelated name, geometry or behaviour edit.
+        refs, ref_guards = self.references.plan(keys) if keys != self.live_ids else ([], [])
         guards = list(dict(self.guards+ref_guards+anchor_guards).items())
         if len(guards)+len(refs)+3 > native.MAX_ROWS: raise PendingEdit('Too many trigger references for a live transaction')
         p = self.process
@@ -258,9 +312,16 @@ class Triggers(Memory):
             self.staging.intern(names, deadline)
             staged = arena.allocate(len(nodes), 124, old[8:], deadline, limit=1024)
             self.staging.fill([(staged.slot, nodes)], deadline)
-            native.exchange(self.session, self.expected, guards+arena.guards,
-                            refs+[(address, old, staged.header)], deadline, refresh_triggers=True)
+            writes = [*refs, (address, old, staged.header)]
+            if zone_update is not None:
+                guards.extend(zone_update.guards)
+                writes.extend(zone_update.writes)
+            native.exchange(self.session, self.expected, [*guards, *arena.guards], writes, deadline,
+                            refresh_triggers=True, refresh_designers=zone_update is not None and zone_update.refresh_designers,
+                            activate_zone=zone_update.activate_zone if zone_update is not None else None)
             arena.published(staged, old)
+            if zone_update is not None:
+                zone_update.committed()
         finally:
             arena.close(deadline)
         try:
