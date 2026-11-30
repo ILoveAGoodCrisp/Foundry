@@ -2,17 +2,16 @@
 
 from pathlib import Path
 
-# Dev installs load the add-on from the source tree. Release packaging reads
-# this file with runpy.run_path, and installed ZIPs lack the checkout's builder.
+# The release packager reads this file via runpy.run_path. Source installs
+# can also find the native builder, which is absent from installed ZIPs.
 _blender_source = Path(__file__).resolve().parent.parent.parent
-_DEVELOPMENT_BUILD = (
+LIVE_VIEW = (
     __name__ != '<run_path>'
     and (_blender_source / 'build_game_view_capture.py').is_file()
 )
 
-# Keep the capture loader out of release ZIPs after the Defender detection.
-LIVE_VIEW = _DEVELOPMENT_BUILD
-TAGTEST_LIVE_VIEW_EDITING = LIVE_VIEW
+# Keep TagTest for gameplay and enable Sapien authoring for Reach in dev builds.
+TAGTEST_LIVE_VIEW_EDITING = False
 REACH_SAPIEN_LIVE_VIEW = LIVE_VIEW
 
 # Controls the standalone Mantini bundle and its Blender launcher.
