@@ -1,13 +1,14 @@
 {
   "version": "v1",
   "blocklist": [],
+  "assetlib_auth_method": "PER_LIBRARY",
   "data": [
     {
       "schema_version": "1.0.0",
       "id": "io_scene_foundry",
       "name": "Foundry",
       "tagline": "Halo MCC asset import and export pipeline",
-      "version": "2.0.2",
+      "version": "2.0.3",
       "type": "add-on",
       "maintainer": "Crisp",
       "license": [
@@ -23,12 +24,16 @@
         "Import-Export",
         "Pipeline"
       ],
+      "platforms": [
+        "windows-x64",
+        "windows-arm64"
+      ],
       "python_versions": [
         "3"
       ],
       "archive_url": "./io_scene_foundry.zip",
-      "archive_size": 52260149,
-      "archive_hash": "sha256:47c0729ae878b489e1542945322617167dda161fd4c8a7ee2a2845f13388bf09"
+      "archive_size": 53792540,
+      "archive_hash": "sha256:f664b1ecf2b4e383bf7ff41205ed2bb55764e97a966d85041b23a490eb156d74"
     }
   ]
 }
