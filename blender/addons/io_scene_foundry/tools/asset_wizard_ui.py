@@ -19,7 +19,7 @@ from gpu_extras.batch import batch_for_shader
 from .. import icons, utils
 from ..project import GAME_INFO
 from .asset_creation import MODEL_OUTPUTS, asset_folders, folder_tree
-from .asset_types import OBJECT_TYPE_DESCRIPTIONS, asset_types, SUPPORTED_ASSETS
+from .asset_types import ANIMATION_GRAPH_TYPES, OBJECT_TYPE_DESCRIPTIONS, asset_types, SUPPORTED_ASSETS
 
 _active = set()
 _fonts = {}
@@ -619,7 +619,7 @@ class AssetWizard:
             y += 40
         elif op.asset_type == 'animation':
             y = self.field('Animation graph type', 'animation_type', y,
-                           [('standalone', 'Standalone'), ('first_person', 'First person')])
+                           [(key, label) for key, label, _ in ANIMATION_GRAPH_TYPES])
         elif op.asset_type == 'particle_model':
             self.control('particle_uses_custom_points', 'check', (22, y, self.width - 44, 28), 'Use a custom emitter shape')
             y += 40

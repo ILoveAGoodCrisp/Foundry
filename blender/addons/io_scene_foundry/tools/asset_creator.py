@@ -12,7 +12,7 @@ from ..tools.append_grid_materials import append_grid_materials
 from ..tools.rigging.create_rig import add_rig
 from ..tools.append_foundry_materials import add_special_materials
 from ..icons import get_icon_id
-from ..tools.asset_types import OBJECT_TYPE_DESCRIPTIONS, SUPPORTED_ASSETS, asset_type_items_creator
+from ..tools.asset_types import ANIMATION_GRAPH_TYPES, OBJECT_TYPE_DESCRIPTIONS, SUPPORTED_ASSETS, asset_type_items_creator
 from .asset_creation import (MODEL_OUTPUTS, asset_folders,
                              suggested_parent, name_error, name_suggestion, resolve_parent,
                              folder_conflict,
@@ -308,10 +308,7 @@ class NWO_OT_NewAsset(bpy.types.Operator):
     
     animation_type: bpy.props.EnumProperty(
         name="Animation Graph Type",
-        items=[
-            ("first_person", "First Person", "For creating an animation graph for first person. All new animations created are automatically given the first_person mode"),
-            ("standalone", "Standalone", "For creating a standalone animation graph not necessarily linked to a model. For example a graph that holds a character's vignette animations"),
-        ]
+        items=ANIMATION_GRAPH_TYPES,
     )
     
     particle_uses_custom_points: bpy.props.BoolProperty(

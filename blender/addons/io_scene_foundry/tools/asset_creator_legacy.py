@@ -11,7 +11,7 @@ from ..tools.append_grid_materials import append_grid_materials
 from ..tools.rigging.create_rig import add_rig
 from ..tools.append_foundry_materials import add_special_materials
 from ..icons import get_icon_id
-from ..tools.asset_types import SUPPORTED_ASSETS, asset_type_items_creator, draw_asset_type_menu
+from ..tools.asset_types import ANIMATION_GRAPH_TYPES, SUPPORTED_ASSETS, asset_type_items_creator, draw_asset_type_menu
 from .. import utils
 from ..coordinate_system import FORWARD_ITEMS
 
@@ -195,10 +195,7 @@ class NWO_OT_NewAssetLegacy(bpy.types.Operator):
     
     animation_type: bpy.props.EnumProperty(
         name="Animation Graph Type",
-        items=[
-            ("first_person", "First Person", "For creating an animation graph for first person. All new animations created are automatically given the first_person mode"),
-            ("standalone", "Standalone", "For creating a standalone animation graph not necessarily linked to a model. For example a graph that holds a character's vignette animations"),
-        ]
+        items=ANIMATION_GRAPH_TYPES,
     )
     
     particle_uses_custom_points: bpy.props.BoolProperty(
@@ -544,6 +541,7 @@ class NWO_OT_NewAssetLegacy(bpy.types.Operator):
                 self.project = project.project_id
             
         self.asset_type = scene_nwo.asset_type
+        self.animation_type = scene_nwo.asset_animation_type
         if self.project:
             project = utils.get_project(self.project, use_external=False)
             if project and self.asset_type not in SUPPORTED_ASSETS.get(project.game, {self.asset_type}):

@@ -4,6 +4,17 @@ from .. import icons
 from .. import utils
 from ..project import GAME_INFO
 
+ANIMATION_GRAPH_TYPES = (
+    ('first_person', 'First Person', 'Create an animation graph for first-person model animations'),
+    ('standalone', 'Standalone', 'Create an animation graph for standalone model animations'),
+    ('camera', 'Camera', 'Create an animation graph from camera object action tracks'),
+)
+
+
+def is_camera_animation_graph(scene_settings):
+    return scene_settings.asset_type == 'animation' and scene_settings.asset_animation_type == 'camera'
+
+
 class NWOAsset:
     def __init__(self, internal_name: str, display_name: str, icon: str, corinth_only: bool, description="") -> None:
         self.internal_name = internal_name
@@ -24,7 +35,7 @@ sky_description = "Skies are used for scenarios as a skybox.\n\nThey may contain
 decorator_set_description = "Decorator sets are used as paint brushes in scenarios.\n\nThey are made up of a set of render geometry that can then be painted onto scenario geometry"
 particle_model_description = "Particle models are used for particle emitters in effect tags"
 polyart_description = "Polyart is lightweight UI and effects geometry for Halo 4 and Halo 2 Anniversary Multiplayer. Each Foundry region exports to its own polyart_asset tag"
-animation_description = "Animation graphs enable animations to play on objects.\n\nUnlike the model asset type, this type only generates an animation graph.\n\nUse this if you are creating first person animations or standalone animations"
+animation_description = "Animation graphs enable animations to play on objects.\n\nUnlike the model asset type, this type only generates an animation graph.\n\nUse this if you are creating first person, standalone or camera animations"
 camera_track_set_description = "Camera tracks represent the position of a third person camera on a unit (such as a vehicle) at different look angles"
 resource_description = "Resource assets cannot be exported but offer access to all object/mesh/marker types and tools.\n\nThey are designed to contain data (such as materials of meshes) that can then be referenced in other scenes"
 cinematic_description = "Create cinematic scenes with camera shots and animated actors"
