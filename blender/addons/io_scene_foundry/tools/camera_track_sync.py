@@ -7,15 +7,21 @@ from ..exceptions import ExportCancelled
 from ..tags.camera_track import CameraTrackTag
 
 
-def camera_action_track(animation, preferred_camera=None, *, object_scope=None):
+def camera_action_track(animation, preferred_camera=None, *, object_scope=None, for_graph=False):
     """Resolve each animation's camera, including older multi-camera imports."""
     tracks = [track for track in animation.action_tracks
               if track.object is not None and track.object.type == 'CAMERA' and track.action
               and (object_scope is None or track.object in object_scope)]
+    if for_graph:
+        tracks = [track for track in tracks if not track.is_shape_key_action
+                  and (not track.action.slots
+                       or any(slot.target_id_type in {'OBJECT', 'UNSPECIFIED'} for slot in track.action.slots))]
     preferred = [track for track in tracks if track.object == preferred_camera]
     if preferred:
         tracks = preferred
     if len(tracks) > 1:
+        if for_graph:
+            raise ExportCancelled(f'{animation.name} has multiple camera action tracks. Keep one camera per animation')
         raise ExportCancelled(
             f'Animation {animation.name} has multiple camera actions. Select its camera '
             'in the Camera Track Set settings or remove the duplicate action tracks')
