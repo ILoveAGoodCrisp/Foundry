@@ -28,12 +28,16 @@ def changed(self=None, context=None):
     trigger_notify(self, context)
 
 
-def transition_name(context, path, name):
+def transition_name(context, path, name, *, uid=''):
     draft = draft_for(context.scene)
     if not draft or not draft.baseline or Path(draft.source) != Path(path):return name
-    edit = live_edit(context, draft);changes = tags.renames(edit.before, edit.after)
     b = tags.triggers.parse(name)
-    target = changes.get(b.zone.casefold()) if b.kind in ('PREPARE', 'COMMIT') else None
+    if b.kind not in ('PREPARE', 'COMMIT'):return name
+    if uid:
+        target = next((row.name for row in draft.sets if row.uid == uid), None)
+    else:
+        edit = live_edit(context, draft)
+        target = tags.renames(edit.before, edit.after).get(b.zone.casefold())
     if target:
         prefix = name[:name.index(':')+1]
         return prefix+target+(':'+b.suffix if ':' in name[len(prefix):] else '')
@@ -220,9 +224,22 @@ class NWO_OT_ZoneSetEdit(bpy.types.Operator):
             # Read-only preflight protects references before removing UI rows.
             from ...tags.backend import read_only_tags
             from ...tags.scenario import ScenarioDocument
+            pending = None
+            if self.action == 'DELETE':
+                from . import trigger_volumes
+                trigger_edit = trigger_volumes.live_edit(context, d.source)
+                if trigger_edit is not None:
+                    pending = trigger_edit.pending_changes()
             with read_only_tags(), ScenarioDocument(d.source, tags_root=d.tags_root, game='reach', must_exist=True) as doc:
-                from . import designer_zones
-                tags.stage(doc, edit, allow_unbuilt=True, designer_names=designer_zones.names(context.scene, cat.designers))
+                tags.stage(doc, edit, allow_unbuilt=True, designer_names=designer_zones.names(context.scene, cat.designers),
+                           pending_triggers=pending)
+            if self.action == 'RENAME':
+                from .trigger_volumes import volume_objects
+                for ob in volume_objects(context.scene, d.source):
+                    props = ob.nwo_trigger_box
+                    behaviour = tags.triggers.parse(props.tag_name)
+                    if not props.zone_set_uid and behaviour.zone.casefold() == old.name.casefold():
+                        props.zone_set_uid = old.uid
             write(d, after)
             d.index = min(d.index, len(rows)-1) if self.action in {'DELETE', 'RENAME'} else len(rows)-1
         except (OSError, ValueError, RuntimeError) as exc:self.report({'ERROR'}, str(exc));return {'CANCELLED'}
@@ -270,6 +287,10 @@ class NWO_OT_ZoneSetAction(bpy.types.Operator):
         if controller.failed or controller.future is not None:
             self.report({'INFO'}, 'Wait for the current live edit to finish.');return {'CANCELLED'}
         controller.zone_sets.action = (self.action, row.uid);controller.zone_sets.dirty = True;controller.zone_sets.sent = None
+        controller.zone_sets.due = 0.
+        designers = controller.designer_zones
+        if self.action == 'ACTIVATE' and designers.error and designers.retry_action == 'APPLY':
+            designers.action = 'APPLY';designers.dirty = True;designers.sent = None;designers.due = 0.
         return {'FINISHED'}
 
 

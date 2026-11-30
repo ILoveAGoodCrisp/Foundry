@@ -242,6 +242,66 @@ class NWO_OT_RetrySkySync(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class NWO_OT_InspectScenarioSkyUsage(bpy.types.Operator):
+    bl_idname = 'nwo.inspect_scenario_sky_usage'
+    bl_label = 'Inspect Saved Sky Usage'
+    bl_description = 'Find the saved BSP defaults, compiled clusters and generated visibility that use this sky slot'
+    bl_options = {'INTERNAL'}
+
+    @classmethod
+    def poll(cls, context):
+        draft = draft_for(context.scene)
+        return bool(draft and draft.source and 0 <= draft.sky_index < len(baseline(draft.baseline).skies))
+
+    def invoke(self, context, _event):
+        draft = draft_for(context.scene)
+        try:
+            self.usage = tags.inspect_usage(draft.source, draft.root, draft.sky_index, expected=baseline(draft.baseline))
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        return context.window_manager.invoke_popup(self, width=540)
+
+    def draw(self, _context):
+        usage = self.usage
+        self.layout.label(text=f'Saved Sky Slot {usage.index} · {Path(usage.sky.scenery).stem or "Unassigned"}', icon='WORLD')
+        if usage.object_name:
+            self.layout.label(text=f'Object Name · {usage.object_name}')
+        bsps = self.layout.box()
+        bsps.label(text='BSP Assignments')
+        entries = [bsp for bsp in usage.bsps if bsp.default or bsp.active or bsp.explicit_clusters
+                   or bsp.inherited_clusters or bsp.error]
+        if not entries:
+            bsps.label(text='No saved BSP assignments')
+        for bsp in entries:
+            name = Path(bsp.path).stem if bsp.path else 'Missing BSP'
+            row = bsps.row(align=True)
+            row.label(text=name, icon='MESH_DATA')
+            details = []
+            if bsp.default:
+                details.append('Default')
+            if bsp.active:
+                details.append('Active Mask')
+            if bsp.explicit_clusters:
+                details.append(f'{bsp.explicit_clusters} explicit')
+            if bsp.inherited_clusters:
+                details.append(f'{bsp.inherited_clusters} inherited')
+            if details:
+                row.label(text=' · '.join(details))
+            if bsp.error:
+                for i, line in enumerate(wrap(bsp.error, width=76)):
+                    bsps.label(text=line, icon='ERROR' if i == 0 else 'NONE')
+        visibility = self.layout.box()
+        visibility.label(text='Generated Visibility')
+        if not usage.visibility:
+            visibility.label(text='No saved visibility entries')
+        for use in usage.visibility:
+            names = ', '.join(use.zones) or f'Visibility Entry {use.index}'
+            for line in wrap(names, width=76):
+                visibility.label(text=line)
+            visibility.label(text=f'{use.attached} attached · {use.visible} visible · {use.masked} in masks')
+
+
 def sky_label(draft, index):
     if not 0 <= index < len(draft.skies):
         return 'None'
@@ -289,6 +349,8 @@ class NWO_PT_ScenarioSkies(bpy.types.Panel):
         if 0 <= draft.sky_index < len(draft.skies):
             sky = draft.skies[draft.sky_index]
             layout.operator('nwo.scenario_sky_tag', text='Replace Sky Tag', icon='FILEBROWSER')
+            if draft.sky_index < len(baseline(draft.baseline).skies):
+                layout.operator('nwo.inspect_scenario_sky_usage', icon='VIEWZOOM')
             row = layout.row(align=True)
             row.operator('nwo.scenario_sky_tag', text=Path(sky.texture).stem or 'Choose Cloud Texture',
                          icon='FILEBROWSER').cloud = True
@@ -347,7 +409,8 @@ class Sampler:
 
 
 CLASSES = (NWO_ScenarioSky, NWO_BspDefaultSky, NWO_ScenarioSkies, NWO_OT_ChooseScenarioSkyTag,
-           NWO_OT_EditScenarioDefaultSky, NWO_OT_RetrySkySync, NWO_UL_SkyPalette, NWO_UL_BspDefaultSkies,
+           NWO_OT_EditScenarioDefaultSky, NWO_OT_RetrySkySync, NWO_OT_InspectScenarioSkyUsage,
+           NWO_UL_SkyPalette, NWO_UL_BspDefaultSkies,
            NWO_PT_ScenarioSkies)
 
 

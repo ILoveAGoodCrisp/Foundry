@@ -7,13 +7,13 @@ from pathlib import Path
 import bpy
 from bpy.app.handlers import persistent
 
-from ...tags import scenario_performances as tags, scenario_save_history
+from ...tags import scenario_performances as tags, scenario_performance_scenery as scenery, scenario_save_history
 from ...tags import scenario_performance_points as point_refs
 from ...tags import scenario_performance_tasks as task_refs
 from ...tags.backend import read_only_tags
 from ...tags.scenario import ScenarioDocument
 from ..haloscript import _HaloScriptOperation, _busy
-from ...tags.scenario_ai import value
+from ...tags.scenario_ai import block, value
 from . import save_history, workspaces
 
 
@@ -39,6 +39,7 @@ class View:
     point: str | None
     points: point_refs.Table
     objectives: task_refs.Table
+    line_warning: str
 
 
 def draft_for(scene):
@@ -121,6 +122,67 @@ def tick_range(low, high):
     return str(low) if low == high else f'{low}–{high}'
 
 
+def scenery_choices(scene, draft):
+    from . import object_edits, objects
+    from .object_collections import source_key
+    from ...tags.scenario_objects import object_identifier
+
+    if not draft.source or not draft.root:
+        return {}
+    path, root = Path(draft.source).resolve(), Path(draft.root).resolve()
+    owners = {source_key(path.relative_to(root)), source_key(path)}
+    ledger = json.loads(scene.get(object_edits.LEDGER, '{}'))
+    # A deleted Blender placement still owns its saved slot until Save.
+    owned = set(ledger.get(str(path).casefold(), {}).get('baseline', ()))
+    markers = []
+    for marker in object_edits.markers(scene):
+        nwo = marker.nwo
+        source = nwo.scenario_object_source_scenario
+        if (source_key(source) in owners if source else not nwo.scenario_child_scenario):
+            markers.append(marker)
+            if nwo.scenario_object_identifier:
+                owned.add(nwo.scenario_object_identifier)
+    names = objects._scenario_object_names(markers)
+    choices = {names[marker.name]: marker.nwo.scenario_object_identifier for marker in markers
+               if marker.nwo.scenario_object_type == 'scenery' and marker.name in names}
+
+    with scenario_save_history.transaction(save_history.floor_reads(scene, path)), read_only_tags(), \
+            ScenarioDocument(path, tags_root=root, game='reach', must_exist=True) as document:
+        tag = document.tag.root()
+        saved_names = tuple(value(row, 'name') for row in block(tag, 'object names'))
+        for row in block(tag, 'scenery'):
+            index = value(row, 'name')
+            if value(row, 'type') < 0 or not 0 <= index < len(saved_names) or not saved_names[index]:
+                continue
+            identity = object_identifier(row)
+            encoded = identity.encode() if identity is not None else ''
+            if encoded not in owned:
+                name = saved_names[index]
+                choices[name] = '' if name in choices else encoded
+    return dict(sorted(choices.items(), key=lambda item: (item[0].casefold(), item[0])))
+
+
+def search_scenery_object(self, _context, _text):
+    return tuple(row.name for row in self.options)
+
+
+def line_warning(editor, path, index):
+    if len(path) < 3 or path[2] != 'Lines':
+        return ''
+    lines = editor.block(path[:3])
+    line_index = path[3] if len(path) > 3 else index
+    if not 0 <= line_index < len(lines):
+        return ''
+    line = lines[line_index]
+    if (value(line, 'Actor') != -1 or value(line, 'Line progress type') != 'Immediate (play)'
+            or 'Disable' in value(line, 'flags', ())):
+        return ''
+    if any(field.type_name == 'block' and field.name != 'Script fragments' and len(field.as_block())
+           for field in line.fields()):
+        return 'Immediate actions need an actor.'
+    return ''
+
+
 def remember(draft, editor, before, path, index):
     rows = editor.block(path)
     index = max(0, min(len(rows) - 1, index))
@@ -131,6 +193,11 @@ def remember(draft, editor, before, path, index):
                   else info for info in fields]
         if path[-1] == 'tasks':
             fields = [task_field(editor, (*path, index), info) if info['name'] in task_refs.FIELDS else info for info in fields]
+        if path[-1] == scenery.ACTION_BLOCK:
+            for info in fields:
+                if info['name'] == scenery.FIELD and info['value']:
+                    info['scenery_identity'] = (editor.scenery_refs.get((*path, index))
+                        or scenery.by_name(editor.doc).get(info['value'].casefold()))
     trail = []
     for depth in range(1, len(path), 2):
         parent, row = path[:depth], path[depth]
@@ -152,7 +219,7 @@ def remember(draft, editor, before, path, index):
     point_set, point = point_target(editor, path, index)
     _views[draft.id_data.session_uid] = View(identity, tuple(trail), tuple(fields), tuple(blocks), preview,
                                            sleep_ranges, wait_starts, wait_total, point_set, point,
-                                           editor.point_table, editor.objective_table)
+                                           editor.point_table, editor.objective_table, line_warning(editor, path, index))
     if cached is None or cached.preview != preview or dependency_change:
         if sampler := live_sampler(draft):
             sampler.dirty = True
@@ -415,6 +482,8 @@ class NWO_OT_PerformanceEdit(bpy.types.Operator):
     # The same typed input is available to scripts and the inspector.
     payload: bpy.props.StringProperty(options={'SKIP_SAVE'})
     text: bpy.props.StringProperty()
+    scenery_object: bpy.props.StringProperty(name='Scenery Object', search=search_scenery_object,
+                                             search_options={'SUGGESTION'}, options={'SKIP_SAVE'})
     integer: bpy.props.IntProperty()
     number: bpy.props.FloatProperty(precision=5)
     flag: bpy.props.BoolProperty()
@@ -447,6 +516,18 @@ class NWO_OT_PerformanceEdit(bpy.types.Operator):
         kind = self.info['kind']
         if self.action == 'TAG':
             self.text = ''
+        elif self.field == scenery.FIELD:
+            from blam_tags import TagReadError
+            try:
+                self.scenery_targets = scenery_choices(context.scene, draft)
+            except (OSError, ValueError, RuntimeError, TagReadError) as exc:
+                self.report({'WARNING'}, f'Could not list the scenario’s scenery. {exc}')
+                self.scenery_targets = {}
+            self.options.clear()
+            for name in self.scenery_targets:
+                self.options.add().name = name
+            identity = self.info.get('scenery_identity')
+            self.scenery_object = next((name for name, target in self.scenery_targets.items() if identity and target == identity), value)
         elif kind in {'TEXT', 'REFERENCE'}:
             self.text = json.dumps(value, ensure_ascii=False)[1:-1] if self.multiline() else value
         elif kind == 'VECTOR':
@@ -469,9 +550,12 @@ class NWO_OT_PerformanceEdit(bpy.types.Operator):
             column = self.layout.column(align=True)
             column.prop(self, 'sleep_minimum')
             column.prop(self, 'sleep_maximum')
+            self.layout.label(text='Use Immediate (play) with Actor set to None.')
             return
         kind = self.info['kind']
-        if self.action == 'TAG' or kind in {'TEXT', 'REFERENCE'}:
+        if self.field == scenery.FIELD:
+            self.layout.prop(self, 'scenery_object', text='')
+        elif self.action == 'TAG' or kind in {'TEXT', 'REFERENCE'}:
             self.layout.prop(self, 'text', text='Project Tag Path' if self.action == 'TAG' or kind == 'REFERENCE' else '')
             if self.multiline():
                 self.layout.label(text=r'Use \n for a line break and \\ for a backslash.')
@@ -488,6 +572,8 @@ class NWO_OT_PerformanceEdit(bpy.types.Operator):
             return json.loads(self.payload)
         if self.action == 'TAG':
             return self.text
+        if self.field == scenery.FIELD:
+            return self.scenery_object
         kind = self.info['kind']
         if kind == 'CHOICE':
             match = next((value for value, label in self.info['choices'] if label == self.option), None)
@@ -513,6 +599,11 @@ class NWO_OT_PerformanceEdit(bpy.types.Operator):
                     args = tuple(json.loads(self.payload)) if self.payload else (self.sleep_minimum, self.sleep_maximum)
                 else:
                     desired = self.desired()
+                    if self.action == 'VALUE' and self.field == scenery.FIELD and not self.payload:
+                        target = getattr(self, 'scenery_targets', {}).get(desired)
+                        if target:
+                            apply(draft, 'SCENERY_TARGET', target, desired)
+                            return {'FINISHED'}
                     if self.action == 'VALUE' and (getattr(self, 'info', {}).get('task_reference')
                             or isinstance(desired, list) and self.field in task_refs.FIELDS):
                         ref = json.loads(desired) if isinstance(desired, str) else desired
@@ -616,6 +707,8 @@ class NWO_PT_MissionPerformances(bpy.types.Panel):
             layout.label(text=f'Configured Waits · {tick_range(*view.wait_total)} ticks', icon='TIME')
             if view.wait_total[1]:
                 layout.row(align=True).prop(draft, 'wait_mode', expand=True)
+        if view.line_warning:
+            layout.label(text=view.line_warning, icon='INFO')
         list_row = layout.row()
         list_row.template_list('NWO_UL_PerformanceRows', '', draft, 'rows', draft, 'index', rows=5)
         actions = list_row.column(align=True)
@@ -654,6 +747,11 @@ class NWO_PT_MissionPerformances(bpy.types.Panel):
                 row = form.row(align=True)
                 kind, value, field = info['kind'], info['value'], info['name']
                 row.label(text=info['label'].capitalize())
+                if field == scenery.FIELD and sampler and (identity := info.get('scenery_identity')):
+                    placements = sampler.controller.state.get('placements')
+                    point = placements.model.get(identity) if placements else None
+                    if point and point.unique_name:
+                        value = point.name
                 if kind == 'CHOICE':
                     value = dict(info['choices']).get(value, value)
                 elif kind == 'VECTOR':
@@ -665,7 +763,7 @@ class NWO_PT_MissionPerformances(bpy.types.Panel):
                     icon=('CHECKBOX_HLT' if value else 'CHECKBOX_DEHLT') if kind == 'FLAG' else 'GREASEPENCIL')
                 op.action, op.field, op.bit = 'VALUE', field, info.get('bit', -1)
                 if kind == 'FLAG':op.payload = json.dumps(not value)
-                if path[-1] == 'Actors' and field in PALETTES:
+                if len(path) == 3 and path[-1] == 'Actors' and field in PALETTES:
                     op = row.operator('nwo.performance_edit', text='', icon='ADD')
                     op.action, op.field = 'TAG', field
 

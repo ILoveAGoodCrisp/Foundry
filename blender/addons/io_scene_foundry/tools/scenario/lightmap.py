@@ -238,7 +238,12 @@ class NWO_OT_LightmapScenarioSettings(bpy.types.Operator):
         corinth = utils.is_corinth(context)
         utils.clear_output()
         utils.show_output()
+        return foundry_output.OutputOperation("Lightmapping").run(
+            self._lightmap, path, bsps, specific_bsp, region, settings, game, corinth)
+
+    def _lightmap(self, path, bsps, specific_bsp, region, settings, game, corinth):
         print("►►► LIGHTMAPPER ◄◄◄")
+        foundry_output.operation_stage("Lightmapping", 0.05, 0.98)
         scenario_path = str(Path(path).with_suffix(''))
         try:
             if game == 'halo1':
@@ -349,7 +354,7 @@ def run_halo1_lightmapper(scenario_path, bsps, export_settings):
     with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = {executor.submit(lightmap_bsp, bsp, run): bsp for bsp, run in jobs}
         try:
-            for future in as_completed(futures):
+            for completed, future in enumerate(as_completed(futures), 1):
                 bsp = futures[future]
                 try:
                     future.result()
@@ -357,6 +362,7 @@ def run_halo1_lightmapper(scenario_path, bsps, export_settings):
                     utils.print_error(f"Lightmapping BSP {bsp} failed: Tool.exe exited with code {tool_error_code(error)}")
                     raise
                 print(f"--- Finished lightmapping BSP {bsp}")
+                foundry_output.operation_progress(completed, len(jobs))
         except BaseException:
             # Do not start queued BSPs after failure/cancellation. The executor
             # waits for running Tool jobs before returning control to Blender.
@@ -400,8 +406,12 @@ class NWO_OT_Lightmap(bpy.types.Operator):
             utils.show_output()  # open Foundry Output so users can see progress
             scene_nwo_export.show_output = False
 
-        export_title = f"►►► LIGHTMAPPER ◄◄◄"
-        print(export_title)
+        return foundry_output.OutputOperation("Lightmapping").run(
+            self._lightmap, scenario_path, scene_nwo_export, halo1, is_corinth, asset_type)
+
+    def _lightmap(self, scenario_path, scene_nwo_export, halo1, is_corinth, asset_type):
+        print("►►► LIGHTMAPPER ◄◄◄")
+        foundry_output.operation_stage("Preparing lightmaps", 0.0, 0.05)
         with ScenarioMetadataTag() as scenario:
             bsps = scenario.get_bsp_names()
             if not scene_nwo_export.lightmap_all_bsps and scene_nwo_export.lightmap_specific_bsp not in bsps:
@@ -409,6 +419,7 @@ class NWO_OT_Lightmap(bpy.types.Operator):
                 self.report({'WARNING'}, f"Specified BSP [{scene_nwo_export.lightmap_specific_bsp}] does not exist in the scenario tag: {scenario.tag_path.RelativePathWithExtension}")
                 return {'CANCELLED'}
             
+        foundry_output.operation_stage("Lightmapping", 0.05, 0.98)
         try:
             if halo1:
                 selected_bsps = bsps if scene_nwo_export.lightmap_all_bsps else [scene_nwo_export.lightmap_specific_bsp]
@@ -604,7 +615,7 @@ class LightMapper:
         if not bsps or any(not bsp for bsp in bsps):
             raise ValueError('No BSPs selected for Halo 2 lightmapping')
         self.tool_patches = []
-        for bsp in bsps:
+        for completed, bsp in enumerate(bsps, 1):
             print(f'--- Lightmapping BSP {bsp}')
             if self.thread_count == 1:
                 if not self.run_tool_or_abort(
@@ -614,7 +625,8 @@ class LightMapper:
                     return self
             elif not self._halo2_farm(bsp):
                 return self
-        self.lightmap_message = f'{utils.formalise_string(self.quality)} Quality lightmap complete'
+            foundry_output.operation_progress(completed, len(bsps))
+        self.lightmap_message= f'{utils.formalise_string(self.quality)} Quality lightmap complete'
         return self
 
     def _halo2_farm(self, bsp):
@@ -693,15 +705,17 @@ class LightMapper:
             patcher = ToolPatcher(tool_path)
             self.tool_patches = patcher.reach_lightmap_color(return_patches=True)
 
-        for label, task in lightmap_farm.steps(self.scenario, self.bsp, self.quality, self.light_group,
-                                               self.blob_dir_name, reach=reach):
+        steps = tuple(lightmap_farm.steps(self.scenario, self.bsp, self.quality, self.light_group,
+                                         self.blob_dir_name, reach=reach))
+        for completed, (label, task) in enumerate(steps, 1):
             print(f'\n{label}\n' + '-' * 73 + '\n')
             scenario_build_logs.note(label)
             finished = (self.farm(task) if isinstance(task, str) else
                         self.run_tool_or_abort(list(task), task[0], force_tool_fast=True))
             if not finished:
                 return self
-        self.lightmap_message = f"{utils.formalise_string(self.quality)} Quality lightmap complete"
+            foundry_output.operation_progress(completed, len(steps))
+        self.lightmap_message= f"{utils.formalise_string(self.quality)} Quality lightmap complete"
         return self
 
     def lightmap_h4(self):

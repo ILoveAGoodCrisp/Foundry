@@ -94,7 +94,8 @@ def live_edit(context, path, objects=None, graph=None):
         entries.setdefault(props.identity, -1)
         from .zone_sets import transition_name
         shape = sample_volume(ob, convention(), graph)
-        pairs.append((props.identity, replace(shape, index=entries[props.identity], name=transition_name(context, path, shape.name))))
+        pairs.append((props.identity, replace(shape, index=entries[props.identity],
+            name=transition_name(context, path, shape.name, uid=props.zone_set_uid))))
     return Edit(draft['revision'], tuple(sorted(entries.items())), tuple(pairs))
 
 
@@ -111,13 +112,28 @@ def zone_items(text):
 
 
 def zone_choices(props, context=None):
+    from .zone_sets import draft_for
     scene = context.scene if context else bpy.context.scene
+    draft = draft_for(scene)
+    if draft and draft.baseline and Path(draft.source) == Path(props.source):
+        return zone_items(json.dumps([row.name for row in draft.sets]))
     collection, _ = ledger(scene, props.source)
     return zone_items(collection.get('foundry_trigger_zones', '[]') if collection else '[]')
 
 
+def name_changed(props, context):
+    from .zone_sets import draft_for
+    draft = draft_for(context.scene) if context and context.scene else None
+    zone = tags.behaviour.parse(props.tag_name).zone.casefold()
+    props.zone_set_uid = next((row.uid for row in draft.sets if row.name.casefold() == zone), '') if (
+        zone and draft and draft.baseline and Path(draft.source) == Path(props.source)) else ''
+    changed(props, context)
+
+
 def selected_zone(props):
-    current = tags.behaviour.parse(props.tag_name).zone
+    from .zone_sets import transition_name
+    name = transition_name(bpy.context, props.source, props.tag_name, uid=props.zone_set_uid)
+    current = tags.behaviour.parse(name).zone
     choices = zone_choices(props)[1:]
     # A newly selected transition stays pending until its target is chosen;
     # do not stream an arbitrary zone while the user is still editing it.
@@ -135,7 +151,7 @@ def set_behaviour(props, index):
 
 
 def get_zone(props):
-    zone = tags.behaviour.parse(props.tag_name).zone.casefold()
+    zone = selected_zone(props).casefold()
     return next((item[3] for item in zone_choices(props)[1:] if item[1].casefold() == zone), 0)
 
 
@@ -149,7 +165,7 @@ def set_zone(props, index):
 def set_teleport(props, enabled):
     current = tags.behaviour.parse(props.tag_name)
     if current.kind in ('PREPARE', 'COMMIT'):
-        props.tag_name = tags.behaviour.compose(props.tag_name, current.kind, current.zone, enabled)
+        props.tag_name = tags.behaviour.compose(props.tag_name, current.kind, selected_zone(props) or current.zone, enabled)
 
 
 def source_path(source):
@@ -367,21 +383,22 @@ class NWO_TriggerBoxProperties(bpy.types.PropertyGroup):
     anchor_label: bpy.props.StringProperty(options={'HIDDEN'})
     anchor_frame: bpy.props.FloatVectorProperty(size=16, default=trigger_anchors.IDENTITY, options={'HIDDEN'})
     anchor_local: bpy.props.FloatVectorProperty(size=16, default=trigger_anchors.IDENTITY, options={'HIDDEN'})
-    tag_name: bpy.props.StringProperty(name='Volume Name', update=changed)
+    zone_set_uid: bpy.props.StringProperty(options={'HIDDEN'})
+    tag_name: bpy.props.StringProperty(name='Volume Name', update=name_changed)
     behaviour: bpy.props.EnumProperty(name='Behaviour', items=tuple((kind, label, description, i) for i, (kind, label, description) in enumerate((
         ('SCRIPT', 'Script Volume', 'No automatic boundary or streaming behaviour'),
         ('KILL', 'Kill — Immediate', 'Kill players inside this volume'),
         ('KILL_SOFT', 'Kill — Countdown', 'Start the return-to-battlefield countdown inside this volume'),
         ('SAFE', 'Safe — Immediate', 'A safe region with an immediate boundary outside the safe volumes'),
         ('SAFE_SOFT', 'Safe — Countdown', 'A safe region with a return countdown outside the safe volumes'),
-        ('PREPARE', 'Prepare Zone Set', 'Begin loading the target zone set when players enter'),
+        ('PREPARE', 'Prepare Zone Set', 'Request loading when players enter. Reach may switch to the target zone set immediately'),
         ('COMMIT', 'Switch Zone Set', 'Commit the target zone set when players enter'),
         ('OTHER', 'Other Named Behaviour', 'Existing location behaviour'),
         ('REQUISITION', 'Requisition Volume', 'Allow eligible players in the volume to purchase from a requisition palette')))),
         get=get_behaviour, set=set_behaviour, update=changed)
     zone_set: bpy.props.EnumProperty(name='Target Zone Set', items=zone_choices, get=get_zone, set=set_zone, update=changed)
     teleport_vehicles: bpy.props.BoolProperty(name='Teleport Vehicles',
-        description='Use Reach’s vehicle teleport flag for this zone transition',
+        description='Bring occupied vehicles along when Reach teleports players during the zone transition',
         get=lambda self: tags.behaviour.parse(self.tag_name).teleport, set=set_teleport, update=changed)
     requisition_team: bpy.props.EnumProperty(name='Eligible Faction', items=REQUISITION_TEAMS,
         get=get_requisition_team, set=lambda self, index: set_requisition(self, team=REQUISITION_TEAMS[index][0]))
@@ -519,7 +536,15 @@ class NWO_OT_RetryTriggerSync(bpy.types.Operator):
 
     def execute(self, context):
         from .ai_authoring import live_controller
-        live_controller(context).triggers.restore()
+        controller = live_controller(context)
+        controller.triggers.restore()
+        zones = controller.zone_sets
+        if zones.error:
+            zones.sent = None
+            zones.dirty = True
+            zones.due = 0.
+            zones.action = zones.retry_action
+            zones.undo |= zones.retry_undo
         return {'FINISHED'}
 
 

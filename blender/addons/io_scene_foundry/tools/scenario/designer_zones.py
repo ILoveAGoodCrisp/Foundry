@@ -205,7 +205,9 @@ class NWO_OT_DesignerZoneEdit(bpy.types.Operator):
                 # Zone-set edits may already have removed the references.
                 from . import zone_sets
                 zone_edit = zone_sets.edit_for(context, d.source, d.tags_root)
-                if zone_edit:zone_sets.tags.stage(doc, zone_edit, allow_unbuilt=True)
+                if zone_edit:
+                    names = tuple('' if row.deleted else row.name for row in edit.after.rows)
+                    zone_sets.tags.stage(doc, zone_edit, allow_unbuilt=True, designer_names=names)
                 tags.stage(doc, edit)
             write(d, edit.after)
             if self.action in {'CREATE', 'DUPLICATE'}:d.index = len(rows)-1
@@ -246,7 +248,11 @@ class NWO_OT_DesignerZoneAction(bpy.types.Operator):
         if not c or c.failed:return {'CANCELLED'}
         if c.future is not None:self.report({'INFO'}, 'Wait for the current live edit to finish.');return {'CANCELLED'}
         c.designer_zones.action = self.action;c.designer_zones.dirty = True;c.designer_zones.sent = None
-        c.zone_sets.dirty = True;c.zone_sets.sent = None
+        c.designer_zones.due = 0.
+        c.zone_sets.dirty = True;c.zone_sets.sent = None;c.zone_sets.due = 0.
+        if (self.action == 'APPLY' and c.zone_sets.action is None and c.zone_sets.blocked
+                and c.zone_sets.retry_action and c.zone_sets.retry_action[0] == 'ACTIVATE'):
+            c.zone_sets.action = c.zone_sets.retry_action
         return {'FINISHED'}
 
 

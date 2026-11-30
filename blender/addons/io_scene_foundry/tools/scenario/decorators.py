@@ -64,10 +64,10 @@ def types(root,path):
     except (OSError,ValueError,RuntimeError):return ()
 
 
-def changed(self=None,context=None,*,scene=None,object_ids=None):
+def changed(self=None,context=None,*,scene=None,object_ids=None,authored=False):
     if _loading:return
     from ..game_view_sapien_decorators import changed as notify
-    notify(self,context,scene=scene,object_ids=object_ids)
+    notify(self,context,scene=scene,object_ids=object_ids,authored=authored)
 
 
 def objects(draft):return (ob for ob in mission.marker_objects(draft.collection) if ROW in ob)
@@ -344,6 +344,7 @@ def commit(context,after,selected=None,*,expected=None):
     d=draft_for(context.scene);before=_saved.get(d.source) or decode(d.baseline)
     tags.validate(tags.Edit(before,after),before,d.tags_root)
     current=collect(context,d).after;prior={s.uid:s for s in current.sets}
+    frame_changed=after.group[80:128]!=current.group[80:128]
     if expected is not None and tags.values(current)!=tags.values(expected):
         raise ValueError('Decorator points changed during the stroke. Start the stroke again.')
     controls={ob[ROW]:ob for ob in objects(d)}
@@ -362,7 +363,7 @@ def commit(context,after,selected=None,*,expected=None):
         for row in after.sets:
             if row.uid not in controls:
                 controls[row.uid]=make_object(context,d,row,after);touched.add(controls[row.uid].session_uid)
-            elif row!=prior[row.uid] or after.group!=current.group:
+            elif row!=prior[row.uid] or frame_changed:
                 write_cloud(controls[row.uid],row,after,d.tags_root,selected.get(row.uid,()) if selected else ())
                 controls[row.uid].matrix_world=matrix(context.scene)
                 touched.add(controls[row.uid].session_uid)
@@ -380,7 +381,9 @@ def commit(context,after,selected=None,*,expected=None):
     from .decorator_geometry import reconcile,cleanup
     reconcile(d,after)
     if removed_preview:cleanup()
-    workspaces._visibility.clear();changed(context=context,object_ids=touched if metadata_before==metadata_after else None)
+    workspaces._visibility.clear()
+    changed(context=context, object_ids=touched if metadata_before == metadata_after else None,
+            authored=tags.values(after) != tags.values(current))
 
 
 class NWO_DecoratorEntry(bpy.types.PropertyGroup):

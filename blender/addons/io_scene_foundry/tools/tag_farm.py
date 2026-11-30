@@ -202,8 +202,9 @@ def _remove(key, *, cancel=False):
     entry = _operators.pop(key, None)
     if not entry:
         return
-    operator, run, wm, timer = entry
+    _, run, wm, timer, output = entry
     if cancel:
+        output.finish("cancelled")
         run.cancel()
     try:
         wm.event_timer_remove(timer)
@@ -237,10 +238,10 @@ class FarmOperator:
         else:
             self.report({'INFO'}, text)
 
-    def start_capture(self, context, farm, run):
+    def start_capture(self, context, farm, run, output):
         self._farm = farm
         timer = context.window_manager.event_timer_add(.2, window=context.window)
-        _operators[id(self)] = (self, run, context.window_manager, timer)
+        _operators[id(self)] = (self, run, context.window_manager, timer, output)
         context.window_manager.modal_handler_add(self)
         if not bpy.app.timers.is_registered(_prune):
             bpy.app.timers.register(_prune, first_interval=.5)
@@ -250,8 +251,8 @@ class FarmOperator:
         entry = _operators.get(id(self))
         if entry is None:
             return {'CANCELLED'}
-        run = entry[1]
-        if event.type == 'ESC':
+        _, run, _, _, output = entry
+        if event.type == 'ESC' or (event.type == 'TIMER' and output.cancel_requested()):
             self.cancel(context)
             self.report({'INFO'}, 'Farm cancelled; TagTest was left open')
             return {'CANCELLED'}
@@ -259,11 +260,15 @@ class FarmOperator:
             return {'PASS_THROUGH'}
         if context.area:
             context.area.header_text_set(run.status + ' — Esc to cancel')
+        output.update_status(run.status)
         if not run.future.done():
             return {'PASS_THROUGH'}
         _remove(id(self))
         if context.area:
             context.area.header_text_set(None)
+        return output.run(self._finish_capture, run)
+
+    def _finish_capture(self, run):
         try:
             self._farm.generated_sources = run.future.result()
             if (str(Path(utils.get_project_path()).resolve()).casefold() != run.key

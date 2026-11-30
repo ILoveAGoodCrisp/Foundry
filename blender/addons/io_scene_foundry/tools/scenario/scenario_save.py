@@ -31,6 +31,25 @@ def live_matches(accepted,edit):
                 hasattr(accepted,'after') and accepted.after==edit.after)
 
 
+def require_sapien_save_connection(context, path):
+    from .. import game_view
+    view = game_view._live
+    controller = getattr(view, 'sapien_sync', None)
+    if controller is None or view.scene != context.scene or (controller.root / controller.source).resolve() != path:
+        return
+    message = 'Reload Sapien or stop Live View before saving this Blender draft.'
+    info = view.session.info()
+    if controller.failed or view.suspended or info.state != 'connected' or info.connections != view.connections:
+        raise ValueError(message)
+    from ...game.scenario_sync_state import model_context
+    try:
+        loaded = model_context(view.session)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise ValueError(message) from exc
+    if loaded != view.map:
+        raise ValueError(message)
+
+
 @save_history.saving
 def save_scene(context, source, *, capture_rollback=False, attachment_edit=None, attachments=None, reload_view=False):
     from .. import game_view
@@ -40,6 +59,7 @@ def save_scene(context, source, *, capture_rollback=False, attachment_edit=None,
     if context.scene.library is not None or context.scene.override_library is not None:
         raise ValueError('Make the scenario editing scene local before saving its tag.')
     path, root = trigger_volumes.source_path(source)
+    require_sapien_save_connection(context, path)
     generated_structure = seam_build.staged_for(context.scene, path)
     prepared_resources = resource_layout.staged_for(context.scene, path)
     trigger_resource_merge = prepared_resources and any(
@@ -411,11 +431,11 @@ def save_scene(context, source, *, capture_rollback=False, attachment_edit=None,
     restore_air_hints = air_hints.accept_saved(context.scene, result.air_hints)
     restore_cues = cues.accept_saved(context.scene,result.cues)
     restore_designers = designer_zones.accept_saved(context.scene, result.designer_zones)
-    zone_names_before = [(ob, ob.nwo_trigger_box.tag_name) for ob in boxes]
+    zone_names_before = [(ob, ob.nwo_trigger_box.tag_name, ob.nwo_trigger_box.zone_set_uid) for ob in boxes]
     if result.zone_sets:
-        for ob, name in zone_names_before:
+        changes = zone_sets.tags.renames(zone_edit.before, zone_edit.after)
+        for ob, name, _ in zone_names_before:
             # The sampler may already have supplied the renamed spelling.
-            changes = zone_sets.tags.renames(zone_edit.before, zone_edit.after)
             b = zone_sets.tags.triggers.parse(name)
             target = changes.get(b.zone.casefold()) if b.kind in ('PREPARE', 'COMMIT') else None
             if target:
@@ -500,7 +520,9 @@ def save_scene(context, source, *, capture_rollback=False, attachment_edit=None,
         restore_patrols()
         restore_air_hints()
         restore_cues()
-        for ob, name in zone_names_before:ob.nwo_trigger_box.tag_name = name
+        for ob, name, uid in zone_names_before:
+            ob.nwo_trigger_box.tag_name = name
+            ob.nwo_trigger_box.zone_set_uid = uid
         restore_navigation()
         restore_browser()
         for props, index, revision in box_bindings:
@@ -1057,6 +1079,7 @@ class NWO_OT_SaveScenarioTag(bpy.types.Operator):
                     if not source:
                         raise
             self.path, self.root = trigger_volumes.source_path(source)
+            require_sapien_save_connection(context, self.path)
             self.reload_view = features.REACH_SAPIEN_LIVE_VIEW and context.scene.nwo_scenario_reload_live_view
             self.edit = navigation_edit.edit_for(context, self.path, self.root)
             self.view = navigation_rebuild.matching_view(context, self.path, self.root)
