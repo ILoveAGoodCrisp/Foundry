@@ -7,7 +7,7 @@
       "id": "io_scene_foundry",
       "name": "Foundry",
       "tagline": "Halo MCC asset import and export pipeline",
-      "version": "2.0.1",
+      "version": "2.0.2",
       "type": "add-on",
       "maintainer": "Crisp",
       "license": [
@@ -27,8 +27,8 @@
         "3"
       ],
       "archive_url": "./io_scene_foundry.zip",
-      "archive_size": 52135313,
-      "archive_hash": "sha256:033d59ffcd9e88356a334fb2f19c6177273478975b56676e294630d865c1350b"
+      "archive_size": 52260149,
+      "archive_hash": "sha256:47c0729ae878b489e1542945322617167dda161fd4c8a7ee2a2845f13388bf09"
     }
   ]
 }
