@@ -2,12 +2,11 @@
 
 import os
 from pathlib import Path
-import time
 import bpy
 from math import degrees, radians
 from mathutils import Matrix
 
-from ... import utils
+from ... import foundry_output, utils
 from ...animation_aiming import animation_aiming_is_planar, blend_screen_yaw_span
 from ...tags.object import circular_aiming_for_graph
 from ...tags.animation_graph import AnimationBlendScreen, AnimationGraphTag
@@ -827,7 +826,9 @@ def convert_legacy_pose_overlays(armature: bpy.types.Object, scene: bpy.types.Sc
         armature.animation_data_create()
     
     with utils.ArmatureDeformMute():
-        for animation_name, blend_screen in data.items():
+        total = len(data)
+        for index, (animation_name, blend_screen) in enumerate(data.items()):
+            foundry_output.operation_progress(index, total)
             animation = animations.get(animation_name)
             if animation is None:
                 continue
@@ -883,15 +884,17 @@ class NWO_OT_ConvertLegacyPoseOverlays(bpy.types.Operator):
             return {'CANCELLED'}
         
         utils.clear_output()
-        start = time.perf_counter()
-        user_cancelled = False
         scene_nwo_export = utils.get_export_props()
         if scene_nwo_export.show_output:
             utils.show_output()  # open Foundry Output so users can see progress
             scene_nwo_export.show_output = False
             
-        export_title = f"►►► LEGACY POSE OVERLAY CONVERTER ◄◄◄\n"
-        print(export_title)
+        return foundry_output.OutputOperation("Pose Overlay Conversion").run(
+            self._convert, scene, nwo, armature, pedestal, pitch, yaw, aim)
+
+    def _convert(self, scene, nwo, armature, pedestal, pitch, yaw, aim):
+        print("►►► LEGACY POSE OVERLAY CONVERTER ◄◄◄\n")
+        foundry_output.operation_stage("Reading blend screens", 0.0, 0.12)
         
         if self.filepath.endswith(".xml"):
             xml_path = Path(self.filepath)
@@ -926,16 +929,13 @@ class NWO_OT_ConvertLegacyPoseOverlays(bpy.types.Operator):
                         source_object, graph_path, tags_root=project.tags_directory, game=project.game)
             except Exception as error:
                 utils.print_warning(f'Could not read source aiming metadata: {error}')
+        foundry_output.operation_stage("Converting pose overlays", 0.12, 0.98)
         convert_legacy_pose_overlays(
             armature, scene, PoseBuilder(pedestal, pitch, yaw, aim), blend_screen_info,
             circular_aiming=circular_aiming)
         nwo.active_animation_index = current_animation_index
         scene.frame_current = current_frame
         
-        print("\n-----------------------------------------------------------------------")
-        print(f"Completed in {utils.human_time(time.perf_counter() - start, True)}")
-        print("-----------------------------------------------------------------------\n")
-
         return {'FINISHED'}
     
     def invoke(self, context, _):

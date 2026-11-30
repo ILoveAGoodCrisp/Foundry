@@ -5,7 +5,7 @@ from math import degrees, radians
 import bpy
 from mathutils import Matrix
 
-from ... import utils
+from ... import import_transform, utils
 from ...game_capabilities import LEGACY_GAMES
 from .automate_pose_overlay import BlendScreen
 
@@ -16,9 +16,9 @@ SCREEN_FIELDS = ('right_yaw_per_frame', 'left_yaw_per_frame',
                  'down_pitch_frame_count', 'up_pitch_frame_count')
 
 
-def ensure_legacy_aim_control(armature):
+def ensure_legacy_aim_control(armature, *, add_biped_controller=True):
     """Add an independent direction guide; legacy rigs need no aim nodes."""
-    from ...legacy.biped_controller import ensure_controller
+    from ...legacy.biped_controller import controller_bone, ensure_controller
     from ..rigging import (aim_control_name, aim_collection_name,
                            ensure_top_level_bone_collection, root_control_shape_transform)
     from ..rigging.shapes import aim_shape_name, aim_shape_vert_coords, aim_shape_edges
@@ -33,16 +33,19 @@ def ensure_legacy_aim_control(armature):
     context = bpy.context
     active, selected = context.view_layer.objects.active, list(context.selected_objects)
     mode = active.mode if active else 'OBJECT'
-    parent_name = ensure_controller(armature)
+    controller = controller_bone(armature)
+    parent_name = controller.name if controller is not None else None
+    if parent_name is None and add_biped_controller:
+        parent_name = ensure_controller(armature)
     utils.set_object_mode(context)
     utils.set_active_object(armature)
     armature.select_set(True)
     bpy.ops.object.mode_set(mode='EDIT')
     try:
-        parent = armature.data.edit_bones[parent_name]
+        parent = armature.data.edit_bones[parent_name] if parent_name else None
         bone = armature.data.edit_bones.new(aim_control_name)
-        bone.tail = (0, max(parent.length, .001), 0)
-        bone.matrix = parent.matrix.copy()
+        bone.tail = (0, max(parent.length if parent else import_transform.scale_factor(), .001), 0)
+        bone.matrix = parent.matrix.copy() if parent else import_transform.rotation_matrix()
         bone.parent = parent
         bone.use_deform = False
         name = bone.name
@@ -61,7 +64,8 @@ def ensure_legacy_aim_control(armature):
         shape = bpy.data.objects.new(aim_shape_name, mesh)
         shape.nwo.export_this = False
     control.custom_shape = shape
-    size, _ = root_control_shape_transform(armature, armature.pose.bones[parent_name])
+    parent_pose = armature.pose.bones.get(parent_name) if parent_name else None
+    size, _ = root_control_shape_transform(armature, parent_pose)
     control.custom_shape_scale_xyz = (size, size, size)
     control.use_custom_shape_bone_size = False
     ensure_top_level_bone_collection(armature.data, aim_collection_name).assign(control.bone)
