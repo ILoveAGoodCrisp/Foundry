@@ -20,7 +20,7 @@ def ensure_controller(armature, *, add_shape=True):
     existing = controller_bone(armature)
     if existing is not None:
         if add_shape:
-            ensure_imported_control_shapes(armature, existing, reach_fp_fix=False)
+            ensure_imported_control_shapes(armature, existing)
         return existing.name
     utils.set_object_mode(bpy.context)
     utils.set_active_object(armature)
@@ -45,7 +45,7 @@ def ensure_controller(armature, *, add_shape=True):
     pedestal = armature.pose.bones[name]
     pedestal.rotation_mode = 'QUATERNION'
     if add_shape:
-        ensure_imported_control_shapes(armature, pedestal, reach_fp_fix=False)
+        ensure_imported_control_shapes(armature, pedestal)
     return name
 
 

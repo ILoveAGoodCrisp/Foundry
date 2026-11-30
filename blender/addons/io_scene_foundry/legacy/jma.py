@@ -5,7 +5,7 @@ from mathutils import Euler, Matrix, Quaternion, Vector
 import bpy
 
 from . import gen_lines, sint
-from .. import utils
+from .. import import_transform, utils
 
 e90 = Euler((0, 0, math.radians(-90)))
 
@@ -138,20 +138,26 @@ class JMA:
                     frame_data[node] = frame_data[node.parent].inverted_safe() @ frame_data[node]
 
 
-    def to_armature_action(self, armature: bpy.types.Object, action: bpy.types.Action=None):
+    def to_armature_action(self, armature: bpy.types.Object, action: bpy.types.Action=None, *,
+                           add_biped_controller=None):
+        from .biped_controller import GAMES, controller_bone, ensure_controller, source_controller
+
         project = utils.get_project()
-        if not self.controller_transforms and project and project.game in {'halo1', 'halo2', 'halo3', 'halo3odst'}:
-            from .biped_controller import source_controller
+        legacy = project is not None and project.game in GAMES
+        if add_biped_controller is None:
+            add_biped_controller = legacy or bool(self.controller_transforms)
+        use_controller = add_biped_controller or (legacy and controller_bone(armature) is not None)
+        controller_transforms = self.controller_transforms if use_controller else []
+        if use_controller and not controller_transforms:
             root = next((node for node in self.nodes if node.parent is None), None)
             if root is not None:
-                self.controller_transforms = source_controller([frame[root] for frame in self.transforms], self.extension)
-        if self.controller_transforms:
-            from .biped_controller import ensure_controller
+                controller_transforms = source_controller([frame[root] for frame in self.transforms], self.extension)
+        if controller_transforms:
             name = ensure_controller(armature)
             controller = Node(name)
             rest = armature.data.bones[name].matrix_local.copy()
             roots = [node for node in self.nodes if node.parent is None]
-            for frame, motion in zip(self.transforms, self.controller_transforms):
+            for frame, motion in zip(self.transforms, controller_transforms):
                 frame[controller] = motion @ rest
                 for node in roots:
                     frame[node] = frame[controller].inverted_safe() @ frame[node]
@@ -206,7 +212,7 @@ class JMA:
 
         bone_base_matrices = {}
         for bone in bones_ordered:
-            if self.controller_transforms:
+            if legacy or controller_transforms:
                 rest = bone.bone.matrix_local
                 bone_base_matrices[bone] = (bone.parent.bone.matrix_local.inverted_safe() @ rest
                                              if bone.parent else rest.copy())
@@ -216,11 +222,15 @@ class JMA:
             else:
                 bone_base_matrices[bone] = bone.matrix
 
+        source_basis = import_transform.source_bone_basis(armature.pose.bones)
         for idx, nodes_transforms in enumerate(self.transforms):
             frame_idx = idx + 1
             for node in valid_nodes:
                 node: Node
                 matrix = nodes_transforms[node]
+                if node.pose_bone in source_basis:
+                    parent_basis, bone_basis = source_basis[node.pose_bone]
+                    matrix = parent_basis @ matrix @ bone_basis
                 # get diff between base and jma transform
                 transform_matrix = bone_base_matrices[node.pose_bone].inverted_safe() @ matrix
                 loc, rot, sca = transform_matrix.decompose()

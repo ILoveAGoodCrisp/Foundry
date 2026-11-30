@@ -115,7 +115,7 @@ class JMSImporter:
         self.collection.objects.link(ob)
         return ob
 
-    def build(self):
+    def build(self, *, add_biped_controller=False):
         context = bpy.context
         selected, active = list(context.selected_objects), context.view_layer.objects.active
         collection_name = self.path.stem
@@ -141,14 +141,12 @@ class JMSImporter:
             if created_collection:
                 self.store_metadata()
             self.build_contents()
-            project = utils.get_project()
             if self.is_model and self.armature is not None:
-                if project and project.game in {'halo1', 'halo2', 'halo3', 'halo3odst'}:
+                if add_biped_controller:
                     from .biped_controller import ensure_controller
-                    ensure_controller(self.armature)
-                else:
-                    from ..tools.rigging import ensure_imported_control_shapes
-                    ensure_imported_control_shapes(self.armature)
+                    ensure_controller(self.armature, add_shape=False)
+                from ..tools.rigging import ensure_imported_control_shapes
+                ensure_imported_control_shapes(self.armature)
             if self.import_info_kind:
                 self.remove_import_info_frames()
                 for mesh in {ob.data for ob in self.objects if ob.type == 'MESH'}:
@@ -964,9 +962,10 @@ class JMSImporter:
 
 def import_jms(owner, path, legacy_type, *, tag_armature=None,
                parent_collection=None, geometry_only=False, allowed_region_permutations=(), shader_paths=None,
-               import_info_kind='', render_only=False):
+               import_info_kind='', render_only=False, add_biped_controller=False):
     return JMSImporter(owner, path, legacy_type, tag_armature=tag_armature,
                        parent_collection=parent_collection,
                        geometry_only=geometry_only,
                        allowed_region_permutations=allowed_region_permutations, shader_paths=shader_paths,
-                       import_info_kind=import_info_kind, render_only=render_only).build()
+                       import_info_kind=import_info_kind, render_only=render_only).build(
+                           add_biped_controller=add_biped_controller)

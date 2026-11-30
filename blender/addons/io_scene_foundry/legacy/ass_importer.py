@@ -779,10 +779,12 @@ class ASSImporter(JMSImporter):
 
 def import_ass(owner, path, legacy_type, *, parent_collection=None, tag_armature=None,
                geometry_only=False, allowed_region_permutations=(), shader_paths=None, import_info_kind='',
-               render_only=False, game_object_paths=(), model_instance_scopes=None, allowed_instance_names=None):
+               render_only=False, game_object_paths=(), model_instance_scopes=None, allowed_instance_names=None,
+               add_biped_controller=False):
     return ASSImporter(owner, path, legacy_type, parent_collection=parent_collection,
                        tag_armature=tag_armature, geometry_only=geometry_only,
                        allowed_region_permutations=allowed_region_permutations, shader_paths=shader_paths,
                        import_info_kind=import_info_kind, render_only=render_only,
                        game_object_paths=game_object_paths, model_instance_scopes=model_instance_scopes,
-                       allowed_instance_names=allowed_instance_names).build()
+                       allowed_instance_names=allowed_instance_names).build(
+                           add_biped_controller=add_biped_controller)
