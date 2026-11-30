@@ -14,6 +14,7 @@ from bpy.app.handlers import persistent
 
 from .. import utils
 from ..constants import VALID_MESHES
+from ..tools.asset_types import is_camera_animation_graph
 
 GAME_NAMES = {'halo1': 'Halo 1', 'halo2': 'Halo 2', 'halo3': 'Halo 3',
               'halo3odst': 'Halo 3 ODST', 'reach': 'Halo Reach',
@@ -97,7 +98,7 @@ def export_scope_lines(nwo, settings):
     if asset_type in {'model', 'animation', 'single_animation'}:
         scope = getattr(settings, 'export_animations', 'ALL')
         lines.append('Animations: ' + {'ALL': 'All enabled', 'ACTIVE': 'Active only', 'NONE': 'None'}.get(scope, scope))
-    if asset_type in {'model', 'animation'}:
+    if asset_type in {'model', 'animation'} and not is_camera_animation_graph(nwo):
         lines.append('Skeleton: ' + ('Enabled' if settings.export_skeleton else 'Off'))
     if asset_type == 'cinematic':
         scope = getattr(settings, 'cinematic_scope', 'BOTH')
@@ -234,7 +235,7 @@ def check_asset(context):
         enabled = [anim for anim in nwo.animations if anim.export_this]
         names = set()
         for anim in enabled:
-            if utils.uses_legacy_export():
+            if utils.uses_legacy_export() and not is_camera_animation_graph(nwo):
                 from ..game_capabilities import validate_legacy_animation
                 try:
                     validate_legacy_animation(anim, utils.get_game(), anim.name)

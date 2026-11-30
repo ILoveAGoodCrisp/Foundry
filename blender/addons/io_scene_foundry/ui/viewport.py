@@ -392,11 +392,8 @@ class NWO_OT_ApplyTypeMesh(bpy.types.Operator):
                         self.report({'ERROR'}, f"CoACD generated no hulls for {ob.name}.")
                         return {'CANCELLED'}
                     decomposition[ob] = parts
-            except ImportError:
-                self.report(
-                    {'ERROR'},
-                    "CoACD module not found. Please rebuild the extension with build_extension.py"
-                )
+            except ImportError as error:
+                self.report({'ERROR'}, str(error))
                 return {'CANCELLED'}
             except Exception as e:
                 self.report({'ERROR'}, f"Physics decomposition failed: {e}")

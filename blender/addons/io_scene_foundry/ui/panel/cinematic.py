@@ -998,7 +998,37 @@ class NWO_OT_CinematicEventAdd(bpy.types.Operator):
         scene_nwo.active_cinematic_event_index = len(events) - 1
         context.area.tag_redraw()
         return {'FINISHED'}
-    
+
+
+class NWO_OT_CinematicEventDuplicate(bpy.types.Operator):
+    bl_idname = "nwo.cinematic_event_duplicate"
+    bl_label = "Duplicate Cinematic Event"
+    bl_description = "Duplicate the selected event at the current timeline frame"
+    bl_options = {"UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        nwo = context.scene.nwo
+        return 0 <= nwo.active_cinematic_event_index < len(nwo.cinematic_events)
+
+    def execute(self, context):
+        nwo = context.scene.nwo
+        events = nwo.cinematic_events
+        source = events[nwo.active_cinematic_event_index]
+        duplicate = events.add()
+        for key, value in source.items():
+            duplicate[key] = value
+
+        if duplicate.type == 'DIALOGUE' and duplicate.sound_strip:
+            # The strip would override the new event's frame.
+            duplicate.sound_strip = ""
+        duplicate.frame = context.scene.frame_current
+        nwo.active_cinematic_event_index = len(events) - 1
+        if context.area is not None:
+            context.area.tag_redraw()
+        return {'FINISHED'}
+
+
 class NWO_OT_CinematicEventRemove(bpy.types.Operator):
     bl_idname = "nwo.cinematic_event_remove"
     bl_label = "Remove Cinematic Event"

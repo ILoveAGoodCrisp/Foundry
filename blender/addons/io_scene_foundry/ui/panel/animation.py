@@ -16,10 +16,11 @@ from ...animation_events import CUSTOM_OBJECT_FUNCTION, object_function_identifi
 from ...props.scene import NWO_AnimationBlendAxisItems, NWO_AnimationGroupItems, NWO_AnimationLeavesItems, NWO_AnimationPhaseSetsItems, NWO_AnimationPropertiesGroup
 from ...props.scene import _animation_type_items, _animation_space_items, _movement_items
 from ... import constants
-from ... import utils
+from ... import foundry_output, utils
 from ...single_animation import copy_settings as copy_single_animation_settings
 from ...icons import get_icon_id
 from ...tools.animation import animation_name
+from ...tools.asset_types import is_camera_animation_graph
 
 pose_hints = 'aim', 'look', 'acc', 'steer', 'pain'
 IK_PREVIEW_CONSTRAINT_NAME = "Foundry IK Preview"
@@ -1799,8 +1800,14 @@ class NWO_OT_AnimationsExportChildBlends(bpy.types.Operator):
             self.report({'WARNING'}, "No external animation Blend files were found")
             return {'CANCELLED'}
 
+        utils.clear_output()
         self._show_console()
+        output = foundry_output.OutputOperation("Child Animation Export")
+        return output.run(self._export_children, blend_paths, missing_paths, output)
+
+    def _export_children(self, blend_paths, missing_paths, output):
         print("\n►►► CHILD ANIMATION GR2 EXPORT ◄◄◄", flush=True)
+        foundry_output.operation_stage("Exporting child Blend files", 0.05, 0.98)
         print(f"Exporting {len(blend_paths)} unique child Blend file{'s' if len(blend_paths) != 1 else ''}\n", flush=True)
         for missing_path in missing_paths:
             print(f"Skipping missing Blend file: {missing_path}", flush=True)
@@ -1838,6 +1845,7 @@ class NWO_OT_AnimationsExportChildBlends(bpy.types.Operator):
                 print(f"FAILED ({result.returncode}): {blend_path}", flush=True)
             else:
                 print(f"Completed: {blend_path}", flush=True)
+            foundry_output.operation_progress(index, total)
 
         succeeded = total - len(failures)
         print("\n-----------------------------------------------------------------------", flush=True)
@@ -1848,6 +1856,7 @@ class NWO_OT_AnimationsExportChildBlends(bpy.types.Operator):
 
         if failures:
             self.report({'WARNING'}, f"Child export complete: {succeeded}/{total} succeeded; see Foundry Output for failures")
+            output.finish("failed", f"Child Animation Export finished with {len(failures)} failure(s)")
         else:
             skipped = f"; skipped {len(missing_paths)} missing" if missing_paths else ""
             self.report({'INFO'}, f"Exported {succeeded} child Blend file{'s' if succeeded != 1 else ''}{skipped}")
@@ -1931,15 +1940,25 @@ class NWO_OT_AnimationsFromActions(bpy.types.Operator):
     
     @classmethod
     def poll(cls, context):
+        if is_camera_animation_graph(utils.get_scene_props()):
+            return _camera_animation_object(context) is not None and bool(bpy.data.actions)
         return context.object and bpy.data.actions
     
     def execute(self, context):
-        objects = [ob for ob in context.selected_objects if ob.animation_data]
-        if not objects:
-            arm = utils.get_rig(context)
-            if arm is not None:
-                objects = [arm]
         scene_nwo = utils.get_scene_props()
+        camera_graph = is_camera_animation_graph(scene_nwo)
+        if camera_graph:
+            camera = _camera_animation_object(context)
+            if camera is None:
+                self.report({'WARNING'}, 'Select a camera or set the scene camera')
+                return {'CANCELLED'}
+            objects = [camera]
+        else:
+            objects = [ob for ob in context.selected_objects if ob.animation_data]
+            if not objects:
+                arm = utils.get_rig(context)
+                if arm is not None:
+                    objects = [arm]
         current_animation_names = {animation.name for animation in scene_nwo.animations}
         used_actions = set()
         for animation in scene_nwo.animations:
@@ -1956,6 +1975,12 @@ class NWO_OT_AnimationsFromActions(bpy.types.Operator):
             if name in current_animation_names:
                 continue
             
+            if camera_graph:
+                slot = next((slot for slot in action.slots
+                             if slot.target_id_type == 'OBJECT' and slot.name_display == camera.name), None)
+                if slot is None and utils.get_slot_from_id(action, camera) is None:
+                    continue
+
             animation = scene_nwo.animations.add()
             animation: NWO_AnimationPropertiesGroup
 
@@ -1965,7 +1990,11 @@ class NWO_OT_AnimationsFromActions(bpy.types.Operator):
                 group.action = action
             
             animation.name = name
-            if action.use_frame_range:
+            if camera_graph:
+                animation.frame_start, animation.frame_end = map(round, action.frame_range)
+                animation.state_type = 'custom'
+                animation.custom = name
+            elif action.use_frame_range:
                 animation.frame_start = int(action.frame_start)
                 animation.frame_end = int(action.frame_end)
             else:
@@ -1983,7 +2012,7 @@ class NWO_OT_AnimationsFromActions(bpy.types.Operator):
                         animation.frame_end = int(max(*frames))
                         
             anim_name = utils.AnimationName(action.name)
-            if any((h in anim_name.state) for h in pose_hints):
+            if not camera_graph and any((h in anim_name.state) for h in pose_hints):
                 animation.animation_type = 'overlay'
                         
             # animation.export_this = action.use_frame_range
@@ -2159,6 +2188,14 @@ class NWO_OT_SetTimeline(bpy.types.Operator):
     #     layout = self.layout
     #     layout.prop(self, 'exclude_first_frame', text="Exclude First Frame")
     #     layout.prop(self, 'exclude_last_frame', text="Exclude Last Frame")
+
+def _camera_animation_object(context):
+    camera = context.object
+    if camera is None or camera.type != 'CAMERA':
+        camera = context.scene.camera
+    if camera is not None and camera.name in context.view_layer.objects:
+        return camera
+
 
 @animation_name.reuse_animation_name_properties
 class NWO_OT_NewAnimation(bpy.types.Operator):
@@ -2347,6 +2384,24 @@ class NWO_OT_NewAnimation(bpy.types.Operator):
     def execute(self, context):
         animation_name.release_animation_name_editor(self)
         scene_nwo = utils.get_scene_props()
+        camera_graph = is_camera_animation_graph(scene_nwo)
+        camera = camera_action = None
+        if camera_graph and not self.copy:
+            camera = _camera_animation_object(context)
+            if camera is None:
+                self.report({'WARNING'}, 'Select a camera or set the scene camera')
+                return {'CANCELLED'}
+            if camera.animation_data:
+                camera_action = camera.animation_data.action
+            if not self.create_new_actions and camera_action is None:
+                self.report({'WARNING'}, f'{camera.name} has no active object action')
+                return {'CANCELLED'}
+            self.name_type = 'custom'
+            self.animation_type = 'base'
+            self.animation_movement_data = 'none'
+            if not self.custom.strip():
+                self.report({'ERROR'}, 'Enter a name for the camera animation')
+                return {'CANCELLED'}
         # Create the animation
         current_animation = None
         
@@ -2383,7 +2438,15 @@ class NWO_OT_NewAnimation(bpy.types.Operator):
         else:
             full_name = self.create_name()
             scene_nwo.active_animation_index = len(scene_nwo.animations) - 1
-            if context.object:
+            if camera is not None:
+                data = camera.animation_data_create()
+                if self.create_new_actions:
+                    camera_action = bpy.data.actions.new(full_name)
+                data.action = camera_action
+                action_group = animation.action_tracks.add()
+                action_group.action = camera_action
+                action_group.object = camera
+            elif context.object:
                 if self.create_new_actions:
                     for ob in context.selected_objects:
                         if not ob.animation_data:
@@ -2448,7 +2511,9 @@ class NWO_OT_NewAnimation(bpy.types.Operator):
         return {"FINISHED"}
 
     def invoke(self, context, event):
-        if self.fp_animation:
+        if is_camera_animation_graph(utils.get_scene_props()):
+            self.name_type = "custom"
+        elif self.fp_animation:
             self.name_type = "first_person"
         elif utils.get_game(use_external=False) == 'halo1':
             if not self.is_property_set("mode"):
@@ -2473,6 +2538,13 @@ class NWO_OT_NewAnimation(bpy.types.Operator):
             col.prop(self, "create_new_actions", text="Duplicate Actions")
             return
         
+        if is_camera_animation_graph(utils.get_scene_props()):
+            col.prop(self, "custom", text="Name")
+            col.prop(self, "create_new_actions")
+            col.prop(self, "frame_start", text="First Frame")
+            col.prop(self, "frame_end", text="Last Frame")
+            return
+
         col.label(text="Animation Format")
         row = col.row()
         row.use_property_split = True
@@ -3055,7 +3127,7 @@ class NWO_OT_AddActionTrack(bpy.types.Operator):
         if not scene_nwo.animations or scene_nwo.active_animation_index == -1:
             return False
         ob = context.object
-        if not ob:
+        if not ob or (is_camera_animation_graph(scene_nwo) and ob.type != 'CAMERA'):
             return False
         
         has_action = context.object.animation_data and context.object.animation_data.action
@@ -3075,8 +3147,11 @@ class NWO_OT_AddActionTrack(bpy.types.Operator):
         scene_nwo = utils.get_scene_props()
         animation = scene_nwo.animations[scene_nwo.active_animation_index]
         
-        for ob in context.selected_objects:
-            self.add_track(animation, ob)
+        if is_camera_animation_graph(scene_nwo):
+            self.add_track(animation, context.object)
+        else:
+            for ob in context.selected_objects:
+                self.add_track(animation, ob)
             
         context.area.tag_redraw()
         return {"FINISHED"}

@@ -337,6 +337,24 @@ class NWO_OT_OpenParentAsset(bpy.types.Operator):
         bpy.ops.wm.open_mainfile(filepath=str(full_blend_path))
         return {'FINISHED'}
     
+class NWO_OT_RelinkSceneRig(bpy.types.Operator):
+    bl_idname = "nwo.relink_scene_rig"
+    bl_label = "Relink Scene Rig"
+    bl_description = "Link the saved armature to the current scene so it can be exported"
+    bl_options = {'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        rig = utils.get_scene_props().main_armature
+        return rig is not None and not rig.is_missing and context.scene not in rig.users_scene
+
+    def execute(self, context):
+        rig = utils.get_scene_props().main_armature
+        context.scene.collection.objects.link(rig)
+        self.report({'INFO'}, f'Linked [{rig.name}] to the current scene')
+        return {'FINISHED'}
+
+
 class NWO_UL_IKChain(bpy.types.UIList):
     # Called for each drawn item.
     def draw_item(self, context, layout: bpy.types.UILayout, data, item, icon, active_data, active_propname, index, flt_flag):

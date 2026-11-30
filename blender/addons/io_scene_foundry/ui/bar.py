@@ -655,6 +655,10 @@ class NWO_HaloExportSettingsScope(bpy.types.Panel):
         if scene_nwo.asset_type == 'camera_track_set':
             layout.prop(scene_nwo_export, "camera_track_scope", expand=True)
             return
+        from ..tools.asset_types import is_camera_animation_graph
+        if is_camera_animation_graph(scene_nwo):
+            layout.prop(scene_nwo_export, "export_animations", expand=True)
+            return
         project = utils.get_project(scene_nwo.scene_project)
         game = project.game if project else 'reach'
 
@@ -721,7 +725,10 @@ class NWO_HaloExportSettingsFlags(bpy.types.Panel):
 
     @classmethod
     def poll(self, context):
+        from ..tools.asset_types import is_camera_animation_graph
         scene_nwo = utils.get_scene_props()
+        if is_camera_animation_graph(scene_nwo):
+            return False
         project = utils.get_project(scene_nwo.scene_project)
         game = project.game if project else 'reach'
         if game == 'halo1':
@@ -1710,21 +1717,25 @@ def foundry_toolbar(layout, context, *, standalone=False):
                         icon_value=get_icon_id("halo_asset"),
                     )
         from .. import features
+        from ..tools import game_view
         launcher = utils.get_launcher_props() if features.LIVE_VIEW else None
+        view = game_view._live
         if (launcher is not None and launcher.live_view
+                and (features.TAGTEST_LIVE_VIEW_EDITING or features.REACH_SAPIEN_LIVE_VIEW)
                 and utils.get_game() == 'reach' and hasattr(context.window_manager, 'nwo_objective_browser')):
             workspace = row.row(align=True)
             if workspaces.mode(context.workspace) and workspaces.return_workspace(context.window) is not None:
                 workspace.operator('nwo.scenario_workspace_back', text='', icon='LOOP_BACK')
-            workspace.menu('NWO_MT_ScenarioWorkspaces', text='' if icons_only else 'Workspaces', icon='WORKSPACE')
+            if view is None or not game_view.gameplay_preview(view.session):
+                workspace.menu('NWO_MT_ScenarioWorkspaces', text='' if icons_only else 'Workspaces', icon='WORKSPACE')
         sub1 = row.row(align=True)
-        if launcher is not None:
-            sub1.prop(launcher, 'live_view', text='', icon='VIEW3D', toggle=True)
         sub1.operator(
             "nwo.launch_sapien",
             text="" if icons_only else "Sapien",
             icon_value=get_icon_id("sapien"),
         )
+        if launcher is not None:
+            sub1.prop(launcher, 'live_view', text='', icon='VIEW3D', toggle=True)
         sub1.operator(
             "nwo.launch_tagtest",
             text="" if icons_only else "Tag Test",
