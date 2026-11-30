@@ -6,6 +6,7 @@ from math import atan, degrees, isfinite, radians
 from pathlib import Path
 from types import SimpleNamespace
 import bpy
+from mathutils import Matrix, Vector
 from ..coordinate_system import METERS_PER_WORLD_UNIT, axis_rotation
 from ..game.camera_fov import MIN_CINEMATIC_HFOV, MAX_CINEMATIC_HFOV, tag_focal_from_final_hfov
 
@@ -409,6 +410,22 @@ def texture_camera_film_width(data, aspect):
     return sensor_size if horizontal else sensor_size * aspect
 
 
+def camera_position_axes(ob, transform_scale=None, rotation=None, *, label='Cinematic camera'):
+    matrix = utils.halo_transforms_matrix(ob.matrix_world, transform_scale, rotation)
+    basis = matrix.to_3x3() @ camera_correction_matrix.inverted_safe()
+    forward, up = basis.col[0], basis.col[2]
+    if (not all(isfinite(v) for row in matrix for v in row) or
+            up.length_squared < 1e-12 or forward.length_squared < 1e-12 or
+            basis.determinant() <= 0 or abs(up.normalized().dot(forward.normalized())) > 0.0001):
+        raise ExportCancelled(f'{label} {ob.name} has a degenerate, mirrored or sheared transform')
+    return matrix.translation, forward.normalized(), up.normalized()
+
+
+def camera_rotation_from_axes(forward, up):
+    forward, up = Vector(forward), Vector(up)
+    return Matrix((forward, up.cross(forward), up)).transposed().to_quaternion()
+
+
 class Frame:
     def __init__(self, ob: bpy.types.Object, corinth: bool, film_aperture: float, transform_scale: float = None,
                  rotation: float = None, *, game: str = None, scene: bpy.types.Scene = None,
@@ -416,8 +433,6 @@ class Frame:
         assert(ob.type == 'CAMERA')
         data = ob.data
         data: bpy.types.Camera
-        blender_matrix = ob.matrix_world
-        matrix = utils.halo_transforms_matrix(blender_matrix, transform_scale, rotation)
         if game is None:
             project = utils.get_project()
             game = project.game if project is not None else ('halo4' if corinth else 'reach')
@@ -426,17 +441,8 @@ class Frame:
                calculate_cinematic_dof(ob, transform_scale, blender_only=game == 'halo2',
                                        depsgraph=depsgraph, focus_distance=focus_distance))
 
-        self.position = matrix.translation.to_tuple()
-        matrix_3x3 = matrix.to_3x3() @ camera_correction_matrix.inverted_safe()
-        up = matrix_3x3.col[2]
-        forward = matrix_3x3.col[0]
-        if (not all(isfinite(v) for row in matrix for v in row) or
-                up.length_squared < 1e-12 or forward.length_squared < 1e-12 or
-                matrix_3x3.determinant() <= 0 or
-                abs(up.normalized().dot(forward.normalized())) > 0.0001):
-            raise ExportCancelled(f'Cinematic camera {ob.name} has a degenerate, mirrored or sheared transform')
-        self.up = up.normalized().to_tuple()
-        self.forward = forward.normalized().to_tuple()
+        position, forward, up = camera_position_axes(ob, transform_scale, rotation)
+        self.position, self.forward, self.up = position.to_tuple(), forward.to_tuple(), up.to_tuple()
         if extra_camera_aspect is not None:
             if data.type != 'PERSP' or data.shift_x or data.shift_y:
                 raise ExportCancelled('Extra cameras must use perspective projection without lens shift')

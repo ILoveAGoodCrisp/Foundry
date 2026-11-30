@@ -3010,7 +3010,7 @@ class LegacyExportScene(ExportScene):
                     continue
                 end_hold = actor_end_hold(self.target_game, actor.original_tag)
                 if end_hold and shot.frame_count > 32767 - end_hold:
-                    raise ExportCancelled(f'{actor.name}: Halo 1 unit shots can contain at most {32767 - end_hold} frames')
+                    raise ExportCancelled(f'{actor.name}: Halo 1 actor shots can contain at most {32767 - end_hold} frames')
                 self.cinematic_graph_actors[actor.graph] = actor
                 if not write_intermediates:
                     if not source.is_file():
@@ -3332,7 +3332,8 @@ def export_legacy_asset(context, asset_name, asset_path, scene_settings, export_
     data = Path(utils.get_data_path()).resolve()
     if not path.is_relative_to(data) or path == data:
         raise ExportCancelled('Legacy exports must be inside an asset folder below the project data directory')
-    ensure_asset_marker(path, data, scene_settings)
+    if cinematic:
+        ensure_asset_marker(path, data, scene_settings)
     export = LegacyExportScene(context, '', '', scene_settings.asset_type, asset_name, str(path), False,
                                export_settings, scene_settings, context.scene)
     if cinematic:
@@ -3359,6 +3360,7 @@ def export_legacy_asset(context, asset_name, asset_path, scene_settings, export_
     try:
         export.ready_scene(collection_view_layer, object_scope=object_scope)
         export.get_initial_export_objects()
+        ensure_asset_marker(path, data, scene_settings)
         export.map_halo_properties()
         if project.game == 'halo1' and not single_animation and scene_settings.asset_type == 'scenario':
             export.prepare_halo1_material_shaders('shader_environment')

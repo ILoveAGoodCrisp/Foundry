@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import xml.etree.ElementTree as ET
 import bmesh
 import bpy
+from bpy_extras.anim_utils import action_get_channelbag_for_slot
 from mathutils import Euler, Matrix, Vector
 import numpy as np
 import time
@@ -440,16 +441,19 @@ class ExportScene:
         self.collection_map = utils.create_parent_mapping(self.context)
         collection_map = self.collection_map
         object_scope = self.object_scope
+        scene_objects = set(self.context.scene.objects) if self.uses_main_armature else set()
+        saved_rig = self.scene_settings.main_armature if self.uses_main_armature else None
+        missing_rig = (saved_rig if not self.collection_armature and saved_rig not in scene_objects
+                       else None)
         main_armature = None
-        if self.collection_armature or (self.uses_main_armature and object_scope is not None):
+        if self.collection_armature or (self.uses_main_armature and (object_scope is not None or missing_rig)):
             rigs = [ob for ob in self.context.view_layer.objects
                     if ob.type == 'ARMATURE' and ob.nwo.export_this
-                    and (object_scope is None
+                    and (object_scope is None and missing_rig is None
                          or not utils.ignore_for_export_fast(ob, collection_map, ob, object_scope))]
             if self.collection_armature and len(rigs) > 1:
                 raise ExportCancelled('Each Crates collection must contain at most one armature')
             if rigs:
-                saved_rig = self.scene_settings.main_armature
                 if saved_rig in rigs:
                     main_armature = saved_rig
                 else:
@@ -600,12 +604,23 @@ class ExportScene:
                     
             proxy_export_objects.append(proxy)
         
-        if self.asset_type in {AssetType.ANIMATION, AssetType.SINGLE_ANIMATION} and not self.granny_animations_mesh:
+        animation_asset = self.asset_type in {AssetType.ANIMATION, AssetType.SINGLE_ANIMATION}
+        if self.uses_main_armature:
+            geometry = () if animation_asset and not self.granny_animations_mesh else {
+                proxy.ob for proxy in proxy_export_objects if proxy.type in GENERAL_OBJECTS}
+            self._validate_scene_rig(scene_objects, missing_rig, geometry)
+            if missing_rig is not None:
+                fallback = (f'Using armature [{self.main_armature.name}].' if self.main_armature is not None
+                            else 'Exporting without a scene armature.')
+                utils.print_warning(f'Scene rig [{missing_rig.name}] is outside the current scene. {fallback}')
+                if object_scope is None and self.main_armature is not None:
+                    self.scene_settings.main_armature = self.main_armature
+
+        if animation_asset and not self.granny_animations_mesh:
             if object_scope is not None and self.main_armature is None:
                 raise ExportCancelled("No animation armature matches the scene's export filters")
-            self.export_objects = [self.main_armature]
-            null_ob = self.make_default_render()
-            self.export_objects.append(null_ob)
+            if self.main_armature is not None:
+                self.export_objects = [self.main_armature, self.make_default_render()]
         elif self.asset_type == AssetType.CINEMATIC:
             self.export_objects = [ob for ob in proxy_export_objects if ob.type == "ARMATURE"]
             self._assign_cinematic_actor_export_names(self.export_objects)
@@ -641,6 +656,68 @@ class ExportScene:
             self.export_objects.insert(0, self.sky_render)
 
         self._initialize_virtual_scene()
+
+    def _validate_scene_rig(self, scene_objects, missing_rig, geometry):
+        dependencies = set()
+        disabled_for_export = set(self.legacy_armature_modifiers)
+        for ob in geometry:
+            # Blender can retain the bone name even after the parent pointer is lost.
+            parent = ob.parent
+            if parent is None and ob.parent_bone:
+                dependencies.add(f'{ob.name}: missing armature for bone [{ob.parent_bone}]')
+            elif parent is not None and parent.type == 'ARMATURE' and parent not in scene_objects:
+                bone = f', bone [{ob.parent_bone}]' if ob.parent_bone else ''
+                dependencies.add(f'{ob.name}: parent armature [{parent.name}]{bone} is outside the scene')
+
+            for modifier in ob.modifiers:
+                if modifier.type != 'ARMATURE' or not (modifier.show_viewport or modifier in disabled_for_export):
+                    continue
+                rig = modifier.object
+                if rig is not None and rig not in scene_objects:
+                    dependencies.add(f'{ob.name}: modifier [{modifier.name}] uses armature [{rig.name}] outside the scene')
+                elif (rig is None and (missing_rig is not None or self.main_armature is None)
+                      and (modifier.use_bone_envelopes or (modifier.use_vertex_groups and ob.vertex_groups))
+                      and ob.find_armature() is None):
+                    dependencies.add(f'{ob.name}: Armature modifier [{modifier.name}] has no target')
+
+        if self.export_settings.export_mode != 'TAGS':
+            if (self.asset_type in {AssetType.ANIMATION, AssetType.SINGLE_ANIMATION}
+                    and self.main_armature is None and not self.granny_animations_mesh):
+                dependencies.add('Animation export requires a scene armature')
+            if self.asset_type in {AssetType.MODEL, AssetType.ANIMATION}:
+                self._find_missing_animation_rigs(scene_objects, dependencies)
+
+        if dependencies:
+            if missing_rig is not None and not missing_rig.is_missing:
+                repair = (f'Scene rig [{missing_rig.name}] is outside the current scene. '
+                          'Use Relink Scene Rig under Model Skeleton, then check the listed bindings.')
+            else:
+                repair = 'Restore the original armature to the scene and repair the listed bindings.'
+            raise ExportCancelled(repair + '\n' + '\n'.join(sorted(dependencies)))
+
+    def _find_missing_animation_rigs(self, scene_objects, dependencies):
+        scope = self.export_settings.export_animations
+        if scope == 'NONE':
+            return
+        animations = (self.current_animation,) if scope == 'ACTIVE' else self.scene_settings.animations
+        for animation in animations:
+            if (animation is None or not animation.export_this or animation.external
+                    or animation.animation_type == 'composite'):
+                continue
+            for track in animation.action_tracks:
+                action = track.action
+                if action is None or track.is_shape_key_action:
+                    continue
+                rig = track.object
+                if rig is not None:
+                    if rig.type == 'ARMATURE' and rig not in scene_objects:
+                        dependencies.add(f'{animation.name}: action [{action.name}] uses armature [{rig.name}] outside the scene')
+                    continue
+                for slot in action.slots:
+                    bag = action_get_channelbag_for_slot(action, slot)
+                    if bag is not None and any(curve.data_path.startswith('pose.bones[') for curve in bag.fcurves):
+                        dependencies.add(f'{animation.name}: skeletal action [{action.name}] has no target')
+                        break
 
     def _initialize_virtual_scene(self):
         self.virtual_scene = VirtualScene(self.asset_type, self.depsgraph, self.corinth, self.tags_dir, self.granny, self.export_settings, utils.time_step(), self.rotation_correction, self.granny_textures, utils.get_project(self.scene_settings.scene_project), self.to_halo_scale, self.unit_factor, self.atten_scalar, self.context, self.halo_transform_scale, self.scene_settings, export_backend=self.export_backend)

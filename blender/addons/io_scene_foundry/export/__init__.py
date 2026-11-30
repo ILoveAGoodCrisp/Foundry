@@ -26,7 +26,7 @@ from bpy_extras.io_utils import ExportHelper
 
 from ..tools.refresh_cinematic_controls import add_controls_to_debug_menu
 
-from ..tools.asset_types import AssetType
+from ..tools.asset_types import AssetType, is_camera_animation_graph
 
 from ..tools.camera_track_sync import export_current_action_as_camera_track
 from ..tags.polyart import export_polyart
@@ -481,7 +481,9 @@ class NWO_ExportScene(Operator, ExportHelper):
         foundry_failed = False
 
         from ..tools.rigging.apply_transforms import armature_transform_warning
-        self._armature_transform_warning = armature_transform_warning(context, scene_nwo.asset_type)
+        self._armature_transform_warning = (
+            None if is_camera_animation_graph(scene_nwo) else armature_transform_warning(context, scene_nwo.asset_type)
+        )
         if self._armature_transform_warning:
             print_warning(self._armature_transform_warning)
             self.report({'WARNING'}, self._armature_transform_warning)
@@ -701,7 +703,8 @@ class NWO_ExportScene(Operator, ExportHelper):
         col.prop(scene_nwo, "asset_type", text="Asset Type")
         from ..ui.workflow import draw_export_controls
         draw_export_controls(col, scene_nwo, scene_nwo_export, context)
-        if scene_nwo.asset_type in {'cinematic', 'model', 'animation', 'single_animation'}:
+        camera_graph = is_camera_animation_graph(scene_nwo)
+        if not camera_graph and scene_nwo.asset_type in {'cinematic', 'model', 'animation', 'single_animation'}:
             col.prop(scene_nwo_export, "faster_animation_export")
         col.separator()
         col.use_property_split = False
@@ -720,6 +723,12 @@ class NWO_ExportScene(Operator, ExportHelper):
             box = layout.box()
             box.label(text="Scope")
             box.prop(scene_nwo_export, "camera_track_scope", expand=True)
+            draw_scene_convention(layout, scene_nwo, scene_nwo_export, legacy)
+            return
+        if camera_graph:
+            box = layout.box()
+            box.label(text="Scope")
+            box.prop(scene_nwo_export, "export_animations", expand=True)
             draw_scene_convention(layout, scene_nwo, scene_nwo_export, legacy)
             return
         scenario = scene_nwo.asset_type == "scenario"
@@ -964,6 +973,12 @@ def export_asset(context, sidecar_path_full, sidecar_path, asset_name, asset_pat
         scene_settings.export_game = project.game
 
     asset_type = scene_settings.asset_type
+    if is_camera_animation_graph(scene_settings):
+        if project is None:
+            raise ExportCancelled('Select a project before exporting a camera graph')
+        from .camera_graph import export_camera_graph
+        return export_camera_graph(context, project, asset_path, scene_settings, export_settings,
+                                   object_scope=object_scope)
     if asset_type == 'camera_track_set':
         # Camera tracks write native tags for every engine, without intermediates.
         foundry_output.operation_stage("Writing camera tracks", 0.05, 0.98)

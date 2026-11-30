@@ -21,6 +21,7 @@ from ..game.camera_fov import (
 from ..legacy import jms_format as jms
 from ..legacy.mirror import mirror_rotation, mirror_vector
 from ..tags.animation_graph import AnimationGraphTag
+from ..tags.animation_names import animation_name_key
 from ..tags.backend import TagDocument, read_only_tags
 from ..tags.cinematic_cues import (
     CUE_PROPERTIES, HALO1_SCREEN_TYPES, HALO1_SHOT_TREATMENT_FIELDS, HALO2_RENDER_TYPES, REFLECTION_RESETS,
@@ -34,11 +35,13 @@ from ..tags.object import ObjectDocument
 from ..tags.scenario import ScenarioCameraPoint, ScenarioDocument, ScenarioMarkerPlacement
 from ..tags.scenario_markers import block_definition
 from ..tags.scenario_objects import name_metadata, native_object_type, object_identifier, object_types, placement_path
+from .cinematic import camera_rotation_from_axes
 from .halo1_camera_points import CameraSample, fit_camera_points
 
 H2_ANCHOR = r'scenarios\objects\cinematics\cinematic_anchor\cinematic_anchor.scenery'
 SCRIPT_NAME_LIMIT = 31
 OBJECT_NAME_LIMIT = 31
+CAMERA_GRAPH_NODE = 'camera01'
 SCENARIO_ACTOR_SOURCES = {'USE', 'CREATE_ANEW'}
 PLAYER_ACTOR_SLOTS = {'PLAYER_1': 0, 'PLAYER_2': 1}
 PLACEMENTS = {'.biped': ('bipeds', 'biped palette'), '.vehicle': ('vehicles', 'vehicle palette'),
@@ -89,9 +92,15 @@ def transform_animation_roots(animation, parents, matrix):
 
 
 def actor_end_hold(game, tag_path):
+    if game != 'halo1':
+        return 0
+    extension = Path(tag_path).suffix.lower()
+    if extension == '.scenery':
+        # Scenery stops on the penultimate compiled sample. Repeat the final pose.
+        return 1
     # Halo 1 unit animations report frame_count - frame_index - 2 ticks
     # remaining. Keep the final pose available through the camera cut.
-    return 2 if game == 'halo1' and Path(tag_path).suffix.lower() in {'.biped', '.vehicle'} else 0
+    return 2 if extension in {'.biped', '.vehicle'} else 0
 
 
 def check_source_frames(path, expected, *, end_hold=0):
@@ -120,14 +129,21 @@ def _halo1_camera_world_pose(export, position, rotation):
 
 def _camera_frame_pose(frame, world_scale, anchor, anchor_rotation):
     """Return the camera pose in authoring units, with the level anchor applied."""
-    forward, up = Vector(frame.forward), Vector(frame.up)
-    basis = Matrix((forward, up.cross(forward), up)).transposed()
     position = Vector(frame.position) / world_scale
-    rotation = basis.to_quaternion()
+    rotation = camera_rotation_from_axes(frame.forward, frame.up)
     if anchor is not None:
         position = anchor @ position
         rotation = anchor_rotation @ rotation
     return position, rotation
+
+
+def camera_skeleton(export, directory):
+    folder = 'models' if export.target_game == 'halo1' else 'render'
+    path = directory / folder / (directory.name + '.jms')
+    skeleton = jms.JMS(name=directory.name, version=export.jms_version)
+    skeleton.nodes = [jms.Node(CAMERA_GRAPH_NODE, -1, jms.Transform((0, 0, 0, 1), (0, 0, 0)))]
+    skeleton.checksum = export.legacy_node_checksum(skeleton.nodes)
+    return path, skeleton
 
 
 def camera_sources(export, write, outputs, inventories):
@@ -135,11 +151,8 @@ def camera_sources(export, write, outputs, inventories):
     directory = Path(export.asset_path, 'camera', scene.scene_settings.name)
     halo1 = export.target_game == 'halo1'
     extension = '.jmw' if halo1 else '.jmm'
-    node = SimpleNamespace(name='camera01')
-    skeleton_path = directory / ('models' if halo1 else 'render') / (directory.name + '.jms')
-    skeleton = jms.JMS(name=directory.name, version=export.jms_version)
-    skeleton.nodes = [jms.Node(node.name, -1, jms.Transform((0, 0, 0, 1), (0, 0, 0)))]
-    skeleton.checksum = export.legacy_node_checksum(skeleton.nodes)
+    skeleton_path, skeleton = camera_skeleton(export, directory)
+    node = skeleton.nodes[0]
     names = set()
     needs_graph = False
     pose = anchor_pose(export, scene) if halo1 else None
@@ -192,37 +205,49 @@ def _set_cinematic_compression(graph, clips):
     return graph.tag_has_changes
 
 
+def compile_classic_graph(export, path, clips, nodes, *, label='cinematic animation graph'):
+    halo1 = export.target_game == 'halo1'
+    destination = export.tags_dir / path
+    verb = 'animations' if halo1 else 'model-animations'
+    options = {'input_data': b'y\n'} if halo1 else {}
+    event_level = export.export_settings.event_level
+    keys = {animation_name_key(clip): clip for clip in clips}
+
+    def configure(graph, *, verify=False):
+        names = {animation_name_key(name): name for name in graph.animation_names()}
+        if verify:
+            missing = sorted(clip for key, clip in keys.items() if key not in names)
+            if missing:
+                raise ExportCancelled(f'{path}: Tool did not compile {", ".join(missing)}')
+            if nodes is not None and graph.get_nodes() != nodes:
+                raise ExportCancelled(f'{path}: compiled skeleton does not match the source')
+        return _set_cinematic_compression(graph, [names[key] for key in keys if key in names])
+
+    if destination.is_file():
+        with AnimationGraphTag(path=path) as graph:
+            configure(graph)
+    print(f'--- Compiling {label}: {path}')
+    export._run_import_tool([verb, path.parent], event_level=event_level, **options)
+    if not destination.is_file():
+        raise ExportCancelled(f'Tool did not create the {label}: {path}')
+    with AnimationGraphTag(path=path) as graph:
+        compression_changed = configure(graph, verify=True)
+    if compression_changed:
+        # New clips only acquire desired compression fields on the first import.
+        export._run_import_tool([verb, path.parent], event_level=event_level, **options)
+
+
 def _write_graph_tags(export):
     halo1 = export.target_game == 'halo1'
     suffix = '.model_animations' if halo1 else '.model_animation_graph'
-    jobs = {path.relative_to(export.data_dir) / (path.name + suffix): (clips, ['camera01'])
+    jobs = {path.relative_to(export.data_dir) / (path.name + suffix): (clips, [CAMERA_GRAPH_NODE])
             for path, clips in export.cinematic_camera_graphs.items()}
     for path, actor in export.cinematic_graph_actors.items():
         clips = {anim.name for scene in export.cinematic_scenes
                  for anim in scene.actor_animations.get(actor, ())}
-        jobs[Path(path)] = clips, list(actor.node_order)
+        jobs[Path(path)] = clips, None if halo1 else list(actor.node_order)
     for path, (clips, nodes) in jobs.items():
-        verb = 'animations' if halo1 else 'model-animations'
-        destination = export.tags_dir / path
-        event_level = export.export_settings.event_level
-        tool_options = {'input_data': b'y\n'} if halo1 else {}
-        if destination.is_file():
-            with AnimationGraphTag(path=path) as graph:
-                _set_cinematic_compression(graph, clips)
-        print(f'--- Compiling cinematic animation graph: {path}')
-        export._run_import_tool([verb, path.parent], event_level=event_level, **tool_options)
-        if not destination.is_file():
-            raise ExportCancelled(f'Tool did not create the cinematic animation graph: {path}')
-        with AnimationGraphTag(path=path) as graph:
-            missing = clips - set(graph.animation_names())
-            if missing:
-                raise ExportCancelled(f'{path}: Tool did not compile {", ".join(sorted(missing))}')
-            if not halo1 and graph.get_nodes() != nodes:
-                raise ExportCancelled(f'{path}: compiled skeleton does not match the source')
-            compression_changed = _set_cinematic_compression(graph, clips)
-        if compression_changed:
-            # Tool creates the desired-compression fields for new clips on the first import.
-            export._run_import_tool([verb, path.parent], event_level=event_level, **tool_options)
+        compile_classic_graph(export, path, clips, nodes)
         if halo1:
             # Tool sets the flag for JMW. Older actor JMM sources may still
             # be present when recompiling tags or exporting a single shot.
@@ -1841,7 +1866,7 @@ def write_playback(export, *, write_animations=None):
                 commands = [command for name, actor in actors.items() if name not in shot['actors']
                             for command in _actor_cleanup(name, actor, halo1)]
                 if not halo1:
-                    commands.append(f'(object_create {anchor})')
+                    commands.append(f'(object_create_anew {anchor})')
                 lighting = shot.get('lighting', {})
                 commands.extend(lighting.get('commands', ()))
                 camera_clip = f'shot_{shot_index:02d}'
@@ -1859,14 +1884,15 @@ def write_playback(export, *, write_animations=None):
                     bound = actor.get('source', 'CREATE') != 'CREATE'
                     setup = []
                     if not bound:
-                        create = f'(object_create {name})'
-                        if permutation_setup := actor_permutations.get(name):
-                            setup.append(_guard(f'(= (list_count {name}) 0)', [create, *permutation_setup]))
-                        elif not halo1 and (markers := actor.get('clone_player_weapon')):
-                            clone = player_weapon_clone_script(name, markers)
-                            setup.append(_guard(f'(= (object_get_health {name}) -1)', [create, clone]))
+                        creation = [f'(object_create_anew {name})', *actor_permutations.get(name, ())]
+                        markers = actor.get('clone_player_weapon') if not halo1 else None
+                        if markers:
+                            creation.append(player_weapon_clone_script(name, markers))
+                        if markers or (not halo1 and name in moving_actors):
+                            # Preserve moved attachments and cloned weapons across cuts.
+                            setup.append(_guard(f'(= (object_get_health {name}) -1)', creation))
                         else:
-                            setup.append(create)
+                            setup.extend(creation)
                     if actor['graph'] and Path(actor['tag']).suffix.lower() == '.biped':
                         setup.append(f'(unit_suspended {name} true)')
                         if halo1:
@@ -1875,9 +1901,9 @@ def write_playback(export, *, write_animations=None):
                     for item in actor.get('attachments', ()):
                         attachment = item['name']
                         attach = f'(objects_attach {name} {_quoted(item["marker"])} {attachment} {_quoted(item["attachment_marker"])})'
-                        if name in moving_actors:
+                        if not halo1 and name in moving_actors:
                             setup.append(_guard(f'(= (object_get_health {attachment}) -1)',
-                                                [f'(object_create {attachment})', attach]))
+                                                [f'(object_create_anew {attachment})', attach]))
                         else:
                             setup.extend([f'(object_create_anew {attachment})', attach])
                         if not halo1 and item['hidden']:
@@ -1913,25 +1939,21 @@ def write_playback(export, *, write_animations=None):
                         commands.extend(setup)
                         playback.extend(animate)
                 frame_count = shot['count']
-                cues = {frame_count - offset: list(events) for offset, events in shot['cues']
-                        if offset != frame_count}
+                cues = {offset: list(events) for offset, events in shot['cues'] if offset != frame_count}
                 screen_cleanup = [command for offset, events in shot['cues'] if offset == frame_count
                                   for command in events]
                 for offset, moves in camera_moves.items():
-                    remaining = frame_count - offset
-                    cues[remaining] = moves + cues.get(remaining, [])
+                    cues[offset] = moves + cues.get(offset, [])
                 if fov := shot.get('fov'):
                     playback.insert(1, _halo2_fov_command(fov[0][1], 0, scene))
                     for (first, _), (last, angle) in zip(fov, fov[1:]):
-                        cues.setdefault(frame_count - first, []).insert(0, _halo2_fov_command(angle, last - first, scene))
+                        cues.setdefault(first, []).insert(0, _halo2_fov_command(angle, last - first, scene))
 
                 dof_keys = shot.get('dof_keys', ())
                 if 'dof_keys' not in shot and shot.get('dof'):
                     dof_keys = [(0, shot['dof'])]
                 for index, (offset, sample) in enumerate(dof_keys):
-                    # The first animation sample is already showing with
-                    # frame_count - 1 ticks left on Halo 2's camera clock.
-                    target = playback if offset == 0 else cues.setdefault(frame_count - 1 - offset, [])
+                    target = playback if offset == 0 else cues.setdefault(offset, [])
                     if index == 0 and not shared_screen_effects:
                         target.append('(cinematic_screen_effect_start true)')
                     distance, near, far = sample or (0, 0, 0)
@@ -1944,7 +1966,7 @@ def write_playback(export, *, write_animations=None):
                     command = (f'(cinematic_screen_effect_set_crossfade {crossfade_duration:g})'
                                if crossfade_exponent == 1 else
                                f'(cinematic_screen_effect_set_crossfade2 {crossfade_duration:g} {crossfade_exponent:g})')
-                    cues.setdefault(1, []).append(command)
+                    cues.setdefault(frame_count - 1, []).append(command)
 
                 treatment = shot.get('screen_treatment')
                 shot_screen_active = False
@@ -1954,14 +1976,11 @@ def write_playback(export, *, write_animations=None):
                     playback.extend(screen_start)
                     if screen.script_value:
                         screen_cleanup.append(f'(script_screen_effect_set_value {screen.value_index} 0)')
-                wait_from = frame_count
-                for remaining, events in sorted(cues.items(), reverse=True):
-                    if remaining != wait_from:
-                        if point_keys:
-                            playback.append(f'(sleep {wait_from - remaining})')
-                            wait_from = remaining
-                        else:
-                            playback.append(f'(sleep_until (<= (camera_time) {remaining}) 1)')
+                tick = 0
+                for offset, events in sorted(cues.items()):
+                    if offset > tick:
+                        playback.append(f'(sleep {offset - tick})')
+                        tick = offset
                     for command in events:
                         if shot_screen_active:
                             if command == '(cinematic_screen_effect_start true)':
@@ -1974,9 +1993,8 @@ def write_playback(export, *, write_animations=None):
                             playback.append(f'(set {reset_hud} {hide})')
                 if shot_screen_active and '(cinematic_screen_effect_stop)' not in screen_cleanup:
                     screen_cleanup.insert(0, '(cinematic_screen_effect_stop)')
-                if crossfade and frame_count == 1:
-                    playback.append('(sleep 1)')
-                playback.append(f'(sleep {wait_from})' if point_keys else '(sleep_until (<= (camera_time) 0) 1)')
+                if tick < frame_count:
+                    playback.append(f'(sleep {frame_count - tick})')
                 if dof_keys:
                     if shared_screen_effects:
                         playback.append('(cinematic_screen_effect_set_depth_of_field 0 0 0 0 0 0 0)')

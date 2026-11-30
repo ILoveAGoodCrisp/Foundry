@@ -69,10 +69,16 @@ class ReusedSkeletonChecker:
                 return f"Reused {identity} is missing. {remedy}"
             if self.reader is None:
                 factory = self.reader_factory
-                if factory is None:
-                    from ..granny.reader import GrannyReader
-                    factory = GrannyReader
-                self.reader = factory(self.dll_path)
+                if factory is not None:
+                    self.reader = factory(self.dll_path)
+                else:
+                    from ..granny_import.native import NativeDecompressor, arm64_platform
+                    if arm64_platform():
+                        from ..granny_import import GrannyReader
+                        self.reader = GrannyReader(decompress=NativeDecompressor(self.dll_path))
+                    else:
+                        from ..granny.reader import GrannyReader
+                        self.reader = GrannyReader(self.dll_path)
             signatures = [skeleton_signature(skeleton['bones'])
                           for skeleton in self.reader.read_skeletons(path)]
             signatures = [signature for signature in signatures if signature]
