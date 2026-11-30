@@ -65,6 +65,47 @@ def same_source(a, b):
     return a[48:72] == b[48:72] and authored(a) == authored(b)
 
 
+def changed_points(before, after):
+    """Return authored edits and additions in the new set's row order."""
+    count = len(after.ids) // 4
+    if before is None or not before.ids:
+        return range(count)
+    if before.ids == after.ids and before.rows == after.rows:
+        return ()
+    if count >= 1024:
+        try:
+            import numpy as np
+        except ModuleNotFoundError:
+            pass
+        else:
+            old_pose = np.frombuffer(authored_buffer(before.rows), dtype=np.uint8).reshape(-1, 48)
+            new_pose = np.frombuffer(authored_buffer(after.rows), dtype=np.uint8).reshape(-1, 48)
+            old_surface = np.frombuffer(before.rows, dtype=np.uint8).reshape(-1, STRIDE)[:, 48:72]
+            new_surface = np.frombuffer(after.rows, dtype=np.uint8).reshape(-1, STRIDE)[:, 48:72]
+            if before.ids == after.ids:
+                return np.flatnonzero((old_pose != new_pose).any(axis=1) | (old_surface != new_surface).any(axis=1))
+
+            old_ids = np.frombuffer(before.ids, dtype='<u4')
+            new_ids = np.frombuffer(after.ids, dtype='<u4')
+            order = np.argsort(old_ids)
+            indices = np.searchsorted(old_ids, new_ids, sorter=order)
+            sources = order[np.minimum(indices, len(old_ids) - 1)]
+            retained = np.flatnonzero((indices < len(old_ids)) & (old_ids[sources] == new_ids))
+            sources = sources[retained]
+            changed = np.ones(count, dtype=bool)
+            changed[retained] = ((old_pose[sources] != new_pose[retained]).any(axis=1)
+                                 | (old_surface[sources] != new_surface[retained]).any(axis=1))
+            return np.flatnonzero(changed)
+
+    changed = []
+    sources = range(count) if before.ids == after.ids else (before.positions.get(uid) for uid in after.key_list)
+    for index, source in enumerate(sources):
+        if source is None or not same_source(after.rows[index*STRIDE:(index+1)*STRIDE],
+                                             before.rows[source*STRIDE:(source+1)*STRIDE]):
+            changed.append(index)
+    return changed
+
+
 def point(raw=None,*,position=None,rotation=None,scale=None,tint=None,kind=None,motion=None,ground=None,bsp=-1,
           original_point=None,original_normal=None):
     old=raw or bytes(80);result=bytearray(old)
@@ -283,28 +324,14 @@ def validate(edit,actual,root=None):
             # Duplicating shipped source data is lossless even when legacy
             # transforms cannot be newly authored through the editor.
             continue
-        keys=old.key_list if same_ids else s.key_list
         changed_path=old is None or old.path!=s.path
         if changed_path:
             name=tag_path(s.path)
             if root is not None and not (Path(root)/name).is_file():raise ValueError('Missing decorator set: '+name)
         count=None
-        indices=range(len(keys))
-        if old and not changed_path and old.ids==s.ids and len(s.rows)>=80*1024:
-            try:
-                import numpy as np
-            except ModuleNotFoundError:pass
-            else:
-                a=np.frombuffer(authored_buffer(old.rows),dtype=np.uint8).reshape(-1,48)
-                b=np.frombuffer(authored_buffer(s.rows),dtype=np.uint8).reshape(-1,48)
-                old_surface=np.frombuffer(old.rows,dtype=np.uint8).reshape(-1,80)[:,48:72]
-                new_surface=np.frombuffer(s.rows,dtype=np.uint8).reshape(-1,80)[:,48:72]
-                indices=np.flatnonzero((a!=b).any(axis=1)|(old_surface!=new_surface).any(axis=1))
+        indices=range(len(s.ids)//4) if changed_path else changed_points(old,s)
         for i in indices:
-            key=keys[i]
             row=s.rows[i*80:(i+1)*80]
-            old_index=old.positions.get(key) if old else None
-            if not changed_path and old_index is not None and same_source(row,old.rows[old_index*80:(old_index+1)*80]):continue
             name=tag_path(s.path)
             normalized=authored(row)
             numbers=struct.unpack_from('<3f',normalized)+struct.unpack_from('<8f',normalized,16)+struct.unpack_from('<6f',row,48)
@@ -366,11 +393,10 @@ def change_count(before,after):
         source=old.get(item.uid)
         if source is None:result+=len(item.rows)//80+1;continue
         result+=int(source.path!=item.path)
+        result+=len(changed_points(source,item))
+        if source.ids==item.ids:continue
         target=set(item.key_list);result+=len(source.positions.keys()-target)
-        for i,key in enumerate(item.key_list):
-            index=source.positions.get(key)
-            if index is None or not same_source(item.rows[i*80:(i+1)*80],source.rows[index*80:(index+1)*80]):result+=1
-        result+=int(item.ids!=source.ids and len(item.rows)==len(source.rows) and target==source.positions.keys())
+        result+=int(len(item.rows)==len(source.rows) and target==source.positions.keys())
     surviving={e.uid for e in after.sets}
     result+=sum(len(s.rows)//80+1 for s in before.sets if s.uid not in surviving)
     result+=int(values(replace(before,sets=after.sets,palette=after.palette))!=values(after))
@@ -380,8 +406,8 @@ def change_count(before,after):
 def reconcile_points(target,source,before,after):
     """Keep native opaque row data without appending a snapshot for every survivor.
 
-    Normal brush deletes preserve survivor order; arbitrary point permutations
-    use one constant-size native swap per displaced row. IDs are Blender-only.
+    Normal brush deletes preserve survivor order. A single moved row uses a
+    native move, while other permutations use swaps. IDs are Blender-only.
     """
     if not after.ids:target.clear();return
     if before is None:
@@ -400,7 +426,18 @@ def reconcile_points(target,source,before,after):
     locations={key:i for i,key in enumerate(order)}
     for key in after.key_list:
         if key not in locations:locations[key]=len(order);order.append(key);target.add()
-    for i,key in enumerate(after.key_list):
+    desired=after.key_list
+    first=next((i for i,(old,new) in enumerate(zip(order,desired)) if old!=new),None)
+    if first is None:return
+    last=next(i for i in range(len(order)-1,first-1,-1) if order[i]!=desired[i])
+    if order[last]==desired[first] and tuple(order[first:last])==desired[first+1:last+1]:
+        target.move_element(last,first)
+        return
+    if order[first]==desired[last] and tuple(order[first+1:last+1])==desired[first:last]:
+        target.move_element(first,last)
+        return
+    for i in range(first,last+1):
+        key=desired[i]
         j=locations[key]
         if i!=j:
             target.swap(i,j);other=order[i];order[i],order[j]=key,other
@@ -426,6 +463,10 @@ def stage(doc,edit,baseline=None):
     if not after.present:
         groups.clear();doc.tag_has_changes=True
         return Saved(catalog(doc,after),change_count(edit.before,after),resource)
+    # With the same set order, leave existing native rows and references alone.
+    # Matching split resources still supply the source rows for the paired save.
+    reuse_sets = (scratch is None and bool(groups)
+                  and tuple(s.uid for s in edit.before.sets) == tuple(s.uid for s in after.sets))
     if scratch is None:
         scratch=doc.api.TagFile.read_from_bytes(doc.tag.write_to_bytes())
     original=block(scratch.root(),'decorators')
@@ -442,21 +483,27 @@ def stage(doc,edit,baseline=None):
             unknown=mask&~3
             if unknown and unknown not in templates:templates[unknown]=block(source_sets[i],'placements')[j].field('flags')
     if not groups:groups.add()
-    group=groups[0];target=block(group,'sets');target.clear()
-    for s in after.sets:
-        source_index=old.get(s.uid,duplicates.get((s.path,s.rows,s.ids)))
+    group=groups[0];target=block(group,'sets')
+    if not reuse_sets:target.clear()
+    for i,s in enumerate(after.sets):
+        source_index=old.get(s.uid)
+        if source_index is None:source_index=duplicates.get((s.path,s.rows,s.ids))
         source=source_sets[source_index] if source_index is not None else None
         old_model=edit.before.sets[source_index] if source_index is not None else None
-        row=target[target.add()]
-        if source is not None:_copy_struct(source,row,exclude=('placements',))
+        if reuse_sets:
+            if s == old_model:continue
+            row=target[i]
+        else:
+            row=target[target.add()]
+            if source is not None:_copy_struct(source,row,exclude=('placements',))
         if old_model is None or old_model.path!=s.path:
             row.field('decorator set').set((doc.api.parse_group_tag('dctr'),str(PureWindowsPath(tag_path(s.path)).with_suffix(''))))
-        points=block(row,'placements');original_points=block(source,'placements') if source is not None else ()
-        reconcile_points(points,original_points,old_model,s)
-        for i,key in enumerate(s.key_list):
-            data=s.rows[i*80:(i+1)*80];index=old_model.positions.get(key) if old_model else None
-            unchanged=index is not None and same_source(data,old_model.rows[index*80:(index+1)*80])
-            if not unchanged:_write_point(points[i],data,templates)
+        points=block(row,'placements')
+        if not reuse_sets or old_model.ids!=s.ids:
+            original_points=block(source,'placements') if source is not None else ()
+            reconcile_points(points,original_points,old_model,s)
+        for index in changed_points(old_model,s):
+            _write_point(points[int(index)],s.rows[index*80:(index+1)*80],templates)
     palettes=block(group,'palette');palettes.clear();old_palette={p.uid:i for i,p in enumerate(edit.before.palette)}
     for p in after.palette:
         row=palettes[palettes.add()]

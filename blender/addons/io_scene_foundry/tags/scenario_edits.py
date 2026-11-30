@@ -69,6 +69,7 @@ def save(path, tags_root, *, boxes=(), box_revision='', removed_boxes=(), spawns
          attachments=None, jump_hints=None, jump_connections=None, objects=(), ai=None, script_points=None, box_ids=(), mission_dialogue=None,
          script_point_bindings=None, mission=None, players=None, zone_sets=None, zone_visibility=None, designer_zones=None, patrols=None, patrol_bindings=None, air_hints=None, air_hint_bindings=None, cues=None, cue_bindings=None, ai_task_sources=None, decals=None, decorators=None, flocks=None, flock_bindings=None, neuticles=None, lights=None, cubemaps=None, boundaries=None, scavenger=None, ceiling_designs=(), titles=None, performances=None, locations=None, spawn_settings=None, skies=None, wetness=(), wetness_build=None, zone_build=None, structure_build=None, resource_layout=None, script_sources=None, capture_rollback=False):
     path = scenario_volumes.scenario_path(path, tags_root)
+    boxes, removed_boxes = tuple(boxes), tuple(removed_boxes)
     fingerprint = scenario_volumes.fingerprint
     stamp = fingerprint(path)
     if attachments is not None and attachments.stamp != stamp:
@@ -92,7 +93,8 @@ def save(path, tags_root, *, boxes=(), box_revision='', removed_boxes=(), spawns
         designer_names = tuple('' if r.deleted else r.name for r in designer_zones.after.rows) if designer_zones else None
         building_zones = {row.uid for row in zone_build.zones} if zone_build else ()
         saved_zones = scenario_zone_sets.stage(document, zone_sets, generated=zone_visibility, defer_sources=True,
-                                              designer_names=designer_names, building=building_zones)
+                                              designer_names=designer_names, building=building_zones,
+                                              pending_triggers=(boxes, removed_boxes) if boxes or removed_boxes else None)
         object_revision = scenario_object_edits.revision(document) if objects else ''
         # Trigger compaction remaps the flock selectors along with the rest
         # of the scenario. Stage them in the draft's original index space.
@@ -211,7 +213,8 @@ def save(path, tags_root, *, boxes=(), box_revision='', removed_boxes=(), spawns
             target_stamp = stamp if target == path else fingerprint(target)
             owner = document if target == path else stack.enter_context(ScenarioDocument(target, tags_root=tags_root, game='reach', must_exist=True))
             object_stamps[target] = target_stamp
-            result = scenario_object_edits.stage(owner, edit, object_revision if owner is document else None)
+            result = scenario_object_edits.stage(owner, edit, object_revision if owner is document else None,
+                bound_scenery_actions=performance_stage.scenery if owner is document and performance_stage else ())
             saved_objects.append((target, result))
             if result.count:
                 object_documents.append(owner)

@@ -75,16 +75,14 @@ def read(document):
 def catalog(path, root, *, design_updates=(), draft_surfaces=None):
     """Collect compiled outline triangles by the name/type the design provides."""
     from .scenario_structure_inspection import dependency_path
+    from .structure_ceiling_edit import design_references
 
     generated = {update.path: update.data for update in design_updates}
     outlines = defaultdict(list)
     with read_only_tags(), ScenarioDocument(path, tags_root=root, game='reach', must_exist=True) as document:
         settings = read(document)
         seen = set()
-        for row in document.block(document.tag.root(), 'structure designs'):
-            ref = document.reference(row, 'structure design')
-            if not ref:
-                continue
+        for ref in design_references(document):
             file = dependency_path(document.tags_root, ref.RelativePathWithExtension)
             if file in seen or not file.is_file():
                 continue

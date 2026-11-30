@@ -5,7 +5,7 @@ from functools import partial
 import math
 from mathutils import Color, Matrix, Vector
 
-from ..tools.rigging import HaloRig, ensure_imported_control_shapes, needs_reach_fp_ik_fix
+from ..tools.rigging import HaloRig, ensure_imported_control_shapes
 
 from ..constants import HALO_FACTOR
 from ..game_capabilities import LEGACY_GAMES
@@ -42,7 +42,7 @@ class RenderModelTag(RenderModelMetadataTag):
             resolved.add((region.name, permutation.name))
         return resolved
         
-    def to_blend_objects(self, collection, render: bool, markers: bool, model_collection: bpy.types.Collection, existing_armature=None, allowed_region_permutations=set(), from_vert_normals=False, no_io=False, no_armature=False, specific_io_index=None, build_control_rig=False, selected_lod: str = 'ALL', allowed_instance_names=None):
+    def to_blend_objects(self, collection, render: bool, markers: bool, model_collection: bpy.types.Collection, existing_armature=None, allowed_region_permutations=set(), from_vert_normals=False, no_io=False, no_armature=False, specific_io_index=None, build_control_rig=False, selected_lod: str = 'ALL', allowed_instance_names=None, *, add_biped_controller=False):
         self.collection = collection
         self.model_collection = model_collection
         self._native_nodes = RenderModelMetadataTag.nodes(self)
@@ -55,6 +55,9 @@ class RenderModelTag(RenderModelMetadataTag):
         self._native_render_meshes = self.render_meshes() if render else []
         objects = []
         self.armature = self._create_armature(existing_armature, build_control_rig)
+        if add_biped_controller and self.game in LEGACY_GAMES and not no_armature:
+            from ..legacy.biped_controller import ensure_controller
+            ensure_controller(self.armature, add_shape=False)
         objects.append(self.armature)
         
         self.regions: list[Region] = [Region.from_native(record)
@@ -82,9 +85,8 @@ class RenderModelTag(RenderModelMetadataTag):
             # Fit the pedestal and legacy aim guide once the render mesh is linked.
             if build_control_rig and self.game in LEGACY_GAMES:
                 from ..tools.animation.generate_blend_screen_poses import ensure_legacy_aim_control
-                ensure_legacy_aim_control(self.armature)
-            reach_fp_fix = bool(self._native_nodes and self._native_nodes[0].rotation[1] == 0.5)
-            ensure_imported_control_shapes(self.armature, reach_fp_fix=reach_fp_fix)
+                ensure_legacy_aim_control(self.armature, add_biped_controller=False)
+            ensure_imported_control_shapes(self.armature)
 
         if build_control_rig and geometry:
             self._apply_control_rig_deform_shapes_after_geometry()
@@ -131,7 +133,6 @@ class RenderModelTag(RenderModelMetadataTag):
             rig.build_fk_ik_rig(
                 reverse_controls=self.armature.nwo.invert_control_rig,
                 constraints_only=True,
-                reach_fp_ik_fix=needs_reach_fp_ik_fix(self.tag_path.RelativePathWithExtension),
             )
     
     def _create_armature(self, existing_armature=None, build_control_rig=False):
@@ -141,8 +142,6 @@ class RenderModelTag(RenderModelMetadataTag):
         uses_aim_bones = False
         uses_pedestal = False
         root = None
-        reach_fp_fix = False
-        reach_fp_ik_fix = False
         pedestal = None
         pitch = None
         yaw = None
@@ -152,7 +151,6 @@ class RenderModelTag(RenderModelMetadataTag):
             # convention used by later games. Convert them before composing
             # each local transform into the Blender rest pose.
             node = Node.from_native(record, invert_rotation=self.game == 'halo1')
-            rotation = record.rotation
             parent_index = record.parent_index
             if parent_index > -1:
                 if parent_index >= len(self._native_nodes):
@@ -165,9 +163,6 @@ class RenderModelTag(RenderModelMetadataTag):
                 pedestal = node.name
                 if node.name.endswith(('pedestal')):
                     uses_pedestal = True
-                    
-                if rotation[1] == 0.5:
-                    reach_fp_fix = True
                     
             elif node.parent_name == root.name and node.name.endswith(('aim_pitch', 'aim_yaw')):
                 uses_aim_bones = True
@@ -182,8 +177,6 @@ class RenderModelTag(RenderModelMetadataTag):
         if arm.data.bones:
             return arm.ob
 
-        reach_fp_ik_fix = reach_fp_fix and needs_reach_fp_ik_fix(self.tag_path.RelativePathWithExtension)
-            
         for node in self._blender_nodes:
             if node.parent_name and node.parent is None:
                 node.parent = nodes_dict[node.parent_name]
@@ -208,14 +201,11 @@ class RenderModelTag(RenderModelMetadataTag):
             rig.rig_pose = arm.ob.pose
             rig.build_bones(pedestal=pedestal, pitch=pitch, yaw=yaw)
             if uses_pedestal or uses_aim_bones:
-                rig.build_and_apply_control_shapes(reach_fp_fix=reach_fp_fix, reverse_control=False)
+                rig.build_and_apply_control_shapes(reverse_control=False)
             rig.apply_halo_bone_shape()
-            rig.build_fk_ik_rig(reverse_controls=False, reach_fp_ik_fix=reach_fp_ik_fix)
+            rig.build_fk_ik_rig(reverse_controls=False)
             rig.generate_bone_collections()
 
-        if self.game in LEGACY_GAMES:
-            from ..legacy.biped_controller import ensure_controller
-            ensure_controller(arm.ob, add_shape=False)
         return arm.ob
         
 

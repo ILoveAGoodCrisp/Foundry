@@ -7,7 +7,7 @@ import re
 import struct
 
 from ..mantini.mantini_performances import Document
-from . import scenario_performance_points as point_refs
+from . import scenario_performance_points as point_refs, scenario_performance_scenery as scenery
 from . import scenario_performance_tasks as task_refs
 from .scenario_ai import block, value
 from .scenario_resources import _fingerprint, _walk
@@ -43,6 +43,7 @@ class Staged:
     point_ids: tuple | None = None
     tasks: tuple = ()
     objective_ids: tuple | None = None
+    scenery: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -68,8 +69,9 @@ def definitions(document, *, live=False, editor=None, points=None, objectives=No
         if editor:
             refs = tuple((path[2:], ref) for path, ref in sorted(editor.point_refs.edits.items()) if path[1] == index)
             assignments = tuple((path[2:], ref) for path, ref in sorted(editor.task_refs.edits.items()) if path[1] == index)
-            if refs or assignments:
-                structure.update(repr((refs, assignments)).encode())
+            scenery_refs = tuple((path[2:], ref) for path, ref in sorted(editor.scenery_refs.items()) if path[1] == index)
+            if refs or assignments or scenery_refs:
+                structure.update(repr((refs, assignments, scenery_refs)).encode())
         reference_structure = None
         if editor and tree is not None:
             from ..game.sapien_performance_tree import reference_structure_digest
@@ -120,6 +122,15 @@ def operate(editor, operation):
     if action == 'TASK_TARGET':
         editor.task_refs.set(editor, (*path, index), *args)
         return index
+    if action == 'SCENERY_TARGET':
+        from ..scenario_object_identity import ObjectIdentifier
+        identity, name = args
+        target = ObjectIdentifier.decode(identity) if isinstance(identity, str) else None
+        if path[-1] != scenery.ACTION_BLOCK or not isinstance(target, ObjectIdentifier) or not isinstance(name, str) or not name:
+            raise ValueError('Choose a named scenery placement for this action.')
+        editor.scenery_refs[(*path, index)] = target.encode()
+        editor.set(path, index, scenery.FIELD, 'TEXT', name)
+        return index
     if action == 'TIMING':
         minimum, maximum = args
         if path[-1] != 'Lines' or type(minimum) is not int or type(maximum) is not int or not 0 <= minimum <= maximum <= 32767:
@@ -135,7 +146,8 @@ def operate(editor, operation):
         key = (*path, index, field)
         if path[-1] == 'tasks' and field in task_refs.FIELDS and key[:-1] in editor.task_refs.edits:
             raise ValueError('Use the objective and task identity choices after assigning a draft target.')
-        if info['value'] == desired and key not in editor.point_refs.edits:
+        was_bound = field == scenery.FIELD and editor.scenery_refs.pop(key[:-1], None) is not None
+        if info['value'] == desired and key not in editor.point_refs.edits and not was_bound:
             return index
         if (path == [BLOCK] and field in {'name', 'script name', 'global name'} or path[-1] == 'Actors' and field == 'Actor name'):
             optional = field in {'script name', 'global name'}
@@ -163,6 +175,7 @@ def operate(editor, operation):
     if action != 'ADD' and (target != index or action in {'DELETE', 'DUPLICATE'}):
         editor.point_refs.moved(path, index, target, action)
         editor.task_refs.moved(path, index, target, action)
+        editor.scenery_refs = point_refs.move_rows(editor.scenery_refs, path, index, target, action)
     return target
 
 
@@ -172,6 +185,7 @@ def replay(document, edit):
     editor = Document.from_scenario(document)
     editor.point_refs = point_refs.Bindings(point_refs.Table.native(document, edit.point_ids))
     editor.task_refs = task_refs.Bindings(task_refs.Table.native(document, edit.objective_ids))
+    editor.scenery_refs = {}
     before = editor.performance_names()
     for operation in json.loads(edit.operations):
         operate(editor, operation)
@@ -232,7 +246,8 @@ def prepare(document, edit):
         while len(rows) > length:
             rows.delete(len(rows)-1)
     return Staged(editor.revision, bindings, tuple(editor.point_refs.edits.items()), edit.point_ids,
-                  tuple(editor.task_refs.edits.items()), edit.objective_draft_ids or edit.objective_ids)
+                  tuple(editor.task_refs.edits.items()), edit.objective_draft_ids or edit.objective_ids,
+                  tuple(editor.scenery_refs.items()))
 
 
 def stage_tasks(document, staged, objectives=None):
@@ -245,6 +260,8 @@ def finish(document, staged, point_ids=None):
     if staged.points:
         table = point_refs.Table.native(document, point_ids if point_ids is not None else staged.point_ids)
         point_refs.finish(Document.from_scenario(document), dict(staged.points), table)
+    if staged.scenery:
+        scenery.finish(Document.from_scenario(document), staged.scenery)
     palettes = {field: [path.replace('\\', '/').casefold() for path in palette_refs(document, palette)]
                 for field, palette in PALETTES}
     blocks = dict(PALETTES)

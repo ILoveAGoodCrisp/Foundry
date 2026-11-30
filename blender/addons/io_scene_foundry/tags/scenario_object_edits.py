@@ -170,7 +170,8 @@ def preserve_hidden_flags(document, point, existing):
     return replace(point, options=options)
 
 
-def stage(document, edit, expected_revision=None, *, check_trigger_anchors=True):
+def stage(document, edit, expected_revision=None, *, check_trigger_anchors=True, remap_scenery_actions=True,
+          bound_scenery_actions=()):
     if edit is None:
         return None
     if edit.revision != (expected_revision or revision(document)):
@@ -238,6 +239,10 @@ def stage(document, edit, expected_revision=None, *, check_trigger_anchors=True)
     if check_trigger_anchors:
         from .scenario_trigger_anchors import placement_rebinds
         trigger_rebinds = placement_rebinds(document, rows, desired)
+    if remap_scenery_actions:
+        from . import scenario_performance_scenery as scenery
+        scenery.remap(document, scenery.changes(scenery.placements(existing), scenery.placements(desired)),
+                      bound=bound_scenery_actions)
     blocks = {current[key].block for key in modified} | {existing[key].block for key in deleted} | {p.block for p in added}
     counts = Counter(p.identifier.encode() for p, _, _ in rows if p.block in blocks and p.identifier is not None)
     if any(count > 1 for count in counts.values()):

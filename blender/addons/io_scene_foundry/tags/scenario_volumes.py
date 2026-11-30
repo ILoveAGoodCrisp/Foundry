@@ -195,6 +195,7 @@ def stage_boxes(document, resource, baseline, boxes, removed=(), *, defer_source
     updates = []
     bindings = []
     new_count = 0
+    invalidate_collision = bool(removed)
     for box in boxes:
         if box.index in removed:
             raise ValueError('A trigger volume cannot be edited and deleted together')
@@ -204,6 +205,7 @@ def stage_boxes(document, resource, baseline, boxes, removed=(), *, defer_source
         if box.index == -1:
             behaviour.validate(box.name, zone_names)
             new_count += 1
+            invalidate_collision = True
             updates.append((box, True))
             bindings.append(box.anchor is not None)
             continue
@@ -217,14 +219,17 @@ def stage_boxes(document, resource, baseline, boxes, removed=(), *, defer_source
             raise ValueError(f'{box.name}: changing a trigger volume’s type is unavailable.')
         if original.name != box.name:
             behaviour.validate(box.name, zone_names)
-        changed = (scenario_sectors.changed(box, original) if isinstance(box, TriggerSector) else
-                   any(not isclose(a, b, rel_tol=5e-7,
-                       abs_tol=max(1e-5, max(original.extents) * 2e-7) if field == 'position' else 1e-5)
-                       for field in TRANSFORM_FIELDS
-                       for a, b in zip(getattr(box, field), getattr(original, field))))
+        geometry_changed = (scenario_sectors.changed(box, original) if isinstance(box, TriggerSector) else
+                            any(not isclose(a, b, rel_tol=5e-7,
+                                abs_tol=max(1e-5, max(original.extents) * 2e-7) if field == 'position' else 1e-5)
+                                for field in TRANSFORM_FIELDS
+                                for a, b in zip(getattr(box, field), getattr(original, field))))
         rebind = original.anchor != box.anchor
+        invalidate_collision |= geometry_changed or rebind
         bindings.append(rebind or (live_anchors is not None and box.anchor is not None))
-        updates.append((box, changed or original.name != box.name or rebind))
+        if not geometry_changed:
+            box = replace(original, name=box.name, anchor=box.anchor)
+        updates.append((box, geometry_changed or original.name != box.name or rebind))
     if len(rows) + new_count - len(removed) > block_definition(document.game, BLOCK)['max_count']:
         raise ValueError('The scenario has reached its trigger volume limit')
 
@@ -242,8 +247,8 @@ def stage_boxes(document, resource, baseline, boxes, removed=(), *, defer_source
     if defer_sources:document._trigger_renames = (old_names, desired_names)
     else:behaviour.stage_names(document, old_names, desired_names)
     if resource is not None:
-        patch_boxes(resource, updates)
-    saved = patch_boxes(document, updates)
+        patch_boxes(resource, updates, invalidate_collision=invalidate_collision)
+    saved = patch_boxes(document, updates, invalidate_collision=invalidate_collision)
     if removed:
         mapping = {i: -1 if i in removed else i - sum(j < i for j in removed) for i in range(len(rows))}
         for owner in (document, resource):
@@ -310,7 +315,7 @@ def remap_references(document, mapping, *, removed_names=None, skip_blocks=()):
                 f.set(result if result < 0x80000000 else result-0x100000000)
 
 
-def patch_boxes(document, updates):
+def patch_boxes(document, updates, *, invalidate_collision):
     saved = []
     for box, changed in updates:
         index = box.index
@@ -330,9 +335,8 @@ def patch_boxes(document, updates):
                     field = document.required_field(row, name)
                     field.set(type(field.value)(*getattr(box, name)))
         saved.append(index)
-    # Reach's scenario postprocess rebuilds this derived Havok block from the
-    # authored volumes when it is absent or its checksum is stale. Keep all
-    # sector data and invalidate only the generated collision cache. Behaviour
-    # selectors are rebuilt separately from the authored names.
-    document.block(document.tag.root(), COLLISION).clear()
+    if invalidate_collision:
+        # Reach regenerates the collision cache from the authored shapes.
+        # A name or behaviour change only rebuilds the separate selectors.
+        document.block(document.tag.root(), COLLISION).clear()
     return tuple(saved)

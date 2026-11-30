@@ -58,6 +58,34 @@ class Edit:
     after: Catalog
 
 
+@dataclass(frozen=True)
+class BspSkyUsage:
+    path: str
+    default: bool
+    active: bool
+    explicit_clusters: int
+    inherited_clusters: int
+    error: str = ''
+
+
+@dataclass(frozen=True)
+class VisibilitySkyUsage:
+    index: int
+    zones: tuple[str, ...]
+    attached: int
+    visible: int
+    masked: int
+
+
+@dataclass(frozen=True)
+class SkyUsage:
+    index: int
+    sky: Sky
+    object_name: str
+    bsps: tuple[BspSkyUsage, ...]
+    visibility: tuple[VisibilitySkyUsage, ...]
+
+
 def encode(catalog):
     return json.dumps(asdict(catalog), separators=(',', ':'))
 
@@ -110,6 +138,57 @@ def resolve_bsp_default(index, default, count):
     if index == -1 or 0 <= index < count:
         return index
     return default
+
+
+def inspect_usage(path, root, index, *, expected=None):
+    """Read the saved dependencies of one Reach sky slot."""
+    with read_only_tags(), ScenarioDocument(path, tags_root=root, game='reach', must_exist=True) as document:
+        source = read(document)
+        if expected is not None and source != expected:
+            raise ValueError('The saved sky palette or BSP defaults changed. Reload BSP & Cluster Data.')
+        if not 0 <= index < len(source.skies):
+            raise ValueError('Select a sky slot that has been saved.')
+        sky = source.skies[index]
+        scenario = document.tag.root()
+        names = document.block(scenario, 'object names')
+        object_name = document.value(names[sky.name], 'name') if 0 <= sky.name < len(names) else ''
+        selectors = {}
+        bsps = []
+        for slot, bsp in enumerate(source.bsps):
+            if bsp.path not in selectors:
+                try:
+                    if not bsp.path:
+                        raise ValueError('Missing BSP reference.')
+                    file = dependency_path(document.tags_root, bsp.path)
+                    tag = document.api.TagFile.read_from_bytes(read_bytes(file))
+                    indices = tuple(row.field('scenario sky index').value for row in document.block(tag.root(), 'clusters'))
+                    selectors[bsp.path] = indices, ''
+                except (OSError, RuntimeError, ValueError) as exc:
+                    selectors[bsp.path] = (), str(exc)
+            indices, error = selectors[bsp.path]
+            explicit = indices.count(index)
+            effective = sum(resolve_bsp_default(value, bsp.default, len(source.skies)) == index for value in indices)
+            bsps.append(BspSkyUsage(bsp.path, bsp.default == index, bool(sky.active_bsps & (1 << slot)),
+                                    explicit, effective - explicit, error))
+
+        zones = {}
+        for zone in document.block(scenario, 'zone sets'):
+            slot = document.value(zone, 'pvs index')
+            if slot >= 0:
+                zones.setdefault(slot, []).append(str(document.value(zone, 'name')))
+        visibility = []
+        for slot, region in enumerate(document.block(scenario, PVS)):
+            attached = visible = masked = 0
+            for bsp in document.block(region, BSP_PVS):
+                attached += sum(row.field('sky index').value == index
+                                for row in document.block(bsp, SKY_INDICES[0]))
+                visible += sum(row.field('sky index').value == index
+                               for row in document.block(bsp, SKY_INDICES[1]))
+                masked += sum(bool(row.field('bitvector').value & (1 << index))
+                              for row in document.block(bsp, SKY_MASK))
+            if attached or visible or masked:
+                visibility.append(VisibilitySkyUsage(slot, tuple(zones.get(slot, ())), attached, visible, masked))
+        return SkyUsage(index, sky, str(object_name or ''), tuple(bsps), tuple(visibility))
 
 
 def validate(edit):

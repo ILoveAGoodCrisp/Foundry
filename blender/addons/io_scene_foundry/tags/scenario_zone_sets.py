@@ -142,10 +142,30 @@ def renames(before, after):
     return {r.name.casefold(): desired.get(r.uid) for r in before.sets if desired.get(r.uid) != r.name}
 
 
-def transition_names(doc, changes):
+def projected_triggers(original, pending_triggers):
+    names = dict(enumerate(original))
+    if pending_triggers is not None:
+        volumes, removed = pending_triggers
+        next_index = len(names)
+        for index in removed:
+            names.pop(index, None)
+        for volume in volumes:
+            if volume.index >= 0:
+                names[volume.index] = volume.name
+            else:
+                names[next_index] = volume.name
+                next_index += 1
+    return names
+
+
+def transition_names(doc, changes, *, names=None):
+    if not changes:
+        return ()
+    if names is None:
+        names = dict(enumerate(value(row, 'name') for row in block(doc.tag.root(), 'trigger volumes')))
     result = []
-    for i, row in enumerate(block(doc.tag.root(), 'trigger volumes')):
-        name = value(row, 'name');behaviour = triggers.parse(name)
+    for i, name in names.items():
+        behaviour = triggers.parse(name)
         if behaviour.kind not in ('PREPARE', 'COMMIT') or behaviour.zone.casefold() not in changes:continue
         target = changes[behaviour.zone.casefold()]
         if target is None:raise ValueError(f'Trigger volume {name} still uses this zone set. Change its target before deleting the set.')
@@ -172,10 +192,10 @@ def references(doc, before, after):
 
 def finish(doc, edit):
     changes = renames(edit.before, edit.after)
-    names = transition_names(doc, changes)
+    before_names = tuple(value(r, 'name') for r in block(doc.tag.root(), 'trigger volumes')) if changes else ()
+    names = transition_names(doc, changes, names=dict(enumerate(before_names)))
     sources.stage_renames(doc, changes, reference_type='zone_set', positions=POSITIONS)
     if names:
-        before_names = tuple(value(r, 'name') for r in block(doc.tag.root(), 'trigger volumes'))
         after_names = dict(enumerate(before_names));after_names.update((i, new) for i, _, new in names)
         triggers.stage_names(doc, before_names, after_names)
         for i, _, name in names:block(doc.tag.root(), 'trigger volumes')[i].field('name').set(name)
@@ -188,13 +208,16 @@ def finish(doc, edit):
     return names
 
 
-def stage(doc, edit, *, allow_unbuilt=False, generated=None, defer_sources=False, designer_names=None, building=()):
+def stage(doc, edit, *, allow_unbuilt=False, generated=None, defer_sources=False, designer_names=None, building=(),
+          pending_triggers=None):
     if edit is None:return None
     actual = catalog(doc, edit.before);validate(edit, actual, designer_names=designer_names)
     if edit.before.sets == edit.after.sets:return Saved(actual, 0)
-    indices = references(doc, edit.before, edit.after)
+    references(doc, edit.before, edit.after)
     changes = renames(edit.before, edit.after)
-    names = transition_names(doc, changes)
+    original_triggers = tuple(value(r, 'name') for r in block(doc.tag.root(), 'trigger volumes')) if changes else ()
+    trigger_names = projected_triggers(original_triggers, pending_triggers) if changes else {}
+    names = transition_names(doc, changes, names=trigger_names)
     rows = block(doc.tag.root(), BLOCK)
     snapshots = {r.uid: rows.snapshot(i) for i, r in enumerate(edit.before.sets)}
     old = {r.uid: r for r in edit.before.sets}
@@ -237,6 +260,15 @@ def stage(doc, edit, *, allow_unbuilt=False, generated=None, defer_sources=False
                 if not allow_unbuilt and entry.uid not in building:
                     raise ValueError(f'{entry.name}: build visibility and audibility or activate this set in Sapien Live View before saving.')
                 row.field('pvs index').set(-1);row.field('audibility index').set(-1);block(row, 'planar fog visibility').clear()
-    if not defer_sources:names = finish(doc, edit)
+    if not defer_sources:
+        if pending_triggers is None:
+            names = finish(doc, edit)
+        else:
+            # A draft preflight can check its source references now. Trigger
+            # rows and compiled selectors are staged together by the caller.
+            sources.stage_renames(doc, changes, reference_type='zone_set', positions=POSITIONS)
+            if changes:
+                trigger_names.update((i, new) for i, _, new in names)
+                triggers.stage_names(doc, original_triggers, trigger_names)
     count = sum(old.get(r.uid) != r for r in edit.after.sets) + len(old.keys()-desired_indices.keys())
     return Saved(catalog(doc, edit.after), count, names)

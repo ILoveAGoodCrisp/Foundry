@@ -14,6 +14,7 @@ from .scenario_resources import _copy_field, _fingerprint
 CEILINGS = 'soft ceilings block'
 MOPP = 'soft ceiling mopp code block'
 TRIANGLES = 'soft ceiling triangles'
+DESIGN_REFERENCES = ('structure design', 'local structure design')
 NEIGHBOURS = tuple(product((-1, 0, 1), repeat=3))
 
 
@@ -57,11 +58,18 @@ def signature(document):
     return sha256(b''.join(_fingerprint(owner.field(name)) for name in (CEILINGS, MOPP))).hexdigest()
 
 
+def design_references(document):
+    for row in document.block(document.tag.root(), 'structure designs'):
+        for field in DESIGN_REFERENCES:
+            ref = document.reference(row, field)
+            if ref is not None:
+                yield ref
+
+
 def targets(document):
     paths = {}
-    for row in document.block(document.tag.root(), 'structure designs'):
-        ref = document.reference(row, 'structure design')
-        if ref is None or not document.path_exists(ref):
+    for ref in design_references(document):
+        if not document.path_exists(ref):
             continue
         path = Path(ref.Filename).resolve()
         if path.is_relative_to(document.tags_root):

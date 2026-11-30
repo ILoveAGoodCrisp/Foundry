@@ -54,7 +54,7 @@ DEFAULT_CUBEMAP = r"shaders\default_bitmaps\bitmaps\default_cube.bitmap"
 
 srgb_names = "base_map", "palette", "self_illum_map"
 
-def build_templates(shader_paths, do_print=False, *, from_options=False, report=None):
+def build_templates(shader_paths, do_print=False, *, from_options=False, report=None, progress=None):
     new_template_count = 0
     processes = []
     max_process_count = multiprocessing.cpu_count()
@@ -91,7 +91,9 @@ def build_templates(shader_paths, do_print=False, *, from_options=False, report=
         return 1
     
     if do_print: print("--- Validating templates for shaders")
-    for spath in shader_paths:
+    for index, spath in enumerate(shader_paths):
+        if progress is not None:
+            progress(index, len(shader_paths))
         with ShaderTag(path=spath) as shader:
             path_template = shader._template_path(from_options=from_options)
             if path_template is None:
@@ -114,6 +116,8 @@ def build_templates(shader_paths, do_print=False, *, from_options=False, report=
                     process = utils.run_tool(["generate-specified-template", "win", definition.Path.RelativePath, template_name], in_background=True)
                     processes.append((process, path_template, time.perf_counter()))
                     
+    if progress is not None:
+        progress(len(shader_paths), len(shader_paths))
     if do_print and processes: print("--- Waiting for Tool processes to complete")
     for job in processes:
         new_template_count += finish(job)
