@@ -67,6 +67,7 @@ from .auto_seam import NWO_AutoSeam
 from .clear_duplicate_materials import NWO_ClearShaderPaths, NWO_StompMaterials
 from .export_bitmaps import NWO_ExportBitmapsSingle, NWO_OT_ReloadImages
 from .importer import NWO_FH_Import, NWO_FH_ImportCollision, NWO_FH_ImportGR2, NWO_FH_ImportSidecar, NWO_FH_ImportAI, NWO_FH_ImportCinematic, NWO_FH_ImportBitmapAsImage, NWO_FH_ImportBitmapAsNode, NWO_FH_ImportShaderAsMaterial, NWO_Import, NWO_ImportGameInstanceTag, NWO_OT_ConvertScene, NWO_OT_ImportBitmap, NWO_OT_ImportFromDrop, NWO_OT_ImportShader, NWO_OT_InstancerToInstance
+from .first_person_weapon import NWO_OT_AddFirstPersonWeapon, NWO_OT_ChangeFirstPersonWeapon
 from .import_mesh import NWO_OT_MakeMeshesEditable
 from .wrinkle_tension import NWO_OT_SetupWrinkleTension
 from .physics_preview import NWO_OT_PreviewPhysics, NWO_OT_ClearPhysicsPreview
@@ -206,6 +207,8 @@ classes = (
     NWO_OT_GenerateAimLookOverlays,
     NWO_OT_GenerateFrames,
     NWO_ImportGameInstanceTag,
+    NWO_OT_AddFirstPersonWeapon,
+    NWO_OT_ChangeFirstPersonWeapon,
     NWO_MeshToMarker,
     NWO_StompMaterials,
     NWO_Import,
