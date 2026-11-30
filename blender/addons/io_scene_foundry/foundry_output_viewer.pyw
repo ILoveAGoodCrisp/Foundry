@@ -131,21 +131,30 @@ MAX_DISPLAY_LINES = 100_000
 ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 
 EXPORT_BANNER_LINE = re.compile(r"^[>►]{3}\s+.*\b(?:EXPORT|IMPORT)\b.*[<◄]{3}$", re.IGNORECASE)
+MATERIAL_BUILD_PREFIX = "--- Building Material Nodes for "
 EXPORT_PROGRESS_LINE = re.compile(r"^---\s+(.+?)\s+\((\d+)\s*/\s*(\d+)\)")
 BITMAP_PROGRESS_LINE = re.compile(r"^Progress:.*\s(\d+(?:\.\d+)?)%$")
 TOOL_LEAVES_PROGRESS_LINE = re.compile(
     r"\s*fixing leaves with poor color\.{2,}\s*\d+(?:\.\d+)?%\s*[-|/\\]?\s*"
     r"\(fixed\s+\d+\s+leaves\)\s*", re.IGNORECASE,
 )
-EXPORT_COMPLETE_LINE = re.compile(r"^(?:Export|Import) Completed in\s+(.+)$", re.IGNORECASE)
-CANCELLED_LINE = re.compile(r"^(?:EXPORT|IMPORT) CANCELLED(?: BY USER)?$", re.IGNORECASE)
+EXPORT_COMPLETE_LINE = re.compile(r"^(?:Export|Import|Cache Build) Completed in\s+(.+)$", re.IGNORECASE)
+CANCELLED_LINE = re.compile(r"^(?:EXPORT|IMPORT|CACHE BUILD) CANCELLED(?: BY USER)?$", re.IGNORECASE)
 FAILURE_LINE = re.compile(
-    r"(?:^(?:EXPORT|IMPORT)\s+(?:CANCELLED|FAILED)\b|FAILED TO CREATE TAGS|### ASSERTION FAILED|"
+    r"(?:^(?:EXPORT|IMPORT|CACHE BUILD)\s+(?:CANCELLED|FAILED)\b|FAILED TO CREATE TAGS|### ASSERTION FAILED|"
     r"FATAL ERROR!|^\s*-FATAL-(?=\s|$)|Export crashed and burned|Import failed spectacularly|Tool exited with code|"
     r"Lightmapping aborted|Lightmapper did not run|Exception hit|No Folders/Filepaths supplied)",
     re.IGNORECASE,
 )
 SECTION_LINE = re.compile(r"^[-=]{8,}$")
+CACHE_BUILD_PROGRESS = (
+    (re.compile(r"^adding bitmaps.*\bdone\b", re.IGNORECASE), 30),
+    (re.compile(r"^adding sounds.*\bdone\b", re.IGNORECASE), 45),
+    (re.compile(r"^streaming tags.*\bdone\b", re.IGNORECASE), 65),
+    (re.compile(r"^writing tags.*\bdone\b", re.IGNORECASE), 85),
+    (re.compile(r"^finalizing\b", re.IGNORECASE), 95),
+    (re.compile(r"^successfully built cache file\b", re.IGNORECASE), 100),
+)
 WARNING_LINE = re.compile(r"^(?:\s*###\s+warning\b|(?:\[?warning\]?|warn)\s*[:\-])", re.IGNORECASE)
 ERROR_LINE = re.compile(r"^(?:\s*###\s+)?(?:\[?error\]?|fatal(?: error)?|critical|traceback|exception|assertion failed|Tool exited with code)\b", re.IGNORECASE)
 WRL_SAVED_LINE = re.compile(r"^\s*error geometry saved to\s+.+\.wrl\s*$", re.IGNORECASE)
@@ -619,6 +628,12 @@ class BonoboOutput:
             return None
         tag = root.tag.rpartition("}")[2]
         attributes = root.attrib
+        if tag == "foundry_operation" and attributes.get("event") == "end":
+            message = attributes.get("message")
+            if message:
+                level = {"success": "success", "failed": "error"}.get(attributes.get("state"), "warning")
+                return [LogEntry(message, level, bold=True)]
+            return []
         if tag in {"block_begin", "block_end", "modify", "wait_for_keypress"}:
             return []
         if tag == "output":
@@ -737,7 +752,8 @@ class BonoboOutput:
             previous = self.entries[-1]
             heading = previous.text.strip()
             if heading and not SECTION_LINE.match(heading):
-                terminal_heading = EXPORT_COMPLETE_LINE.match(heading) or FAILURE_LINE.search(heading)
+                terminal_heading = (previous.level == "success" or EXPORT_COMPLETE_LINE.match(heading)
+                                    or FAILURE_LINE.search(heading))
                 if not terminal_heading:
                     previous.level = "status"
                     previous.context = ()
@@ -916,10 +932,12 @@ class ExportStatus:
         self.state = "idle"
         self.started_at = None
         self.operation = ""
+        self.operation_id = None
         self.completed_duration = None
         self.overall_progress = 0.0
         self.stage_bounds = (0.0, 0.0)
-        self.tool_progress_label = ""
+        self.stage_name = ""
+        self.tool_progress_label= ""
         self.cancelling = ""
         self.finished = False
         self.current_line = ""
@@ -953,7 +971,7 @@ class ExportStatus:
     def _update_progress(self):
         # Progress is rewritten with carriage returns, often without a newline.
         line = self.current_line.strip()
-        if self.operation and self.finished:
+        if (self.operation and self.finished) or line.startswith(MATERIAL_BUILD_PREFIX):
             return
         counts = EXPORT_PROGRESS_LINE.match(line)
         if counts:
@@ -988,26 +1006,37 @@ class ExportStatus:
             return False
         if element.tag == "foundry_operation":
             event = element.get("event")
+            operation_id = element.get("operation_id")
             if event == "begin":
                 self.clear()
                 self.operation = element.attrib["operation"]
+                self.operation_id = operation_id
                 self.started_at = float(element.attrib["timestamp"])
                 self.status = f"Preparing {self.operation.lower()}"
                 self.state = "active"
-            elif self.operation and not self.finished:
-                if event == "stage":
+            elif self.operation and not self.finished and operation_id == self.operation_id:
+                if event == "status":
                     self.status = element.attrib["message"]
+                    if "fraction" in element.attrib:
+                        fraction = float(element.attrib["fraction"])
+                        self.overall_progress = min(0.99, max(self.overall_progress, fraction))
+                elif event == "stage":
+                    self.stage_name = self.status = element.attrib["message"]
                     if "start" in element.attrib and "end" in element.attrib:
                         start = float(element.attrib["start"])
                         self.stage_bounds = start, float(element.attrib["end"])
                         self.overall_progress = min(0.99, max(self.overall_progress, start))
                     self.tool_progress_label = ""
+                elif event == "progress":
+                    self._set_progress(self.status, int(element.attrib["completed"]), int(element.attrib["total"]))
                 elif event == "end":
                     self.cancelling = ""
                     self.finished = True
                     outcome = element.attrib["state"]
                     self.state = "success" if outcome == "success" else "failed"
-                    if outcome == "success":
+                    if message := element.get("message"):
+                        self.status = message
+                    elif outcome == "success":
                         elapsed = float(element.attrib["timestamp"]) - self.started_at
                         duration = self.completed_duration or progress_time(elapsed)
                         self.status = f"{self.operation} completed in {duration}"
@@ -1031,11 +1060,7 @@ class ExportStatus:
         """Return the footer text and the fraction of the whole operation."""
         if not self.operation or self.state != "active":
             return self.status, None
-        if self.cancelling:
-            return self.cancelling, self.overall_progress
-        elapsed = progress_time(time.monotonic() - self.started_at)
-        percentage = min(99, round(self.overall_progress * 100))
-        return f"~{percentage}% overall  |  {self.status}  |  {elapsed} elapsed", self.overall_progress
+        return self.cancelling or self.status, self.overall_progress
 
     def _finish_line(self):
         self._update_progress()
@@ -1047,7 +1072,14 @@ class ExportStatus:
             if not self.finished:
                 if completed := EXPORT_COMPLETE_LINE.match(line):
                     self.completed_duration = completed.group(1)
-                elif SECTION_LINE.match(line):
+                elif line.startswith(MATERIAL_BUILD_PREFIX):
+                    self.status = line[4:]
+                elif self.stage_name == "Building cache file":
+                    for pattern, value in CACHE_BUILD_PROGRESS:
+                        if pattern.match(line):
+                            self._set_progress(self.status, value, 100)
+                            break
+                if SECTION_LINE.match(line):
                     heading = self.previous_line
                     if heading and not SECTION_LINE.match(heading) and not EXPORT_COMPLETE_LINE.match(heading):
                         self.status = heading
@@ -1494,10 +1526,11 @@ class FoundryOutputWindow:
                 if process_count or cancellation_requested:
                     suffix = "es" if process_count != 1 else ""
                     detail = f" ({process_count} Tool process{suffix})" if process_count else ""
-                    message = f"Cancelling import / export{detail}..."
+                    operation = self.export_status.operation or "operation"
+                    message = f"Cancelling {operation.lower()}{detail}..."
                     self.export_status.cancelling = message
                 else:
-                    message = "No active import / export to cancel"
+                    message = "No active operation to cancel"
                 self.export_status.status = message
                 self.output._add_entry(LogEntry(message, "status", bold=True))
                 self._render_output()

@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
+from uuid import uuid4
 
 import bpy
 
@@ -39,6 +40,8 @@ _tool_job_handle = None
 _tool_kernel32 = None
 _cancel_monitor = None
 _operation_range = ContextVar("foundry_output_range", default=None)
+_operation_id = ContextVar("foundry_output_id", default=None)
+_active_operation_id = None
 
 
 def _ensure_tool_job():
@@ -182,6 +185,8 @@ class CancelMonitor:
 def _raise_if_cancel_requested():
     if threading.current_thread() is not threading.main_thread():
         return
+    if _active_operation_id is not None and _operation_id.get() != _active_operation_id:
+        return  # A modal tool handles its own cancel request on its timer.
     # The watcher owns the request during imports. Console writes must not race
     # it and deliver a second KeyboardInterrupt. Keep the fallback for exports.
     if _cancel_monitor is not None and not _cancel_monitor._interrupt_failed:
@@ -497,6 +502,8 @@ def show(log_path=None, *, title=_WINDOW_TITLE):
 
 def clear():
     """Start a fresh visible output session without replacing the underlying file."""
+    global _active_operation_id
+    _active_operation_id = None
     try:
         _CANCEL_PATH.write_text("", encoding="utf-8")
     except OSError:
@@ -510,14 +517,83 @@ def child_stream():
 
 
 def operation_event(event, **attributes):
-    """Send an operation boundary or stage label to the output viewer."""
+    """Send an operation update to the output viewer."""
+    global _active_operation_id
+    if operation_id := _operation_id.get():
+        attributes.setdefault("operation_id", operation_id)
     if event == "begin":
-        _operation_range.set((0.0, 1.0))
-    elif event == "end":
-        _operation_range.set(None)
+        _active_operation_id = attributes.get("operation_id")
+    elif event == "end" and attributes.get("operation_id") == _active_operation_id:
+        _active_operation_id = None
+    if "operation_id" not in attributes:
+        if event == "begin":
+            _operation_range.set((0.0, 1.0))
+        elif event == "end":
+            _operation_range.set(None)
     attributes.update(event=event, timestamp=str(time.monotonic()))
     record = ET.Element("foundry_operation", attributes)
-    _write_bytes(b"\n" + ET.tostring(record, encoding="utf-8") + b"\n")
+    separator = b"\r" if event in {"progress", "status"} else b"\n"
+    _write_bytes(separator + ET.tostring(record, encoding="utf-8") + b"\n")
+
+
+class OutputOperation:
+    """Track one tool from dispatch through its synchronous or modal completion."""
+
+    def __init__(self, name):
+        self.name = name
+        self.id = uuid4().hex
+        self.started_at = None
+        self.finished = False
+        self.status = None
+
+    def run(self, work, *args):
+        id_token = _operation_id.set(self.id)
+        range_token = _operation_range.set((0.0, 1.0))
+        try:
+            if self.started_at is None:
+                self.started_at = time.monotonic()
+                operation_event("begin", operation=self.name)
+            result = work(*args)
+            if "RUNNING_MODAL" not in result:
+                self.finish("success" if "FINISHED" in result else "failed")
+            return result
+        except KeyboardInterrupt:
+            self.finish("cancelled")
+            return {"CANCELLED"}
+        except BaseException:
+            self.finish("failed")
+            raise
+        finally:
+            _operation_range.reset(range_token)
+            _operation_id.reset(id_token)
+
+    def cancel_requested(self):
+        return _active_operation_id == self.id and _consume_cancel_request()
+
+    def update_status(self, message, *, fraction=None):
+        status = (message, fraction)
+        if self.finished or self.status == status:
+            return
+        self.status = status
+        attributes = {} if fraction is None else {"fraction": f"{fraction:.6f}"}
+        operation_event("status", operation_id=self.id, message=message, **attributes)
+
+    def finish(self, state, message=""):
+        if self.started_at is None or self.finished:
+            return
+        self.finished = True
+        if not message:
+            if state == "success":
+                elapsed = time.monotonic() - self.started_at
+                message = f"{self.name} Completed in {elapsed:.3f} seconds"
+            else:
+                message = f"{self.name} {state}"
+        operation_event("end", operation_id=self.id, state=state, message=message)
+        if not is_muted() and (console := _unwrap_proxy(sys.stdout)) is not None:
+            try:
+                print(message, file=console, flush=True)
+            except (OSError, ValueError):
+                pass
 
 
 def _scale_progress(bounds, start, end):
@@ -528,7 +604,7 @@ def _scale_progress(bounds, start, end):
 
 @contextmanager
 def operation_range(start, end):
-    """Assign part of the operation to a child export in a batch."""
+    """Assign part of the operation to a nested stage or child export."""
     bounds = _operation_range.get()
     if bounds is None:
         yield
@@ -546,6 +622,12 @@ def operation_stage(message, start, end):
     if bounds is not None:
         start, end = _scale_progress(bounds, start, end)
         operation_event("stage", message=message, start=f"{start:.6f}", end=f"{end:.6f}")
+
+
+def operation_progress(completed, total):
+    """Advance the active stage without adding a line to the output."""
+    if _operation_range.get() is not None:
+        operation_event("progress", completed=str(completed), total=str(total))
 
 
 def watch_file(path, label=None):
