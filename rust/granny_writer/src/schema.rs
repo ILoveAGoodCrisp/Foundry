@@ -204,7 +204,14 @@ impl Registry {
                         }
                         previous = Some(child);
                     }
-                    7
+                    reference = Some(if kind == "variant_array" {
+                        "Variant".to_owned()
+                    } else if let Some(child) = previous {
+                        self.schemas[child].name.clone()
+                    } else {
+                        "Empty".to_owned()
+                    });
+                    3
                 }
                 _ => return Err(format!("Unsupported metadata kind {kind}")),
             };

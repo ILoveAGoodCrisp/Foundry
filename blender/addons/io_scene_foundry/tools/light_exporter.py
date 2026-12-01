@@ -64,14 +64,17 @@ class BlamLightDefinition:
         # export_scale = utils.get_export_scale(bpy.context)
         unit_factor = utils.get_unit_conversion_factor(bpy.context)
         corinth = utils.is_corinth()
+        h4 = utils.get_game() == 'halo4'
         h3 = utils.get_game() in {'halo3', 'halo3odst'}
         # Only Reach stores attenuation distances at 100 times world units.
         atten_scalar = 100 if utils.get_game() == 'reach' else 1
         nwo = data.nwo
+        from ..rendering.light_conversion import halo_node
+        halo_preview = halo_node(data) is not None
         self.data_name = data.name
         self.id = utils.id_from_string(self.data_name)
         self.type = 0
-        light_type = nwo.light_source_type if h3 and nwo.light_source_type in {'POINT', 'SPOT', 'SUN'} else data.type
+        light_type = nwo.light_source_type if h3 and halo_preview and nwo.light_source_type in {'POINT', 'SPOT', 'SUN'} else data.type
         match light_type:
             case 'SPOT':
                 self.type = 1
@@ -87,7 +90,7 @@ class BlamLightDefinition:
         self.hotspot_size = 0
         self.hotspot_cutoff = 0
         if light_type == 'SPOT':
-            if h3 and nwo.light_source_type == 'SPOT':
+            if h3 and halo_preview and nwo.light_source_type == 'SPOT':
                 self.hotspot_cutoff = nwo.light_cone_angle
                 self.hotspot_size = nwo.light_hotspot_angle
             elif h3:
@@ -95,7 +98,8 @@ class BlamLightDefinition:
                 self.hotspot_cutoff = data.spot_size
                 self.hotspot_size = data.spot_size * (1 - data.spot_blend)
             else:
-                self.hotspot_cutoff = min(degrees(data.spot_size), 160)
+                # Faux accepts the full cone angle, including cones above 160°.
+                self.hotspot_cutoff = degrees(data.spot_size) if h4 else min(degrees(data.spot_size), 160)
                 self.hotspot_size = self.hotspot_cutoff * (1 - data.spot_blend)
         elif h3 and light_type == 'SUN':
             self.hotspot_size = nwo.light_directional_hotspot * WU_SCALAR * unit_factor
@@ -107,30 +111,33 @@ class BlamLightDefinition:
         self.near_attenuation_end = self.near_attenuation_start
         self.use_near_attenuation = self.near_attenuation_end > 0
         self.use_far_attenuation = True
-        if h3:
+        if h3 and halo_preview:
             self.near_attenuation_start = nwo.light_near_attenuation_start * WU_SCALAR * unit_factor
             self.near_attenuation_end = nwo.light_near_attenuation_end * WU_SCALAR * unit_factor
             self.use_near_attenuation = nwo.light_use_near_attenuation
             self.use_far_attenuation = bool(data.use_custom_distance and nwo.light_use_far_attenuation)
         
-        if data.use_custom_distance:
+        if corinth and nwo.light_physically_correct:
+            intensity = utils.calc_light_intensity(data, utils.get_import_scale(bpy.context))
+        elif halo_preview:
             intensity = nwo.light_intensity
+        else:
+            intensity = utils.calc_light_intensity(data, utils.get_import_scale(bpy.context))
+
+        if halo_preview and (data.use_custom_distance or (corinth and nwo.light_use_authored_attenuation)):
             self.far_attenuation_start = nwo.light_far_attenuation_start * atten_scalar * WU_SCALAR * unit_factor
             self.far_attenuation_end = nwo.light_far_attenuation_end * atten_scalar * WU_SCALAR * unit_factor
+        elif data.use_custom_distance:
+            self.far_attenuation_start = 0.
+            self.far_attenuation_end = data.cutoff_distance * atten_scalar * WU_SCALAR * unit_factor
         else:
-            if corinth and nwo.light_physically_correct and data.type != 'SUN':
-                intensity = data.energy * unit_factor ** -2 * WU_SCALAR
-                self.lighting_mode = 0
-            else:
-                intensity = utils.calc_light_intensity(data, utils.get_import_scale(bpy.context))
-                
             falloff, cutoff = utils.calc_attenuation(data.energy * unit_factor ** 2)
             self.far_attenuation_start = falloff * atten_scalar * WU_SCALAR
             self.far_attenuation_end = cutoff * atten_scalar * WU_SCALAR
             
         self.color, self.intensity = utils.get_light_final_color_and_intensity(data, intensity)
-        if h3 and data.use_custom_distance and nwo.light_preview_model == 'H3_DYNAMIC':
-            from ..lighting import H3_FAR_FIELD
+        if h3 and halo_preview and nwo.light_preview_model == 'H3_DYNAMIC':
+            from ..rendering.lighting import H3_FAR_FIELD
             # Runtime C and faux tag intensity are different quantities.
             self.intensity /= H3_FAR_FIELD[light_type]
             
@@ -156,7 +163,8 @@ class BlamLightDefinition:
         # Static only props
         self.indirect_amp = nwo.light_amplification_factor
         self.jitter_sphere = data.shadow_soft_size * WU_SCALAR * unit_factor
-        self.jitter_angle = degrees(nwo.light_jitter_angle)
+        # H4's raw real field is consumed as radians by Faux's direction jitter.
+        self.jitter_angle = nwo.light_jitter_angle if h4 else degrees(nwo.light_jitter_angle)
         self.jitter_quality = 0
         if nwo.light_jitter_quality == '_connected_geometry_light_jitter_quality_medium':
             self.jitter_quality = 1
@@ -166,7 +174,7 @@ class BlamLightDefinition:
         self.indirect_only = 1 if nwo.light_indirect_only else 0
         self.static_analytic = 1 if nwo.light_static_analytic else 0
         
-        self.inverse_squared_falloff = not data.use_custom_distance
+        self.inverse_squared_falloff = not halo_preview or not data.use_custom_distance
 
 class NWO_OT_ExportLights(bpy.types.Operator):
     bl_idname = "nwo.export_lights"
@@ -202,8 +210,7 @@ class NWO_OT_ExportLights(bpy.types.Operator):
 def gather_lights(context, collection_map):
     print("--- Start light gather")
     start = time.perf_counter()
-    
-    collection_map = utils.create_parent_mapping(context)
+
     scene_settings = utils.get_scene_props()
     export_settings = utils.get_export_props()
     proxies = {}
@@ -227,7 +234,7 @@ def gather_lights(context, collection_map):
                 obj = inst.instance_object
                 original = obj.original
                 nwo = original.nwo
-                parent = inst.parent
+                parent = inst.parent.original if inst.parent is not None else original
             
             if original.type != 'LIGHT' or original.data.type == 'AREA':
                 continue
@@ -239,10 +246,7 @@ def gather_lights(context, collection_map):
                 print(f"Light {original.name} has power less than zero. Ignoring")
                 continue
             
-            export_collection = parent.nwo.export_collection
-            has_export_collection = bool(parent.nwo.export_collection)
-            if has_export_collection:
-                collection = collection_map[export_collection]
+            collection = collection_map.get(parent.nwo.export_collection)
             
             proxy = utils.ExportObject()
             proxy.name = original.name
@@ -251,7 +255,7 @@ def gather_lights(context, collection_map):
             proxy.type = 'LIGHT'
             proxy.nwo = nwo
             proxy.matrix_world = inst.matrix_world.copy()
-            if has_export_collection and collection.region:
+            if collection is not None and collection.region:
                 proxy.collection_region = collection.region
                 region = collection.region
             else:

@@ -205,7 +205,8 @@ def build_shader(material, corinth, folder="", report=None, *, bitmap_import_bat
             with tag_class(path=shader_path.with_suffix(shader_type),
                            tag_must_exist=False) as tag:
                 from ..tags.texture_camera import write_texture_camera_source
-                write_texture_camera_source(tag, nwo.texture_camera_parameter, nwo.use_texture_camera)
+                if nwo.use_texture_camera:
+                    write_texture_camera_source(tag, nwo.texture_camera_parameter, True)
                 nwo.shader_path = tag.tag_path.RelativePathWithExtension
                 
         if nwo.shader_path:

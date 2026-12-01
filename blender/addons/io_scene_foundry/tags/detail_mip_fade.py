@@ -1,9 +1,11 @@
-"""Distance-based Halo detail previews using stored bitmap mips.
+"""Projected-footprint Halo detail previews using stored bitmap mips.
 
-This approximates LOD with camera distance, not screen derivatives. Mip 1 is
-selected at the exposed distance, mip 2 at twice that distance, etc. The
+Automatic LOD measures mapped UV density against the current projection.
+A positive Mip 1 Distance overrides it with the legacy distance rule. The
 original image and mapping stay upstream of the helper for shader export.
 """
+from contextlib import contextmanager
+from contextvars import ContextVar
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -12,15 +14,28 @@ import bpy
 import numpy as np
 
 from .. import utils
-from ..coordinate_system import CoordinateSystem
 from .backend import read_only_tags
 from .bitmap import BitmapTag
+from ..bitmap_color_space import DATA, LINEAR_REC709, SRGB_IDS, set_bitmap_color_space
 from .halo3_odst_io import _remember
 from .halo3_shader_io import render_method_family
 
-REVISION = 4
+REVISION = 5
+_use_mips = ContextVar('foundry_use_mips', default=True)
+
+
+@contextmanager
+def import_mips(enabled):
+    """Scope authored MIP previews to this import, including nested tag reads."""
+    token = _use_mips.set(enabled)
+    try:
+        yield
+    finally:
+        _use_mips.reset(token)
+
+
 CLASSIC_GAMES = frozenset({'halo1', 'halo2'})
-GAMES = CLASSIC_GAMES | {'halo3', 'halo3odst', 'reach'}
+GAMES = CLASSIC_GAMES | {'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'}
 
 # These are surface colour/normal samples, not any parameter containing
 # "detail". In particular, masks, emission, water and screen-space lookups
@@ -56,6 +71,9 @@ def detail_parameters(shader, root=None):
     """
     if shader.game not in GAMES:
         return frozenset()
+    if shader.game in {'halo4', 'halo2a'}:
+        from .material_detail_mips import detail_parameters as material_details
+        return material_details(root) if root else frozenset()
     if shader.game == 'halo1':
         return H1_DETAILS.get(shader.system_path.suffix[1:].lower(), frozenset())
     if shader.game == 'halo2':
@@ -186,11 +204,11 @@ def authored_mips(bitmap):
     return result
 
 
-def _linear_pixels(rgba, bitmap):
+def _linear_pixels(rgba, bitmap, raw=False):
     pixels = np.frombuffer(rgba, dtype=np.uint8).reshape(-1, 4).astype(np.float32) / 255
-    # Float preview images contain linear RGB, independent of extraction prefs.
-    # Alpha and normal components must never receive a colour transfer curve.
-    if not bitmap.used_as_normal_map():
+    # Ordinary previews contain linear RGB. Source-compiled materials need
+    # encoded samples for their own gamma nodes. Alpha and normals stay raw.
+    if not raw and not bitmap.used_as_normal_map():
         rgb = pixels[:, :3]
         if bitmap.get_gamma_name() == 'srgb':
             pixels[:, :3] = np.where(rgb <= .04045, rgb / 12.92, ((rgb + .055) / 1.055) ** 2.4)
@@ -310,7 +328,7 @@ def _atlas_sample(group, image, uv, rect, interpolation, bounded):
     return blend([blend(row, weights[0]) for row in rows], weights[1])
 
 
-def _mip_samples(group, source, bitmap, mips, texture):
+def _mip_samples(group, source, bitmap, mips, texture, raw=False):
     """Share one atlas sampler across authored levels to fit layered Eevee materials.
 
     Each rectangle has a two-texel gutter for linear/cubic filtering. Address
@@ -318,8 +336,14 @@ def _mip_samples(group, source, bitmap, mips, texture):
     never crosses into another mip. Uniform levels still use constants.
     """
     samples, tiles = {}, []
+    source_space = texture.get('foundry_source_color_space_id') or texture.get('foundry_source_color_space')
     for level, (width, height, rgba) in enumerate(mips, 1):
-        pixels = _linear_pixels(rgba, bitmap)
+        if (raw and (source_space in SRGB_IDS or source_space == 'sRGB')
+                and not bitmap.used_as_normal_map() and bitmap.get_gamma_name() == 'xrgb'):
+            # Match the original TIFF's extraction encoding before the source
+            # shader applies sample2DGamma. Normal/alpha channels stay raw.
+            rgba = BitmapTag._convert_xrgb_rgba_to_srgb(rgba, bitmap.get_gamma_value())
+        pixels = _linear_pixels(rgba, bitmap, raw)
         if texture.extension != 'CLIP' and np.all(pixels == pixels[0]):
             samples[level] = tuple(pixels[0]), float(pixels[0, 3])
         else:
@@ -338,7 +362,7 @@ def _mip_samples(group, source, bitmap, mips, texture):
             rects[str(level)] = [pad, y+pad, w, h]
             y += h + 2 * pad
         image = bpy.data.images.new(group.name + ' mip atlas', width=width, height=height, float_buffer=True)
-        image.colorspace_settings.name = 'Non-Color' if bitmap.used_as_normal_map() else 'Linear Rec.709'
+        set_bitmap_color_space(image, DATA if raw or bitmap.used_as_normal_map() else LINEAR_REC709)
         image.alpha_mode = 'CHANNEL_PACKED'
         image.nwo.export = False
         image['foundry_preview_mip'] = True
@@ -362,21 +386,29 @@ def _mip_samples(group, source, bitmap, mips, texture):
     return samples
 
 
-def _build_group(name, bitmap, mips, texture):
+def _build_group(name, bitmap, mips, texture, raw=False):
     group = bpy.data.node_groups.new(name, 'ShaderNodeTree')
     for label, kind in (('Original Color', 'Color'), ('Original Alpha', 'Float'),
-                        ('Vector', 'Vector'), ('Mip 1 Distance', 'Float'), ('Fade Amount', 'Float')):
+                        ('Vector', 'Vector'), ('Density Vector', 'Vector'),
+                        ('Mip 1 Distance', 'Float'), ('Mip Bias', 'Float'), ('Fade Amount', 'Float')):
         socket = group.interface.new_socket(label, in_out='INPUT', socket_type='NodeSocket' + kind)
         if label == 'Mip 1 Distance':
             socket.subtype = 'DISTANCE'
-            socket.default_value = 1
-            socket.min_value = .0001
-            socket.description = 'Preview distance for mip 1; each further mip doubles this distance'
+            socket.default_value = 0
+            socket.min_value = 0
+            socket.description = 'Zero: automatic projected texel footprint. Positive: manual distance for mip 1; further mips double it'
+        elif label == 'Mip Bias':
+            socket.default_value = 0
+            socket.min_value, socket.max_value = -16, 16
+            socket.description = 'Preview LOD adjustment: negative retains finer detail; positive selects coarser mips'
+        elif label == 'Density Vector':
+            socket.hide_value = True
+            socket.description = 'Authored texture coordinates before sampler wrapping/clamping'
         elif label == 'Fade Amount':
             socket.default_value = 1
             socket.min_value, socket.max_value = 0, 1
             socket.description = 'Preview only: zero keeps the original full-detail image'
-    for label, kind in (('Color', 'Color'), ('Alpha', 'Float')):
+    for label, kind in (('Color', 'Color'), ('Alpha', 'Float'), ('Mip Level', 'Float')):
         group.interface.new_socket(label, in_out='OUTPUT', socket_type='NodeSocket' + kind)
     source = group.nodes.new('NodeGroupInput'); source.location = (-1100, 0)
     camera = group.nodes.new('ShaderNodeCameraData'); camera.location = (-1100, 300)
@@ -385,8 +417,17 @@ def _build_group(name, bitmap, mips, texture):
     ratio = _math(group, 'MAXIMUM', ratio, .5, (-500, 300))
     lod = _math(group, 'LOGARITHM', ratio, 2, (-300, 300))
     lod = _math(group, 'ADD', lod, 1, (-100, 300))
+    from .detail_mip_lod import footprint, pixel_dimensions
+    width, height = (int(bitmap.value(bitmap.block_bitmaps[0], key)) for key in ('width','height'))
+    rho = footprint(group, source.outputs['Density Vector'], pixel_dimensions(group), width, height)
+    automatic = _math(group, 'LOGARITHM', _math(group, 'MAXIMUM', rho, 1e-8, (0,600)), 2, (0,600))
+    manual = _math(group, 'GREATER_THAN', source.outputs['Mip 1 Distance'], 0, (0,600))
+    lod = _mix(group, 'FLOAT', automatic, lod, manual, (0,600))
+    lod = _math(group, 'ADD', lod, source.outputs['Mip Bias'], (0,600))
+    lod = _math(group, 'MAXIMUM', lod, 0, (0,600))
+    lod = _math(group, 'MINIMUM', lod, len(mips), (0,600))
     color, alpha = source.outputs['Original Color'], source.outputs['Original Alpha']
-    samples = _mip_samples(group, source, bitmap, mips, texture)
+    samples = _mip_samples(group, source, bitmap, mips, texture, raw)
     for level in range(1, len(mips) + 1):
         mip_color, mip_alpha = samples[level]
         factor = _math(group, 'SUBTRACT', lod, level - 1, (level * 260, 300))
@@ -398,7 +439,9 @@ def _build_group(name, bitmap, mips, texture):
     output = group.nodes.new('NodeGroupOutput'); output.location = (x + 250, 0)
     group.links.new(color, output.inputs['Color'])
     group.links.new(alpha, output.inputs['Alpha'])
+    group.links.new(lod, output.inputs['Mip Level'])
     group['foundry_detail_mip_fade'] = REVISION
+    group['foundry_detail_mip_raw'] = raw
     return group
 
 
@@ -411,7 +454,23 @@ def setup_detail_fade(shader, tree, root):
         texture = port.links[0].from_node
         if texture.type == 'TEX_IMAGE':
             textures.setdefault(texture, parameter)
-    for texture, parameter in textures.items():
+    setup_detail_samples(shader, tree, root, textures.items())
+
+
+def setup_detail_samples(shader, tree, root, samples, *, raw=False):
+    """Wrap selected samples in place, retaining their export and UV branches.
+
+    Source-compiled material shaders decode gamma downstream of their samples;
+    raw mip values must pass through that same logic, exactly once.
+    """
+    if not _use_mips.get():
+        return
+    for texture, parameter in samples:
+        if any(link.to_node.type == 'GROUP' and link.to_node.node_tree
+               and link.to_node.node_tree.get('foundry_detail_mip_fade')
+               and link.to_socket.name == 'Original Color'
+               for link in texture.outputs['Color'].links):
+            continue
         image = texture.image
         if image is None or image.source != 'FILE' or texture.projection != 'FLAT':
             continue
@@ -423,7 +482,9 @@ def setup_detail_fade(shader, tree, root):
             full_path = (Path(shader.tags_dir) / path).resolve()
             stat = full_path.stat()
             identity = (REVISION, shader.game, str(full_path), stat.st_mtime_ns, stat.st_size,
-                        texture.extension, texture.interpolation)
+                        texture.extension, texture.interpolation, raw,
+                        (texture.get('foundry_source_color_space_id') or
+                         texture.get('foundry_source_color_space', '')) if raw else '')
             key = sha256(repr(identity).encode()).hexdigest()[:16]
             name = f'Halo Detail Fade {key}'
             group = bpy.data.node_groups.get(name)
@@ -432,7 +493,7 @@ def setup_detail_fade(shader, tree, root):
                     mips = authored_mips(bitmap)
                     if not mips:
                         continue
-                    group = _build_group(name, bitmap, mips, texture)
+                    group = _build_group(name, bitmap, mips, texture, raw=raw)
         except (OSError, ValueError, RuntimeError) as error:
             incomplete = bpy.data.node_groups.get(name) if name else None
             if incomplete is not None and not incomplete.get('foundry_detail_mip_fade') and not incomplete.users:
@@ -446,15 +507,34 @@ def setup_detail_fade(shader, tree, root):
         helper = tree.nodes.new('ShaderNodeGroup'); helper.node_tree = group
         helper.label = parameter + ' - detail fade'
         helper.location = (texture.location.x + 300, texture.location.y)
-        helper.inputs['Mip 1 Distance'].default_value = 1 / CoordinateSystem.from_scene(utils.get_scene_props()).meters_per_unit
         tree.links.new(texture.outputs['Color'], helper.inputs['Original Color'])
         tree.links.new(texture.outputs['Alpha'], helper.inputs['Original Alpha'])
         vector = texture.inputs['Vector']
         if vector.is_linked:
             tree.links.new(vector.links[0].from_socket, helper.inputs['Vector'])
+            density = vector
+            # Finite differences across a Wrap/Mirror seam would measure a
+            # discontinuity instead of texel density. Sample before addressing.
+            seen = set()
+            while density.is_linked:
+                node = density.links[0].from_node
+                if node in seen:
+                    break
+                seen.add(node)
+                if node.type == 'REROUTE':
+                    density = node.inputs[0]
+                elif node.type == 'GROUP' and node.node_tree and 'foundry_address_modes' in node.node_tree:
+                    density = node.inputs['Vector']
+                else:
+                    break
+            if density.is_linked:
+                tree.links.new(density.links[0].from_socket, helper.inputs['Density Vector'])
+            else:
+                helper.inputs['Density Vector'].default_value = density.default_value
         else:
             uv = tree.nodes.new('ShaderNodeTexCoord')
             tree.links.new(uv.outputs['UV'], helper.inputs['Vector'])
+            tree.links.new(uv.outputs['UV'], helper.inputs['Density Vector'])
         for channel, destination in consumers:
             tree.links.new(helper.outputs[channel], destination)
         # Existing export resolution follows this source through the helper's

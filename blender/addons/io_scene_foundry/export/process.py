@@ -1,23 +1,25 @@
 from ..exceptions import ExportCancelled
+from ..animation_events import CUSTOM_OBJECT_FUNCTION, object_function_identifier
 from ..lightmap_regions import capture_lightmap_region
 from collections import defaultdict
+from contextlib import ExitStack, contextmanager
 from enum import Enum
-from functools import lru_cache
 from math import degrees
 import os
 from pathlib import Path
 import random
-import uuid
 from types import SimpleNamespace
 import xml.etree.ElementTree as ET
 import bmesh
 import bpy
-from mathutils import Matrix, Vector
+from bpy_extras.anim_utils import action_get_channelbag_for_slot
+from mathutils import Euler, Matrix, Vector
 import numpy as np
 import time
 
 from ..tags.globals import GlobalsTag
-from ..camera_fov import read_cinematic_film_aperture
+from ..tags.backend import read_only_tags
+from ..game.camera_fov import read_cinematic_film_aperture
 
 from ..tags.frame_event_list import dump_frame_animation_events
 from ..tags.animation_graph import AnimationGraphTag, VehicleSuspensionUpdate
@@ -27,7 +29,7 @@ from ..tags.shader import MaterialMetadataTag, ShaderMetadataTag
 
 from ..tags.decorator_set import DecoratorSetTag
 
-from ..patches import ToolPatcher
+from ..game.patches import ToolPatcher
 
 from ..tags.prefab import ScenarioStructureBspMetadataTag
 
@@ -45,9 +47,12 @@ from ..tools.scenario.lightmap import run_lightmapper
 from ..tools.light_exporter import export_lights
 from ..tools.decorator_exporter import export_decorators, gather_decorators
 from .pointcloud import is_decorator_geometry, prepare_pointcloud_proxy
+from .pca_mesh import bind_cinematic_pca_meshes, without_pca_skinning
+from .lighting_policy import instance_lighting_policy
 from ..tools.decal_exporter import export_decals
 from ..tools.scenario.markers import export_scenario_markers, export_camera_points
 from ..tools.scenario.objects import export_scenario_objects
+from ..game_instance import game_instance_guid, unique_game_instance_name
 from ..tools.airprobe_exporter import export_airprobes
 
 # from ..tools.scenario.zone_sets import write_zone_sets_to_scenario
@@ -58,7 +63,8 @@ from ..tags.render_model import RenderModelMetadataTag
 from ..tags.model_blender import ModelTag
 from .import_sidecar import SidecarImport
 from .build_sidecar import Sidecar, get_cinematic_scenes
-from .export_info import AdditionalCompression, BoundarySurfaceType, ExportInfo, FaceDrawDistance, FaceMode, FaceSides, FaceType, LightmapType, MeshObbVolumeType, PoopCollisionType, PoopInstanceImposterPolicy, PoopLighting, PoopInstancePathfindingPolicy, MeshTessellationDensity, MeshType, ObjectType
+from .skeleton_validation import ReusedSkeletonChecker
+from .export_info import AdditionalCompression, BoundarySurfaceType, ExportInfo, FaceDrawDistance, FaceMode, FaceSides, FaceType, LightmapType, MeshObbVolumeType, PoopCollisionType, PoopInstanceImposterPolicy, PoopInstancePathfindingPolicy, MeshTessellationDensity, MeshType, ObjectType
 from ..props.mesh import NWO_MeshPropertiesGroup
 from ..props.object import NWO_ObjectPropertiesGroup
 from ..auto_bsp import AutoBSPAssigner
@@ -68,7 +74,7 @@ from ..granny_export import (ExportBackend, ExportDataError, backend_for_export,
     build_export_file, write_minimal_file, write_rust_file)
 from .. import utils
 from ..coordinate_system import CoordinateSystem
-from ..constants import GENERAL_OBJECTS, IK_INFLUENCE_ROUNDING_TOLERANCE, VALID_MESHES, VALID_OBJECTS, WU_SCALAR, face_prop_game_supported
+from ..constants import GENERAL_OBJECTS, IK_INFLUENCE_ROUNDING_TOLERANCE, VALID_MESHES, VALID_OBJECTS, WATER_SURFACE_FACE_PROPS, WU_SCALAR, face_prop_game_supported
 from ..tools.asset_types import AssetType
 
 MAXIMUM_CINEMATIC_SHOTS = 64
@@ -127,6 +133,13 @@ class ExportScene:
         self.game_version = 'corinth' if corinth else 'reach'
         self.export_settings = export_settings
         self.scene_settings = scene_settings
+        # Existing tags and explicit templates own their decorator settings,
+        # including empty type lists and cleared texture references.
+        self.initialize_decorator_defaults = (
+            self.project_game in {'reach', 'halo4', 'halo2a'} and self.asset_type == AssetType.DECORATOR_SET
+            and not scene_settings.template_decorator_set.strip()
+            and not Path(self.tags_dir, self.asset_path_relative,
+                         self.asset_name + '.decorator_set').exists())
         
         self.limit_perms_to_selection = not export_settings.export_all_permutations and self.asset_type in {AssetType.MODEL, AssetType.SKY, AssetType.SCENARIO, AssetType.PREFAB, AssetType.MULTI_MODEL, AssetType.MULTI_PREFAB}
         self.limit_bsps_to_selection = not export_settings.lightmap_all_bsps and self.asset_type == AssetType.SCENARIO
@@ -163,8 +176,14 @@ class ExportScene:
         
         self.rotation_correction = convention.to_halo_rotation
         
-        self.type_is_relevant = self.asset_type in {AssetType.MODEL, AssetType.SCENARIO, AssetType.SKY, AssetType.PARTICLE_MODEL, AssetType.PREFAB, AssetType.MULTI_MODEL, AssetType.MULTI_PREFAB}
-        self.uses_main_armature = self.asset_type in {AssetType.MODEL, AssetType.SKY, AssetType.ANIMATION, AssetType.SINGLE_ANIMATION}
+        self.validate_mesh_types = self.asset_type in {
+            AssetType.MODEL, AssetType.SCENARIO, AssetType.PREFAB,
+            AssetType.MULTI_MODEL, AssetType.MULTI_PREFAB,
+        }
+        self.validate_marker_types = self.validate_mesh_types or self.asset_type in {AssetType.SKY, AssetType.PARTICLE_MODEL}
+        self.collection_armature = (self.project_game in {'halo2', 'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'}
+                                    and self.asset_type == AssetType.MULTI_MODEL)
+        self.uses_main_armature = self.collection_armature or self.asset_type in {AssetType.MODEL, AssetType.SKY, AssetType.ANIMATION, AssetType.SINGLE_ANIMATION}
         
         self.dump_frame_events = self.asset_type in {AssetType.ANIMATION, AssetType.MODEL, AssetType.SINGLE_ANIMATION} and scene_settings.is_child_asset
         
@@ -231,6 +250,8 @@ class ExportScene:
             case AssetType.SCENARIO:
                 if self.export_settings.export_structure:
                     tag_types.add('structure')
+                    if self.project_game == 'halo4':
+                        tag_types.add('shared')
                 if self.export_settings.export_design:
                     tag_types.add('design')
             case AssetType.PREFAB | AssetType.MULTI_PREFAB:
@@ -306,6 +327,7 @@ class ExportScene:
         self.permutations = [i.name for i in self.scene_settings.permutations_table]
         self.permutations_set = frozenset(self.permutations)
         self.global_materials = set()
+        self.physics_materials = {}
         self.global_materials_list = []
         self.processed_meshes = {}
         self.processed_poop_meshes = set()
@@ -318,13 +340,17 @@ class ExportScene:
         self.temp_objects = set()
         self.temp_meshes = set()
         self.sky_lights = []
+        self.sky_render = None
         self.sun = None
         self.armature_poses = {}
+        self.legacy_object_transforms = {}
         self.legacy_armature_modifiers = []
         self.ob_halo_data = {}
         # self.disabled_collections = set()
         self.current_frame = self.context.scene.frame_current
+        self.current_subframe = self.context.scene.frame_subframe
         self.current_animation = None
+        self.control_rig_settings = {}
         # self.action_map = {}
         self.current_mode = self.context.mode
         self.data_remap = {}
@@ -359,10 +385,22 @@ class ExportScene:
         self.shape_key_unmutes = []
         self.render_regions_perms = defaultdict(set) # region is key, perm is set
         self.collision_physics_regions_perms = defaultdict(set)
-        self.collection_view_layers_to_restore = set()
+        self.collection_view_layers_to_restore = {}
         self.auto_bsp_assigner = None
-        
-    def ready_scene(self, collection_view_layer=None):
+        self.object_scope = None
+
+    def ready_scene(self, collection_view_layer=None, *, object_scope=None):
+        if self.asset_type in {AssetType.MODEL, AssetType.ANIMATION}:
+            rigs = {track.object for animation in self.scene_settings.animations for track in animation.action_tracks
+                    if track.action is not None and not track.is_shape_key_action
+                    and track.object is not None and track.object.type == 'ARMATURE'}
+            for rig in rigs:
+                settings = rig.pose.bones.get('CTRL_settings')
+                if settings is not None and settings.keys():
+                    self.control_rig_settings[rig] = settings.id_properties_ensure().to_dict()
+
+        self.object_scope = (utils.export_object_scope(self.context, self.scene_settings)
+                             if object_scope is None else object_scope)
         # Annoying but need to loop all instancers and set them to not instance if they are intended as markers
         preview_sources = utils.decorator_preview_sources()
         self.marker_instancers = [ob for ob in bpy.data.objects if ob.type == 'EMPTY' and ob.instance_type == 'COLLECTION'
@@ -380,9 +418,15 @@ class ExportScene:
 
         if collection_view_layer is not None:
             view_layer = self.context.view_layer
+            # Excluding a parent also changes its descendants' layer state.
+            # Capture the whole tree before isolation and restore parents first.
+            def remember_exclusion(layer):
+                self.collection_view_layers_to_restore.setdefault(layer, layer.exclude)
+                for child in layer.children:
+                    remember_exclusion(child)
+            remember_exclusion(view_layer.layer_collection)
             for coll_view_layer in view_layer.layer_collection.children:
-                if coll_view_layer != collection_view_layer:
-                    self.collection_view_layers_to_restore.add(coll_view_layer)
+                if coll_view_layer != collection_view_layer and not coll_view_layer.exclude:
                     coll_view_layer.exclude = True
                     
             self.context.view_layer.update()
@@ -405,19 +449,39 @@ class ExportScene:
         
     def get_initial_export_objects(self):
         self.temp_objects = set()
+        self.collection_map = utils.create_parent_mapping(self.context)
+        collection_map = self.collection_map
+        object_scope = self.object_scope
+        scene_objects = set(self.context.scene.objects) if self.uses_main_armature else set()
+        saved_rig = self.scene_settings.main_armature if self.uses_main_armature else None
+        missing_rig = (saved_rig if not self.collection_armature and saved_rig not in scene_objects
+                       else None)
         main_armature = None
-        if self.uses_main_armature:
+        if self.collection_armature or (self.uses_main_armature and (object_scope is not None or missing_rig)):
+            rigs = [ob for ob in self.context.view_layer.objects
+                    if ob.type == 'ARMATURE' and ob.nwo.export_this
+                    and (object_scope is None and missing_rig is None
+                         or not utils.ignore_for_export_fast(ob, collection_map, ob, object_scope))]
+            if self.collection_armature and len(rigs) > 1:
+                raise ExportCancelled('Each Crates collection must contain at most one armature')
+            if rigs:
+                if saved_rig in rigs:
+                    main_armature = saved_rig
+                else:
+                    active = self.context.view_layer.objects.active
+                    main_armature = active if active in rigs else rigs[0]
+        elif self.uses_main_armature:
             main_armature = utils.get_rig(self.context)
             if self.scene_settings.main_armature != main_armature:
                 self.scene_settings.main_armature = main_armature
+            if main_armature is None:
+                main_armature = utils.get_rig_prioritize_active(self.context)
 
         support_armatures = []
         self.export_objects = []
-            
-        if self.uses_main_armature and not main_armature:
-            main_armature = utils.get_rig_prioritize_active(self.context)
 
-        if main_armature and not self.any_node_usage_override():
+        if (main_armature and not self.any_node_usage_override()
+                and self.project_game not in {'halo1', 'halo2', 'halo3', 'halo3odst'}):
             auto_node_usage_names = {"pedestal", "aim_pitch", "aim_yaw"}
             node_usage_bones = {}
             for bone in main_armature.data.bones:
@@ -431,6 +495,8 @@ class ExportScene:
                 self.scene_settings.node_usage_pose_blend_yaw = node_usage_bones["aim_yaw"]
                     
         if main_armature:
+            if self.legacy_export:
+                self.legacy_object_transforms.setdefault(main_armature, main_armature.matrix_basis.copy())
             for ob in bpy.data.objects:
                 if ob.type == 'ARMATURE':
                     self.armature_poses[ob.data] = ob.data.pose_position
@@ -452,19 +518,16 @@ class ExportScene:
                         
             self.context.view_layer.update()
         
-        self.collection_map = utils.create_parent_mapping(self.context)
-
         # Gather while ready_scene's visibility and collection scope are active.
         # Tag processing runs after restore_scene, when that scope is gone.
         if self.asset_type == AssetType.SCENARIO and self.scene_settings.decorators_from_blender:
-            self.decorator_placements = gather_decorators(self.context)
-        
+            self.decorator_placements = gather_decorators(self.context, object_scope=object_scope)
+
         self.depsgraph = self.context.evaluated_depsgraph_get()
         ignore_for_export_fast = utils.ignore_for_export_fast
-        collection_map = self.collection_map
         
         valid_objects = GENERAL_OBJECTS
-        if self.asset_type in {AssetType.MODEL, AssetType.ANIMATION, AssetType.SINGLE_ANIMATION, AssetType.CINEMATIC, AssetType.SKY}:
+        if self.uses_main_armature or self.asset_type == AssetType.CINEMATIC:
             valid_objects = GENERAL_OBJECTS | {'ARMATURE'}
             
         proxy_export_objects = []
@@ -482,7 +545,7 @@ class ExportScene:
                 obj = inst.instance_object
                 original = obj.original
                 nwo = original.nwo
-                parent = inst.parent
+                parent = inst.parent.original if inst.parent is not None else original
             elif uses_array_mod:
                 continue
 
@@ -492,16 +555,13 @@ class ExportScene:
             # Decorator clouds author placements through their dedicated exporter.
             if is_decorator_geometry(inst, preview_sources):
                 continue
-            if ignore_for_export_fast(original, collection_map, parent):
+            if ignore_for_export_fast(original, collection_map, parent, object_scope):
                 continue
-            if (inst.is_instance and parent.original.type == 'POINTCLOUD'
-                    and ignore_for_export_fast(parent.original, collection_map, parent)):
+            if (inst.is_instance and parent.type == 'POINTCLOUD'
+                    and ignore_for_export_fast(parent, collection_map, parent)):
                 continue
              
-            export_collection = parent.nwo.export_collection
-            has_export_collection = bool(parent.nwo.export_collection)
-            if has_export_collection:
-                collection = collection_map[export_collection]
+            collection = collection_map.get(parent.nwo.export_collection)
             
             proxy = utils.ExportObject()
             proxy.name = original.name
@@ -513,6 +573,14 @@ class ExportScene:
             proxy.parent_type = "" if proxy.parent is None else original.parent_type
             proxy.parent_bone = "" if proxy.parent is None else original.parent_bone
             proxy.matrix_world = inst.matrix_world.copy()
+            if self.legacy_export and self.is_model and main_armature is not None:
+                # Model bind data belongs to the asset, independently of the
+                # frame at which an animated rig is placed in the scene.
+                from ..legacy.biped_controller import model_matrix, descendant_of
+                if not inst.is_instance:
+                    proxy.matrix_world = model_matrix(original, main_armature)
+                elif descendant_of(original, main_armature):
+                    proxy.matrix_world = main_armature.matrix_world.inverted_safe() @ proxy.matrix_world
             proxy.material_slots = original.material_slots
             proxy.vertex_groups = original.vertex_groups
             proxy.eval_ob = obj
@@ -527,8 +595,7 @@ class ExportScene:
             
             nwo.collection_region = ""
             nwo.collection_permutation = ""
-            proxy.collection_region = ""
-            if has_export_collection:
+            if collection is not None:
                 if collection.region:
                     nwo.collection_region = collection.region
                     proxy.collection_region = collection.region
@@ -548,17 +615,125 @@ class ExportScene:
                     
             proxy_export_objects.append(proxy)
         
-        if self.asset_type in {AssetType.ANIMATION, AssetType.SINGLE_ANIMATION} and not self.granny_animations_mesh:
-            self.export_objects = [self.main_armature]
-            null_ob = self.make_default_render()
-            self.export_objects.append(null_ob)
+        animation_asset = self.asset_type in {AssetType.ANIMATION, AssetType.SINGLE_ANIMATION}
+        if self.uses_main_armature:
+            geometry = () if animation_asset and not self.granny_animations_mesh else {
+                proxy.ob for proxy in proxy_export_objects if proxy.type in GENERAL_OBJECTS}
+            self._validate_scene_rig(scene_objects, missing_rig, geometry)
+            if missing_rig is not None:
+                fallback = (f'Using armature [{self.main_armature.name}].' if self.main_armature is not None
+                            else 'Exporting without a scene armature.')
+                utils.print_warning(f'Scene rig [{missing_rig.name}] is outside the current scene. {fallback}')
+                if object_scope is None and self.main_armature is not None:
+                    self.scene_settings.main_armature = self.main_armature
+
+        if animation_asset and not self.granny_animations_mesh:
+            if object_scope is not None and self.main_armature is None:
+                raise ExportCancelled("No animation armature matches the scene's export filters")
+            if self.main_armature is not None:
+                self.export_objects = [self.main_armature, self.make_default_render()]
         elif self.asset_type == AssetType.CINEMATIC:
             self.export_objects = [ob for ob in proxy_export_objects if ob.type == "ARMATURE"]
             self._assign_cinematic_actor_export_names(self.export_objects)
+            if (self.corinth and self.export_settings.cinematic_scope != 'CAMERA'
+                    and self.export_settings.export_mode != 'TAGS'):
+                actors = set(self.export_objects)
+                for ob in proxy_export_objects:
+                    if ob.type != 'MESH' or not ob.data.shape_keys or not ob.nwo.export_this:
+                        continue
+                    if len(ob.data.shape_keys.key_blocks) <= 1:
+                        continue
+                    actor = utils.ultimate_armature_parent(ob.ob)
+                    if actor not in actors or (self.selected_cinematic_objects_only and not actor.select_get()):
+                        continue
+                    ob.matrix_world = actor.matrix_world.inverted_safe() @ ob.matrix_world
+                    if ob.parent != actor:
+                        ob.parent_type = 'OBJECT'
+                        ob.parent_bone = ''
+                    ob.parent = actor
+                    self.export_objects.append(ob)
         else:    
             self.export_objects = [ob for ob in proxy_export_objects if ob.nwo.export_this and ob.type in valid_objects]
 
+        if self.asset_type == AssetType.SKY and self.project_game in {'halo3', 'halo3odst', 'reach'}:
+            shader = r'objects\levels\shared\shaders\invisible.shader'
+            if not (self.tags_dir / shader).is_file():
+                raise ExportCancelled(f'Sky export requires the invisible shader: {shader}')
+            # Tool requires render geometry even for a sky containing only lights.
+            # Put this first so it also carries Reach's sky-light properties.
+            self.sky_render = self.make_default_render('sky_export_triangle')
+            if self.limit_perms_to_selection:
+                self.sky_render.nwo.collection_permutation = self.export_settings.export_specific_perm
+            self.export_objects.insert(0, self.sky_render)
+
+        self._initialize_virtual_scene()
+
+    def _validate_scene_rig(self, scene_objects, missing_rig, geometry):
+        dependencies = set()
+        disabled_for_export = set(self.legacy_armature_modifiers)
+        for ob in geometry:
+            # Blender can retain the bone name even after the parent pointer is lost.
+            parent = ob.parent
+            if parent is None and ob.parent_bone:
+                dependencies.add(f'{ob.name}: missing armature for bone [{ob.parent_bone}]')
+            elif parent is not None and parent.type == 'ARMATURE' and parent not in scene_objects:
+                bone = f', bone [{ob.parent_bone}]' if ob.parent_bone else ''
+                dependencies.add(f'{ob.name}: parent armature [{parent.name}]{bone} is outside the scene')
+
+            for modifier in ob.modifiers:
+                if modifier.type != 'ARMATURE' or not (modifier.show_viewport or modifier in disabled_for_export):
+                    continue
+                rig = modifier.object
+                if rig is not None and rig not in scene_objects:
+                    dependencies.add(f'{ob.name}: modifier [{modifier.name}] uses armature [{rig.name}] outside the scene')
+                elif (rig is None and (missing_rig is not None or self.main_armature is None)
+                      and (modifier.use_bone_envelopes or (modifier.use_vertex_groups and ob.vertex_groups))
+                      and ob.find_armature() is None):
+                    dependencies.add(f'{ob.name}: Armature modifier [{modifier.name}] has no target')
+
+        if self.export_settings.export_mode != 'TAGS':
+            if (self.asset_type in {AssetType.ANIMATION, AssetType.SINGLE_ANIMATION}
+                    and self.main_armature is None and not self.granny_animations_mesh):
+                dependencies.add('Animation export requires a scene armature')
+            if self.asset_type in {AssetType.MODEL, AssetType.ANIMATION}:
+                self._find_missing_animation_rigs(scene_objects, dependencies)
+
+        if dependencies:
+            if missing_rig is not None and not missing_rig.is_missing:
+                repair = (f'Scene rig [{missing_rig.name}] is outside the current scene. '
+                          'Use Relink Scene Rig under Model Skeleton, then check the listed bindings.')
+            else:
+                repair = 'Restore the original armature to the scene and repair the listed bindings.'
+            raise ExportCancelled(repair + '\n' + '\n'.join(sorted(dependencies)))
+
+    def _find_missing_animation_rigs(self, scene_objects, dependencies):
+        scope = self.export_settings.export_animations
+        if scope == 'NONE':
+            return
+        animations = (self.current_animation,) if scope == 'ACTIVE' else self.scene_settings.animations
+        for animation in animations:
+            if (animation is None or not animation.export_this or animation.external
+                    or animation.animation_type == 'composite'):
+                continue
+            for track in animation.action_tracks:
+                action = track.action
+                if action is None or track.is_shape_key_action:
+                    continue
+                rig = track.object
+                if rig is not None:
+                    if rig.type == 'ARMATURE' and rig not in scene_objects:
+                        dependencies.add(f'{animation.name}: action [{action.name}] uses armature [{rig.name}] outside the scene')
+                    continue
+                for slot in action.slots:
+                    bag = action_get_channelbag_for_slot(action, slot)
+                    if bag is not None and any(curve.data_path.startswith('pose.bones[') for curve in bag.fcurves):
+                        dependencies.add(f'{animation.name}: skeletal action [{action.name}] has no target')
+                        break
+
+    def _initialize_virtual_scene(self):
         self.virtual_scene = VirtualScene(self.asset_type, self.depsgraph, self.corinth, self.tags_dir, self.granny, self.export_settings, utils.time_step(), self.rotation_correction, self.granny_textures, utils.get_project(self.scene_settings.scene_project), self.to_halo_scale, self.unit_factor, self.atten_scalar, self.context, self.halo_transform_scale, self.scene_settings, export_backend=self.export_backend)
+        if self.collection_armature:
+            self.virtual_scene.has_main_skeleton = True
         self.has_no_virtual_scene = False
 
     def create_instance_proxies(self, ob: bpy.types.Object, ob_halo_data: dict, region: str, permutation: str):
@@ -688,7 +863,9 @@ class ExportScene:
 
         def set_parent(obj: utils.ExportObject, parent, has_parent: bool, is_armature: bool):
             # Write object as if it has no parent if it is a poop. This solves an issue where instancing fails in Reach
-            if self.is_model and (not is_armature and (has_parent or self.main_armature)):
+            if self.asset_type == AssetType.CINEMATIC and not is_armature:
+                object_parent_dict[obj] = parent
+            elif self.is_model and (not is_armature and (has_parent or self.main_armature)):
                 if parent in support_armatures or not has_parent:
                     object_parent_dict[obj] = self.main_armature
                 else:
@@ -707,10 +884,15 @@ class ExportScene:
                 ob: bpy.types.Object
                 if ob.type == 'ARMATURE' and self.asset_type in {AssetType.MODEL, AssetType.ANIMATION, AssetType.CINEMATIC}:
                     if self.asset_type == AssetType.CINEMATIC:
-                        warning = utils.actor_validation(ob)
+                        object_path = None
+                        if self.project_game in {'halo1', 'halo2'}:
+                            from .classic_cinematic import classic_actor_object_path
+                            object_path = classic_actor_object_path(self, ob)
+                        warning = utils.actor_validation(ob) if object_path is None else None
                         if warning is None:
                             actor_name = self._cinematic_actor_export_name(ob)
-                            self.cinematic_actors.append(Actor(ob, self.cinematic_scene.name, self.asset_path_relative, export_name=actor_name))
+                            self.cinematic_actors.append(Actor(ob, self.cinematic_scene.name, self.asset_path_relative,
+                                                               export_name=actor_name, object_path=object_path))
                             if self.cinematic_actors[-1].scenario_only:
                                 continue
                         else:
@@ -736,6 +918,7 @@ class ExportScene:
                         new_export_ob.name = ob.name
                         new_export_ob.eval_ob = emissive_ob.evaluated_get(self.depsgraph)
                         new_export_ob.matrix_world = emissive_ob.matrix_world
+                        new_export_ob.collection_region = ob.collection_region
                         self.temp_objects.add(emissive_ob)
                         self.temp_meshes.add(emissive_ob.data)
                         ob = new_export_ob
@@ -748,6 +931,10 @@ class ExportScene:
                 if result is None:
                     continue
                 props, region, permutation, mesh_props, copy, is_pca, copy_only = result
+
+                if ob is self.sky_render:
+                    mesh_props['material_override'] = r'objects\levels\shared\shaders\invisible.shader'
+                    mesh_props['bungie_face_mode'] = FaceMode.render_only.value
                 
                 is_armature = ob.type == 'ARMATURE'
                 
@@ -825,6 +1012,10 @@ class ExportScene:
                             self.temp_meshes.add(copy_ob.data)
                             
                         case ObjectCopy.WATER_PHYSICS:
+                            # The surface's mesh/material properties must not
+                            # become properties of the generated physics volume.
+                            for key in mesh_props:
+                                copy_props.pop(key, None)
                             if copy_ob.eval_ob is not None:
                                 copy_ob.data = bpy.data.meshes.new_from_object(
                                     copy_ob.eval_ob,
@@ -843,11 +1034,12 @@ class ExportScene:
                         case ObjectCopy.PHYSICS:
                             copy_ob.data = ob.data.copy()
                             self.temp_meshes.add(copy_ob.data)
-                            self._set_primitive_props(copy_ob.ob, copy_ob.nwo.mesh_primitive_type, copy_props)
+                            origin = self._set_primitive_props(copy_ob, copy_ob.nwo.mesh_primitive_type, copy_props)
+                            copy_ob.matrix_world = copy_ob.matrix_world @ Matrix.Translation(origin)
                             loc, rot, sca = copy_ob.matrix_world.decompose()
                             scale = list(sca)
                             scale.append(1)
-                            copy_ob.transform = Matrix.Diagonal(scale)
+                            copy_ob.transform = Matrix.Diagonal(scale) @ Matrix.Translation(-origin)
                             # copy_ob.data.transform() # this just corrects the mesh appearance if debugging the gr2
                             copy_ob.matrix_world = Matrix.LocRotScale(loc, rot, (1, 1, 1))
                             copy_ob.eval_ob = copy_ob.ob.evaluated_get(self.depsgraph)
@@ -945,7 +1137,7 @@ class ExportScene:
         elif ob.type == 'EMPTY' and ob.empty_display_type != "IMAGE":
             if ob.nwo.marker_type in {'_connected_geometry_marker_type_decal', '_connected_geometry_marker_type_decorator',
                                       '_connected_geometry_marker_type_player_start', '_connected_geometry_marker_type_cutscene_flag',
-                                      '_connected_geometry_marker_type_scenario_object'}:
+                                      '_connected_geometry_marker_type_scenario_object', '_connected_geometry_marker_type_cubemap'}:
                 return ObjectType.marker
             if ob in self.objects_with_children:
                 return ObjectType.frame
@@ -1000,10 +1192,9 @@ class ExportScene:
         tmp_perm = permutation = default_perm
         
         if supports_regions or supports_bsp:
-            if ob.nwo.collection_region:
-                tmp_region = ob.nwo.collection_region
-            else:
-                tmp_region = ob.nwo.region_name
+            # Collection instances share NWO properties but have their own export region.
+            collection_region = ob.collection_region if isinstance(ob, utils.ExportObject) else nwo.collection_region
+            tmp_region = collection_region or nwo.region_name
                 
         if self.asset_type.supports_permutations:
             if ob.nwo.collection_permutation:
@@ -1087,36 +1278,27 @@ class ExportScene:
                         f"in the {perm_name}s table. Ignoring {perm_name}"
                     )
 
-        @lru_cache(maxsize=128)
-        def _type_valid_cached(type_name, asset_name_lower, game_ver):
-            return utils.type_valid(type_name, asset_name_lower, game_ver)
-
         asset_name_lower = asset_type.name.lower()
 
         if is_mesh:
-            mesh_type = nwo.mesh_type or '_connected_geometry_mesh_type_default'
-            if not self.type_is_relevant or _type_valid_cached(mesh_type, asset_name_lower, game_version):
-                copy, skip = self._setup_mesh_properties(ob, nwo, supports_bsp, props, region, permutation, mesh_props)
-                if skip and not copy:
+            if self.validate_mesh_types:
+                mesh_type = nwo.mesh_type or '_connected_geometry_mesh_type_default'
+                if not utils.type_valid(mesh_type, asset_name_lower, game_version):
+                    warnings_append(f"{ob.name} has invalid mesh type [{mesh_type}] for asset [{asset_type}]. Skipped")
                     return
-                if ob.type == 'MESH' and ob.data.shape_keys and asset_type in {AssetType.MODEL, AssetType.SKY, AssetType.ANIMATION, AssetType.CINEMATIC, AssetType.SINGLE_ANIMATION}:
-                    is_pca = True
-            elif self.type_is_relevant:
-                warnings_append(f"{ob.name} has invalid mesh type [{mesh_type}] for asset [{asset_type}]. Skipped")
+            copy, skip = self._setup_mesh_properties(ob, nwo, supports_bsp, props, region, permutation, mesh_props)
+            if skip and not copy:
                 return
-            else:
-                return
+            if ob.type == 'MESH' and ob.data.shape_keys and asset_type in {AssetType.MODEL, AssetType.SKY, AssetType.ANIMATION, AssetType.CINEMATIC, AssetType.SINGLE_ANIMATION}:
+                is_pca = True
 
         elif is_marker:
-            marker_type = nwo.marker_type or '_connected_geometry_marker_type_model' 
-            if not self.type_is_relevant or _type_valid_cached(marker_type, asset_name_lower, game_version):
-                result = self._setup_marker_properties(ob, nwo, props, region)
-                if result is None:
+            if self.validate_marker_types:
+                marker_type = nwo.marker_type or '_connected_geometry_marker_type_model'
+                if not utils.type_valid(marker_type, asset_name_lower, game_version):
+                    warnings_append(f"{ob.name} has invalid marker type [{marker_type}] for asset [{asset_type}]. Skipped")
                     return
-            elif self.type_is_relevant:
-                warnings_append(f"{ob.name} has invalid marker type [{marker_type}] for asset [{asset_type}]. Skipped")
-                return
-            else:
+            if self._setup_marker_properties(ob, nwo, props, region) is None:
                 return
 
         return props, region, permutation, mesh_props, copy, is_pca, skip
@@ -1135,11 +1317,14 @@ class ExportScene:
                 match mesh_type:
                     case "_connected_geometry_mesh_type_physics":
                         self.collision_physics_regions_perms[region].add(permutation)
-                        if ob.nwo.global_material.strip():
+                        if self.project_game == 'reach':
+                            from .physics_materials import collect_material
+                            mat = collect_material(self.physics_materials, nwo)
+                        else:
                             mat = ob.nwo.global_material.strip().replace(' ', "_")
-                            if mat:
-                                self.global_materials.add(mat)
-                                props["bungie_face_global_material"] = mat
+                        if mat:
+                            self.global_materials.add(mat)
+                            props["bungie_face_global_material"] = mat
                         
                         if nwo.mesh_primitive_type != '_connected_geometry_primitive_type_none':
                             copy = ObjectCopy.PHYSICS
@@ -1257,12 +1442,10 @@ class ExportScene:
                             case 'BOTH':
                                 copy = ObjectCopy.WATER_PHYSICS
                             case 'PHYSICS':
-                                if self.processed_meshes.get(ob.data):
-                                    copy = ObjectCopy.WATER_PHYSICS
-                                    skip = True
-                                else:
-                                    mesh_type = '_connected_geometry_mesh_type_water_physics_volume'
-                                    self._setup_water_physics_props(nwo, props)
+                                # Keep physics separate even when this is the
+                                # first object using a shared water mesh.
+                                copy = ObjectCopy.WATER_PHYSICS
+                                skip = True
                                 
                     case "_connected_geometry_mesh_type_poop_vertical_rain_sheet" | "_connected_geometry_mesh_type_poop_rain_blocker":
                         mesh_props["bungie_face_mode"] = FaceMode.render_only.value
@@ -1313,7 +1496,10 @@ class ExportScene:
                 props["bungie_mesh_decorator_lod"] = lod
                     
             case AssetType.PREFAB | AssetType.MULTI_PREFAB:
-                mesh_type = '_connected_geometry_mesh_type_poop'
+                if mesh_type == '_connected_geometry_mesh_type_collision':
+                    mesh_type = '_connected_geometry_mesh_type_poop_collision'
+                else:
+                    mesh_type = '_connected_geometry_mesh_type_poop'
                 self._setup_poop_props(ob, nwo, data_nwo, props, mesh_props)
                 
             case _:
@@ -1364,7 +1550,7 @@ class ExportScene:
                     props["bungie_marker_include_in_permutations"] = m_perm_json_value
     
     def _setup_poop_props(self, ob: bpy.types.Object, nwo: NWO_ObjectPropertiesGroup, data_nwo: NWO_MeshPropertiesGroup, props: dict, mesh_props: dict):
-        if self.asset_type == AssetType.SCENARIO and data_nwo.mesh_type == '_connected_geometry_mesh_type_collision':
+        if data_nwo.mesh_type == '_connected_geometry_mesh_type_collision':
             props["bungie_mesh_poop_pathfinding"] = PoopInstancePathfindingPolicy[nwo.poop_pathfinding].value
             if self.corinth:
                 props["bungie_mesh_poop_collision_type"] = PoopCollisionType[nwo.poop_collision_type].value
@@ -1372,11 +1558,15 @@ class ExportScene:
                 self.poop_obs[ob.data].append(False)
             return
 
-        props["bungie_mesh_poop_lighting"] = (0 if nwo.poop_lighting == 'automatic'
-                                             else PoopLighting[nwo.poop_lighting].value)
+        props["bungie_mesh_poop_lighting"] = instance_lighting_policy(
+            ob, nwo.poop_lighting, game=self.project_game, legacy_export=self.legacy_export,
+            world_unit_scale=self.halo_transform_scale)
         props["bungie_mesh_poop_pathfinding"] = PoopInstancePathfindingPolicy[nwo.poop_pathfinding].value
         if self.corinth:
             props["bungie_mesh_poop_collision_type"] = PoopCollisionType[nwo.poop_collision_type].value
+        if self.project_game in {'halo3', 'halo3odst'}:
+            props["bungie_mesh_poop_fade_pixels_start"] = nwo.poop_fade_pixels_start
+            props["bungie_mesh_poop_fade_pixels_end"] = nwo.poop_fade_pixels_end
         if not self.legacy_export:
             if self.export_settings.force_imposter_policy_never:
                 props["bungie_mesh_poop_imposter_policy"] = PoopInstanceImposterPolicy.never.value
@@ -1423,6 +1613,14 @@ class ExportScene:
             if nwo.poop_disallow_lighting_samples:
                 props["bungie_mesh_poop_disallow_object_lighting_samples"] = 1
         
+    def _marker_region_permutations(self):
+        if not hasattr(self, '_marker_permutation_context'):
+            from .marker_scopes import region_permutations
+            destination = self.tags_dir / self.asset_path_relative / (self.asset_name + '.render_model')
+            self._marker_permutation_context = region_permutations(
+                self.tags_dir, self.scene_settings.template_render_model, destination)
+        return self._marker_permutation_context
+
     def _setup_marker_properties(self, ob: bpy.types.Object, nwo: NWO_ObjectPropertiesGroup, props: dict, region: str):
         marker_type = nwo.marker_type
         props["bungie_marker_type"] = marker_type
@@ -1432,12 +1630,14 @@ class ExportScene:
             if nwo.marker_uses_regions:
                 props["bungie_marker_region"] = region
                 m_perms = nwo.marker_permutations
-                if m_perms:
-                    m_perm_set = set()
-                    for perm in m_perms:
-                        m_perm_set.add(perm.name)
-                    m_perm_json_value = f'''#({', '.join('"' + p + '"' for p in m_perm_set)})'''
-                    if nwo.marker_permutation_type == "exclude":
+                mode, names = nwo.marker_permutation_type, {p.name for p in m_perms}
+                if (self.project_game == 'reach' and self.asset_type in {AssetType.MODEL, AssetType.SKY}
+                        and mode == 'exclude'):
+                    from .marker_scopes import effective_scope
+                    mode, names = effective_scope(mode, names, self._marker_region_permutations().get(region))
+                if names:
+                    m_perm_json_value = f'''#({', '.join('"' + p + '"' for p in sorted(names))})'''
+                    if mode == "exclude":
                         props["bungie_marker_exclude_from_permutations"] = m_perm_json_value
                     else:
                         props["bungie_marker_include_in_permutations"] = m_perm_json_value
@@ -1493,6 +1693,8 @@ class ExportScene:
                         props["bungie_physics_constraint_hinge_min"] = degrees(nwo.hinge_constraint_minimum)
                         props["bungie_physics_constraint_hinge_max"] = degrees(nwo.hinge_constraint_maximum)
                     else:
+                        if self.legacy_export:
+                            props["bungie_physics_constraint_cone_min"] = degrees(nwo.cone_angle_minimum)
                         props["bungie_physics_constraint_cone_angle"] = degrees(nwo.cone_angle)
                         props["bungie_physics_constraint_plane_min"] = degrees(nwo.plane_constraint_minimum)
                         props["bungie_physics_constraint_plane_max"] = degrees(nwo.plane_constraint_maximum)
@@ -1513,7 +1715,7 @@ class ExportScene:
                 props["bungie_marker_velocity"] = utils.vector(nwo.marker_velocity)
         
         elif self.asset_type in {AssetType.SCENARIO, AssetType.PREFAB, AssetType.MULTI_PREFAB}:
-            if marker_type == '_connected_geometry_marker_type_scenario_object':
+            if marker_type in {'_connected_geometry_marker_type_scenario_object', '_connected_geometry_marker_type_cubemap'}:
                 return
             if marker_type == '_connected_geometry_marker_type_decal':
                 self.decals.append(ob)
@@ -1525,11 +1727,8 @@ class ExportScene:
                 self.scenario_markers.append(ob)
                 return
             if marker_type == "_connected_geometry_marker_type_game_instance":
-                rnd = random.Random()
-                unique_name = self.make_unique_name(ob.name)
-                rnd.seed(unique_name)
-                ob.name = unique_name
-                props["bungie_object_ID"] = str(uuid.UUID(int=rnd.getrandbits(128)))
+                ob.name = unique_game_instance_name(ob.name, self.used_game_object_names)
+                props["bungie_object_ID"] = game_instance_guid(ob.name)
                 tag_name = nwo.marker_game_instance_tag_name.lower()
                 props["bungie_marker_game_instance_tag_name"] = tag_name
                 
@@ -1608,10 +1807,11 @@ class ExportScene:
                 
             elif marker_type == "_connected_geometry_marker_type_lightCone":
                 props["bungie_marker_light_tag"] = nwo.marker_light_cone_tag
-                props["bungie_marker_light_color"] = utils.color_3p(nwo.marker_light_cone_color)
+                color = nwo.marker_light_cone_color
+                props["bungie_marker_light_color"] = utils.color_3p(color)
                 props["bungie_marker_light_cone_width"] = nwo.marker_light_cone_width
                 props["bungie_marker_light_cone_length"] = nwo.marker_light_cone_length
-                props["bungie_marker_light_color_alpha"] = nwo.marker_light_cone_color.a
+                props["bungie_marker_light_color_alpha"] = color[3]
                 props["bungie_marker_light_cone_intensity"] = nwo.marker_light_cone_intensity
                 props["bungie_marker_light_cone_curve"] = nwo.marker_light_cone_curve
                 
@@ -1620,8 +1820,9 @@ class ExportScene:
     def _setup_mesh_level_props(self, ob: bpy.types.Object, region: str, mesh_props: dict, mesh_type_value: int, props: dict):
         mesh = ob.data
         data_nwo: NWO_MeshPropertiesGroup = mesh.nwo
-        scenario_collision = (self.asset_type == AssetType.SCENARIO
-                              and data_nwo.mesh_type == '_connected_geometry_mesh_type_collision')
+        water_surface = mesh_type_value == MeshType.water_surface.value
+        bsp_collision = (self.asset_type.supports_bsp
+                         and data_nwo.mesh_type == '_connected_geometry_mesh_type_collision')
         face_props = []
         is_mesh = ob.type == 'MESH'
         region_face_level = False
@@ -1664,9 +1865,11 @@ class ExportScene:
                 face_props.extend(data_nwo.face_props)
         
         for prop in face_props:
+            if water_surface and prop.type not in WATER_SURFACE_FACE_PROPS:
+                continue
             if not face_prop_game_supported(prop.type, self.project_game, prop.face_mode if prop.type == 'face_mode' else None):
                 continue
-            if scenario_collision and prop.type == 'face_mode' and prop.face_mode not in {'collision_only', 'sphere_collision_only'}:
+            if bsp_collision and prop.type == 'face_mode' and prop.face_mode not in {'collision_only', 'sphere_collision_only'}:
                 continue
             if prop.type in ('face_sides', 'transparent'):
                 face_sides_props.append(prop)
@@ -1871,14 +2074,28 @@ class ExportScene:
                     nodes = render_model.get_nodes()
                 
         elif self.asset_type == AssetType.CINEMATIC:
+            pca_meshes = defaultdict(list)
+            for ob in self.ob_halo_data:
+                if getattr(ob, 'for_pca', False):
+                    pca_meshes[ob.parent].append(ob)
             for actor in self.cinematic_actors:
                 if not actor.original_tag.strip():
                     actor.node_order = {bone.name: index for index, bone in enumerate(
-                        bone for bone in actor.ob.data.bones if bone.use_deform)}
+                        bone for bone in actor.ob.data.bones
+                        if bone.use_deform and bone.name != actor.ob.nwo.biped_controller_bone)}
                     continue
                 path = Path(self.tags_dir, utils.relative_path(actor.original_tag))
                 if path.exists() and path.is_file() and path.is_absolute():
                     with ObjectTag(path=path) as cinematic_object:
+                        if self.project_game == 'halo1':
+                            render_path, _, _, _ = cinematic_object.get_halo1_model_paths()
+                            if not render_path or not Path(render_path).is_file():
+                                self.warnings.append(f'{path} has no valid render model')
+                                continue
+                            with RenderModelMetadataTag(path=render_path) as render_model:
+                                actor.render_model = render_model.tag_path.RelativePathWithExtension
+                                actor.node_order = {v: i for i, v in enumerate(render_model.get_nodes())}
+                            continue
                         model_path = cinematic_object.get_model_tag_path()
                         if model_path is None:
                             continue
@@ -1898,6 +2115,8 @@ class ExportScene:
                                 cin_nodes = render_model.get_nodes()
                                 if cin_nodes:
                                     actor.node_order = {v: i for i, v in enumerate(cin_nodes)}
+                                if pca_meshes.get(actor.ob):
+                                    bind_cinematic_pca_meshes(render_model, pca_meshes[actor.ob])
                 else:
                     self.warnings.append(f"Tag path for cinematic actor [{actor.name}] cannot be found: {path}")
                         
@@ -1909,6 +2128,35 @@ class ExportScene:
             self.virtual_scene.template_node_order = {v: i for i, v in enumerate(nodes)}
                     
                     
+    @contextmanager
+    def cinematic_pca_reference_pose(self):
+        if self.asset_type != AssetType.CINEMATIC or not self.corinth:
+            yield
+            return
+
+        meshes = [ob for ob in self.ob_halo_data if getattr(ob, 'for_pca', False)]
+        keys = {key for ob in meshes
+                for key in ob.data.shape_keys.key_blocks[1:] if not key.mute}
+        poses = {ob.parent.data: ob.parent.data.pose_position for ob in meshes}
+        # The actor's render model defines the neutral mesh. The current
+        # timeline frame can already have both skin and shape-key deformation.
+        try:
+            with without_pca_skinning(ob.ob for ob in meshes):
+                for key in keys:
+                    key.mute = True
+                for armature in poses:
+                    armature.pose_position = 'REST'
+                if meshes:
+                    self.context.view_layer.update()
+                yield
+        finally:
+            for key in keys:
+                key.mute = False
+            for armature, pose in poses.items():
+                armature.pose_position = pose
+            if meshes:
+                self.context.view_layer.update()
+
     def create_virtual_tree(self):
         '''Creates a tree of object relations'''
         process = "--- Building Models"
@@ -1921,7 +2169,7 @@ class ExportScene:
                     self.ob_halo_data[ob][0] = self._setup_skylights(props)
                     break
         
-        with utils.Spinner():
+        with self.cinematic_pca_reference_pose(), utils.Spinner():
             utils.update_job_count(process, "", 0, num_no_parents)
             for idx, ob in enumerate(self.no_parent_objects):
                 self.virtual_scene.add_model(ob)
@@ -1937,12 +2185,25 @@ class ExportScene:
                 self.temp_objects.add(ob)
                 self.temp_meshes.add(ob.data)
             
-    def sample_shots(self):
+    def sample_shots(self, *, reuse_animations=False):
         process = "--- Sampling Cinematic Shots"
-        armature_mods = utils.mute_armature_mods() if self.export_settings.faster_animation_export else None
+        self.virtual_scene.reuse_cinematic_animations = reuse_animations
+        yaw, pitch, roll = self.cinematic_scene.anchor_ypr
+        clip_anchor = Euler((roll, -pitch, yaw), 'XYZ').to_matrix().to_4x4()
+        clip_anchor.translation = self.cinematic_scene.anchor_location
+        self.virtual_scene.cinematic_clip_anchor = clip_anchor
+        # Clipping depends on the posed, deformed bounds of render meshes.
+        use_clip_bounds = (self.project_game not in {'halo1', 'halo2'} and self.virtual_scene.cinematic_scope != 'OBJECT'
+                           and any(ob.type == 'CAMERA' and ob.nwo.cinematic_auto_clip
+                                   for ob in self.context.scene.objects))
+        armature_mods = utils.mute_armature_mods() if self.export_settings.faster_animation_export and not use_clip_bounds else None
+        pca_skinning = ExitStack()
         for armature in self.armature_poses.keys():
             armature.pose_position = 'POSE'
         try:
+            if self.corinth and not reuse_animations and self.virtual_scene.cinematic_scope != 'CAMERA':
+                pca_skinning.enter_context(without_pca_skinning(
+                    node.ob.ob for node in self.virtual_scene.nodes.values() if node.for_pca and node.mesh))
             # Frame
             scene = self.context.scene
             frame_start = scene.frame_start
@@ -1961,7 +2222,9 @@ class ExportScene:
             
             shot_frame_start = frame_start
             fallback_camera = None
-            current_shot = utils.current_shot_index(self.context)
+            # Shot indices here are zero-based. A marker on the scene's first
+            # frame assigns its initial camera; only later cuts add a shot.
+            current_shot = sum(marker.frame <= self.current_frame for marker in markers)
             single_shot_only = self.current_shot_only
             with utils.Spinner():
                 if single_shot_only:
@@ -2064,10 +2327,55 @@ class ExportScene:
                     utils.update_job_count(process, "", shot_count, shot_count)
                 if self.sidecar is not None:
                     self.sidecar.cinematic_scenes.append(self.cinematic_scene)
+                self.cinematic_scene.shots = self.virtual_scene.shots
         finally:
+            pca_skinning.close()
             if armature_mods is not None:
                 utils.unmute_armature_mods(armature_mods)
             
+    def restore_control_rig_settings(self):
+        for rig, values in self.control_rig_settings.items():
+            settings = rig.pose.bones.get('CTRL_settings')
+            if settings is None:
+                continue
+            current = settings.id_properties_ensure().to_dict()
+            if current != values:
+                for name, value in values.items():
+                    if name not in current or current[name] != value:
+                        settings[name] = value
+                rig.update_tag()
+
+    @contextmanager
+    def sampled_animation_tracks(self, animation):
+        try:
+            for track in animation.action_tracks:
+                if track.object and track.action:
+                    slot_id = ""
+                    if track.action.slots:
+                        if track.action.slots.active:
+                            slot_id = track.action.slots.active.identifier
+                        else:
+                            slot_id = track.action.slots[0].identifier
+
+                    if track.is_shape_key_action:
+                        if track.object.type == 'MESH' and track.object.data.shape_keys and track.object.data.shape_keys.animation_data:
+                            track.object.data.shape_keys.animation_data.last_slot_identifier = slot_id
+                            track.object.data.shape_keys.animation_data.action = track.action
+                    else:
+                        if track.object.animation_data:
+                            track.object.animation_data.last_slot_identifier = slot_id
+                            track.object.animation_data.action = track.action
+                        if track.object.data and track.object.data.animation_data:
+                            track.object.data.animation_data.last_slot_identifier = slot_id
+                            track.object.data.animation_data.action = track.action
+            utils.restore_animation_pose(animation, self.context)
+            if animation == self.current_animation:
+                # Edits made since the last animation switch live on the rig.
+                self.restore_control_rig_settings()
+            yield
+        finally:
+            utils.clear_animation(animation)
+
     def sample_animations(self, single_animation=False):
         if self.asset_type not in {AssetType.MODEL, AssetType.ANIMATION, AssetType.SINGLE_ANIMATION} or not self.virtual_scene.skeleton_node:
             return
@@ -2170,32 +2478,10 @@ class ExportScene:
                     utils.update_job_count(process, "", 0, num_animations)
                     for idx, animation in enumerate(valid_animations):
                         shape_key_objects = [ob for anim, l in self.pca_objects.items() if anim == animation for ob in l]
-                        for track in animation.action_tracks:
-                            if track.object and track.action:
-                                slot_id = ""
-                                if track.action.slots:
-                                    if track.action.slots.active:
-                                        slot_id = track.action.slots.active.identifier
-                                    else:
-                                        slot_id = track.action.slots[0].identifier
-
-                                if track.is_shape_key_action:
-                                    if track.object.type == 'MESH' and track.object.data.shape_keys and track.object.data.shape_keys.animation_data:
-                                        track.object.data.shape_keys.animation_data.last_slot_identifier = slot_id
-                                        track.object.data.shape_keys.animation_data.action = track.action
-                                else:
-                                    if track.object.animation_data:
-                                        track.object.animation_data.last_slot_identifier = slot_id
-                                        track.object.animation_data.action = track.action
-                                    if track.object.data and track.object.data.animation_data:
-                                        track.object.data.animation_data.last_slot_identifier = slot_id
-                                        track.object.data.animation_data.action = track.action
-                                
-                        utils.restore_animation_pose(animation, self.context)
-                        controls, vector_events = self.create_event_objects(animation)
-                        self.virtual_scene.add_animation(animation, controls=controls, shape_key_objects=shape_key_objects, vector_events=vector_events)
+                        with self.sampled_animation_tracks(animation):
+                            controls, vector_events = self.create_event_objects(animation)
+                            self.virtual_scene.add_animation(animation, controls=controls, shape_key_objects=shape_key_objects, vector_events=vector_events)
                         self.exported_animations.append(animation)
-                        utils.clear_animation(animation)
                         utils.update_job_count(process, "", idx, num_animations)
                     utils.update_job_count(process, "", num_animations, num_animations)
             else:
@@ -2207,41 +2493,21 @@ class ExportScene:
                         if sample_active_animation:
                             self.active_animation = animation.name.strip().lower()
                         shape_key_objects = [ob for anim, l in self.pca_objects.items() if anim == animation for ob in l]
-                        for track in animation.action_tracks:
-                            if track.object and track.action:
-                                slot_id = ""
-                                if track.action.slots:
-                                    if track.action.slots.active:
-                                        slot_id = track.action.slots.active.identifier
-                                    else:
-                                        slot_id = track.action.slots[0].identifier
-
-                                if track.is_shape_key_action:
-                                    if track.object.type == 'MESH' and track.object.data.shape_keys and track.object.data.shape_keys.animation_data:
-                                        track.object.data.shape_keys.animation_data.last_slot_identifier = slot_id
-                                        track.object.data.shape_keys.animation_data.action = track.action
-                                else:
-                                    if track.object.animation_data:
-                                        track.object.animation_data.last_slot_identifier = slot_id
-                                        track.object.animation_data.action = track.action
-                                    if track.object.data and track.object.data.animation_data:
-                                        track.object.data.animation_data.last_slot_identifier = slot_id
-                                        track.object.data.animation_data.action = track.action
-                        utils.restore_animation_pose(animation, self.context)
-                        if sample_active_animation:
-                            print("--- Sampling Active Animation ", end="")
-                            with utils.Spinner():
+                        with self.sampled_animation_tracks(animation):
+                            if sample_active_animation:
+                                print("--- Sampling Active Animation ", end="")
+                                with utils.Spinner():
+                                    controls, vector_events = self.create_event_objects(animation)
+                                    self.virtual_scene.add_animation(animation, controls=controls, shape_key_objects=shape_key_objects, vector_events=vector_events)
+                                print(" ", end="")
+                            else:
                                 controls, vector_events = self.create_event_objects(animation)
                                 self.virtual_scene.add_animation(animation, controls=controls, shape_key_objects=shape_key_objects, vector_events=vector_events)
-                            print(" ", end="")
-                        else:
-                            controls, vector_events = self.create_event_objects(animation)
-                            self.virtual_scene.add_animation(animation, controls=controls, shape_key_objects=shape_key_objects, vector_events=vector_events)
                     else:
                         self.virtual_scene.add_animation(animation, sample=False)
-                        
+                        utils.clear_animation(animation)
+
                     self.exported_animations.append(animation)
-                    utils.clear_animation(animation)
         finally:
             if armature_mods is not None:
                 utils.unmute_armature_mods(armature_mods)
@@ -2267,7 +2533,7 @@ class ExportScene:
             return f"{region_name} Influence" if region_name else "Wrinkle Map Influence"
 
         if event_type == '_connected_geometry_animation_event_type_object_function':
-            function_name = getattr(event, "object_function_name", "").strip()
+            function_name = object_function_identifier(event)
             return f"{function_name} Influence" if function_name else "Function Influence"
 
         return ""
@@ -2330,7 +2596,7 @@ class ExportScene:
         if fcurves is None:
             return False
 
-        data_path = pose_bone.path_from_id(f'["{property_name}"]')
+        data_path = pose_bone.path_from_id(f'["{bpy.utils.escape_identifier(property_name)}"]')
         fcurve = fcurves.find(data_path)
         return fcurve is not None and bool(fcurve.keyframe_points)
 
@@ -2407,16 +2673,28 @@ class ExportScene:
                     )
                     
                 case '_connected_geometry_animation_event_type_object_function':
-                    func_name = event.object_function_name
-                    if not self.corinth and func_name[-1] not in ('a','b', 'c', 'd'):
-                        self.warnings.append(f"Function {func_name[-1].upper()} on animation {animation.name} not support for Reach. Reach only supports functions A - D. Clamping to D")
+                    func_name = object_function_identifier(event)
+                    if not func_name.strip():
+                        raise ExportCancelled(f'{animation.name}: enter an object function name before exporting')
+                    single_frame = False
+                    if self.project_game == 'halo4' and event.object_function_name == CUSTOM_OBJECT_FUNCTION:
+                        last_frame = event.frame_range if event.multi_frame == 'range' else event.frame_frame
+                        start = utils.game_frame(event.frame_frame - animation.frame_start)
+                        end = utils.game_frame(last_frame - animation.frame_start)
+                        props["bungie_animation_event_start"] = start
+                        props["bungie_animation_event_end"] = end
+                        single_frame = start == end
+                    if not self.corinth and func_name not in {f'animation_event_function_{slot}' for slot in 'abcd'}:
+                        self.warnings.append(f"Function {func_name} on animation {animation.name} is unsupported. Using function D.")
                         func_name = 'animation_event_function_d'
                     source_object, source_bone, source_property = self._event_influence_source(animation, event)
                     function_effect = self._event_influence_value(animation, event)
                     props["bungie_animation_event_object_function_name"] = func_name
                     props["bungie_animation_event_object_function_effect"] = function_effect
-                    vector_events.append(
-                        VectorEvent(
+                    # Tool cannot encode a one-sample curve. The event model
+                    # already holds its constant influence.
+                    if not single_frame:
+                        vector_events.append(VectorEvent(
                             ob.name,
                             event,
                             "bungie_animation_event_object_function_effect",
@@ -2424,8 +2702,7 @@ class ExportScene:
                             source_object=source_object,
                             source_bone_name=source_bone.name if source_bone is not None else "",
                             source_property=source_property,
-                        )
-                    )
+                        ))
                     
                 case '_connected_geometry_animation_event_type_import':
                     props["bungie_animation_event_import_name"] = event.import_name
@@ -2594,7 +2871,12 @@ class ExportScene:
             child_animation = self.scene_settings.is_child_asset and self.asset_type == AssetType.ANIMATION
             self._create_export_groups()
             if not child_animation:
-                self._export_models()
+                if self.project_game == 'halo4' and self.asset_type == AssetType.MODEL:
+                    from .halo4_shape_budget import fit_shape_name_budget
+                    with fit_shape_name_budget(self):
+                        self._export_models()
+                else:
+                    self._export_models()
             if self.asset_type == AssetType.CINEMATIC:
                 self._export_shots()
             else:
@@ -2621,20 +2903,34 @@ class ExportScene:
                     if shot.in_scope and actor.in_scope:
                         job = f"--- {animation.name}"
                         utils.update_job(job, 0)
-                        nodes = [self.virtual_scene.nodes.get(actor.ob)]
+                        nodes = [self.virtual_scene.nodes[actor.ob], *animation.pca_nodes]
                         nodes_dict = {node.ob: node for node in nodes}
+                        for name, props in animation.event_models.items():
+                            event_object = bpy.data.objects.new(name, None)
+                            self.temp_objects.add(event_object)
+                            self.context.scene.collection.objects.link(event_object)
+                            node = self.virtual_scene.add_model_for_animation(event_object, props, animation.name)
+                            nodes_dict[event_object] = node
                         self._export_granny_file(granny_path, nodes_dict, animation)
                         utils.update_job(job, 1)
 
             shot_count = 1 if self.current_shot_only else len(self.virtual_scene.shots)
             print(f'--- Built cinematic camera data for {shot_count} shot{"s" if shot_count != 1 else ""}')
                 
+    def validate_cinematic_tags(self):
+        for scene in self.cinematic_scenes:
+            writer = QUA(self.asset_path_relative, scene.name, scene.shots, scene.actors,
+                         self.corinth, scene.scene, preserve_unexported_shots=self.current_shot_only,
+                         camera_only=self.export_settings.cinematic_scope == 'CAMERA')
+            writer.validate_prepared(write_cameras=self.export_settings.cinematic_scope != 'OBJECT')
+
     def _write_qua(self, cin_scene):
         # if self.is_child_asset:
         #     writer = QUA(self.parent_asset_path_relative, self.cinematic_scene.name, self.virtual_scene.shots, self.cinematic_actors, self.corinth, False)
         # else:
         writer = QUA(self.asset_path_relative, cin_scene.name, cin_scene.shots, cin_scene.actors, self.corinth, cin_scene.scene,
-                     preserve_unexported_shots=self.current_shot_only)
+                     preserve_unexported_shots=self.current_shot_only,
+                     camera_only=self.export_settings.cinematic_scope == 'CAMERA')
         # scene specific
         cin_scene_settings = cin_scene.scene_settings or self.scene_settings.cinematic_scenes[0]
         writer.write_to_tag(cin_scene_settings, cin_scene.scene)
@@ -2711,10 +3007,20 @@ class ExportScene:
                 self.animation_groups[node.group].append(node)
             else:
                 self.model_groups[node.group].append(node)
+        if self.asset_type == AssetType.PARTICLE_MODEL and self.project_game in {'reach', 'halo4', 'halo2a'}:
+            # Tool builds one particle variant per GR2 input.
+            from ..particle_variants import export_groups
+            nodes = [node for group in self.model_groups.values() for node in group]
+            self.model_groups.clear()
+            for name, geometry in export_groups(self.scene_settings, nodes):
+                for node in geometry:
+                    node.permutation = name
+                self.model_groups[name] = geometry
     
     def _export_models(self):
         if not self.model_groups or (self.asset_type == AssetType.CINEMATIC and self.export_settings.cinematic_scope == 'CAMERA'): return
         exported_something = False
+        reused_skeleton_checker = None
         print("\n\nExporting Geometry")
         print("-----------------------------------------------------------------------\n")
         if self.asset_type == AssetType.CINEMATIC:
@@ -2747,6 +3053,17 @@ class ExportScene:
                     self._export_granny_file(granny_path, nodes_dict)
                     utils.update_job(job, 1)
                     exported_something = True
+                elif (self.asset_type in {AssetType.MODEL, AssetType.SKY, AssetType.ANIMATION}
+                      and self.virtual_scene.skeleton_model):
+                    if reused_skeleton_checker is None:
+                        bones = [dict(name=bone.name, parent=bone.parent_index, props=bone.props)
+                                 for bone in self.virtual_scene.skeleton_model.skeleton.bones]
+                        reused_skeleton_checker = ReusedSkeletonChecker(
+                            bones, self.project_root / 'granny2_x64.dll')
+                    warning = reused_skeleton_checker.check(granny_path, tag_type, perm)
+                    if warning:
+                        self.warnings.append(warning)
+                        utils.print_warning(warning)
         
         if not exported_something:
             print("--- No geometry to export")
@@ -2819,8 +3136,14 @@ class ExportScene:
         self.sidecar.has_armature = bool(self.virtual_scene.skeleton_node)
         self.sidecar.regions = self.regions
         self.sidecar.global_materials = self.global_materials_list
+        self.sidecar.physics_materials = self.physics_materials
         self.sidecar.structure = [region for region in self.regions if region in self.virtual_scene.structure]
         self.sidecar.design = self.virtual_scene.design
+        scoped_reach = self.project_game == 'reach' and self.limit_bsps_to_selection
+        if scoped_reach:
+            # Reach Tool compiles every region listed in the sidecar.
+            self.sidecar.structure = [region for region in self.sidecar.structure if region in self.selected_bsps]
+            self.sidecar.design = [region for region in self.sidecar.design if region in self.selected_bsps]
         
         # for child_asset in self.scene_settings.child_assets:
         #     if child_asset.enabled:
@@ -2857,12 +3180,12 @@ class ExportScene:
         cleanup = self.asset_type != AssetType.CINEMATIC or (
             not self.export_settings.current_scene_only
             and self.export_settings.cinematic_scope != 'CAMERA')
-        self.sidecar.build(cleanup=cleanup)
+        self.sidecar.build(cleanup=cleanup and not scoped_reach)
         self.warnings.extend(self.sidecar.animation_alias_warnings)
                     
         print(f"--- Saved to: {self.sidecar.sidecar_path}")
         
-    def restore_scene(self):
+    def restore_scene(self, *, restore_animation=True):
         refresh_view_layer = self.asset_type != AssetType.CINEMATIC
 
         for ob, data in self.data_remap.items():
@@ -2879,10 +3202,14 @@ class ExportScene:
             armature.pose_position = pose
         for modifier in self.legacy_armature_modifiers:
             modifier.show_viewport = True
+        for armature, matrix in self.legacy_object_transforms.items():
+            armature.matrix_basis = matrix
         
         if self.collection_view_layers_to_restore:
-            for coll_view_layer in self.collection_view_layers_to_restore:
-                coll_view_layer.exclude = False
+            for coll_view_layer, excluded in self.collection_view_layers_to_restore.items():
+                if coll_view_layer.exclude != excluded:
+                    coll_view_layer.exclude = excluded
+            self.collection_view_layers_to_restore.clear()
             if refresh_view_layer:
                 self.context.view_layer.update()
             
@@ -2892,13 +3219,14 @@ class ExportScene:
             if viewport_hidden:
                 ob.hide_viewport = True
         
-        if self.asset_type in {AssetType.MODEL, AssetType.ANIMATION} and self.scene_settings.animations and self.scene_settings.active_animation_index > -1:
+        if restore_animation and self.asset_type in {AssetType.MODEL, AssetType.ANIMATION} and self.scene_settings.animations and self.scene_settings.active_animation_index > -1:
             self.scene_settings.active_animation_index = self.scene_settings.active_animation_index
             
         if self.asset_type == AssetType.CINEMATIC:
             self.context.scene.frame_current = self.current_frame
         else:
-            self.context.scene.frame_set(self.current_frame)
+            self.context.scene.frame_set(self.current_frame, subframe=self.current_subframe)
+        self.restore_control_rig_settings()
                 
         utils.restore_mode(self.current_mode)
         
@@ -2912,9 +3240,15 @@ class ExportScene:
         
     def preprocess_tags(self):
         """Tag edits to run before Tool import is called."""
-        self.node_usage_set = self.asset_type != AssetType.CINEMATIC and self.has_animations and self.any_node_usage_override()
+        self.node_usage_set = (not self.legacy_export
+                               and self.asset_type != AssetType.CINEMATIC
+                               and self.has_animations
+                               and self.any_node_usage_override())
         
-        if (self.node_usage_set or self.scene_settings.ik_chains or
+        local_animation = (self.asset_type != AssetType.MODEL
+                           or self.scene_settings.copy_referenced_tags
+                           or 'model_animation_graph' in self._model_template_components())
+        if local_animation and (self.node_usage_set or self.scene_settings.ik_chains or
                 self.exported_animations or self.scene_settings.parent_animation_graph):
             has_skeleton = self.virtual_scene.skeleton_model is not None and self.virtual_scene.skeleton_model.skeleton is not None
             
@@ -2993,8 +3327,17 @@ class ExportScene:
             # Tool has not run yet on a first export. Create the scenario at
             # this export's target rather than requiring an existing tag.
             with ScenarioMetadataTag(path=scenario_path, tag_must_exist=False) as scenario:
-                self.print_pre(f"--- Setting up new scenario: Creating default starting profile & setting scenario type to {self.scene_settings.scenario_type}")
-                scenario.create_default_profile()
+                self.print_pre(f"--- Setting up new scenario of type {self.scene_settings.scenario_type}")
+                copied_profiles = False
+                if self.project_game in {'halo4', 'halo2a'} and self.scene_settings.template_scenario:
+                    template_path = Path(self.tags_dir, utils.relative_path(self.scene_settings.template_scenario))
+                    if template_path.is_file():
+                        with read_only_tags(), ScenarioMetadataTag(path=template_path) as template:
+                            copied_profiles = scenario.initialize_template_starting_profiles(template)
+                if copied_profiles:
+                    scenario.create_default_starting_location()
+                else:
+                    scenario.create_default_profile()
                 if self.scene_settings.scenario_type != 'solo':
                     scenario.set_scenario_type(self.scene_settings.scenario_type)
                 
@@ -3116,6 +3459,40 @@ class ExportScene:
                 self.warnings.append(f'{identity}: could not save overlay ownership; future exports will preserve these groups ({error})')
             self.print_post(f'--- Overlay groups: {identity}: {len(plan.messages)} changes, {len(plan.warnings)} notices')
 
+    def setup_sidecar_replacement_corrections(self, sidecar_path):
+        if self.project_game != 'reach':
+            return
+        from ..tags.replacement_correction import sidecar_requests, load_state, save_state
+        from ..granny_import.reader import GrannyReader
+        from ..granny_import.native import NativeDecompressor
+        sidecar = ET.parse(Path(self.data_dir, sidecar_path))
+        graphs = sidecar_requests(sidecar, self.data_dir)
+        reader = GrannyReader(decompress=NativeDecompressor(Path(self.project_root, 'granny2_x64.dll')))
+        for graph_path, requested in graphs.items():
+            if not Path(self.tags_dir, graph_path).is_file():
+                continue
+            with AnimationGraphTag(graph_path) as graph:
+                state_path = Path(self.data_dir, graph.path).with_suffix('.replacement_nodes.generated.json')
+                try:
+                    previous = load_state(state_path, graph.path)
+                except (ValueError, OSError) as error:
+                    previous = {}
+                    self.warnings.append(f'{graph.path}: replacement ownership unavailable; preserving Object corrections ({error})')
+                if not previous and not any(space == 'local' for space, _ in requested.values()):
+                    continue
+                try:
+                    update = graph.setup_replacement_corrections(requested, previous, reader.read_skeletons)
+                except (ValueError, OSError) as error:
+                    raise ExportCancelled(f'{graph.path}: cannot calculate replacement corrections: {error}') from error
+                identity = graph.path
+            # A failed graph save must never claim ownership of new records.
+            try:
+                save_state(state_path, identity, update.owned)
+            except OSError as error:
+                self.warnings.append(f'{identity}: could not save replacement ownership; future Object exports will preserve these records ({error})')
+            if update.changed:
+                self.print_post(f'--- Replacement corrections: {identity}: {len(update.changed)} animations updated')
+
     def validate_sidecar_animation_aliases(self, sidecar_path):
         sidecar = ET.parse(Path(self.data_dir, sidecar_path))
         for content in sidecar.findall(".//ContentObject[@Type='model_animation_graph']"):
@@ -3151,11 +3528,14 @@ class ExportScene:
                 print("+" * len(dev_message))
             raise ExportCancelled("Export failed due to Tool assertion. See above")
         self.apply_sidecar_graph_compression(sidecar_path)
+        self.setup_sidecar_replacement_corrections(sidecar_path)
         self.setup_sidecar_overlay_groups(sidecar_path)
     
     def invoke_tool_import(self):
         if self.export_settings.export_mode == 'TAGS':
             self.validate_sidecar_animation_aliases(self.sidecar_path)
+            if self.asset_type == AssetType.MULTI_PREFAB:
+                self.sidecar.ensure_prefab_lighting_output()
         if self.has_no_virtual_scene:
             structure = [region.name for region in self.scene_settings.regions_table]
             design = []
@@ -3179,19 +3559,41 @@ class ExportScene:
             empty_region_perms = {region: set(self.collision_physics_regions_perms[region])for region in empty_region_names}
         
         sidecar_importer = SidecarImport(self.asset_path, self.asset_name, self.asset_type, self.sidecar_path, self.scene_settings, self.export_settings, self.selected_bsps, self.corinth, structure, self.tags_dir, self.selected_actors, self.cinematic_scene, self.active_animation, structure, design, self.has_no_virtual_scene)
-        if self.corinth and self.asset_type in {AssetType.SCENARIO, AssetType.PREFAB}:
+        if self.corinth and self.asset_type in {AssetType.SCENARIO, AssetType.PREFAB, AssetType.MULTI_PREFAB}:
             sidecar_importer.save_lighting_infos()
-        sidecar_importer.setup_templates()
+        sidecar_importer.setup_templates(self._model_template_components()
+                                         if self.asset_type == AssetType.MODEL else ())
+        decorator_path = None
+        zero_weight_count = 0
+        if self.project_game == 'reach' and self.asset_type == AssetType.DECORATOR_SET:
+            decorator_path = Path(self.tags_dir, self.asset_path_relative, self.asset_name + '.decorator_set')
+            if decorator_path.is_file():
+                with DecoratorSetTag(path=decorator_path, tag_must_exist=True) as decorator_set:
+                    zero_weight_count = decorator_set.all_zero_placement_weight_count()
+        physics_materials = None
+        physics_mass = None
+        if self.project_game == 'reach' and self.asset_type in {AssetType.MODEL, AssetType.MULTI_MODEL}:
+            from .physics_materials import PhysicsMaterials
+            physics_materials = PhysicsMaterials(
+                Path(self.tags_dir, self.asset_path_relative, self.asset_name).with_suffix('.physics_model'),
+                self.tags_dir, Path(self.data_dir, self.sidecar_path))
+            if 'physics_model' in self._model_template_components():
+                from .reach_physics_mass import ReachPhysicsMass
+                template = self.scene_settings.template_physics_model
+                physics_mass = ReachPhysicsMass(
+                    Path(self.tags_dir, self.asset_path_relative, self.asset_name).with_suffix('.physics_model'),
+                    self.tags_dir, Path(self.tags_dir, utils.relative_path(template)) if template else None)
         self.apply_sidecar_graph_compression(self.sidecar_path)
         
         memory_tool_patches = self._memory_tool_patches()
         
-        if may_need_empty_region_perms:
-            # Only needed for H4+ since Reach is chill with coll/phys only region permutations
-            sidecar_importer.run(empty_region_perms, tool_patches=memory_tool_patches)
-        else:
-            sidecar_importer.run(tool_patches=memory_tool_patches)
-        if sidecar_importer.lighting_infos:
+        try:
+            if may_need_empty_region_perms:
+                # Only needed for H4+ since Reach is chill with coll/phys only region permutations
+                sidecar_importer.run(empty_region_perms, tool_patches=memory_tool_patches)
+            else:
+                sidecar_importer.run(tool_patches=memory_tool_patches)
+        finally:
             sidecar_importer.restore_lighting_infos()
             
         animation_asset = self.asset_type == AssetType.ANIMATION
@@ -3216,8 +3618,16 @@ class ExportScene:
                 print("+" * len(dev_message))
             raise ExportCancelled("Export failed due to Tool assertion. See above")
 
+        if physics_materials is not None:
+            physics_materials.apply()
+        if physics_mass is not None:
+            physics_mass.apply()
+        if decorator_path is not None and decorator_path.is_file():
+            with DecoratorSetTag(path=decorator_path, tag_must_exist=True) as decorator_set:
+                decorator_set.refresh_placement_thresholds(zero_weight_count)
         self.apply_sidecar_graph_compression(self.sidecar_path)
 
+        self.setup_sidecar_replacement_corrections(self.sidecar_path)
         self.setup_sidecar_overlay_groups(self.sidecar_path)
 
         if (self.asset_type == AssetType.SCENARIO
@@ -3266,28 +3676,41 @@ class ExportScene:
             self.print_post(f"--- Writing {len(self.decals)} decal placements")
             export_decals(self.decals,
                           scenario_path=Path(self.asset_path_relative, self.asset_name).with_suffix('.scenario'),
-                          tags_root=self.tags_dir, game=game)
+                          tags_root=self.tags_dir, game=game, new_scenario=self.setup_scenario)
 
     def export_scenario_marker_tags(self):
         if self.asset_type != AssetType.SCENARIO or not self.export_settings.export_structure:
             return
         game = utils.get_project(self.scene_settings.scene_project).game
-        export_scenario_objects(context=self.context,
+        template = self.scene_settings.template_scenario
+        templated_reexport = (game in {'halo3', 'halo3odst', 'halo2a'} and not self.setup_scenario
+                              and bool(template) and Path(self.tags_dir, utils.relative_path(template)).is_file())
+        existing_reach_scenario = game == 'reach' and not self.setup_scenario
+        export_scenario_objects(context=self.context, object_scope=self.object_scope,
                                 scenario_path=Path(self.asset_path_relative, self.asset_name).with_suffix('.scenario'),
-                                tags_root=self.tags_dir, game=game)
+                                tags_root=self.tags_dir, game=game, new_scenario=self.setup_scenario)
         export_scenario_markers(self.scenario_markers,
                                 scenario_path=Path(self.asset_path_relative, self.asset_name).with_suffix('.scenario'),
                                 tags_root=self.tags_dir, game=game,
                                 clear_player_starts=self.scene_settings.player_starts_from_blender,
-                                clear_cutscene_flags=self.scene_settings.cutscene_flags_from_blender)
+                                clear_cutscene_flags=self.scene_settings.cutscene_flags_from_blender,
+                                preserve_player_starts=((game == 'halo2a' and templated_reexport)
+                                    or getattr(self, 'halo3_scenario_preservation', None) is not None
+                                    or existing_reach_scenario),
+                                preserve_imported_flags=(templated_reexport and game != 'halo2a') or existing_reach_scenario)
         if self.scene_settings.camera_points_from_blender:
-            export_camera_points(context=self.context,
+            export_camera_points(context=self.context, object_scope=self.object_scope,
                                  scenario_path=Path(self.asset_path_relative, self.asset_name).with_suffix('.scenario'),
                                  tags_root=self.tags_dir, game=game)
+        if self.scene_settings.cubemap_points_from_blender:
+            from ..tools.scenario.cubemaps import export_markers
+            export_markers(context=self.context, object_scope=self.object_scope,
+                           scenario_path=Path(self.asset_path_relative, self.asset_name).with_suffix('.scenario'),
+                           tags_root=self.tags_dir, game=game)
         if self.scene_settings.decorators_from_blender:
             export_decorators(self.corinth, self.decorator_placements, context=self.context,
                               scenario_path=Path(self.asset_path_relative, self.asset_name).with_suffix('.scenario'),
-                              tags_root=self.tags_dir, game=game)
+                              tags_root=self.tags_dir, game=game, new_scenario=self.setup_scenario)
 
     def write_vehicle_suspension(self, path=''):
         if not self.suspension_animations:
@@ -3309,8 +3732,16 @@ class ExportScene:
 
     def postprocess_tags(self):
         """Tag edits to run after Tool import is called."""
-        self.export_scenario_decals()
-        self.export_scenario_marker_tags()
+        child_template = None
+        if self.asset_type == AssetType.SCENARIO and self.setup_scenario and self.project_game in {'halo4', 'halo2a'}:
+            name = self.scene_settings.template_scenario
+            if name:
+                path = Path(self.tags_dir, utils.relative_path(name))
+                if path.is_file():
+                    child_template = path
+        if child_template is None:
+            self.export_scenario_decals()
+            self.export_scenario_marker_tags()
         # if not self.is_child_asset:
         self._setup_model_overrides()
         
@@ -3347,29 +3778,68 @@ class ExportScene:
             self.update_scenario_skies()
             create_debug_zone_set = (self.export_settings.create_debug_zone_set
                                      and self.project_game not in {'halo1', 'halo2'})
-            if self.setup_scenario or create_debug_zone_set:
+            preservation = (getattr(self, 'halo3_scenario_preservation', None)
+                            or getattr(self, 'reach_scenario_preservation', None))
+            if (self.setup_scenario or create_debug_zone_set
+                    or preservation is not None and preservation.fresh and self.scene_settings.scenario_add_globals):
                 lm_value = 6 if self.corinth else 3
                 with ScenarioMetadataTag() as scenario:
                     if self.setup_scenario:
                         for bsp in self.virtual_scene.structure:
                             res = scenario.set_bsp_lightmap_res(bsp, lm_value, 0)
                             self.print_post(f"--- Setting scenario lightmap resolution to {res}")
+                    if (self.scene_settings.template_scenario and preservation is None
+                            and (self.project_game not in {'halo4', 'halo2a'} or self.setup_scenario)):
+                        template_path = Path(self.tags_dir, utils.relative_path(self.scene_settings.template_scenario))
+                        if template_path.is_file():
+                            self.print_pre(f"--- Copying palettes from {self.scene_settings.template_scenario}")
+                            with ScenarioMetadataTag(path=template_path) as template_scenario:
+                                scenario.copy_template_data(template_scenario)
+                                if self.setup_scenario and self.project_game in {'halo4', 'halo2a'}:
+                                    scenario.initialize_template_header(template_scenario)
+                                    from ..tags.halo4_zone_set_templates import initialize_zone_sets
+                                    count = initialize_zone_sets(scenario, template_scenario)
+                                    if count:
+                                        self.print_post(f"--- Initialized {count} zone sets from the scenario template")
+                                if self.setup_scenario and self.project_game == 'halo4':
+                                    from .halo4_cluster_templates import initialize_cluster_environment
+                                    count = initialize_cluster_environment(scenario, template_scenario)
+                                    if count:
+                                        self.print_post(f"--- Initialized cluster environments for {count} BSPs from the scenario template")
+                                if self.scene_settings.scenario_add_globals:
+                                    scenario.copy_template_globals(template_scenario)
+
                     if create_debug_zone_set:
                         self.print_post("--- Adding debug zone set")
                         scenario.write_foundry_zone_set()
 
-                    if self.scene_settings.template_scenario:
-                        template_path = Path(self.tags_dir, utils.relative_path(self.scene_settings.template_scenario))
-                        if template_path.exists():
-                            self.print_pre(f"--- Copying palettes from {self.scene_settings.template_scenario}")
-                            with ScenarioMetadataTag(path=template_path) as template_scenario:
-                                scenario.copy_template_data(template_scenario)
-                                if self.scene_settings.scenario_add_globals:
-                                    scenario.copy_template_globals(template_scenario)
-
                     if self.scene_settings.scenario_add_globals:
                         scenario.ensure_global_tags()
 
+            if child_template is not None:
+                from .halo4_child_scenario_templates import initialize_children
+                parent_path = Path(self.tags_dir, self.asset_path_relative, f'{self.asset_name}.scenario')
+                count = initialize_children(parent_path, child_template, self.tags_dir, game=self.project_game)
+                if count:
+                    self.print_post(f"--- Initialized {count} child scenarios from the scenario template")
+                self.export_scenario_decals()
+                self.export_scenario_marker_tags()
+                if self.project_game == 'halo4':
+                    from ..tags.halo4_ordnance_templates import initialize_ordnance
+                    from ..tags.halo4_trigger_volume_templates import initialize_trigger_volumes
+                    with read_only_tags():
+                        template = ScenarioMetadataTag(path=child_template)
+                    with template, ScenarioMetadataTag(path=parent_path) as scenario:
+                        count = initialize_trigger_volumes(scenario, template)
+                        if count:
+                            self.print_post(f"--- Initialized {count} trigger volumes from the scenario template")
+                        count = initialize_ordnance(scenario, template)
+                        if count:
+                            self.print_post(f"--- Initialized {count} ordnance drop sets from the scenario template")
+            elif self.project_game == 'halo4' and not self.setup_scenario and self.export_settings.export_structure:
+                from .halo4_cluster_templates import refresh_cluster_environment
+                with ScenarioMetadataTag() as scenario:
+                    refresh_cluster_environment(scenario)
 
             if self.project_game == 'reach':
                 with ScenarioMetadataTag() as scenario:
@@ -3423,13 +3893,16 @@ class ExportScene:
                     scenery.set_structure_lighting(lighting_info)
                     self.print_post(f"--- Setting sky scenery lighting info to {scenery.reference_from_path(lighting_info).RelativePathWithExtension}")
                     
-        if self.asset_type == AssetType.DECORATOR_SET:
+        if (self.asset_type == AssetType.DECORATOR_SET and self.project_game != 'halo2'
+                and (self.project_game not in {'reach', 'halo4', 'halo2a'} or self.initialize_decorator_defaults)):
             with DecoratorSetTag() as decorator_set:
                 added_default = decorator_set.ensure_default_type()
                 if added_default is None:
                     utils.print_warning("Decorator set has not render model instances. Ensure your export contained geometry")
                 elif added_default:
                     self.print_post(f"--- Adding default decorator set type")
+                    if self.project_game == 'reach':
+                        decorator_set.refresh_placement_thresholds()
                 
                 albedo_bitmap = None
                 render_model_path = decorator_set.get_first_valid_render_model()
@@ -3473,14 +3946,16 @@ class ExportScene:
                     # if self.is_child_asset:
                     #     cinematic.create(self.parent_asset_name, self.cinematic_scene, cinematic_scenes)
                     # else:
-                    cinematic.create(self.asset_name, self.cinematic_scenes, Path(self.scene_settings.cinematic_scenario), self.scene_settings.cinematic_zone_set if self.scene_settings.cinematic_zone_set.strip() else "cinematic", self.scene_settings)
+                    cinematic.create(self.asset_name, self.cinematic_scenes, Path(self.scene_settings.cinematic_scenario), self.scene_settings.cinematic_zone_set if self.scene_settings.cinematic_zone_set.strip() else "cinematic", self.scene_settings,
+                                     preserve_unexported_scenes=self.export_settings.current_scene_only)
                     self.print_post(f"--- Linked cinematic to scenario: {self.scene_settings.cinematic_scenario}")
                     if self.scene_settings.cinematic_zone_set:
                         self.print_post(f"--- Linked to zone set: {self.scene_settings.cinematic_zone_set}")
                             
                     self.print_post(f"--- {term} cutscene flags for cinematic anchors")
                 else:
-                    cinematic.create(self.asset_name, self.cinematic_scenes, scene_nwo=self.scene_settings)
+                    cinematic.create(self.asset_name, self.cinematic_scenes, scene_nwo=self.scene_settings,
+                                     preserve_unexported_scenes=self.export_settings.current_scene_only)
                     self.print_post(f"--- {term} cinematic tag")
                     if self.scene_settings.cinematic_scenario.strip():
                         utils.print_warning(f"Cinematic Scenario does not exist: {self.scene_settings.cinematic_scenario}")
@@ -3496,6 +3971,33 @@ class ExportScene:
                 actor.validate()
             self.print_post(f"--- Validated {len(self.cinematic_actors_all)} cinematic object tag{'s' if len(self.cinematic_actors_all) != 1 else ''}")
         
+    def _model_template_components(self):
+        """Components Tool will rebuild, including child-asset content and tags-only imports."""
+        sidecar = ET.parse(Path(self.data_dir, self.sidecar_path))
+        components = set()
+        for content in sidecar.iter('ContentObject'):
+            if content.find('ContentNetwork') is None:
+                continue
+            tag_type = content.get('Type')
+            if self.corinth:
+                render = (self.export_settings.export_render or self.export_settings.export_markers
+                          or self.export_settings.export_skeleton)
+                enabled = {
+                    'render_model': render,
+                    'markers': render,
+                    'skeleton': render,
+                    'collision_model': self.export_settings.export_collision,
+                    'physics_model': self.export_settings.export_physics,
+                    'model_animation_graph': self.export_settings.export_animations != 'NONE',
+                }
+                if not enabled.get(tag_type, False):
+                    continue
+            if tag_type in {'markers', 'skeleton'}:
+                tag_type = 'render_model'
+            if tag_type in {'render_model', 'collision_model', 'physics_model', 'model_animation_graph'}:
+                components.add(tag_type)
+        return components
+
     def _setup_model_overrides(self):
         model_override = self.asset_type == AssetType.MODEL and any((
             self.scene_settings.template_render_model,
@@ -3504,13 +4006,49 @@ class ExportScene:
             self.scene_settings.template_model_animation_graph
             ))
         if model_override:
+            local_components = ({'render_model', 'collision_model', 'physics_model', 'model_animation_graph'}
+                                if self.scene_settings.copy_referenced_tags
+                                else self._model_template_components())
             with ModelTag() as model:
                 self.print_post(f"--- Writing model tag paths to {model.tag_path.RelativePathWithExtension}")
                 model.set_model_overrides(self.scene_settings.template_render_model,
                                           self.scene_settings.template_collision_model,
                                           self.scene_settings.template_model_animation_graph,
-                                          self.scene_settings.template_physics_model)
+                                          self.scene_settings.template_physics_model,
+                                          local_components=local_components)
                 
+    def generate_imposter(self):
+        if (not self.export_settings.generate_imposter
+                or self.asset_type not in {AssetType.MODEL, AssetType.SKY}
+                or self.project_game not in {'reach', 'halo4', 'halo2a'}):
+            return
+
+        from ..game.object_imposter import source_for
+        from ..game.reach_model import object_types
+        from ..tools.object_imposter import ObjectImposterRun
+
+        kinds = ('scenery',) if self.asset_type == AssetType.SKY else (
+            kind for kind in object_types(self.project_game)
+            if getattr(self.scene_settings, 'output_' + kind, False))
+        paths = [Path(self.tags_dir, self.asset_path_relative, self.asset_name).with_suffix('.' + kind)
+                 for kind in kinds]
+        if not paths:
+            raise ExportCancelled('Enable an object output tag type to generate an imposter model')
+
+        print("\n\nGenerating Imposter Model")
+        print("-----------------------------------------------------------------------\n")
+        try:
+            path = next((path for path in paths if path.is_file()), paths[0])
+            source = source_for(self.tags_dir, path, self.project_game)
+            run = ObjectImposterRun(source)
+            try:
+                run.wait()
+            except KeyboardInterrupt:
+                run.cancel()
+                raise
+        except (OSError, ValueError, RuntimeError) as error:
+            raise ExportCancelled(f'Object imposter generation failed: {error}') from error
+
     def lightmap(self):
         if self.export_settings.lightmap_structure and (self.asset_type == AssetType.SCENARIO or (self.corinth and self.is_model)):
             with ScenarioMetadataTag() as scenario:
@@ -3537,26 +4075,38 @@ class ExportScene:
         return ob.empty_display_size * max_abs_scale * self.to_maya_scale
     
     def _set_primitive_props(self, ob, prim_type, props):
+        """Measure evaluated bounds without moving the source mesh or origin.
+
+        Return the local shape origin for the temporary export proxy. JMS boxes
+        are centred. H2 capsules start at the lower sphere centre; H3 capsules
+        and GR2 primitives use the bottom of their bounds.
+        """
+        evaluated = ob.eval_ob if ob.eval_ob is not None else ob.ob
+        corners = [Vector(corner) for corner in evaluated.bound_box]
+        lower = Vector(tuple(min(c[i] for c in corners) for i in range(3)))
+        upper = Vector(tuple(max(c[i] for c in corners) for i in range(3)))
+        origin = (lower + upper) * .5
+        scale = ob.matrix_world.to_scale()
+        dimensions = Vector(tuple((upper[i] - lower[i]) * abs(scale[i]) * self.to_maya_scale
+                                  for i in range(3)))
         props["bungie_mesh_primitive_type"] = prim_type
-        name = ""
         match prim_type:
             case '_connected_geometry_primitive_type_sphere':
-                utils.set_origin_to_centre(ob)
-                props["bungie_mesh_primitive_sphere_radius"] = utils.radius(ob, scale=self.to_maya_scale)
-                name = "sphere"
+                props["bungie_mesh_primitive_sphere_radius"] = max(dimensions) * .5
             case '_connected_geometry_primitive_type_pill':
-                utils.set_origin_to_floor(ob)
-                props["bungie_mesh_primitive_pill_radius"] = utils.radius(ob, True, scale=self.to_maya_scale)
-                props["bungie_mesh_primitive_pill_height"] = ob.dimensions.z * self.to_maya_scale
-                name = "pill"
+                origin.z = lower.z
+                radius = max(dimensions.x, dimensions.y) * .5
+                if self.legacy_export and self.project_game not in {'halo3', 'halo3odst'} and abs(scale.z) > 0:
+                    origin.z += radius / (abs(scale.z) * self.to_maya_scale)
+                props["bungie_mesh_primitive_pill_radius"] = radius
+                props["bungie_mesh_primitive_pill_height"] = dimensions.z
             case '_connected_geometry_primitive_type_box':
-                utils.set_origin_to_floor(ob)
-                props["bungie_mesh_primitive_box_width"] =  ob.dimensions.x * self.to_maya_scale
-                props["bungie_mesh_primitive_box_length"] = ob.dimensions.y * self.to_maya_scale
-                props["bungie_mesh_primitive_box_height"] = ob.dimensions.z * self.to_maya_scale
-                name = "box"
-                
-        return name
+                if not self.legacy_export:
+                    origin.z = lower.z
+                props["bungie_mesh_primitive_box_width"] = dimensions.x
+                props["bungie_mesh_primitive_box_length"] = dimensions.y
+                props["bungie_mesh_primitive_box_height"] = dimensions.z
+        return origin
     
     def _setup_skylights(self, props):
         if not self.sky_lights: return props
@@ -3564,7 +4114,7 @@ class ExportScene:
         lightGen_directions = []
         lightGen_solid_angles = []
         
-        self.sky_lights.sort(key=lambda o: o.name.lower())
+        self.sky_lights.sort(key=utils.skylight_sort_key)
         
         self.sun = self.sky_lights[-1]
 
@@ -3591,8 +4141,8 @@ class ExportScene:
         
         return props
     
-    def make_default_render(self):
-        mesh = bpy.data.meshes.new("default_render")
+    def make_default_render(self, name="default_render"):
+        mesh = bpy.data.meshes.new(name)
         mesh.from_pydata(vertices=[(1, 0, 0), (0, 1, 0), (0, 0, 1)], edges=[], faces=[[0, 1, 2]])
         real_ob = bpy.data.objects.new(mesh.name, mesh)
         self.temp_objects.add(real_ob)
@@ -3601,37 +4151,17 @@ class ExportScene:
         ob.eval_ob = real_ob.evaluated_get(self.depsgraph)
         ob.data = mesh
         ob.material_slots = real_ob.material_slots
-        ob.name = "default_render"
+        ob.name = real_ob.name
         ob.matrix_world = Matrix.Identity(4)
         ob.type = 'MESH'
         ob.nwo = real_ob.nwo
-        ob.nwo.collection_region = self.default_region
+        ob.collection_region = self.default_region
         ob.nwo.collection_permutation = self.default_permutation
         ob.parent = self.main_armature
         ob.parent_type = 'OBJECT'
         self.temp_meshes.add(ob.data)
         return ob
     
-    def make_unique_name(self, base_name: str):
-        base = base_name[:32]
-
-        if base not in self.used_game_object_names:
-            self.used_game_object_names.add(base)
-            return base
-
-        counter = 1
-        while True:
-            suffix = f"_{counter}"
-            trunc_len = 32 - len(suffix)
-
-            candidate = base_name[:trunc_len] + suffix
-
-            if candidate not in self.used_game_object_names:
-                self.used_game_object_names.add(candidate)
-                return candidate
-
-            counter += 1
-
 def decorator_int(ob):
     match ob.nwo.decorator_lod:
         case "high":

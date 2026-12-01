@@ -1,6 +1,8 @@
 import os
+from contextlib import nullcontext
 from pathlib import Path
 
+from ..tags.backend import TagDocument, read_only_tags
 from ..tags.render_model import RenderModelMetadataTag
 
 from ..tools.asset_types import AssetType
@@ -56,23 +58,37 @@ class SidecarImport:
         self.designs = designs
         self.no_virtual_scene = no_virtual_scene
     
-    def setup_templates(self):
+    def setup_templates(self, template_components=()):
         match self.asset_type:
             case AssetType.MODEL:
                 templates = model_templates.copy()
                 if self.corinth:
                     templates.append('device_dispenser')
+            case AssetType.MULTI_MODEL if self.game in {'reach', 'halo4', 'halo2a'}:
+                templates = ['model', 'crate']
             case AssetType.ANIMATION:
                 templates = animation_templates.copy()
+            case AssetType.SKY if self.game in {'reach', 'halo4', 'halo2a'}:
+                templates = ['model', 'scenery']
+            case AssetType.DECORATOR_SET if self.game in {'reach', 'halo4', 'halo2a'}:
+                templates = ['decorator_set']
             case _:
                 return
 
         for template in templates:
+            if (self.asset_type == AssetType.MODEL
+                    and template in {'render_model', 'collision_model', 'physics_model', 'model_animation_graph'}
+                    and template not in template_components
+                    and not self.scene_settings.copy_referenced_tags):
+                continue
             self._set_template(template)
         
     def _set_template(self, tag_type: str, frame_event_tag=False):
         animation = tag_type == 'model_animation_graph'
-        if frame_event_tag or animation or tag_type.endswith('model') or getattr(self.scene_settings, 'output_' + tag_type):
+        sky_scenery = self.asset_type == AssetType.SKY and tag_type == 'scenery'
+        decorator = self.asset_type == AssetType.DECORATOR_SET and tag_type == 'decorator_set'
+        bulk_crate = self.asset_type == AssetType.MULTI_MODEL and tag_type == 'crate'
+        if frame_event_tag or animation or tag_type.endswith('model') or sky_scenery or decorator or bulk_crate or getattr(self.scene_settings, 'output_' + tag_type):
             if animation and self.game not in {'halo1', 'halo2', 'halo3', 'halo3odst'}:
                 self._set_template("frame_event_list", frame_event_tag=True)
                 
@@ -94,17 +110,47 @@ class SidecarImport:
                 asset_folder.mkdir(parents=True, exist_ok=True)
             full_path = Path(self.tags_dir, relative_template_path)
             if full_path.exists():
-                utils.copy_file(full_path, expected_asset_path)
+                if self.game in {'halo4', 'halo2a'} and self.asset_type == AssetType.MULTI_MODEL:
+                    if not self._seed_multi_model_template(tag_type, full_path, expected_asset_path):
+                        return
+                elif self.game in {'halo4', 'halo2a'} and self.asset_type == AssetType.SKY and tag_type in {'model', 'scenery'}:
+                    lighting_field = 'Lighting Info' if tag_type == 'model' else 'Structure Lighting Tag'
+                    with read_only_tags(), TagDocument(full_path, tags_root=self.tags_dir, game=self.game, must_exist=True) as source:
+                        source.set_reference(source.tag.root(), lighting_field, None)
+                        source.tag.write_atomic(expected_asset_path)
+                else:
+                    utils.copy_file(full_path, expected_asset_path)
                 print(f'- Loaded {tag_type} tag template')
             elif not frame_event_tag: # Don't warn about the frame event list since the user doesn't explictly specify this
                 utils.print_warning(f'Tried to set up template for {tag_type} tag but given template tag [{full_path}] does not exist')
+
+    def _seed_multi_model_template(self, tag_type, source_path, destination):
+        if tag_type == 'model':
+            with read_only_tags(), TagDocument(source_path, tags_root=self.tags_dir, game=self.game,
+                                               must_exist=True) as source:
+                source.set_reference(source.tag.root(), 'Lighting Info', None)
+                data = source.tag.write_to_bytes()
+        else:
+            data = source_path.read_bytes()
+
+        try:
+            stream = destination.open('xb')
+        except FileExistsError:
+            return False
+        try:
+            with stream:
+                stream.write(data)
+        except BaseException:
+            destination.unlink(missing_ok=True)
+            raise
+        return True
     
     def save_lighting_infos(self):
-        lighting_info_paths = [str(Path(self.tags_dir, self.relative_asset_path, f'{b}.scenario_structure_lighting_info')) for b in self.bsps]
-        for file in lighting_info_paths:
-            if Path(file).exists():
-                with open(file, 'r+b') as f:
-                    self.lighting_infos[file] = f.read()
+        names = (self.asset_name,) if self.asset_type in {AssetType.PREFAB, AssetType.MULTI_PREFAB} else self.bsps
+        for name in names:
+            path = Path(self.tags_dir, self.relative_asset_path, f'{name}.scenario_structure_lighting_info')
+            if path.is_file():
+                self.lighting_infos[path] = path.read_bytes()
     
     def restore_lighting_infos(self):
         for file, data in self.lighting_infos.items():
@@ -140,7 +186,34 @@ class SidecarImport:
                 self.import_failed = render_only_failed
                 self.error = render_only_failed_error
         else:
-            self.import_failed, self.error = utils.run_tool_sidecar(["import", self.sidecar_path, *self._get_import_flags()], self.export_settings.event_level, tool_patches=tool_patches)
+            limits = nullcontext()
+            is_cinematic = self.asset_type == AssetType.CINEMATIC
+            if self.corinth and is_cinematic and not self.export_settings.import_no_pca:
+                from .pca import cinematic_pca_compile_limits
+                limits = cinematic_pca_compile_limits(Path(utils.get_data_path(), self.sidecar_path), self.tags_dir,
+                                                     lambda: not self.import_failed)
+
+            def run_tool_import(path, flags):
+                return utils.run_tool_sidecar(
+                    ["import", path, *flags], self.export_settings.event_level, tool_patches=tool_patches)
+
+            run_import = run_tool_import
+            if self.game == 'halo2a' and is_cinematic:
+                from .halo2a_cinematic_animations import compile_actor_graphs
+
+                def run_import(path, flags):
+                    return compile_actor_graphs(
+                        path, utils.get_data_path(), self.tags_dir, flags, run_tool_import)
+
+            flags = self._get_import_flags()
+            with limits as held_clips:
+                if held_clips:
+                    from .cinematic_pca_hold import compile_with_held_pca_samples
+                    data_dir = Path(utils.get_data_path())
+                    self.import_failed, self.error = compile_with_held_pca_samples(
+                        (data_dir / self.sidecar_path).resolve(), data_dir, self.tags_dir, held_clips, flags, run_import)
+                else:
+                    self.import_failed, self.error = run_import(self.sidecar_path, flags)
         
     def _get_import_flags(self, render_only=False, collision_physics_only=False, no_animation=False):
         flags = []

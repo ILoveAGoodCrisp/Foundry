@@ -1,4 +1,7 @@
 """Select the export hierarchy retained in embedded authoring sources."""
+from hashlib import sha1
+from pathlib import PureWindowsPath
+import re
 
 BSP_TAG_KINDS = frozenset({'scenario_structure_bsp', 'structure_design', 'prefab'})
 MODEL_TAG_KINDS = frozenset({'render_model', 'collision_model', 'physics_model',
@@ -6,7 +9,55 @@ MODEL_TAG_KINDS = frozenset({'render_model', 'collision_model', 'physics_model',
 FRAME_PREFIXES = ('frame_', 'frame ', 'bip_', 'bip ', 'b_', 'b ')
 
 
-def bsp_shader_paths(document):
+def ass_instance_scope(name):
+    """Return the compiled instance name and its explicit ASS membership."""
+    match = re.match(r'^%\((\S+)\s+(\S+)\)(.*)$', name)
+    if match is None:
+        return name, None
+    return '%' + match[3].strip(), dict(region=match[2], permutations=[match[1]])
+
+
+def model_instance_scopes(placements, regions):
+    """Resolve compiled indices to names before importing an authoring scene.
+
+    A membership in multiple regions is shared, as in native render-model
+    import. A single region uses the existing editable include-list properties.
+    No compiled tag blocks are retained on Blender objects.
+    """
+    memberships = {}
+    for region in regions:
+        for permutation in region.permutations:
+            for index in permutation.instance_indices:
+                memberships.setdefault(index, {}).setdefault(region.name, []).append(permutation.name)
+    scopes = {}
+    for placement in placements:
+        membership = memberships.get(placement.index, {})
+        scope = None
+        if len(membership) == 1:
+            region, permutations = next(iter(membership.items()))
+            scope = dict(region=region, permutations=permutations)
+        scopes[placement.name.casefold()] = scope
+    return scopes
+
+
+def shader_alias_path(value):
+    """Stable H3/ODST source identity, shared by export and embedded-source import."""
+    path = PureWindowsPath(value)
+    digest = sha1(str(path).casefold().encode('utf-8')).hexdigest()[:16]
+    # End in a letter: Tool can strip trailing material-instance digits.
+    return path.with_name(f'foundry_{digest}_s{path.suffix.lower()}')
+
+
+def add_shader_path(paths, reference, game, *, include_aliases=False):
+    name, path = reference.ShortName.casefold(), reference.RelativePathWithExtension
+    paths[name] = path if paths.get(name, path) == path else ''
+    if include_aliases and game in {'halo3', 'halo3odst'}:
+        # The saved tag references originals, while its embedded ASS/JMS can
+        # still name the distinct aliases used during compilation.
+        paths[shader_alias_path(path).stem] = path
+
+
+def bsp_shader_paths(document, *, include_aliases=False):
     """Include collision-only shaders absent from the BSP's render materials."""
     field_name = 'shader' if document.game == 'halo2' else 'render method'
     paths = {}
@@ -19,9 +70,7 @@ def bsp_shader_paths(document):
                 reference = document.reference(element, field_name)
             if reference is None:
                 continue
-            name = reference.ShortName.casefold()
-            path = reference.RelativePathWithExtension
-            paths[name] = path if paths.get(name, path) == path else ''
+            add_shader_path(paths, reference, document.game, include_aliases=include_aliases)
     return paths
 
 

@@ -1,0 +1,45 @@
+<Project>
+  <PropertyGroup Condition="'$(MSBuildProjectFullPath)' == '$(MSBuildThisFileDirectory)Foundry.csproj'">
+    <FoundryArm64 Condition="'$(FoundryArm64)' == '' and '$(Configuration)' == 'Release'">true</FoundryArm64>
+    <_FoundryArmWheelsDir Condition="'$(FoundryArmWheelsDir)' == ''">$(MSBuildProjectDirectory)\output\arm64-wheels</_FoundryArmWheelsDir>
+    <_FoundryArmWheelsDir Condition="'$(FoundryArmWheelsDir)' != ''">$(FoundryArmWheelsDir)</_FoundryArmWheelsDir>
+    <FoundryExtensionRepositoryDir Condition="'$(FoundryExtensionRepositoryDir)' == ''">$(MSBuildProjectDirectory)\site\api\v1\extensions</FoundryExtensionRepositoryDir>
+    <_FoundryProgramFiles Condition="'$(ProgramW6432)' != ''">$(ProgramW6432)</_FoundryProgramFiles>
+    <_FoundryProgramFiles Condition="'$(_FoundryProgramFiles)' == ''">$(ProgramFiles)</_FoundryProgramFiles>
+    <FoundryBlenderExecutable Condition="'$(FoundryBlenderExecutable)' == ''">$(_FoundryProgramFiles)\Blender Foundation\Blender 5.3\blender.exe</FoundryBlenderExecutable>
+  </PropertyGroup>
+  <Target Name="ConfigureFoundryBlender" BeforeTargets="PreBuildEvent"
+          Condition="'$(MSBuildProjectFullPath)' == '$(MSBuildThisFileDirectory)Foundry.csproj' and '$(DesignTimeBuild)' != 'true' and '$(PreBuildEvent)' != ''">
+    <PropertyGroup>
+      <PreBuildEvent>$(PreBuildEvent.Replace('call blender --command extension server-generate', 'call &quot;$(FoundryBlenderExecutable)&quot; --command extension server-generate'))</PreBuildEvent>
+    </PropertyGroup>
+  </Target>
+  <Target Name="PrepareFoundryArm64Wheels" BeforeTargets="PreBuildEvent"
+          Condition="'$(MSBuildProjectFullPath)' == '$(MSBuildThisFileDirectory)Foundry.csproj' and '$(DesignTimeBuild)' != 'true' and '$(FoundryArm64)' != 'false'">
+    <ItemGroup>
+      <_FoundryArmWheel Include="$(_FoundryArmWheelsDir)\blam_tags-*-win_arm64.whl;$(_FoundryArmWheelsDir)\foundry_granny-*-win_arm64.whl" />
+    </ItemGroup>
+    <PropertyGroup>
+      <FoundryArm64 Condition="'$(FoundryArm64)' == '' and ('$(FoundryArmWheelsDir)' != '' or '@(_FoundryArmWheel)' != '')">true</FoundryArm64>
+    </PropertyGroup>
+    <Exec Condition="'$(FoundryArm64)' == 'true'" WorkingDirectory="$(MSBuildProjectDirectory)"
+          CustomErrorRegularExpression="^(Foundry ARM64 build error:|[A-Za-z]+Error:)"
+          Command="python &quot;$(MSBuildProjectDirectory)\scripts\build_foundry_arm64.py&quot; ensure-wheels --blam-tags=&quot;$(FoundryBlamTagsSource)&quot; --python-libs=&quot;$(FoundryArmPythonLibDir)&quot; --output &quot;$(_FoundryArmWheelsDir)\.&quot;" />
+    <PropertyGroup Condition="'$(FoundryArm64)' == 'true'">
+      <!-- Keep the existing native plugin and manifest preparation. Package the repository once. -->
+      <_FoundryZipCommand>call python &quot;$(SolutionDir)blender\build\create_zip.py&quot;</_FoundryZipCommand>
+      <_FoundryZipCommandOffset>$(PreBuildEvent.IndexOf('$(_FoundryZipCommand)'))</_FoundryZipCommandOffset>
+    </PropertyGroup>
+    <Error Condition="'$(FoundryArm64)' == 'true' and '$(_FoundryZipCommandOffset)' == '-1'"
+           Text="Could not locate Foundry's extension packaging command in the pre-build event." />
+    <PropertyGroup Condition="'$(FoundryArm64)' == 'true'">
+      <PreBuildEvent>$(PreBuildEvent.Substring(0, $(_FoundryZipCommandOffset)))</PreBuildEvent>
+    </PropertyGroup>
+  </Target>
+  <Target Name="PackageFoundryForWindowsArm64" AfterTargets="PreBuildEvent"
+          Condition="'$(MSBuildProjectFullPath)' == '$(MSBuildThisFileDirectory)Foundry.csproj' and '$(DesignTimeBuild)' != 'true' and '$(FoundryArm64)' == 'true'">
+    <Exec WorkingDirectory="$(MSBuildProjectDirectory)"
+          CustomErrorRegularExpression="^(Foundry ARM64 build error:|[A-Za-z]+Error:)"
+          Command="python &quot;$(MSBuildProjectDirectory)\scripts\build_foundry_arm64.py&quot; package --build-native --blender &quot;$(FoundryBlenderExecutable)&quot; --arm-wheels &quot;$(_FoundryArmWheelsDir)\.&quot; --output &quot;$(FoundryExtensionRepositoryDir)\.&quot;" />
+  </Target>
+</Project>

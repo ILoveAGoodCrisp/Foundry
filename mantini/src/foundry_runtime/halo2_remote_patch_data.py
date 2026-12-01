@@ -1,0 +1,123 @@
+"""Exact x86 H2 Tag Test/Sapien builds from both supplied installations.
+
+RVAs are whole-file-hash verified before process-only installation.
+"""
+
+PROFILES = {
+    # H2EK/halo2_tag_test.exe
+    'd0b71186d3948c48ddd02e2ccb88fa13e77e25a3d8f7fa60922f23a2a0073e36': {
+        'game': 'halo2', 'tool': 'tag_test', 'play': False,
+        'create': 0x4292a0,
+        'connect': 0x428a40,
+        'poll': 0x428cc0,
+        'delete': 0x4296f0,
+        'update': 0x363780,
+        'update_call': 0x24e05,
+        'endpoint': 0x1096440,
+        'disconnect': 0x363580,
+        'allowlist': 0, 'allowlist_lea': 0, 'allowlist_count': 0,
+        'read_assert': 0, 'write_assert': 0, 'assertion': 0, 'result_site': 0,
+    },
+    # H2EK/sapien.exe
+    '9bc9bf6e325b84ba055f744b34c0e1104b0bb34de5d3ad9afe381af0c6549cfe': {
+        'game': 'halo2', 'tool': 'sapien', 'play': False,
+        'create': 0x510130,
+        'connect': 0x50f8d0,
+        'poll': 0x50fb50,
+        'delete': 0x510580,
+        'update': 0x4a35a0,
+        'update_call': 0x16e985,
+        'endpoint': 0x11e4200,
+        'disconnect': 0x4a33a0,
+        'allowlist': 0, 'allowlist_lea': 0, 'allowlist_count': 0,
+        'read_assert': 0, 'write_assert': 0, 'assertion': 0, 'result_site': 0,
+    },
+    # H2EKHalo/halo2_tag_test.exe
+    'c29f416780aec399c2412f708c32ccc10e6d6dae90a39400702e9ed9830ce35a': {
+        'game': 'halo2', 'tool': 'tag_test', 'play': False,
+        'create': 0x4de5e0,
+        'connect': 0x4ddb50,
+        'poll': 0x4dddd0,
+        'delete': 0x4dea30,
+        'update': 0x4052a0,
+        'update_call': 0x3913d,
+        'endpoint': 0x113ac30,
+        'disconnect': 0x4050a0,
+        'allowlist': 0, 'allowlist_lea': 0, 'allowlist_count': 0,
+        'read_assert': 0, 'write_assert': 0, 'assertion': 0, 'result_site': 0,
+    },
+    # H2EKHalo/sapien.exe
+    'ada90269ad2952e9c05b1b58ff731fd6674fffff24368f27c64a37a27d5386da': {
+        'game': 'halo2', 'tool': 'sapien', 'play': False,
+        'create': 0x5269d0,
+        'connect': 0x526170,
+        'poll': 0x5263f0,
+        'delete': 0x526e20,
+        'update': 0x4becc0,
+        'update_call': 0x1986ed,
+        'endpoint': 0x1140cc8,
+        'disconnect': 0x4beac0,
+        'allowlist': 0, 'allowlist_lea': 0, 'allowlist_count': 0,
+        'read_assert': 0, 'write_assert': 0, 'assertion': 0, 'result_site': 0,
+    },
+}
+
+# Runtime offsets differ between installations, even for the same tool role.
+RUNTIME = {
+    'd0b71186d3948c48ddd02e2ccb88fa13e77e25a3d8f7fa60922f23a2a0073e36': {
+        'handler': 0x6c6590,
+        'handler_call': 0x363c98,
+        'game_ready': 0x69360,
+        'eval_call': 0x18c9a0,
+        'evaluate': 0x189dd0,
+        'syntax_pool': 0xc28d18,
+        'thread_pool': 0xc87528,
+        'datum_get': 0xa24f0,
+        'cleanup_call': 0x18d964,
+        'cleanup': 0x18d3f0,
+        'send': 0x3641e0,
+        'send_call': 0x364187,
+    },
+    '9bc9bf6e325b84ba055f744b34c0e1104b0bb34de5d3ad9afe381af0c6549cfe': {
+        'handler': 0x75db00,
+        'handler_call': 0x4a3ab8,
+        'game_ready': 0x1e7790,
+        'eval_call': 0x264da0,
+        'evaluate': 0x2621d0,
+        'syntax_pool': 0xcf2c08,
+        'thread_pool': 0xda0f18,
+        'datum_get': 0x20bda0,
+        'cleanup_call': 0x265d64,
+        'cleanup': 0x2657f0,
+        'send': 0x4a4000,
+        'send_call': 0x4a3fa7,
+    },
+    'c29f416780aec399c2412f708c32ccc10e6d6dae90a39400702e9ed9830ce35a': {
+        'handler': 0x7dc3e0,
+        'handler_call': 0x4056b8,
+        'game_ready': 0x7c450,
+        'eval_call': 0x1d2cf0,
+        'evaluate': 0x1cffe0,
+        'syntax_pool': 0xcca948,
+        'thread_pool': 0xd2d8a8,
+        'datum_get': 0xbfe70,
+        'cleanup_call': 0x1d3d54,
+        'cleanup': 0x1d37e0,
+        'send': 0x405c00,
+        'send_call': 0x405ba7,
+    },
+    'ada90269ad2952e9c05b1b58ff731fd6674fffff24368f27c64a37a27d5386da': {
+        'handler': 0x7689f0,
+        'handler_call': 0x4bf0d8,
+        'game_ready': 0x2088e0,
+        'eval_call': 0x27f7a0,
+        'evaluate': 0x27cbc0,
+        'syntax_pool': 0xc264e0,
+        'thread_pool': 0xd140b0,
+        'datum_get': 0x22bfa0,
+        'cleanup_call': 0x280764,
+        'cleanup': 0x2801f0,
+        'send': 0x4bf620,
+        'send_call': 0x4bf5c7,
+    },
+}

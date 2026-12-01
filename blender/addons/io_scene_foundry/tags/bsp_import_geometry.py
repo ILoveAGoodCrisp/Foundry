@@ -346,7 +346,8 @@ def recover_mapped_collision(collision_mesh, render_meshes, tolerance):
     return recovered
 
 def retriangulate_render_slivers(mesh, tolerance, *, collision_only=False,
-                                relative_tolerance=0, respect_shading=True):
+                                relative_tolerance=0, respect_shading=True,
+                                allow_small_normal_differences=False):
     """Replace bad diagonals without moving vertices or crossing data seams.
 
     Compiled render triangles can be nearly collinear, even though
@@ -357,7 +358,11 @@ def retriangulate_render_slivers(mesh, tolerance, *, collision_only=False,
     render-only and collision-only alternatives. Non-rendered seam surfaces
     may ignore shading discontinuities with respect_shading=False; their
     existing corner data and perimeter still survive the diagonal replacement.
+    A closed stock shell may relax the normal check on an exceptionally thin
+    triangle when both replacements have substantially better conditioning.
     """
+    if not mesh.polygons:
+        return 0
     bm = bmesh.new()
     changed = 0
     try:
@@ -368,9 +373,10 @@ def retriangulate_render_slivers(mesh, tolerance, *, collision_only=False,
         attributes = [a for a in mesh.attributes if a.domain == 'FACE'
                       and not a.name.startswith(('.', 'ln'))
                       and a.data_type in {'BOOLEAN', 'INT', 'FLOAT'}]
-        identities = {f: (f.material_index, tuple(a.data[f.index].value for a in attributes))
-                      for f in bm.faces}
+        identities = {f: (f.material_index, f.smooth if respect_shading and not collision_only else None,
+                          tuple(a.data[f.index].value for a in attributes)) for f in bm.faces}
         uv_layers = list(bm.loops.layers.uv.values())
+        color_layers = [*bm.loops.layers.color.values(), *bm.loops.layers.float_color.values()]
         excluded = {f for f in bm.faces for prop in mesh.nwo.face_props
                     if (prop.type == 'face_mode' and prop.face_mode not in
                         ({'normal', 'collision_only'} if collision_only else {'normal'})
@@ -425,15 +431,26 @@ def retriangulate_render_slivers(mesh, tolerance, *, collision_only=False,
                 quality = min(altitude([v.co for v in t]) for t in triangles)
                 if quality < max(tolerance * 2, old_altitude * 4):
                     continue
+                # A difference under 0.5 degrees can come from the compiled
+                # split normals. Treat it as a smooth junction only when the
+                # thin face has a clear, nearly coplanar replacement.
+                normal_limit = 1e-3
+                if (allow_small_normal_differences and old_altitude <= tolerance
+                        and quality >= old_altitude * 16
+                        and all(n.normalized().dot(other.normal) >= 0.99996 for n in normals)):
+                    normal_limit = 0.0087
                 loops = {l.vert: l for l in other.loops}
                 compatible = True
                 for l in face.loops:
                     previous = loops.get(l.vert)
                     if previous is not None:
-                        if respect_shading and not collision_only and any((l[layer].uv-previous[layer].uv).length > 1e-5 for layer in uv_layers):
-                            compatible = False
-                        if respect_shading and not collision_only and preserve_normals and (normal(l)-normal(previous)).length > 1e-3:
-                            compatible = False
+                        if respect_shading and not collision_only:
+                            if any((l[layer].uv - previous[layer].uv).length > 1e-5 for layer in uv_layers):
+                                compatible = False
+                            if any(tuple(l[layer]) != tuple(previous[layer]) for layer in color_layers):
+                                compatible = False
+                            if preserve_normals and (normal(l) - normal(previous)).length > normal_limit:
+                                compatible = False
                     else:
                         loops[l.vert] = l
                 choices.append((compatible, quality, other, edge, triangles, loops))

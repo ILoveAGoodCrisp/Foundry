@@ -107,13 +107,9 @@ class MetadataEmitter:
                 values = tuple(data)
                 if len(values) >= 2**31:
                     raise BinaryWriteError('Metadata array count exceeds signed int32')
-                if kind is ValueKind.VARIANT_ARRAY:
-                    element_schema = self.registry.resolve('Variant')
-                else:
-                    element_schema = self.registry.metadata(values[0]) if values else None
-                self.builder.reference(address, self.emitter.emit(element_schema) if element_schema else None)
-                source.block.pack(offset + 8, '<i', len(values))
-                self.builder.reference(Address(source.block, offset + 12),
+                element_schema = self.registry.resolve(field.member.reference)
+                source.block.pack(offset, '<i', len(values))
+                self.builder.reference(Address(source.block, offset + 4),
                     self._array(values, kind, element_schema) if values else None)
             else:
                 raise BinaryWriteError('Unsupported metadata payload kind')

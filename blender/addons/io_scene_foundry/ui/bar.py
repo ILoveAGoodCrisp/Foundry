@@ -5,7 +5,7 @@ import bpy
 from ..constants import VALID_MESHES
 
 from ..tools.halo_export import export_quick, export
-from ..tools.game_launcher_options import LEGACY_PRUNING_COMMANDS, LEGACY_SETTINGS
+from ..tools.game_launcher_options import EVENT_FILTER_GAMES, LEGACY_PRUNING_COMMANDS, LEGACY_SETTINGS
 
 from ..tags.lightmapper_globals import LightmapperGlobalsTag
 
@@ -58,7 +58,7 @@ def display_fading_text(text, position=(200, 200), size=50, fade_in_start=1, fad
     
 class NWO_OT_StartFoundry(bpy.types.Operator):
     bl_idname = "nwo.launch_foundry"
-    bl_label = "Load Foundry Panel"
+    bl_label = "Initialize Foundry Scene"
     bl_description = "Initialize Foundry's scene defaults and open its panel"
     bl_options = {"UNDO"}
     
@@ -69,7 +69,34 @@ class NWO_OT_StartFoundry(bpy.types.Operator):
     def execute(self, context):
         startup.initialize_foundry(context)
         return {"FINISHED"}
-    
+
+
+class NWO_OT_RegisterSceneSets(bpy.types.Operator):
+    bl_idname = 'nwo.register_scene_sets'
+    bl_label = 'Register Imported Regions and Permutations'
+    bl_description = 'Add missing region and permutation names from this scene without changing its objects'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        collections = [context.scene.collection, *context.scene.collection.children_recursive]
+        startup.add_imported_sets([*context.scene.objects, *collections])
+        return {'FINISHED'}
+
+
+class NWO_OT_UnlinkInstanceProxies(bpy.types.Operator):
+    bl_idname = 'nwo.unlink_instance_proxies'
+    bl_label = 'Unlink Instance Proxy Objects'
+    bl_description = 'Unlink local proxy objects visible in this view layer from all collections; retain their datablocks'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        proxies = [ob for ob in context.view_layer.objects if ob.nwo.proxy_type and ob.library is None]
+        for ob in proxies:
+            utils.unlink(ob)
+        utils.get_scene_props().instance_proxy_running = False
+        self.report({'INFO'}, f'Unlinked {len(proxies)} proxy objects')
+        return {'FINISHED'}
+
 class NWO_OT_ReloadIcons(bpy.types.Operator):
     bl_idname = "nwo.reload_icons"
     bl_label = "Reload Foundry Icons"
@@ -82,14 +109,17 @@ class NWO_OT_ReloadIcons(bpy.types.Operator):
 
     def execute(self, context):
         try:
-            icons.load_all_icons(force_reload=True)
+            complete = icons.load_all_icons(force_reload=True)
             for window in context.window_manager.windows:
                 screen = window.screen
                 if not screen:
                     continue
                 for area in screen.areas:
                     area.tag_redraw()
-            self.report({"INFO"}, "Foundry icons reloaded")
+            if complete:
+                self.report({"INFO"}, "Foundry icons reloaded")
+            else:
+                self.report({"WARNING"}, "Some Foundry icons could not load; retrying automatically")
             return {"FINISHED"}
         except Exception as ex:
             self.report({"WARNING"}, f"Could not reload Foundry icons: {ex}")
@@ -190,12 +220,41 @@ class NWO_HaloLauncherGameSettings(bpy.types.Panel):
         col = flow.column()
         row = col.row()
         row.prop(scene_nwo_halo_launcher, "game_default", expand=True)
+        from .. import features
+        if features.LIVE_VIEW:
+            col.prop(scene_nwo_halo_launcher, 'live_view', toggle=True,
+                     text='Live View' if features.REACH_SAPIEN_LIVE_VIEW else 'TagTest Live View')
         draw_game_launcher_settings(scene_nwo_halo_launcher, col)
+        if features.LIVE_VIEW and scene_nwo_halo_launcher.live_view:
+            from ..tools.game_view_launch import draw_launch_settings
+            col.separator()
+            draw_launch_settings(col, context, show_game_settings=False,show_host=False,show_camera=False)
 
-def draw_game_launcher_settings(scene_nwo_halo_launcher, col):
+def draw_game_launcher_settings(scene_nwo_halo_launcher, col, *, is_sapien=False):
     game = utils.project_game_for_mcc(bpy.context)
+    if not is_sapien:
+        prefs = utils.get_prefs()
+        col.prop(prefs, 'mcc_profile_on_launch')
+        if not prefs.mcc_profile_on_launch:
+            from ..tools.tagtest_profiles import draw as draw_tagtest_profiles
+            draw_tagtest_profiles(col, scene_nwo_halo_launcher)
+    col.prop(scene_nwo_halo_launcher, 'run_in_background')
+    col.prop(scene_nwo_halo_launcher, 'start_mouse_unlocked')
+    if not is_sapien:
+        col.prop(scene_nwo_halo_launcher, 'difficulty')
+        row = col.row()
+        row.enabled = scene_nwo_halo_launcher.game_default != 'main_menu'
+        row.prop(scene_nwo_halo_launcher, 'coop_players')
+    if game == 'HaloReach':
+        col.prop(scene_nwo_halo_launcher, 'reach_font_scale')
     if game in LEGACY_SETTINGS:
         # Use the selected project, rather than the Reach/H4 engine split.
+        if game == 'Halo1':
+            col.prop(scene_nwo_halo_launcher, 'h1_tag_reload')
+            if not is_sapien:
+                col.prop(scene_nwo_halo_launcher, 'h1_fresh_save')
+        if game in {'Halo1', 'Halo2', 'Halo3', 'Halo3ODST'}:
+            col.prop(scene_nwo_halo_launcher, 'enable_haloscript')
         for prop in ("use_play", "insertion_point_index", "initial_zone_set",
                      "custom_functions", "show_debugging", "run_game_scripts", "forge"):
             if prop in LEGACY_SETTINGS[game]:
@@ -203,6 +262,8 @@ def draw_game_launcher_settings(scene_nwo_halo_launcher, col):
         return
     row = col.row()
     row.prop(scene_nwo_halo_launcher, "use_play")
+    if game in {'HaloReach', 'Halo4', 'Halo2A'}:
+        col.prop(scene_nwo_halo_launcher, 'enable_haloscript')
     col.separator()
     col.prop(scene_nwo_halo_launcher, "insertion_point_index")
     col.prop(scene_nwo_halo_launcher, "initial_zone_set")
@@ -212,6 +273,8 @@ def draw_game_launcher_settings(scene_nwo_halo_launcher, col):
     
     col.separator()
     col.prop(scene_nwo_halo_launcher, "show_debugging")
+    if game in EVENT_FILTER_GAMES:
+        col.prop(scene_nwo_halo_launcher, "filter_debug_events")
     col.separator()
 
     col.prop(scene_nwo_halo_launcher, "run_game_scripts")
@@ -503,6 +566,8 @@ class NWO_HaloExportSettings(bpy.types.Panel):
             col.prop(scene_nwo_export, "event_level", text="")
         if asset_type == 'camera_track_set':
             return
+        draw_halo1_model_type(col, scene_nwo, scene_nwo_export,
+                             project.game if project else None)
         if utils.uses_legacy_export(scene_nwo.scene_project) and not halo1:
             col.prop(scene_nwo_export, "legacy_generate_checksum")
             if not scene_nwo_export.legacy_generate_checksum:
@@ -511,6 +576,8 @@ class NWO_HaloExportSettings(bpy.types.Panel):
         if scenario and project and project.game == 'halo2':
             col.prop(scene_nwo_export, "import_wrl")
         render = utils.poll_ui(("model", "sky"))
+        if asset_type in {'model', 'sky'} and project and project.game in {'reach', 'halo4', 'halo2a'}:
+            col.prop(scene_nwo_export, "generate_imposter")
         scenario_lightmap = (h4 and render) or scenario
         if (render and not halo1) or scenario:
             if scenario:
@@ -525,25 +592,40 @@ class NWO_HaloExportSettings(bpy.types.Panel):
             col.prop(scene_nwo_export, "lightmap_structure", text=lighting_name)
             if scene_nwo_export.lightmap_structure and scenario_lightmap:
                 if asset_type == "scenario":
-                    if halo1:
-                        draw_halo1_lightmap_settings(col, scene_nwo_export)
-                    elif h4:
-                        col.prop(scene_nwo_export, "lightmap_quality_h4")
-                    else:
-                        col.prop(scene_nwo_export, "lightmap_quality")
-                    if utils.supports_game_feature('lightmap_region') and (not h4 or scene_nwo_export.lightmap_quality_h4 in {'__custom__', '__asset__'}):
-                        col.prop(scene_nwo_export, "lightmap_region")
-                    col.prop(scene_nwo_export, "lightmap_all_bsps")
-                    if not scene_nwo_export.lightmap_all_bsps:
-                        col.prop(scene_nwo_export, "lightmap_specific_bsp")
-                    if not h4 and not halo1:
-                        col.prop(scene_nwo_export, "lightmap_threads")
+                    draw_lightmap_settings(col, scene_nwo_export)
+
+
+def draw_halo1_model_type(layout, scene, export, game):
+    if (game == 'halo1' and utils.get_prefs().halo1_use_invader
+            and scene.asset_type in {'model', 'sky', 'multi_model', 'animation', 'single_animation'}):
+        layout.prop(export, 'halo1_model_type', expand=True)
 
 
 def draw_halo1_lightmap_settings(layout, export):
     layout.prop(export, "lightmap_quality_h1")
     layout.prop(export, "lightmap_stop_threshold_h1")
     layout.prop(export, "lightmap_noassert_h1")
+
+
+def draw_lightmap_settings(layout, settings, *, bsp_settings=None, region_settings=None):
+    game = utils.get_game(use_external=False)
+    corinth = utils.is_corinth()
+    if game == 'halo1':
+        draw_halo1_lightmap_settings(layout, settings)
+    else:
+        layout.prop(settings, "lightmap_quality_h4" if corinth else "lightmap_quality")
+    if region_settings is not None:
+        if utils.supports_game_feature('lightmap_tag_regions'):
+            layout.prop(region_settings, "lightmap_region")
+    elif utils.supports_game_feature('lightmap_region') and (
+            not corinth or settings.lightmap_quality_h4 in {'__custom__', '__asset__'}):
+        layout.prop(settings, "lightmap_region")
+    bsp_settings = settings if bsp_settings is None else bsp_settings
+    layout.prop(bsp_settings, "lightmap_all_bsps")
+    if not bsp_settings.lightmap_all_bsps:
+        layout.prop(bsp_settings, "lightmap_specific_bsp")
+    if not corinth and game != 'halo1':
+        layout.prop(settings, "lightmap_threads")
 
 
 class NWO_HaloExportSettingsScope(bpy.types.Panel):
@@ -572,6 +654,10 @@ class NWO_HaloExportSettingsScope(bpy.types.Panel):
         workflow.draw_export_scope_details(layout, scene_nwo, scene_nwo_export, context)
         if scene_nwo.asset_type == 'camera_track_set':
             layout.prop(scene_nwo_export, "camera_track_scope", expand=True)
+            return
+        from ..tools.asset_types import is_camera_animation_graph
+        if is_camera_animation_graph(scene_nwo):
+            layout.prop(scene_nwo_export, "export_animations", expand=True)
             return
         project = utils.get_project(scene_nwo.scene_project)
         game = project.game if project else 'reach'
@@ -639,7 +725,10 @@ class NWO_HaloExportSettingsFlags(bpy.types.Panel):
 
     @classmethod
     def poll(self, context):
+        from ..tools.asset_types import is_camera_animation_graph
         scene_nwo = utils.get_scene_props()
+        if is_camera_animation_graph(scene_nwo):
+            return False
         project = utils.get_project(scene_nwo.scene_project)
         game = project.game if project else 'reach'
         if game == 'halo1':
@@ -786,6 +875,8 @@ class NWO_HaloExportCoordinateSystem(bpy.types.Panel):
         col.prop(scene_nwo, 'scale', text='Scale')
         col.prop(scene_nwo, "forward_direction", text="Forward")
         col.prop(scene_nwo_export, "granny_mirror")
+        col.prop(scene_nwo, "export_visible_only")
+        col.prop(scene_nwo, "export_selected_only")
                 
 class NWO_HaloExportGranny(bpy.types.Panel):
     bl_label = "GR2 Debug Settings"
@@ -965,6 +1056,16 @@ class NWO_HaloExportPropertiesGroup(bpy.types.PropertyGroup):
         default=False, options=set(),
     )
 
+    halo1_model_type: bpy.props.EnumProperty(
+        name="Model Tag Type",
+        description="Model tag format created by Invader for Halo 1",
+        items=[
+            ('gbxmodel', 'gbxmodel', 'Create a gbxmodel tag'),
+            ('model', 'model', 'Create a model tag'),
+        ],
+        default='gbxmodel', options=set(),
+    )
+
     legacy_maya_order: bpy.props.BoolProperty(
         name="Use Maya Sorting",
         description="Use H1 Maya biped child/sibling ordering for both JMS and JMA exports",
@@ -1040,6 +1141,13 @@ class NWO_HaloExportPropertiesGroup(bpy.types.PropertyGroup):
     # )
     lightmap_structure: bpy.props.BoolProperty(
         name="Burn Lighting",
+        default=False,
+        options=set(),
+    )
+
+    generate_imposter: bpy.props.BoolProperty(
+        name="Generate Imposter Model",
+        description="Run the object imposter tool on this asset after tag post-processing (Full or Tags export)",
         default=False,
         options=set(),
     )
@@ -1287,26 +1395,6 @@ class NWO_HaloExportPropertiesGroup(bpy.types.PropertyGroup):
     #     options=set(),
     # )
 
-    # def get_show_output(self):
-    #     global is_blender_startup
-    #     if is_blender_startup:
-    #         print("Startup check")
-    #         is_blender_startup = False
-    #         file_path = os.path.join(bpy.app.tempdir, "foundry_output.txt")
-    #         if file_exists(file_path):
-    #             with open(file_path, "r") as f:
-    #                 state = f.read()
-
-    #             if state == "True":
-    #                 return True
-    #             else:
-    #                 return False
-
-    #     return self.get("show_output", False)
-
-    # def set_show_output(self, value):
-    #     self["show_output"] = value
-    
     preserve_non_asset_bsps: bpy.props.BoolProperty(
         name="Preserve Non-Asset BSPs",
         description="Keep existing scenario BSP references that are not part of this asset when exporting",
@@ -1319,16 +1407,11 @@ class NWO_HaloExportPropertiesGroup(bpy.types.PropertyGroup):
         default=True,
     )
 
-    def update_show_output(self, context):
-        utils.foundry_output_state = self.show_output
-
     show_output: bpy.props.BoolProperty(
         name="Open Output on Export",
         description="Select whether the Foundry Output window should open at export",
+        default=True,
         options=set(),
-        # get=get_show_output,
-        # set=set_show_output,
-        update=update_show_output,
     )
 
     # keep_fbx: bpy.props.BoolProperty(
@@ -1578,40 +1661,56 @@ def foundry_toolbar(layout, context, *, standalone=False):
 
         sub0 = row.row(align=True)
         
-        single_animation = utils.nwo_asset_type() == 'single_animation'
-        child_animation = nwo.is_child_asset and nwo.asset_type == 'animation'
+        from ..tools.scenario import scenario_save, workspaces
+        if not scenario_save.draw_toolbar(sub0, context, icons_only):
+            single_animation = utils.nwo_asset_type() == 'single_animation'
+            child_animation = nwo.is_child_asset and nwo.asset_type == 'animation'
         
-        if nwo.is_child_asset:
-            sub0.operator("nwo.open_parent_asset", text="" if icons_only else "Open Parent Blend", icon='BLENDER')
-            if single_animation or child_animation:
-                sub0 = row.row(align=True)
+            if nwo.is_child_asset:
+                sub0.operator("nwo.open_parent_asset", text="" if icons_only else "Open Parent Blend", icon='BLENDER')
+                if single_animation or child_animation:
+                    sub0 = row.row(align=True)
         
-        if single_animation or child_animation or not nwo.is_child_asset:
-            if single_animation or child_animation or (nwo.is_valid_asset and nwo.asset_type != 'resource'):
-                sub0.operator(
-                    "nwo.export_quick",
-                    text="" if icons_only else "Export",
-                    icon_value=get_icon_id("quick_export"),
-                )
-                _draw_toolbar_popover(sub0, "NWO_PT_HaloExportSettings")
-            elif nwo.sidecar_path:
-                sub0.operator(
-                    "nwo.new_asset",
-                    text="" if icons_only else f"Copy {nwo.asset_name}",
-                    icon_value=get_icon_id("halo_asset"),
-                ) 
-            else:
-                sub0.operator(
-                    "nwo.new_asset",
-                    text="" if icons_only else "New Asset",
-                    icon_value=get_icon_id("halo_asset"),
-                ) 
+            if single_animation or child_animation or not nwo.is_child_asset:
+                if single_animation or child_animation or (nwo.is_valid_asset and nwo.asset_type != 'resource'):
+                    sub0.operator(
+                        "nwo.export_quick",
+                        text="" if icons_only else "Export",
+                        icon_value=get_icon_id("quick_export"),
+                    )
+                    _draw_toolbar_popover(sub0, "NWO_PT_HaloExportSettings")
+                elif nwo.sidecar_path:
+                    sub0.operator(
+                        "nwo.new_asset",
+                        text="" if icons_only else f"Copy {nwo.asset_name}",
+                        icon_value=get_icon_id("halo_asset"),
+                    )
+                else:
+                    sub0.operator(
+                        "nwo.new_asset",
+                        text="" if icons_only else "New Asset",
+                        icon_value=get_icon_id("halo_asset"),
+                    )
+        from .. import features
+        from ..tools import game_view
+        launcher = utils.get_launcher_props() if features.LIVE_VIEW else None
+        view = game_view._live
+        if (launcher is not None and launcher.live_view
+                and (features.TAGTEST_LIVE_VIEW_EDITING or features.REACH_SAPIEN_LIVE_VIEW)
+                and utils.get_game() == 'reach' and hasattr(context.window_manager, 'nwo_objective_browser')):
+            workspace = row.row(align=True)
+            if workspaces.mode(context.workspace) and workspaces.return_workspace(context.window) is not None:
+                workspace.operator('nwo.scenario_workspace_back', text='', icon='LOOP_BACK')
+            if view is None or not game_view.gameplay_preview(view.session):
+                workspace.menu('NWO_MT_ScenarioWorkspaces', text='' if icons_only else 'Workspaces', icon='WORKSPACE')
         sub1 = row.row(align=True)
         sub1.operator(
             "nwo.launch_sapien",
             text="" if icons_only else "Sapien",
             icon_value=get_icon_id("sapien"),
         )
+        if launcher is not None:
+            sub1.prop(launcher, 'live_view', text='', icon='VIEW3D', toggle=True)
         sub1.operator(
             "nwo.launch_tagtest",
             text="" if icons_only else "Tag Test",
@@ -1650,6 +1749,8 @@ def foundry_toolbar(layout, context, *, standalone=False):
         
 def menu_func_import(self, context):
     self.layout.operator("nwo.foundry_import", text="Halo File Import")
+    if utils.get_game() in {'halo1', 'halo2'}:
+        self.layout.operator('nwo.import_classic_cinematic')
 
 def menu_func_animation_search(self, context):
     # Expose these tools to F3 without adding buttons to the regular menus.
@@ -1666,3 +1767,6 @@ def menu_func_external_data(self, context):
     layout.separator()
     layout.operator_context = 'INVOKE_DEFAULT'
     layout.operator("nwo.find_foundry_shader_nodes")
+    layout.operator('nwo.launch_foundry')
+    layout.operator('nwo.register_scene_sets')
+    layout.operator('nwo.unlink_instance_proxies')

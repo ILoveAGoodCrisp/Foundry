@@ -86,6 +86,7 @@ def create_grid_shader(path, bitmap_path, game):
             # Initialize options from this kit's render-method definition.
             # H3, ODST and Reach do not have the same option count/layout.
             with ShaderTag(path=path, tag_must_exist=False) as shader:
+                shader.required_field(shader.tag.root(), 'material name').set('hard_terrain_concrete')
                 method = shader.required_field(shader.tag.root(), 'render_method').as_struct()
                 parameter = shader.block(method, 'parameters')
                 parameter = parameter[parameter.add()]
@@ -100,6 +101,7 @@ def create_grid_shader(path, bitmap_path, game):
                 if game == 'halo1':
                     _halo1_shader(shader, root, bitmap_path)
                 elif game == 'halo2':
+                    shader.required_field(root, 'material name').set('hard_terrain_concrete')
                     template = Path('shaders/shader_templates/opaque/tex_bump.shader_template')
                     if not (tags / template).is_file():
                         raise FileNotFoundError(f'Grid Materials require {template}')
@@ -115,6 +117,7 @@ def create_grid_shader(path, bitmap_path, game):
                         shader.required_field(parameter, 'name').set(name)
                         shader.required_field(parameter, 'type').set('color')
                 else:
+                    shader.required_field(root, 'physics material name').set('hard_terrain_concrete')
                     material_shader = Path('shaders/material_shaders/materials/srf_lambert.material_shader')
                     if not (tags / material_shader).is_file():
                         raise FileNotFoundError(f'Grid Materials require {material_shader}')
@@ -145,6 +148,7 @@ def _halo1_shader(shader, root, bitmap_path):
         field = shader.required_field(struct, name)
         field.set(type(field.value)(1., 1., 1.))
 
+    shader.required_field(child('physics'), 'material type').set('stone')
     white(child('radiosity'), 'tint color')
     if shader.system_path.suffix == '.shader_environment':
         diffuse = child('diffuse')

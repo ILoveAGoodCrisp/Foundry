@@ -2,6 +2,8 @@
 
 """Handles the creation and maintenance of instance proxy objects - physics, collision & cookie cutters"""
 
+import sysconfig
+
 import bmesh
 import bpy
 from ..tools.property_apply import apply_props_material
@@ -168,7 +170,12 @@ def run_coacd(context, active_ob, settings, log_level="warn"):
     """Decompose an object's evaluated mesh and return (parts, elapsed_seconds)."""
     from time import perf_counter
 
-    import coacd
+    try:
+        import coacd
+    except ImportError as error:
+        if sysconfig.get_platform() == "win-arm64":
+            raise ImportError("CoACD convex decomposition requires x64 Blender.") from error
+        raise ImportError("CoACD module not found. Please rebuild the extension with build_extension.py") from error
     import numpy as np
 
     eval_ob = active_ob.evaluated_get(context.evaluated_depsgraph_get())
@@ -556,8 +563,8 @@ class NWO_ProxyInstanceNew(bpy.types.Operator):
                 f"(CoACD {decomposition_time:.2f}s, proxies {proxy_time:.2f}s)."
             )
 
-        except ImportError:
-            self.report({'ERROR'}, "CoACD module not found. Please rebuild the extension with build_extension.py")
+        except ImportError as error:
+            self.report({'ERROR'}, str(error))
             return {'CANCELLED'}
         except Exception as e:
             parent_nwo = active_ob.data.nwo

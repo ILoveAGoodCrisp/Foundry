@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 import bpy
 from .. import utils
-from ..material_shader_library import group_name
+from ..rendering.material_shader_library import group_name
 
 SHADER_LIBRARIES = {
     'halo1': ('h1_nodes.blend', 'foundry_h1.'),
@@ -18,6 +18,19 @@ SHADER_LIBRARIES = {
 SEARCHABLE_SHADER_GAMES = {'halo2', 'halo4', 'halo2a'}
 # Keep dynamic enum strings alive, and scope catalogs to their game and project.
 _node_items = {}
+
+
+def draw_texture_source(self, context):
+    from ..tools.texture_source import SUPPORTED_GAMES, TEXTURE_NODES, is_camera
+    node = context.active_node
+    space = context.space_data
+    if (space is None or space.tree_type != 'ShaderNodeTree'
+            or space.shader_type != 'OBJECT' or node is None or node.type not in TEXTURE_NODES
+            or utils.get_game(context.scene.nwo.scene_project) not in SUPPORTED_GAMES):
+        return
+    self.layout.prop(node, 'nwo_texture_source')
+    if is_camera(node):
+        self.layout.label(text='Blender previews the image only', icon='INFO')
 
 
 def shader_node_items(context, *, refresh=False):
@@ -149,6 +162,8 @@ class NWO_OT_HaloMaterialNodes(bpy.types.Operator):
             surface = next((socket for socket in shader.outputs if socket.type == 'SHADER'), None)
             if surface is not None:
                 tree.links.new(surface, foundry.inputs['Shader'])
+            from ..rendering.material_lighting import configure_material
+            configure_material(context.material)
             tree.nodes.active = shader
             utils.arrange(tree)
         else:

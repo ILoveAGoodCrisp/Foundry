@@ -1,0 +1,282 @@
+{
+  "src/foundry_runtime/build_metadata.py": {
+    "source": "blender/addons/io_scene_foundry/build_metadata.py",
+    "source_sha256": "1685b6e78ba4899143720424c1761cf82bdc1b325666a7ac6ac10d79e2a6cc5f",
+    "staged_sha256": "1685b6e78ba4899143720424c1761cf82bdc1b325666a7ac6ac10d79e2a6cc5f"
+  },
+  "src/foundry_runtime/build_version.py": {
+    "source": "blender/addons/io_scene_foundry/game/build_version.py",
+    "source_sha256": "0e71ae87831f1a16abf4e198eb833f5ed1e9ebbbd76b2842aaf1037ab1f96dad",
+    "staged_sha256": "6d8387b857fc8e9db071d37998426e34da87bbda08a2b63490f7345fbc5d5409"
+  },
+  "src/foundry_runtime/build_version_data.py": {
+    "source": "blender/addons/io_scene_foundry/game/build_version_data.py",
+    "source_sha256": "9ca63794840241dd7e7e584dfae636700374f22d9df2e8187faf893067f531d1",
+    "staged_sha256": "9ca63794840241dd7e7e584dfae636700374f22d9df2e8187faf893067f531d1"
+  },
+  "src/foundry_runtime/camera_sync_native.py": {
+    "source": "blender/addons/io_scene_foundry/game/camera_sync_native.py",
+    "source_sha256": "9ea9e3dcd39620f79d2f3a9990182f7183657a56451b951f4a7da3e2c2f8941c",
+    "staged_sha256": "6c9f1018f98855379b48dd28f4014fca2605ee2ba38956b077a0e9a069434f4a"
+  },
+  "src/foundry_runtime/corinth_remote_patch_data.py": {
+    "source": "blender/addons/io_scene_foundry/game/corinth_remote_patch_data.py",
+    "source_sha256": "4f41f48ada4eeabf6ca7f31699499a4a30e6e6ed8a02044d58e650d33f3cf380",
+    "staged_sha256": "4f41f48ada4eeabf6ca7f31699499a4a30e6e6ed8a02044d58e650d33f3cf380"
+  },
+  "src/foundry_runtime/game_patch_data.py": {
+    "source": "blender/addons/io_scene_foundry/game/game_patch_data.py",
+    "source_sha256": "c68a5752cba050e8fa0e25703890fa8322401e05586b9a9ce469de42d0ba653f",
+    "staged_sha256": "c68a5752cba050e8fa0e25703890fa8322401e05586b9a9ce469de42d0ba653f"
+  },
+  "src/foundry_runtime/game_runtime_patches.py": {
+    "source": "blender/addons/io_scene_foundry/game/game_runtime_patches.py",
+    "standalone": true,
+    "staged_sha256": "4a65323067d3791b61c004bb5e0227e8168da56f4adddec02890c3c8d57fcfae"
+  },
+  "src/foundry_runtime/halo2_remote_patch.py": {
+    "source": "blender/addons/io_scene_foundry/game/halo2_remote_patch.py",
+    "standalone": true,
+    "staged_sha256": "6a0d0ace10bf833809a34738de872cae990651b8c5f9388c7dd6c92708533af6"
+  },
+  "src/foundry_runtime/halo2_remote_patch_data.py": {
+    "source": "blender/addons/io_scene_foundry/game/halo2_remote_patch_data.py",
+    "source_sha256": "d9f19c7946d2431eeedd530b45c074b51afcb4419f419576c6eaeb6aecf5de07",
+    "staged_sha256": "d9f19c7946d2431eeedd530b45c074b51afcb4419f419576c6eaeb6aecf5de07"
+  },
+  "src/foundry_runtime/halo3_remote_command.py": {
+    "source": "blender/addons/io_scene_foundry/game/halo3_remote_command.py",
+    "source_sha256": "79b5bcdfba49fe28e4c64528e686248ad2d0b08d8d40dd44c44979c836b858bb",
+    "staged_sha256": "1c30d463245e6f1e901e4c508bef765e83325aacc3138ebd3e631ce13a2c79f9"
+  },
+  "src/foundry_runtime/halo3_remote_patch.py": {
+    "source": "blender/addons/io_scene_foundry/game/halo3_remote_patch.py",
+    "standalone": true,
+    "staged_sha256": "d563d332196137150fc2d15176870f0ed927414a65f615322b3b1556e7c38f79"
+  },
+  "src/foundry_runtime/halo3_remote_patch_data.py": {
+    "source": "blender/addons/io_scene_foundry/game/halo3_remote_patch_data.py",
+    "source_sha256": "46e40c855a814ffc3168a5f38fa50a23047641eaac54a0e1242ac24033e536d0",
+    "staged_sha256": "46e40c855a814ffc3168a5f38fa50a23047641eaac54a0e1242ac24033e536d0"
+  },
+  "src/foundry_runtime/mouse_capture.py": {
+    "source": "blender/addons/io_scene_foundry/game/mouse_capture.py",
+    "standalone": true,
+    "staged_sha256": "3a9df35eee6e694a78a416c39301bb9706dcc9de9fd465a9a7b8487257c1112e"
+  },
+  "src/foundry_runtime/mouse_patch_data.py": {
+    "source": "blender/addons/io_scene_foundry/game/mouse_patch_data.py",
+    "source_sha256": "a1a0607b5d80b83e5eec8305d9c8b4641d722147adf0275cb9a2840b836adbd0",
+    "staged_sha256": "a1a0607b5d80b83e5eec8305d9c8b4641d722147adf0275cb9a2840b836adbd0"
+  },
+  "src/foundry_runtime/object_imposter_native.py": {
+    "source": "blender/addons/io_scene_foundry/game/object_imposter_native.py",
+    "source_sha256": "551f02799d63a45a88cdb0d944ea4b5bf82efcca8617f3a31494aabfd7c29883",
+    "staged_sha256": "40bd9891b8383b0c5d9649dfcff54c42e233ed53d09f0db69cbb177a0fa80587"
+  },
+  "src/foundry_runtime/object_snapshot_patch.py": {
+    "source": "blender/addons/io_scene_foundry/game/object_snapshot_patch.py",
+    "source_sha256": "7edec033fecc618d128c071b4867da845b6810a51bca430b49007775cbab19d9",
+    "staged_sha256": "e547eb6db451c268ff3580b4e78bd6d296654a2ae8ead52e9e962307a6ff0cee"
+  },
+  "src/foundry_runtime/odst_remote_patch_data.py": {
+    "source": "blender/addons/io_scene_foundry/game/odst_remote_patch_data.py",
+    "source_sha256": "9c21b96a1fee279a243543d55b4cb3903ceccddcc023bf400a9c374d6c5ad445",
+    "staged_sha256": "9c21b96a1fee279a243543d55b4cb3903ceccddcc023bf400a9c374d6c5ad445"
+  },
+  "src/foundry_runtime/reach_model.py": {
+    "source": "blender/addons/io_scene_foundry/game/reach_model.py",
+    "standalone": true,
+    "staged_sha256": "83483b72c6aa9bc8b15f3b8fb6d027e1b2e95ad272069835973f39c02bc3c077"
+  },
+  "src/foundry_runtime/reach_remote.py": {
+    "source": "blender/addons/io_scene_foundry/game/reach_remote.py",
+    "standalone": true,
+    "staged_sha256": "caa2e112e7dd8101d43863acf4ec7c849cd81ff2a0b2f85b20ebb8b0ed7737db"
+  },
+  "src/foundry_runtime/reach_remote_command.py": {
+    "source": "blender/addons/io_scene_foundry/game/reach_remote_command.py",
+    "source_sha256": "fa5afa642f6595a53c87c4abc871f4c255ded966ef3571d9e948b86c934e141b",
+    "staged_sha256": "fa5afa642f6595a53c87c4abc871f4c255ded966ef3571d9e948b86c934e141b"
+  },
+  "src/foundry_runtime/reach_remote_patch.py": {
+    "source": "blender/addons/io_scene_foundry/game/reach_remote_patch.py",
+    "standalone": true,
+    "staged_sha256": "78f952ae35de769e92257a047b8a57991ae3059a9a5950b849707ef752e0c169"
+  },
+  "src/foundry_runtime/reach_runtime_patches.py": {
+    "source": "blender/addons/io_scene_foundry/game/reach_runtime_patches.py",
+    "source_sha256": "a8de214436fcc3074992b9f1d8ff29a93c48e87bd407aa285e04c38a8818dd2d",
+    "staged_sha256": "a8de214436fcc3074992b9f1d8ff29a93c48e87bd407aa285e04c38a8818dd2d"
+  },
+  "src/foundry_runtime/remote_camera.py": {
+    "source": "blender/addons/io_scene_foundry/game/remote_camera.py",
+    "source_sha256": "c94e4c9bf8bf4500243cb711856a2a00cae760429e67fe149ae5e4bc207d666a",
+    "staged_sha256": "8d276084c5612b39723174adf0819528e307bdb3818deb246f1dc01d11fbc4f5"
+  },
+  "src/foundry_runtime/remote_quick.py": {
+    "source": "blender/addons/io_scene_foundry/game/remote_quick.py",
+    "standalone": true,
+    "staged_sha256": "03c1d4ffc78d88fcaf82fb8d1b9841b8a6dcdbb127822ffb436e70133ef1c85f"
+  },
+  "src/foundry_runtime/scenario_live.py": {
+    "source": "blender/addons/io_scene_foundry/game/scenario_live.py",
+    "source_sha256": "80c319c409cc760acb2bdbd00cd852804fe757a0ad441ce102ad67d8ac7f2dbf",
+    "staged_sha256": "a4ebafbafb85e6bcaba245cd547028959b5eba6776bcfb829b9672d1d7657e36"
+  },
+  "src/mantini_core/mantini_action_state.py": {
+    "source": "blender/addons/io_scene_foundry/mantini/mantini_action_state.py",
+    "source_sha256": "ffbe8bea412d1899f2419820c94a3ef5ba8ae6a3bd16fd06e278010defff6111",
+    "staged_sha256": "492aaa0fcf5cfcadb0d2accf54b7f754f919a54ba9607423489ae05af385a552"
+  },
+  "src/mantini_core/mantini_actor_state.py": {
+    "source": "blender/addons/io_scene_foundry/mantini/mantini_actor_state.py",
+    "source_sha256": "51b97456cdbed6925b9e4a27bab95746d20483a4097f779ed3a76e161c3774ba",
+    "staged_sha256": "73430425caba2cbf2e7cc3de94398c4f1ac6764f5b5d35470493ea29b66789e7"
+  },
+  "src/mantini_core/mantini_camera.py": {
+    "source": "blender/addons/io_scene_foundry/mantini/mantini_camera.py",
+    "source_sha256": "d2d059042783232ea2123bc6b0543c8d492756d7865ac181cb9e30d91b2dcf0f",
+    "staged_sha256": "9076d65444f2ace8c2bc498cfbf1ead3340c781192536418299f270ac0b3217b"
+  },
+  "src/mantini_core/mantini_commands.py": {
+    "source": "blender/addons/io_scene_foundry/mantini/mantini_commands.py",
+    "source_sha256": "880ba24fbdd0f173868cd9d31c8cf8cd98361879dc4ab92a56444d680aa97af5",
+    "staged_sha256": "412f923d141ff2a9b5f370edd7b080bc9a60ed6980417779279a8ac32cb06c54"
+  },
+  "src/mantini_core/mantini_exchange.py": {
+    "source": "blender/addons/io_scene_foundry/mantini/mantini_exchange.py",
+    "source_sha256": "a1e3816c17745a83839b498d7a1baf69358dba0b4897a6d3c45dbb9b871f12f1",
+    "staged_sha256": "d466a020263f3fcde9bf8d54386aa165c882d5d106ed1cd6325bca5321d6ef7b"
+  },
+  "src/mantini_core/mantini_legacy.py": {
+    "source": "blender/addons/io_scene_foundry/mantini/mantini_legacy.py",
+    "source_sha256": "b4042d4b54888766cd62adc6e956a0511087bb36bd58f9ef827fd4d78ab695f9",
+    "staged_sha256": "302dd1e2106c1c8573cb198b3a211a7d744ebbecacb008bfeb92e1f741a105ab"
+  },
+  "src/mantini_core/mantini_library.py": {
+    "source": "blender/addons/io_scene_foundry/mantini/mantini_library.py",
+    "source_sha256": "6eaacd727e727ed3b7e5326628ed2b88a4bdc916a661001be80ecaed197bee91",
+    "staged_sha256": "2ea42e04ced085fb5ed2c12286cdb946033777c523c11e6a8263e3b9d5cf3e79"
+  },
+  "src/mantini_core/mantini_live.py": {
+    "source": "blender/addons/io_scene_foundry/mantini/mantini_live.py",
+    "standalone": true,
+    "staged_sha256": "cfd0210ce3e403198aaf39a24d9b833748e0eaf4314c897daef85719bc85c711"
+  },
+  "src/mantini_core/mantini_native.py": {
+    "source": "blender/addons/io_scene_foundry/mantini/mantini_native.py",
+    "source_sha256": "18ee88eb52ae353cf6cecbda7d3b21e53e4128675f213a89b012ef018624a486",
+    "staged_sha256": "74ef2aea430421cf84e5af0c4ce97f62060e02a0cc30d1c966d61572827eb95d"
+  },
+  "src/mantini_core/mantini_performances.py": {
+    "source": "blender/addons/io_scene_foundry/mantini/mantini_performances.py",
+    "source_sha256": "233cfec25d7bc703a6558c5ff345fa383d3b792607de6fe9133ca9f9a05dbb34",
+    "staged_sha256": "1004b183bc928ad016fc97adcec5bad3f6cd3a64e2bbd2fda856ddbb554ac362"
+  },
+  "src/mantini_core/mantini_playlist.py": {
+    "source": "blender/addons/io_scene_foundry/mantini/mantini_playlist.py",
+    "source_sha256": "b408916032a1e72281dbbb07dcf9c3a1e62529067fe8caaad54a43a86408bd77",
+    "staged_sha256": "5d59edb62952ef3db53690f6cc27f27032ba6b21026a75d2e2d9ef1f5aeb6cf4"
+  },
+  "src/mantini_core/mantini_pose.py": {
+    "source": "blender/addons/io_scene_foundry/mantini/mantini_pose.py",
+    "source_sha256": "1db8d13ffd1cd70a6b27eabca39ac8e917a043d22e86624fdc65ecf7e9034be5",
+    "staged_sha256": "62786c04204a2f98d73dabef633f6845d65bca78197f35a7a62c8bb93034c234"
+  },
+  "src/mantini_core/mantini_references.py": {
+    "source": "blender/addons/io_scene_foundry/mantini/mantini_references.py",
+    "source_sha256": "ba049a9c0338d070eeb635eec05bf0d8a0c5b01078a0feef97d8fd7278b3f62e",
+    "staged_sha256": "d82b7c7d4bbf5365259e1169f0fd37bf54579403f679df724222a04ec42f1112"
+  },
+  "src/mantini_core/mantini_scripts.py": {
+    "source": "blender/addons/io_scene_foundry/mantini/mantini_scripts.py",
+    "source_sha256": "21a29c6726e7df4edee1f36d77b841e28633f85bde2a42db8ca2e26e8d5414ee",
+    "staged_sha256": "adf3316ea670c62454184d43d40e71c0d88a03e8b86047ff388e23610a21a556"
+  },
+  "src/mantini_core/mantini_settings.py": {
+    "source": "blender/addons/io_scene_foundry/mantini/mantini_settings.py",
+    "source_sha256": "2779828c73fe3cf3003e767a430a80c5d998f67ba5a001b65c346e810236deff",
+    "staged_sha256": "52b637400c5197aff585af07a76c11a7441a786f7543efc982b44e9ed67b60bd"
+  },
+  "src/mantini_core/mantini_spatial.py": {
+    "source": "blender/addons/io_scene_foundry/mantini/mantini_spatial.py",
+    "source_sha256": "ba51f3f1554392160e1b027ced5e3dfb42c9d48f4df0d864096f40a37bf18aab",
+    "staged_sha256": "d6eafd0626c7f93b0fb301fa444ffd651a4d6fd8b3857ec4aa880b677d01114d"
+  },
+  "src/mantini_core/mantini_spatial_native.py": {
+    "source": "blender/addons/io_scene_foundry/mantini/mantini_spatial_native.py",
+    "standalone": true,
+    "staged_sha256": "464b35d45358f74c89a703c4819b8733453cc2074b5acfc948a4c33c6326a875"
+  },
+  "src/mantini_core/mantini_spawn_state.py": {
+    "source": "blender/addons/io_scene_foundry/mantini/mantini_spawn_state.py",
+    "source_sha256": "840eaf52716488462f006349f68416e226a15d287c4c15ff3147ebcf7ca395f2",
+    "staged_sha256": "2715a8648462e65333bc4434b75ed087c628773f68e9ded146f3b8b2e0d1fa22"
+  },
+  "src/mantini_core/mantini_tasks.py": {
+    "source": "blender/addons/io_scene_foundry/mantini/mantini_tasks.py",
+    "source_sha256": "44e13d814410c8d4b80b8794bd9e4e4130a309022f22f1270a7944240ae3de55",
+    "staged_sha256": "359f1a2ccec3f107ab95fb6f43c97182550104f093fcd5f9310ef5cb650e5067"
+  },
+  "src/mantini_core/remote_mantini.py": {
+    "source": "blender/addons/io_scene_foundry/mantini/remote_mantini.py",
+    "source_sha256": "8acc8b874afe44c5934546389572b3e565116f8a082bd325b1da62d6ec88b93b",
+    "staged_sha256": "3fcc54ce93024e73583e8b34126d0ea3164272552a2fa821b6e305000da376b3"
+  },
+  "src/foundry_runtime/project.py": {
+    "source": "blender/addons/io_scene_foundry/project.py",
+    "source_sha256": "87e01762e001675c6c61e94b740c7b5f4976b047818401fb9ee0b7f12f07c8af",
+    "staged_sha256": "87e01762e001675c6c61e94b740c7b5f4976b047818401fb9ee0b7f12f07c8af"
+  },
+  "src/foundry_runtime/project_config.py": {
+    "source": "blender/addons/io_scene_foundry/project_config.py",
+    "source_sha256": "61c10136d6e204b77968a2794bfd7134039b0ad3f627e17631542ec1884bf18d",
+    "staged_sha256": "61c10136d6e204b77968a2794bfd7134039b0ad3f627e17631542ec1884bf18d"
+  },
+  "src/foundry_runtime/tags/ai.py": {
+    "source": "blender/addons/io_scene_foundry/tags/ai.py",
+    "source_sha256": "13aeca57c4ec4d1be8109ac6c6f697e0e703b2de16843d9835c5dba72719e563",
+    "staged_sha256": "e24283c3de53d0226d3c155bb9524e29a50d7bb80f4d72a5350eadb8c04df6b5"
+  },
+  "src/foundry_runtime/tags/backend.py": {
+    "source": "blender/addons/io_scene_foundry/tags/backend.py",
+    "standalone": true,
+    "staged_sha256": "1ffba19f01ee1eb1b02bc487e2bf8f951f58027ee23a60e30ade179a80073658"
+  },
+  "src/foundry_runtime/tags/metadata.py": {
+    "source": "blender/addons/io_scene_foundry/tags/metadata.py",
+    "source_sha256": "fa7b0358d08f06317bf181bca3a8dfeba5cd340ae827ce25cb784e2821550f1e",
+    "staged_sha256": "b2419094b9fd42c48c6fb60711c08da001b88f3cffdfbfd6820f91f2a08563ff"
+  },
+  "src/foundry_runtime/tags/model.py": {
+    "source": "blender/addons/io_scene_foundry/tags/model.py",
+    "standalone": true,
+    "staged_sha256": "2a4db9bbe0313e589103596e038854ae6a186f899d1b27e4dc85daeaf5e25cd0"
+  },
+  "src/foundry_runtime/tags/object.py": {
+    "source": "blender/addons/io_scene_foundry/tags/object.py",
+    "source_sha256": "b9fd9fde5cd6d03854909ce55f8af624d7975353635f257f6d0f09545075daff",
+    "staged_sha256": "67868f711256fa9105d9cf2e14bf38c080c13d4ecb986442a1f137af9ceb5c48"
+  },
+  "src/foundry_runtime/tags/scenario_markers.py": {
+    "source": "blender/addons/io_scene_foundry/tags/scenario_markers.py",
+    "source_sha256": "f7014a655caf738d1affab8214f09b310deca7d064fb204e9211ac783108fec7",
+    "staged_sha256": "3185f6ebf096abfea5d2926fc13995a9adc8315042e1554bec5933e7580ed678"
+  },
+  "src/foundry_runtime/tags/scenario_objects.py": {
+    "source": "blender/addons/io_scene_foundry/tags/scenario_objects.py",
+    "standalone": true,
+    "staged_sha256": "77c018b9eb2dfafd8d55956ad73e6375cc4a518cb5a337a47e95eecdb6990cb5"
+  },
+  "src/foundry_runtime/tags/scenario_resources.py": {
+    "source": "blender/addons/io_scene_foundry/tags/scenario_resources.py",
+    "standalone": true,
+    "staged_sha256": "68c126d189f02d73267b844124a71f8494a36a2fa0a75daecd062bb486a4d953"
+  },
+  "src/mantini_core/mantini_help.py": {
+    "source": "blender/addons/io_scene_foundry/tools/mantini_help.py",
+    "source_sha256": "b2f9a12ec4ad9834333a1242005ef6b2fd0c0780137789a7320aa36b4e99d419",
+    "staged_sha256": "b2f9a12ec4ad9834333a1242005ef6b2fd0c0780137789a7320aa36b4e99d419"
+  }
+}

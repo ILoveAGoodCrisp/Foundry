@@ -15,9 +15,10 @@ from mathutils import Matrix, Quaternion, Vector
 import numpy as np
 
 from .. import import_transform, utils
+from ..bitmap_color_space import SRGB, set_bitmap_color_space
 from ..export import export_info as enums
 from ..granny_import import GrannyReader, UnsupportedGrannyFormat
-from ..granny_import.native import NativeDecompressor, supported_platform
+from ..granny_import.native import NativeDecompressor, arm64_platform, supported_platform
 
 
 def properties(props):
@@ -643,7 +644,7 @@ class GR2Importer:
                     name += f'_{frame["index"]}'
                 image = bpy.data.images.new(name, width=source['width'], height=source['height'], alpha=True)
                 self.created_images.append(image)
-                image.colorspace_settings.name = 'sRGB'
+                set_bitmap_color_space(image, SRGB)
                 image.alpha_mode = 'STRAIGHT'
                 image.file_format = 'PNG'
                 # Granny's first row is the top; Blender image buffers start at
@@ -742,8 +743,14 @@ class GR2Importer:
         frames = [i for i, props in enumerate(bone_props)
                   if not has_object_types or self.enum('object_type', props.get('bungie_object_type'),
                                                       enums.ObjectType, default='none') == 'frame']
-        root = next((i for i in frames if skeleton['bones'][i]['parent'] == -1 and (
-            bone_props[i].get('bungie_frame_world') or canonical_name(skeleton['bones'][i]['name']) == canonical_name(skeleton['name']))), None)
+        # Rigid meshes can have a singleton skeleton named for the mesh with no
+        # object-type metadata. Its self-binding follows the object transform,
+        # even when a Halo header excludes this untyped entry from the frames.
+        root = next((i for i, bone in enumerate(skeleton['bones'])
+                     if bone['parent'] == -1
+                     and (i in frames or not has_value(bone_props[i].get('bungie_object_type')))
+                     and (bone_props[i].get('bungie_frame_world')
+                         or canonical_name(bone['name']) == canonical_name(skeleton['name']))), None)
         if root is not None and self.bone_name(skeleton['bones'][root]['name']) is None:
             self.object_roots.add(canonical_name(skeleton['bones'][root]['name']))
         if self.armature is not None or not frames or self.geometry_only:
@@ -757,7 +764,8 @@ class GR2Importer:
             arm['gr2_object_root'] = source['name']
             arm['gr2_object_root_rest'] = json.dumps(np.asarray(source['matrix']).tolist())
             arm['gr2_properties'] = json.dumps(bone_props[root])
-            frames.remove(root)
+            if root in frames:
+                frames.remove(root)
         inverse = arm.matrix_world.inverted_safe()
         context = self.owner.context
         utils.set_object_mode(context)
@@ -821,7 +829,7 @@ class GR2Importer:
                 scalar = import_transform.scale_factor(self.scene_nwo)
                 self.set_property(light.nwo, 'light_far_attenuation_end', end * scalar)
                 self.set_property(light.nwo, 'light_far_attenuation_start', start * scalar)
-                utils.make_halo_light(light)
+                utils.make_halo_light(light, new_import=True)
         ob.matrix_world = import_transform.object_matrix(world, self.scene_nwo)
         return ob
 
@@ -915,6 +923,9 @@ class GR2Importer:
         positions = positions @ inverse[:3, :3].T + inverse[:3, 3]
         mesh = bpy.data.meshes.new(source['name'])
         ob = self.object(source['name'], mesh)
+        if getattr(self.owner, 'game', None) == 'reach':
+            from ..tags.instance_activity import GR2_NAME
+            ob[GR2_NAME] = source['name']
         mesh.from_pydata(positions.tolist(), [], triangles[selected].tolist())
         ob.matrix_world = import_transform.object_matrix(world, self.scene_nwo)
         mesh.transform(Matrix.Scale(import_transform.scale_factor(self.scene_nwo), 4))
@@ -1160,6 +1171,9 @@ class GR2Importer:
             self.armature = max(self.armatures, key=lambda arm: len(arm.data.bones), default=self.tag_armature)
             if not self.objects and self.armature is None and not any(self.images.values()):
                 raise ValueError('GR2 has no supported geometry, skeleton or markers')
+            from ..tools.rigging import ensure_imported_control_shapes
+            for armature in self.armatures:
+                ensure_imported_control_shapes(armature)
             return self.objects
         except Exception:
             for ob in self.objects:
@@ -1226,6 +1240,8 @@ def read_gr2(owner, path, animations=False):
     try:
         return reader.read(path, **options)
     except UnsupportedGrannyFormat as error:
+        if arm64_platform():
+            raise RuntimeError(f'{error}. The full Granny compatibility reader requires x64 Blender.') from error
         if not supported_platform():
             raise RuntimeError(str(error)) from error
         try:
@@ -1413,6 +1429,8 @@ def animation_action(owner, data, armature, name, frame_start=1):
     root_track, root_rest = next((item for item in roots if canonical_name(item[0]['name']) == object_root), roots[0] if roots else (None, None))
     if not mapped and root_track is None:
         raise ValueError('GR2 animation has no tracks matching the armature')
+    from ..tools.rigging import ensure_imported_control_shapes
+    ensure_imported_control_shapes(armature)
     old_action = armature.animation_data.action if armature.animation_data else None
     old_slot = armature.animation_data.action_slot if armature.animation_data else None
     old_basis = {bone.name: bone.matrix_basis.copy() for bone in armature.pose.bones}
@@ -1437,13 +1455,16 @@ def animation_action(owner, data, armature, name, frame_start=1):
         matrix.translation = Vector(track['positions'][frame]) * scalar
         return matrix
 
-    def bake_transform(track, prefix, target, group_name):
+    def bake_transform(track, prefix, target, group_name, suffix=None):
         # Allocate each curve once instead of repeatedly inserting and updating
         # growing keyframe arrays. Rest transforms are constant across samples.
         samples = np.empty((count, 10), dtype=np.float32)
         previous = None
         for frame in range(count):
-            location, rotation, scale = (prefix @ local_transform(track, frame)).decompose()
+            matrix = prefix @ local_transform(track, frame)
+            if suffix is not None:
+                matrix = matrix @ suffix
+            location, rotation, scale = matrix.decompose()
             if previous is not None:
                 rotation.make_compatible(previous)
             previous = rotation
@@ -1467,6 +1488,7 @@ def animation_action(owner, data, armature, name, frame_start=1):
         if root_track is not None:
             armature.rotation_mode = 'QUATERNION'
             bake_transform(root_track, old_object_basis @ root_inverse, armature, 'Armature')
+        source_basis = import_transform.source_bone_basis(armature.pose.bones)
         for bone in armature.pose.bones:
             track = mapped.get(bone.name)
             if track is None:
@@ -1477,8 +1499,12 @@ def animation_action(owner, data, armature, name, frame_start=1):
             prefix = rest.inverted_safe()
             if bone.parent is None and not object_root:
                 prefix = prefix @ import_transform.rotation_matrix(scene_nwo)
+            suffix = None
+            if bone in source_basis:
+                parent_basis, suffix = source_basis[bone]
+                prefix = prefix @ parent_basis
             bone.rotation_mode = 'QUATERNION'
-            bake_transform(track, prefix, bone, bone.name)
+            bake_transform(track, prefix, bone, bone.name, suffix)
         action.use_fake_user = True
         action.use_frame_range = True
         action.frame_start = frame_start

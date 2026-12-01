@@ -5,6 +5,7 @@ import bpy
 
 from .blender import BlenderTag
 from .backend import TagDocument
+from .animation_names import animation_name_key
 from .. import utils
 from ..animation_events import canonical_frame_event
 
@@ -141,6 +142,26 @@ class Reference:
         self.variant = ""
         self.index = -1
         
+def read_event_reference(document, element, kind):
+    reference = Reference()
+    path = document.reference(element, kind)
+    reference.tag = path.RelativePathWithExtension if path else ''
+    flags = document.required_field(element, 'flags')
+    options = flags.options()
+    available = set(options.names) if options is not None else set()
+    for attribute, bit in FrameEventListTag.reference_flags:
+        if bit in available:
+            setattr(reference, attribute, flags.get_flag(bit))
+    if document.corinth:
+        # Older sound and effect reference records omit the variant filter.
+        if element.field('model') is not None:
+            model = document.reference(element, 'model')
+            reference.model_tag = model.RelativePathWithExtension if model else ''
+        if (variant := element.field('variant')) is not None:
+            reference.variant = str(variant.value) if variant.value is not None else ''
+    return reference
+
+
 class SoundEvent:
     def __init__(self):
         self.animation_event_index = -1
@@ -360,17 +381,7 @@ class FrameEventListTag(BlenderTag, TagDocument):
         field.set(matches[0])
 
     def _read_reference(self, element, kind):
-        reference = Reference()
-        path = self.reference(element, kind)
-        reference.tag = path.RelativePathWithExtension if path else ''
-        flags = self.required_field(element, 'flags')
-        for attr, bit in self.reference_flags:
-            setattr(reference, attr, flags.get_flag(bit))
-        if self.corinth:
-            path = self.reference(element, 'model')
-            reference.model_tag = path.RelativePathWithExtension if path else ''
-            reference.variant = self.value(element, 'variant')
-        return reference
+        return read_event_reference(self, element, kind)
 
     def _reference_key(self, reference):
         values = [reference.tag.replace('/', '\\').lower()]
@@ -541,6 +552,14 @@ class FrameEventListTag(BlenderTag, TagDocument):
         if scripts is not None and len(scripts.as_block()):
             name = self.value(row, 'animation name')
             raise NotImplementedError(f'{self.path}: script events for {name!r} have no Blender mapping')
+
+    def frame_event_offsets(self, animation_name: str, event_type: str) -> list[int]:
+        key = animation_name_key(animation_name)
+        return [int(self.value(event, 'frame')) + int(self.value(event, 'frame offset'))
+                for row in self._root_block('frame events')
+                if animation_name_key(str(self.value(row, 'animation name'))) == key
+                for event in self.block(row, 'animation events')
+                if canonical_frame_event(self._enum(event, 'type')) == event_type]
 
     def collect_events(self, animation_names: set[str] | None = None):
         references = {kind: [self._read_reference(e, kind) for e in self._root_block(kind + ' references')]

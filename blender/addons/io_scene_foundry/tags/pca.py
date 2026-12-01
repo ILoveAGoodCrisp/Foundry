@@ -41,7 +41,7 @@ class PCAAnimationDocument(TagDocument):
             meshes = render.block(geometry, 'per mesh temporary')
             indices = [render.value(e, 'mesh index') for e in render.block(geometry, 'PCA Mesh Indices')]
             if not indices:
-                # Some H4 render models retain these indices only in the PCA tag.
+                # Some render models retain these indices only in the PCA tag.
                 indices = [self.value(mesh, 'render mesh index') for mesh in self.mesh_data()]
             indices = [i for i in indices if 0 <= i < len(meshes)]
             if not indices:

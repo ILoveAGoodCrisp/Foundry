@@ -38,8 +38,55 @@ def enum_options(game, block, name):
     return tuple(scenario_schema(game)['enums_flags'][field['definition']]['options'])
 
 
+def cutscene_flag_plan(existing_names, placements, *, replace=False, preserve_imported=False):
+    """Match named occurrences without collapsing native duplicate flag rows."""
+    existing = {}
+    for index, name in enumerate(existing_names):
+        existing.setdefault(name, []).append(index)
+    groups = {}
+    positions = {}
+    for slot, placement in enumerate(placements):
+        if placement.imported_occurrence < -1:
+            raise ValueError('Invalid imported cutscene flag occurrence')
+        groups.setdefault(placement.name, []).append(placement)
+        positions.setdefault(placement.name, []).append(slot)
+    plan = []
+    for name, group in groups.items():
+        occurrences = [p.imported_occurrence for p in group]
+        if len(group) > 1:
+            if -1 in occurrences or len(set(occurrences)) != len(group):
+                raise ValueError(f'Ambiguous duplicate cutscene flag {name!r}; imported entries must have distinct identities')
+            group = sorted(group, key=lambda p: p.imported_occurrence)
+        matches = [] if replace else existing.get(name, [])
+        for rank, placement in enumerate(group):
+            occurrence = placement.imported_occurrence
+            if preserve_imported and not replace and occurrence >= 0:
+                # This includes deliberately deleted/empty destination rows.
+                # Re-exporting an unchanged imported scene must not resurrect them.
+                continue
+            index = None
+            if matches:
+                if occurrence < 0:
+                    if len(matches) != 1:
+                        raise ValueError(f'Ambiguous existing cutscene flag {name!r}; select an imported entry or replace the block')
+                    index = matches[0]
+                elif len(matches) == len(group):
+                    # A filtered import can start at occurrence 1 or later.
+                    # Its fresh output stores only the exported occurrences.
+                    index = matches[rank]
+                elif occurrence < len(matches):
+                    index = matches[occurrence]
+                elif len(group) < len(matches):
+                    raise ValueError(f'Cannot match imported cutscene flag {name!r} occurrence {occurrence} to the destination')
+            plan.append((positions[name][rank], placement, index))
+    # Keep differently named flags interleaved as authored; only order the
+    # occurrences sharing a name, not entire groups of names.
+    return [(placement, index) for _, placement, index in sorted(plan, key=lambda item: item[0])]
+
+
 # Blender property -> native authored field. Transforms are handled separately.
 PLAYER_FIELDS = {
+    'player_start_bsp': 'bsp index',
     'player_start_team': 'team index',
     'player_start_team_designator': 'team designator',
     **{f'player_start_type_{i}': f'type {i}' for i in range(4)},

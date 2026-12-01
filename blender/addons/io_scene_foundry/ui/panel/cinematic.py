@@ -4,15 +4,21 @@ from typing import cast
 import blf
 import bpy
 from mathutils import Euler, Matrix, Vector
+from bpy_extras import anim_utils
 
 from ...tags.scenario import ScenarioMetadataTag
 from ...tags.sound import SoundClassesTag, SoundEffectCollectionTag
 from ...tags.render_model import RenderModelMetadataTag
 from ...tags.model_blender import ModelTag
 from ...tags.object_blender import ObjectTag
+from ...tags.cinematic import CinematicCameraDocument
 from ...tags.cinematic_lighting import CinematicLightingTag
 from ...icons import get_icon_id
+from ...exceptions import ExportCancelled
+from ...game.camera_fov import cinematic_render_aspect, halo1_cinematic_render_hfov
 from ... import utils
+from ...animation_events import EVENT_TYPE_WRINKLE_MAP, add_cinematic_animation_event, object_function_identifier
+from ...tags.animation_names import REACH_PLUS_GAMES
 
 SOUND_FX_TAG = r"sound\global_fx.sound_effect_collection"
 SOUND_CLASSES_TAG = r"sound\sound_classes.sound_classes"
@@ -70,18 +76,90 @@ def _current_cinematic_lighting_shot_index(scene: bpy.types.Scene) -> int:
 
     return min(shot_index, _cinematic_lighting_shot_count(scene) - 1)
 
+
+class NWO_UL_CinematicAnimationEvents(bpy.types.UIList):
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
+        row = layout.row()
+        if item.event_type == EVENT_TYPE_WRINKLE_MAP:
+            row.label(text=item.wrinkle_map_face_region, icon='MOD_NORMALEDIT')
+        else:
+            name = object_function_identifier(item).removeprefix('animation_event_function_')
+            row.label(text=f"Function {name.upper() if len(name) == 1 else name}", icon='FCURVE')
+        shot = row.row()
+        shot.alignment = 'RIGHT'
+        shot.label(text=f"Shot {item.shot}")
+
+
+class NWO_OT_EditCinematicAnimationEvents(bpy.types.Operator):
+    bl_idname = 'nwo.edit_cinematic_animation_events'
+    bl_label = 'Edit Animation Events'
+    bl_options = {'UNDO'}
+
+    operation: bpy.props.EnumProperty(items=[
+        ('ADD', 'Add', 'Add an event for the current shot'),
+        ('REMOVE', 'Remove', 'Remove the selected event'),
+        ('DUPLICATE', 'Duplicate', 'Copy the selected event and its active action curve'),
+        ('UP', 'Move Up', 'Move the selected event up'),
+        ('DOWN', 'Move Down', 'Move the selected event down'),
+    ])
+
+    @classmethod
+    def poll(cls, context):
+        return (context.object is not None and context.object.type == 'ARMATURE'
+                and utils.get_scene_props().asset_type == 'cinematic'
+                and utils.get_game() in REACH_PLUS_GAMES)
+
+    def execute(self, context):
+        actor = context.object
+        nwo = actor.nwo
+        events = nwo.cinematic_animation_events
+        index = nwo.active_cinematic_animation_event_index
+        if self.operation == 'ADD':
+            add_cinematic_animation_event(actor, _current_cinematic_lighting_shot_index(context.scene) + 1)
+            nwo.active_cinematic_animation_event_index = len(events) - 1
+        elif not 0 <= index < len(events):
+            return {'CANCELLED'}
+        elif self.operation in {'REMOVE', 'DUPLICATE'}:
+            event = events[index]
+            name = event.name
+            ad = actor.animation_data
+            fcurves = utils.get_fcurves(ad.action, ad.action_slot) if ad and ad.action else None
+            path = nwo.path_from_id(f'["{name}"]')
+            curve = fcurves.find(path) if fcurves is not None else None
+            if self.operation == 'DUPLICATE':
+                duplicate = add_cinematic_animation_event(actor, event.shot, nwo[name])
+                for prop in ('event_type', 'object_function_name', 'object_function_custom_name',
+                             'wrinkle_map_face_region', 'use_frame_range', 'frame_start', 'frame_end'):
+                    setattr(duplicate, prop, getattr(event, prop))
+                if curve is not None:
+                    fcurves.new_from_fcurve(curve, data_path=nwo.path_from_id(f'["{duplicate.name}"]'))
+                nwo.active_cinematic_animation_event_index = len(events) - 1
+            else:
+                if curve is not None:
+                    fcurves.remove(curve)
+                del nwo[name]
+                events.remove(index)
+                nwo.active_cinematic_animation_event_index = min(index, len(events) - 1)
+            actor.update_tag()
+        else:
+            target = index + (-1 if self.operation == 'UP' else 1)
+            if 0 <= target < len(events):
+                events.move(index, target)
+                nwo.active_cinematic_animation_event_index = target
+        return {'FINISHED'}
+
 def _camera_for_cinematic_lighting_shot(context: bpy.types.Context, shot_index: int) -> bpy.types.Object | None:
     scene = context.scene
     markers = _cinematic_lighting_shot_markers(scene)
     shot_frame_end = markers[shot_index].frame - 1 if shot_index < len(markers) else scene.frame_end
     sample_frame = shot_frame_end - 1
-    current_frame = scene.frame_current
+    current_frame, subframe = scene.frame_current, scene.frame_subframe
 
     try:
         scene.frame_set(sample_frame)
         camera = scene.camera
     finally:
-        scene.frame_set(current_frame)
+        scene.frame_set(current_frame, subframe=subframe)
 
     if camera is not None and camera.type == 'CAMERA':
         return camera
@@ -237,6 +315,8 @@ def bake_vis_to_keyframes(context, do_viewport=True, do_render=True):
             if ob.type == 'ARMATURE':
                 if ob.nwo.cinematic_object:
                     actors.add(ob)
+                continue
+            if ob.type == 'LIGHT' and ob.get('foundry_authored_lighting'):
                 continue
             if ob.type == 'LIGHT' and ob.nwo.is_cinematic_light:
                 lights.add(ob)
@@ -434,6 +514,248 @@ class NWO_OT_CinematicAnchorOffsetMain(bpy.types.Operator):
         return {"FINISHED"}
 
 
+def _shot_camera_for_games(context, *games):
+    camera = context.object
+    if camera is None or camera.type != 'CAMERA':
+        return False
+    project = utils.get_project()
+    return project is not None and project.game in games
+
+
+def _nla_animates_lens(strips):
+    for strip in strips:
+        if strip.mute:
+            continue
+        if strip.type == 'META' and _nla_animates_lens(strip.strips):
+            return True
+        if strip.action is not None and strip.action_slot is not None:
+            bag = anim_utils.action_get_channelbag_for_slot(strip.action, strip.action_slot)
+            curve = bag.fcurves.find('lens') if bag is not None else None
+            if curve is not None and not curve.mute:
+                return True
+    return False
+
+
+class NWO_OT_MatchHalo1CinematicFOV(bpy.types.Operator):
+    bl_idname = 'nwo.match_halo1_cinematic_fov'
+    bl_label = 'Match Halo 1 FOV'
+    bl_description = 'Set the camera lens to match Halo 1 at the scene render aspect and mute lens keyframes'
+    bl_options = {'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return (context.scene.nwo.asset_type == 'cinematic' and _shot_camera_for_games(context, 'halo1')
+                and context.object.data.is_editable)
+
+    def execute(self, context):
+        from ...export.cinematic import cinematic_camera_projection
+
+        camera = context.object.data
+        render = context.scene.render
+        aspect = cinematic_render_aspect(render.resolution_x, render.resolution_y,
+                                         render.pixel_aspect_x, render.pixel_aspect_y)
+        target = halo1_cinematic_render_hfov(aspect)
+        try:
+            _, aperture = cinematic_camera_projection(camera, context.scene)
+        except ExportCancelled as error:
+            self.report({'ERROR'}, str(error))
+            return {'CANCELLED'}
+
+        anim = camera.animation_data
+        if anim is not None:
+            driver = anim.drivers.find('lens')
+            if (driver is not None and not driver.mute) or (anim.use_nla and any(
+                    _nla_animates_lens(track.strips) for track in anim.nla_tracks if not track.mute)):
+                self.report({'ERROR'}, 'Mute the lens driver or lens animation in NLA before matching the fixed FOV')
+                return {'CANCELLED'}
+            if anim.action is not None and anim.action_slot is not None:
+                bag = anim_utils.action_get_channelbag_for_slot(anim.action, anim.action_slot)
+                curve = bag.fcurves.find('lens') if bag is not None else None
+                if curve is not None and not curve.mute:
+                    if anim.action.users > 1:
+                        slot_id = anim.action_slot.identifier
+                        anim.action = anim.action.copy()
+                        anim.action_slot = next(slot for slot in anim.action.slots if slot.identifier == slot_id)
+                        bag = anim_utils.action_get_channelbag_for_slot(anim.action, anim.action_slot)
+                        curve = bag.fcurves.find('lens')
+                    curve.mute = True
+        camera.lens = aperture / (2 * math.tan(target / 2))
+        self.report({'INFO'}, f'Matched Halo 1 cinematic FOV ({math.degrees(target):.2f}° horizontal)')
+        return {'FINISHED'}
+
+
+class NWO_UL_CinematicScreenEffects(bpy.types.UIList):
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
+        row = layout.row(align=True)
+        name = item.screen_effect.replace('\\', '/').rsplit('/', 1)[-1].removesuffix('.area_screen_effect')
+        row.label(text=name or "Select a screen effect", icon='TEXTURE', translate=False)
+        row.label(text=f"{item.delay}–{item.delay + item.duration}" if not item.persist else f"{item.delay}+")
+
+
+class NWO_OT_CinematicScreenEffectEdit(bpy.types.Operator):
+    bl_idname = "nwo.cinematic_screen_effect_edit"
+    bl_label = "Edit Screen Effects"
+    bl_options = {'UNDO'}
+
+    action: bpy.props.EnumProperty(items=(
+        ('ADD', "Add", "Add a screen effect to this shot"),
+        ('REMOVE', "Remove", "Remove the selected screen effect from this shot"),
+    ), options={'SKIP_SAVE'})
+
+    @classmethod
+    def poll(cls, context):
+        return _shot_camera_for_games(context, 'reach', 'halo2a')
+
+    def execute(self, context):
+        settings = context.object.nwo
+        index = settings.active_screen_effect_index
+        effects = settings.screen_effects
+        if self.action == 'REMOVE':
+            if not 0 <= index < len(effects):
+                return {'CANCELLED'}
+            settings.screen_effects_initialized = True
+            effects.remove(index)
+            settings.active_screen_effect_index = min(index, max(0, len(effects) - 1))
+        else:
+            if not settings.screen_effects_initialized and not effects and settings.screen_effect.strip():
+                legacy = settings.add_screen_effect()
+                legacy.name = 'legacy'
+                legacy.screen_effect = settings.screen_effect
+                legacy.delay = settings.screen_effect_delay
+                legacy.duration = settings.screen_effect_time
+                legacy.persist = (settings.screen_effect_time <= 0
+                                  and not settings.get('foundry_reach_zero_length_screen_effect', False))
+            settings.add_screen_effect()
+            settings.active_screen_effect_index = len(effects) - 1
+        return {'FINISHED'}
+
+
+class NWO_UL_CinematicInputConstraints(bpy.types.UIList):
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
+        row = layout.row(align=True)
+        row.label(text=f"Delay {item.user_input_bounds_delay}", icon='ORIENTATION_VIEW')
+        row.label(text=f"Duration {item.user_input_bounds_time}")
+
+
+class NWO_OT_CinematicInputConstraintEdit(bpy.types.Operator):
+    bl_idname = "nwo.cinematic_input_constraint_edit"
+    bl_label = "Edit Input Constraints"
+    bl_options = {'UNDO'}
+
+    action: bpy.props.EnumProperty(items=(
+        ('ADD', "Add", "Add an input constraint to this shot"),
+        ('REMOVE', "Remove", "Remove the selected input constraint from this shot"),
+    ), options={'SKIP_SAVE'})
+
+    @classmethod
+    def poll(cls, context):
+        return _shot_camera_for_games(context, 'reach', 'halo2a')
+
+    def execute(self, context):
+        settings = context.object.nwo
+        index = settings.active_input_constraint_index
+        constraints = settings.input_constraints
+        if self.action == 'REMOVE':
+            if not 0 <= index < len(constraints):
+                return {'CANCELLED'}
+            settings.input_constraints_initialized = True
+            constraints.remove(index)
+            settings.active_input_constraint_index = min(index, max(0, len(constraints) - 1))
+        else:
+            if (not settings.input_constraints_initialized and not constraints
+                    and any(getattr(settings, prop) for prop in CinematicCameraDocument.LOOK_LIMITS)):
+                legacy = settings.add_input_constraint()
+                legacy.name = 'legacy'
+                for prop in CinematicCameraDocument.CAMERA_EVENT_PROPERTIES['user input constraints']:
+                    setattr(legacy, prop, getattr(settings, prop))
+            settings.add_input_constraint()
+            settings.active_input_constraint_index = len(constraints) - 1
+        return {'FINISHED'}
+
+
+class NWO_UL_CinematicTextureMovies(bpy.types.UIList):
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
+        row = layout.row(align=True)
+        movie = Path(item.bink_movie).stem
+        row.label(text=movie or ("Stop" if item.action == 'STOP' else "Select a Bink movie"),
+                  icon='FILE_MOVIE', translate=False)
+        row.label(text=f"{item.action.title()} at {item.frame_offset}")
+
+
+class NWO_OT_CinematicTextureMovieEdit(bpy.types.Operator):
+    bl_idname = "nwo.cinematic_texture_movie_edit"
+    bl_label = "Edit Texture Movie Cues"
+    bl_options = {'UNDO'}
+
+    action: bpy.props.EnumProperty(items=(
+        ('ADD', "Add", "Add a texture movie cue to this shot"),
+        ('REMOVE', "Remove", "Remove the selected texture movie cue"),
+    ), options={'SKIP_SAVE'})
+
+    @classmethod
+    def poll(cls, context):
+        return _shot_camera_for_games(context, 'halo2a')
+
+    def execute(self, context):
+        settings = context.object.nwo
+        cues = settings.texture_movies
+        if self.action == 'ADD':
+            settings.add_texture_movie()
+            settings.active_texture_movie_index = len(cues) - 1
+        else:
+            index = settings.active_texture_movie_index
+            if not 0 <= index < len(cues):
+                return {'CANCELLED'}
+            cues.remove(index)
+            settings.active_texture_movie_index = min(index, max(0, len(cues) - 1))
+        return {'FINISHED'}
+
+
+class NWO_UL_CinematicClipPlanes(bpy.types.UIList):
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
+        row = layout.row(align=True)
+        row.label(text=f"Frames {item.frame_start}–{item.frame_end}", icon='MOD_BOOLEAN')
+        row.label(text=f"Actors {len(item.subjects)}")
+
+
+class NWO_OT_CinematicClipPlaneEdit(bpy.types.Operator):
+    bl_idname = "nwo.cinematic_clip_plane_edit"
+    bl_label = "Edit Clipping Planes"
+    bl_options = {'UNDO'}
+
+    action: bpy.props.EnumProperty(items=(
+        ('ADD', "Add Plane", "Add a clipping plane to this shot"),
+        ('REMOVE', "Remove Plane", "Remove the selected clipping plane"),
+        ('ADD_SUBJECT', "Add Actor", "Add a subject to the selected clipping plane"),
+        ('REMOVE_SUBJECT', "Remove Actor", "Remove a subject from the selected clipping plane"),
+    ), options={'SKIP_SAVE'})
+    subject_index: bpy.props.IntProperty(min=0, options={'HIDDEN', 'SKIP_SAVE'})
+
+    @classmethod
+    def poll(cls, context):
+        return _shot_camera_for_games(context, 'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a')
+
+    def execute(self, context):
+        settings = context.object.nwo
+        planes = settings.clip_planes
+        index = settings.active_clip_plane_index
+        if self.action == 'ADD':
+            settings.add_clip_plane()
+            settings.active_clip_plane_index = len(planes) - 1
+        elif not 0 <= index < len(planes):
+            return {'CANCELLED'}
+        elif self.action == 'REMOVE':
+            planes.remove(index)
+            settings.active_clip_plane_index = min(index, max(0, len(planes) - 1))
+        elif self.action == 'ADD_SUBJECT':
+            planes[index].subjects.add()
+        elif self.subject_index < len(planes[index].subjects):
+            planes[index].subjects.remove(self.subject_index)
+        else:
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
 class NWO_UL_CinematicExtraCameras(bpy.types.UIList):
     def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
         row = layout.row(align=True)
@@ -512,6 +834,36 @@ class NWO_OT_CinematicExtraCameraPreview(bpy.types.Operator):
             space.use_local_camera = True
             space.camera = camera
         space.region_3d.view_perspective = 'CAMERA'
+        return {'FINISHED'}
+
+
+class NWO_OT_ImportClassicCinematic(bpy.types.Operator):
+    bl_idname = 'nwo.import_classic_cinematic'
+    bl_label = 'Import Halo 1 or Halo 2 Cinematic'
+    bl_description = 'Restore cameras, actors and cues from a Foundry cinematic export'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    filepath: bpy.props.StringProperty(subtype='FILE_PATH')
+    filter_glob: bpy.props.StringProperty(default='*.cinematic.json', options={'HIDDEN'})
+
+    @classmethod
+    def poll(cls, context):
+        return utils.get_game() in {'halo1', 'halo2'}
+
+    def invoke(self, context, event):
+        path = Path(utils.get_data_path())
+        self.filepath = str(path) + '\\'
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        from ...tools.classic_cinematic_import import import_playback
+        try:
+            scenes = import_playback(context, self.filepath)
+        except (OSError, TypeError, ValueError, KeyError, IndexError, RuntimeError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        self.report({'INFO'}, f'Imported {len(scenes)} cinematic scene{"s" if len(scenes) != 1 else ""}')
         return {'FINISHED'}
 
 
@@ -646,7 +998,37 @@ class NWO_OT_CinematicEventAdd(bpy.types.Operator):
         scene_nwo.active_cinematic_event_index = len(events) - 1
         context.area.tag_redraw()
         return {'FINISHED'}
-    
+
+
+class NWO_OT_CinematicEventDuplicate(bpy.types.Operator):
+    bl_idname = "nwo.cinematic_event_duplicate"
+    bl_label = "Duplicate Cinematic Event"
+    bl_description = "Duplicate the selected event at the current timeline frame"
+    bl_options = {"UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        nwo = context.scene.nwo
+        return 0 <= nwo.active_cinematic_event_index < len(nwo.cinematic_events)
+
+    def execute(self, context):
+        nwo = context.scene.nwo
+        events = nwo.cinematic_events
+        source = events[nwo.active_cinematic_event_index]
+        duplicate = events.add()
+        for key, value in source.items():
+            duplicate[key] = value
+
+        if duplicate.type == 'DIALOGUE' and duplicate.sound_strip:
+            # The strip would override the new event's frame.
+            duplicate.sound_strip = ""
+        duplicate.frame = context.scene.frame_current
+        nwo.active_cinematic_event_index = len(events) - 1
+        if context.area is not None:
+            context.area.tag_redraw()
+        return {'FINISHED'}
+
+
 class NWO_OT_CinematicEventRemove(bpy.types.Operator):
     bl_idname = "nwo.cinematic_event_remove"
     bl_label = "Remove Cinematic Event"
@@ -870,7 +1252,9 @@ class NWO_OT_UpdateActor(bpy.types.Operator):
             return {'CANCELLED'}
 
         scene_nwo = context.scene.nwo
-        variant = nwo.cinematic_variant.strip().lower()
+        halo1 = utils.get_game(scene_nwo.scene_project) == 'halo1'
+        variant = '' if halo1 else nwo.cinematic_variant.strip().lower()
+        permutation = nwo.cinematic_permutation_selection if halo1 else ''
         is_biped_tag = tag_path_full.suffix.lower() == ".biped"
         with ObjectTag(path=tag_path_rel, raise_on_error=False) as object_tag:
             if not object_tag.valid:
@@ -881,6 +1265,13 @@ class NWO_OT_UpdateActor(bpy.types.Operator):
             if not model_path or not Path(model_path).exists():
                 self.report({'WARNING'}, f"Cinematic object has no valid model tag: {tag_path_rel}")
                 return {'CANCELLED'}
+
+            if isinstance(permutation, str) and permutation:
+                names = {name.casefold(): name for name in object_tag.get_model_permutations()}
+                if permutation.casefold() not in names:
+                    self.report({'WARNING'}, f"Permutation '{permutation}' does not exist on {Path(model_path).name}")
+                    return {'CANCELLED'}
+                permutation = names[permutation.casefold()]
 
             if variant:
                 with ModelTag(path=model_path, raise_on_error=False) as model_tag:
@@ -916,6 +1307,10 @@ class NWO_OT_UpdateActor(bpy.types.Operator):
         importer.tag_render = True
         importer.tag_markers = True
         importer.tag_variant = variant
+        if isinstance(permutation, int):
+            importer.halo1_permutation_index = permutation
+        else:
+            importer.tag_permutation = permutation
         importer.import_variant_children = True
         importer.import_biped_weapon = bool(self.import_biped_weapon and is_biped_tag)
         importer.biped_weapon_source = self.biped_weapon_source
@@ -953,7 +1348,7 @@ class NWO_OT_UpdateActor(bpy.types.Operator):
             armature.data.pose_position = armature_pose_position
             nwo = armature.nwo
             nwo.cinematic_object = tag_path_rel
-            if importer.tag_variant:
+            if not halo1 and importer.tag_variant:
                 nwo.cinematic_variant = importer.tag_variant
             utils.deselect_all_objects()
             armature.select_set(True)
@@ -1535,13 +1930,14 @@ class GetCinematicBase(bpy.types.Operator):
         relative_tag_path = get_event_object_tag_path(event)
         if not relative_tag_path:
             return []
+        key = Path(utils.get_tags_path(), relative_tag_path)
         match self.get_type:
             case 'script_variant':
-                items = variants.get(relative_tag_path)
+                items = variants.get(key)
             case 'script_region':
-                items = regions.get(relative_tag_path)
+                items = regions.get(key)
             case 'script_permutation':
-                items = permutations.get(f"{relative_tag_path}::{event.script_region}")
+                items = permutations.get((key, event.script_region))
                 
         if items is None:
             items = []
@@ -1566,11 +1962,11 @@ class GetCinematicBase(bpy.types.Operator):
 
         match self.get_type:
             case 'script_variant':
-                variants[relative_tag_path] = items
+                variants[key] = items
             case 'script_region':
-                regions[relative_tag_path] = items
+                regions[key] = items
             case 'script_permutation':
-                permutations[f"{relative_tag_path}::{event.script_region}"] = items
+                permutations[key, event.script_region] = items
 
         return items
 
@@ -1582,7 +1978,7 @@ class GetCinematicBase(bpy.types.Operator):
     def execute(self, context):
         if not utils.require_project(self):
             return {'CANCELLED'}
-        nwo = utils.get_scene_props()
+        nwo = context.scene.nwo
         event = nwo.cinematic_events[nwo.active_cinematic_event_index]
         setattr(event, self.get_type, self.item)
         return {'FINISHED'}
@@ -1894,12 +2290,12 @@ class NWO_OT_UserInputBoundsFromCamera(bpy.types.Operator):
     
     @classmethod
     def poll(cls, context):
-        return context.object and context.object.type == 'CAMERA'
+        return _shot_camera_for_games(context, 'halo3odst', 'reach', 'halo4', 'halo2a', 'corinth')
 
     def execute(self, context):
         camera = context.object
         nwo = camera.nwo
-        cam_data = camera.dat
+        cam_data = camera.data
 
         if cam_data.type == 'ORTHO':
             self.report({'WARNING'}, "Cannot calculate angular input bounds from an orthographic camera")

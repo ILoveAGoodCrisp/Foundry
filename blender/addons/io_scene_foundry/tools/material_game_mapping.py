@@ -10,7 +10,7 @@ import re
 import bpy
 
 from .. import utils
-from ..material_shader_library import MATERIAL_LIBRARIES, source_shader
+from ..rendering.material_shader_library import MATERIAL_LIBRARIES, source_shader
 from .material_bitmap_mapping import DataTextureBaker
 
 
@@ -707,9 +707,18 @@ def _remove_unused_nodes(tree):
 def convert_material_game(material, source_game, target_game, *, layout=True):
     """Return whether a material was converted; failures retain the source graph.
 
-    H2 is supported as a source via its existing Principled preview, but is not
-    a target because Foundry has no H2 custom surface groups.
+    Recognised game groups use shared readers/writers. The older Principled
+    path remains available for generic previews and mixed legacy graphs.
     """
+    from .material_conversion import surface_nodes, convert_material
+    from .material_conversion.model import GAME_PROFILES
+    from importlib import import_module
+    profile = GAME_PROFILES.get(source_game)
+    if profile and profile.reader:
+        reader = import_module('.material_conversion.' + profile.reader, __package__)
+        surfaces = list(surface_nodes(material))
+        if len(surfaces) == 1 and reader.recognizes(surfaces[0]):
+            return convert_material(material, source_game, target_game, layout=layout).converted
     if source_game == target_game or (source_game in GAME_LIBRARIES and target_game in GAME_LIBRARIES
                                     and GAME_LIBRARIES[source_game] == GAME_LIBRARIES[target_game]):
         return False
@@ -816,6 +825,7 @@ def convert_material_game(material, source_game, target_game, *, layout=True):
     if layout:
         from .node_layout import layout_nodes
         layout_nodes(tree)
-    # for note in sorted(notes):
-    #     utils.print_warning(f'{material.name}: {note}')
+    material['foundry_material_conversion_notes'] = '\n'.join(sorted(notes))
+    for note in sorted(notes):
+        utils.print_warning(f'{material.name}: {note}')
     return True

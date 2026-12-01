@@ -4,6 +4,17 @@ from .. import icons
 from .. import utils
 from ..project import GAME_INFO
 
+ANIMATION_GRAPH_TYPES = (
+    ('first_person', 'First Person', 'Create an animation graph for first-person model animations'),
+    ('standalone', 'Standalone', 'Create an animation graph for standalone model animations'),
+    ('camera', 'Camera', 'Create an animation graph from camera object action tracks'),
+)
+
+
+def is_camera_animation_graph(scene_settings):
+    return scene_settings.asset_type == 'animation' and scene_settings.asset_animation_type == 'camera'
+
+
 class NWOAsset:
     def __init__(self, internal_name: str, display_name: str, icon: str, corinth_only: bool, description="") -> None:
         self.internal_name = internal_name
@@ -24,7 +35,7 @@ sky_description = "Skies are used for scenarios as a skybox.\n\nThey may contain
 decorator_set_description = "Decorator sets are used as paint brushes in scenarios.\n\nThey are made up of a set of render geometry that can then be painted onto scenario geometry"
 particle_model_description = "Particle models are used for particle emitters in effect tags"
 polyart_description = "Polyart is lightweight UI and effects geometry for Halo 4 and Halo 2 Anniversary Multiplayer. Each Foundry region exports to its own polyart_asset tag"
-animation_description = "Animation graphs enable animations to play on objects.\n\nUnlike the model asset type, this type only generates an animation graph.\n\nUse this if you are creating first person animations or standalone animations"
+animation_description = "Animation graphs enable animations to play on objects.\n\nUnlike the model asset type, this type only generates an animation graph.\n\nUse this if you are creating first person, standalone or camera animations"
 camera_track_set_description = "Camera tracks represent the position of a third person camera on a unit (such as a vehicle) at different look angles"
 resource_description = "Resource assets cannot be exported but offer access to all object/mesh/marker types and tools.\n\nThey are designed to contain data (such as materials of meshes) that can then be referenced in other scenes"
 cinematic_description = "Create cinematic scenes with camera shots and animated actors"
@@ -38,15 +49,15 @@ scenario = NWOAsset("scenario", "Scenario", "scenario", False, scenario_descript
 sky = NWOAsset("sky", "Sky", "sky", False, sky_description)
 decorator_set = NWOAsset("decorator_set", "Decorator Set", "decorator", False, decorator_set_description)
 particle_model = NWOAsset("particle_model", "Particle Model", "particle_model", False, particle_model_description)
-polyart = NWOAsset("polyart", "Polyart", "MESH_DATA", True, polyart_description)
+polyart = NWOAsset("polyart", "Polyart", "polyart", True, polyart_description)
 animation = NWOAsset("animation", "Animation Graph", "animation", False, animation_description)
-camera_track_set = NWOAsset("camera_track_set", "Camera Track Set", 'CON_CAMERASOLVER', False, camera_track_set_description)
-resource = NWOAsset("resource", "Resource", "LINKED", False, resource_description)
-cinematic = NWOAsset("cinematic", "Cinematic", "VIEW_CAMERA_UNSELECTED", False, cinematic_description)
+camera_track_set = NWOAsset("camera_track_set", "Camera Track Set", "camera_track_set", False, camera_track_set_description)
+resource = NWOAsset("resource", "Resource", "resource", False, resource_description)
+cinematic = NWOAsset("cinematic", "Cinematic", "cinematic", False, cinematic_description)
 prefab = NWOAsset("prefab", "Prefab", "prefab", True, prefab_description)
-single_animation = NWOAsset("single_animation", "Single Animation", "ACTION", False, single_animation_description)
-multi_model = NWOAsset("multi_model", "Crates", "crate", False, multi_model_description)
-multi_prefab = NWOAsset("multi_prefab", "Multiple Prefabs", "prefab", True, multi_prefab_description)
+single_animation = NWOAsset("single_animation", "Single Animation", "animation_single", False, single_animation_description)
+multi_model = NWOAsset("multi_model", "Crates", "crates", False, multi_model_description)
+multi_prefab = NWOAsset("multi_prefab", "Multiple Prefabs", "prefabs", True, multi_prefab_description)
 
 asset_types = [model, scenario, sky, decorator_set, particle_model, animation, camera_track_set, resource, cinematic, prefab, single_animation, multi_model, multi_prefab, polyart]
 
@@ -79,8 +90,8 @@ _HALO3_ASSETS = _COMMON_ASSETS | {
 _REACH_ASSETS = frozenset(a.internal_name for a in asset_types if not a.corinth_only)
 _ALL_ASSETS = frozenset(a.internal_name for a in asset_types)
 SUPPORTED_ASSETS = {
-    'halo1': _COMMON_ASSETS | {'scenario'},
-    'halo2': _COMMON_ASSETS | {'scenario', 'particle_model', 'decorator_set'},
+    'halo1': _COMMON_ASSETS | {'scenario', 'cinematic'},
+    'halo2': _COMMON_ASSETS | {'scenario', 'cinematic', 'particle_model', 'decorator_set', 'multi_model'},
     'halo3': _HALO3_ASSETS,
     'halo3odst': _HALO3_ASSETS,
     'reach': _REACH_ASSETS,
@@ -100,6 +111,8 @@ def _asset_type_items_for_game(game):
         unsupported = asset.internal_name not in supported
         suffix = f' (NOT SUPPORTED FOR {game_name})' if unsupported else ''
         description = asset.description
+        if game == 'halo2' and asset.internal_name == 'multi_model':
+            description = description.replace('a crate tag', 'a crate or scenery tag')
         if unsupported:
             description += f'\n\nFoundry does not currently support this asset workflow for {game_name}.'
         items.append((asset.internal_name, asset.display_name + suffix,

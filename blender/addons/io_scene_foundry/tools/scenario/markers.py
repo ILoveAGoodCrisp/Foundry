@@ -7,8 +7,10 @@ from ...tags.scenario_markers import PLAYER_FIELDS, block_fields, MARKER_PREFIX
 from .targets import scenario_targets
 
 
-def gather_scenario_markers(context):
+def gather_scenario_markers(context, kinds=None, *, object_scope=None):
     from types import SimpleNamespace
+    if kinds is None:
+        kinds = {MARKER_PREFIX + 'player_start', MARKER_PREFIX + 'cutscene_flag'}
     markers = []
     collection_map = utils.create_parent_mapping(context)
     with utils.DepsgraphRead():
@@ -16,16 +18,15 @@ def gather_scenario_markers(context):
             evaluated = instance.instance_object if instance.is_instance else instance.object
             original = evaluated.original
             parent = instance.parent if instance.is_instance else original
-            if (original.type != 'EMPTY' or original.nwo.marker_type not in {
-                    MARKER_PREFIX + 'player_start', MARKER_PREFIX + 'cutscene_flag'}
-                    or utils.ignore_for_export_fast(original, collection_map, parent)):
+            if (original.type != 'EMPTY' or original.nwo.marker_type not in kinds
+                    or utils.ignore_for_export_fast(original, collection_map, parent, object_scope)):
                 continue
             markers.append(SimpleNamespace(name=original.name, nwo=original.nwo,
                 matrix_world=instance.matrix_world.copy()))
     return markers
 
 
-def gather_camera_points(context):
+def gather_camera_points(context, *, object_scope=None):
     from types import SimpleNamespace
     cameras = []
     collection_map = utils.create_parent_mapping(context)
@@ -34,7 +35,8 @@ def gather_camera_points(context):
             evaluated = instance.instance_object if instance.is_instance else instance.object
             original = evaluated.original
             parent = instance.parent if instance.is_instance else original
-            if original.type != 'CAMERA' or utils.ignore_for_export_fast(original, collection_map, parent):
+            if (original.type != 'CAMERA'
+                    or utils.ignore_for_export_fast(original, collection_map, parent, object_scope)):
                 continue
             cameras.append(SimpleNamespace(name=original.name, nwo=original.nwo, data=evaluated.data,
                 matrix_world=instance.matrix_world.copy()))
@@ -54,13 +56,14 @@ def camera_point_placement(camera):
         int(nwo.camera_point_type), nwo.camera_point_zone_set)
 
 
-def export_camera_points(camera_objects=None, *, context=None, scenario_path=None, tags_root=None, game=None):
+def export_camera_points(camera_objects=None, *, context=None, scenario_path=None, tags_root=None, game=None,
+                         object_scope=None):
     import bpy
     settings = utils.get_scene_props()
     if not settings.camera_points_from_blender:
         return 0
     if camera_objects is None:
-        camera_objects = gather_camera_points(context or bpy.context)
+        camera_objects = gather_camera_points(context or bpy.context, object_scope=object_scope)
     game = game or utils.get_project(settings.scene_project).game
     count = 0
     with scenario_targets(camera_objects, scenario_path=scenario_path or utils.get_asset_tag('.scenario', True),
@@ -77,6 +80,7 @@ def marker_placement(ob, game):
     euler = matrix.to_euler('ZYX')
     rotation = (euler.z, -euler.y, euler.x)
     nwo = ob.nwo
+    occurrence = -1
     if nwo.marker_type == MARKER_PREFIX + 'player_start':
         fields = block_fields(game, 'player starting locations')
         options = {field: getattr(nwo, prop) if field == 'editor folder' else int(getattr(nwo, prop))
@@ -88,14 +92,24 @@ def marker_placement(ob, game):
         fields = block_fields(game, 'cutscene flags')
         options = {field: getattr(nwo, prop) for prop, field in
                    (('scenario_editor_folder', 'editor folder'), ('cutscene_flag_source_bsp', 'source bsp')) if field in fields}
-        name = re.sub(r'\.\d{3,}$', '', ob.name)
-    return ScenarioMarkerPlacement(name, tuple(matrix.translation), rotation, options)
+        name = nwo.cutscene_flag_name or re.sub(r'\.\d{3,}$', '', ob.name)
+        occurrence = nwo.cutscene_flag_occurrence
+    return ScenarioMarkerPlacement(name, tuple(matrix.translation), rotation, options, occurrence)
 
 
 def export_scenario_markers(objects, *, scenario_path, tags_root, game, clear_player_starts=False,
-                            clear_cutscene_flags=False):
+                            clear_cutscene_flags=False, preserve_imported_flags=False,
+                            preserve_player_starts=False):
     starts = [marker_placement(ob, game) for ob in objects if ob.nwo.marker_type == MARKER_PREFIX + 'player_start']
     flags = [marker_placement(ob, game) for ob in objects if ob.nwo.marker_type == MARKER_PREFIX + 'cutscene_flag']
+    if preserve_player_starts and not clear_player_starts:
+        starts = []
+    imported = []
+    if game in {'halo1', 'halo2'}:
+        from ...export.halo1_scenario import imported_bsps
+        imported = imported_bsps(utils.get_scene_props(), f'{game}_scenario_sources')
+        if imported and not clear_player_starts:
+            starts = []
     if not starts and not flags and not clear_player_starts and not clear_cutscene_flags:
         return 0
     with scenario_targets(objects, scenario_path=scenario_path, tags_root=tags_root, game=game,
@@ -104,12 +118,18 @@ def export_scenario_markers(objects, *, scenario_path, tags_root, game, clear_pl
             starts_ = [marker_placement(ob, game) for ob in objects_ if ob.nwo.marker_type == MARKER_PREFIX + 'player_start']
             flags_ = [marker_placement(ob, game) for ob in objects_ if ob.nwo.marker_type == MARKER_PREFIX + 'cutscene_flag']
             if starts or clear_player_starts:
+                if imported:
+                    owned = {row['index'] for row in imported if row['imported']}
+                    if len(owned) != len(imported):
+                        if any(point.options.get('bsp index', -1) not in owned for point in starts_):
+                            raise ValueError('Partial BSP exports require player starts assigned to an imported BSP')
+                        retained = [point for point in scenario.marker_placements('player starting locations')
+                                    if point.options.get('bsp index', -1) not in owned]
+                        starts_ = [*retained, *starts_]
                 scenario.write_marker_placements('player starting locations', starts_)
-            if clear_cutscene_flags:
-                scenario.block(scenario.tag.root(), 'cutscene flags').clear()
-                scenario.tag_has_changes = True
-            if flags_:
-                scenario.write_marker_placements('cutscene flags', flags_)
+            if flags_ or clear_cutscene_flags:
+                scenario.write_marker_placements('cutscene flags', flags_, replace=clear_cutscene_flags,
+                    preserve_imported=preserve_imported_flags and not scenario.tag_is_new)
     return len(starts) + len(flags)
 
 
@@ -120,7 +140,7 @@ def markers_to_blender(scenario, collection, bvh=None, bsp_indices=None):
 
     objects = []
     for block, kind in (('player starting locations', 'player_start'), ('cutscene flags', 'cutscene_flag')):
-        for placement in scenario.marker_placements(block):
+        for index, placement in enumerate(scenario.marker_placements(block)):
             bsp = placement.options.get('bsp index', placement.options.get('source bsp', -1))
             if bsp_indices is not None and bsp >= 0 and bsp not in bsp_indices:
                 continue
@@ -133,6 +153,9 @@ def markers_to_blender(scenario, collection, bvh=None, bsp_indices=None):
             ob.matrix_world = import_transform.marker_matrix(Matrix.LocRotScale(
                 position, Euler((roll, -pitch, yaw), 'ZYX'), Vector.Fill(3, 1)))
             ob.nwo.marker_type = MARKER_PREFIX + kind
+            if kind == 'player_start':
+                ob['foundry_player_start_source'] = str(scenario.system_path)
+                ob['foundry_player_start_index'] = index
             for prop, field in PLAYER_FIELDS.items():
                 if field in placement.options:
                     value = placement.options[field]
@@ -140,6 +163,8 @@ def markers_to_blender(scenario, collection, bvh=None, bsp_indices=None):
                         value = str(value)
                     setattr(ob.nwo, prop, value)
             if kind == 'cutscene_flag':
+                ob.nwo.cutscene_flag_name = placement.name
+                ob.nwo.cutscene_flag_occurrence = placement.imported_occurrence
                 ob.nwo.cutscene_flag_source_bsp = placement.options.get('source bsp', -1)
             else:
                 flags = placement.options.get('flags', 0)
@@ -181,6 +206,11 @@ def airprobes_to_blender(scenario, collection):
     import bpy
     from mathutils import Matrix, Vector
     from ... import import_transform
+
+    if scenario.game == 'reach':
+        from .airprobes import to_blender
+        return to_blender(scenario, bpy.context.scene, collection, transform=lambda point:
+            import_transform.marker_matrix(Matrix.Translation(Vector(point) * 100)).translation)
 
     field = scenario.tag.root().field('airprobes')
     if field is None:

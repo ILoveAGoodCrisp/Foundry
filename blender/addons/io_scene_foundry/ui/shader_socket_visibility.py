@@ -141,6 +141,14 @@ class _Graph:
             if selector.value is not UNKNOWN:
                 branch = self.input(node.inputs[2 if bool(selector.value) else 1])
                 return _combine([selector, branch], branch.value)
+        if node.bl_idname == 'GeometryNodeIndexSwitch':
+            selector = self.input(node.inputs[0])
+            if isinstance(selector.value, (int, float)):
+                index = int(selector.value)
+                if 0 <= index < len(node.index_switch_items):
+                    branch = self.input(node.inputs[index + 1])
+                    return _combine([selector, branch], branch.value)
+            return _combine([selector, *(self.input(s) for s in node.inputs[1:] if _available(s))])
         if node.type in {'MIX_SHADER', 'MIX_RGB', 'MIX'}:
             return self._mix(node)
         if node.type == 'VECT_MATH':

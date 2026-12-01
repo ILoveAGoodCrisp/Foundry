@@ -31,28 +31,30 @@ copy to add-ons.bat
 *.resources
 
 /blender/addons/io_scene_foundry/resources/
+!/blender/addons/io_scene_foundry/resources/
+/blender/addons/io_scene_foundry/resources/*
+!/blender/addons/io_scene_foundry/resources/imposter/
 /blender/addons/io_scene_foundry/wheels/
+/blender/addons/io_scene_foundry/native/*.exe
+/blender/addons/io_scene_foundry/native/*.dll
 
 /blender/addons/io_scene_foundry/blender_manifest.toml
-/tests
-!/tests/
-/tests/*
-!/tests/test_blam_tags_backend.py
-!/tests/test_blam_camera_blender.py
-!/tests/test_blam_metadata.py
-!/tests/test_blam_model.py
-!/tests/test_blam_object.py
-!/tests/test_blam_functions.py
-!/tests/test_blam_wrappers_blender.py
-!/tests/test_blam_packaging.py
-!/tests/test_legacy_animation_import_blender.py
-!/tests/test_shader_collections.py
-!/tests/test_classic_bsp_merge_blender.py
-!/tests/test_halo1_shader_nodes_blender.py
-
+/blender/addons/io_scene_foundry/build_metadata.json
 # Generated from blam-tags by blender/build_blam_tags.py before packaging.
 /blender/addons/io_scene_foundry/tags/definitions/
-/tests
-/tools
-/blender/tests
-/reports
+
+# Local tests, reports, and agent scratch work are not Foundry source.
+/tests/
+/tools/
+/blender/tests/
+/mantini/tests/
+/reports/
+/output/
+/.agents/
+/.codex/
+/foundry-light-layout-*/
+/foundry-collision-tests-*/
+
+# Keep only the main Foundry README in Git; other Markdown stays local.
+*.[mM][dD]
+!/README.md

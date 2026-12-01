@@ -1,3 +1,4 @@
+from hashlib import blake2s
 from pathlib import Path
 
 from .cinematic_script import encode_script_data, script_from_text
@@ -111,64 +112,8 @@ class CinematicScenarioDocument(TagDocument):
                 return
 
     def update_cinematic_resource(self):
-        root = self.tag.root()
-        resources = self.block(root, 'scenario resources')
-        if not len(resources):
-            return
-        split_resources = self.block(resources[0], 'new split resources')
-        if not len(split_resources):
-            return
-        reference = self.reference(split_resources[0], 'cutscene data resource')
-        if not self.path_exists(reference):
-            return
-        with TagDocument(reference, tags_root=self.tags_root, game=self.game,
-                         definitions=self.definitions,
-                         must_exist=True) as resource:
-            destination = resource.tag.root()
-            if destination.field('cinematics') is None:
-                # Serialized older resources have no cinematics field, even
-                # when the current editing kit exposes it. Upgrade the layout
-                # before adding entries, preserving all existing shared data.
-                schema = resource.definitions / resource.definitions_profile / 'scenario_cinematics_resource.json'
-                upgraded = resource.api.TagFile.new(schema)
-                self._copy_resource_fields(destination, upgraded.root())
-                resource._tag = upgraded
-                destination = resource.tag.root()
-            # Older H3/ODST resources contain only flags, camera points and
-            # recorded animations. Their flags also use fixed strings instead
-            # of string IDs and omit editor folders. Copy values into the
-            # resource's own layout rather than assuming identical blocks.
-            for target_name, source_name in (('cinematics', 'cinematics'),
-                                             ('flags', 'cutscene flags')):
-                target = resource.block(destination, target_name)
-                source = self.block(root, source_name)
-                target.clear()
-                for entry in source:
-                    element = target[target.add()]
-                    self._copy_resource_fields(entry, element)
-            resource.tag_has_changes = True
-
-    @classmethod
-    def _copy_resource_fields(cls, source, destination):
-        for field in destination.fields():
-            source_field = source.field(field.name) if field.name else None
-            if source_field is None:
-                continue
-            if field.type_name == 'block':
-                target = field.as_block()
-                for entry in source_field.as_block():
-                    cls._copy_resource_fields(entry, target[target.add()])
-            elif field.type_name == 'struct':
-                cls._copy_resource_fields(source_field.as_struct(), field.as_struct())
-            elif field.type_name == 'array':
-                for entry, target in zip(source_field.as_array(), field.as_array()):
-                    cls._copy_resource_fields(entry, target)
-            elif field.type_name in {'byte flags', 'word flags', 'long flags'}:
-                source_names = source_field.options().names
-                for name in field.options().names:
-                    field.set_flag(name, name in source_names and source_field.get_flag(name))
-            else:
-                field.set(source_field.value)
+        """Schedule synchronization with the main scenario's successful save."""
+        self.tag_has_changes = True
 
     def scenario_type(self):
         return self.value(self.tag.root(), 'type')
@@ -176,6 +121,24 @@ class CinematicScenarioDocument(TagDocument):
 
 class CinematicTag(BlenderTag, TagDocument):
     tag_ext = 'cinematic'
+    TRANSITION_BASELINE = 'foundry_cinematic_transition_selection'
+    EASING_BASELINES = 'foundry_cinematic_easing'
+    ROOT_METADATA_BASELINES = 'foundry_cinematic_root_metadata'
+    PLAYBACK_BASELINE = 'foundry_cinematic_playback_settings'
+    PLAYBACK_FILENAME = 'cinematic_bink_movie_on_disc'
+    BINK_REFERENCE_BASELINES = 'foundry_cinematic_bink_references'
+    PLAYBACK_FLAGS = {
+        'Outro': 'cinematic_outro',
+        'Extra Memory Bink': 'cinematic_extra_memory_bink',
+        'Opaque Bink': 'cinematic_opaque_bink',
+        "Don't Stretch Bink": 'cinematic_dont_stretch_bink',
+        "Don't Force Hologram Render": 'cinematic_dont_force_hologram_render',
+    }
+    ROOT_SCRIPTS = {
+        'header': 'cinematic_header',
+        'footer': 'cinematic_footer',
+        'early exit': 'cinematic_skip_footer',
+    }
 
     def __init__(self, path='', **kwargs):
         kwargs.setdefault('tag_must_exist', False)
@@ -190,8 +153,139 @@ class CinematicTag(BlenderTag, TagDocument):
         if script_struct is None:
             raise ValueError(f'{self.path}: {name!r} is not a structure')
         self._set_value(script_struct, 'script', encode_script_data(text))
+
+    def save(self):
+        super().save()
+        pending = getattr(self, '_transition_selection', None)
+        if pending is not None:
+            settings, selection = pending
+            # Commit Blender's selection only after the native document saves.
+            settings.cinematic_transition_settings = selection
+            settings[self.TRANSITION_BASELINE] = selection
+            self._transition_selection = None
+        playback = getattr(self, '_playback_settings', None)
+        if playback is not None:
+            settings, baseline = playback
+            settings[self.PLAYBACK_BASELINE] = baseline
+            self._playback_settings = None
+        bink = getattr(self, '_bink_reference_baselines', None)
+        if bink is not None:
+            settings, baselines = bink
+            settings[self.BINK_REFERENCE_BASELINES] = baselines
+            self._bink_reference_baselines = None
+        pending_fields = getattr(self, '_reach_field_baselines', {})
+        for baseline_key, (settings, baselines) in pending_fields.items():
+            settings[baseline_key] = baselines
+        pending_fields.clear()
+
+    def _reach_field_changes(self, settings, baseline_key, fields):
+        """Compare Blender values with the baseline for this destination."""
+        baselines = {key: dict(fields.items()) for key, fields in
+                     settings.get(baseline_key, {}).items()}
+        key = blake2s(self.path.casefold().encode('utf-8'), digest_size=16).hexdigest()
+        previous = baselines.get(key, baselines.get('imported', {}))
+        changed = {}
+        for field, (value, *props) in fields.items():
+            edited = (value != previous[field] if field in previous
+                      else any(settings.is_property_set(prop) for prop in props))
+            if self.tag_is_new or edited:
+                changed[field] = value
+        if changed:
+            if not hasattr(self, '_reach_field_baselines'):
+                self._reach_field_baselines = {}
+            self._reach_field_baselines[baseline_key] = settings, baselines | {key: previous | changed}
+        return changed
+
+    def _write_easing(self, root, settings):
+        fields = {}
+        for direction in ('in', 'out'):
+            prop = f'cinematic_easing_{direction}_time'
+            fields[direction] = getattr(settings, prop), prop
+        for direction, value in self._reach_field_changes(settings, self.EASING_BASELINES, fields).items():
+            self._set_value(root, f'easing {direction} time', value)
+
+    def _root_scripts(self, settings):
+        return {name: script_from_text(self.corinth, getattr(settings, prop), getattr(settings, prop + '_text'),
+                                       getattr(settings, prop + '_use_text'))
+                for name, prop in self.ROOT_SCRIPTS.items()}
+
+    def _write_reach_root_metadata(self, root, settings, channel, scripts):
+        fields = {
+            'channel type': (channel, 'cinematic_channel_type'),
+            'Outro': (settings.cinematic_outro, 'cinematic_outro'),
+        }
+        fields.update({name: (scripts[name], prop, prop + '_text', prop + '_use_text')
+                       for name, prop in self.ROOT_SCRIPTS.items()})
+        for field, value in self._reach_field_changes(settings, self.ROOT_METADATA_BASELINES, fields).items():
+            if field == 'channel type':
+                self._set_value(root, field, value)
+            elif field == 'Outro':
+                self.required_field(root, 'flags').set_flag(field, value)
+                self.tag_has_changes = True
+            else:
+                self._set_script(root, field, value)
+
+    def _write_bink_reference(self, root, settings):
+        selection = settings.cinematic_bink_movie.strip()
+        if selection:
+            selection = str(Path(utils.relative_path(selection)).with_suffix('.bink'))
+        baselines = dict(settings.get(self.BINK_REFERENCE_BASELINES, {}).items())
+        key = blake2s(self.path.casefold().encode('utf-8'), digest_size=16).hexdigest()
+        previous = baselines.get(key, baselines.get('imported'))
+        edited = (selection.casefold() != previous.casefold() if previous is not None
+                  else settings.is_property_set('cinematic_bink_movie'))
+        if self.tag_is_new or edited:
+            self.set_reference(root, 'bink movie', selection or None)
+            self._bink_reference_baselines = settings, baselines | {key: selection}
+
+    def _write_playback_settings(self, root, settings):
+        baseline = dict(settings.get(self.PLAYBACK_BASELINE, {}).items())
+        changed = {}
+        for prop in (*self.PLAYBACK_FLAGS.values(), self.PLAYBACK_FILENAME):
+            value = getattr(settings, prop)
+            edited = value != baseline[prop] if prop in baseline else settings.is_property_set(prop)
+            if self.tag_is_new or edited:
+                changed[prop] = value
+
+        flags = self.required_field(root, 'flags')
+        for name, prop in self.PLAYBACK_FLAGS.items():
+            if prop in changed:
+                flags.set_flag(name, changed[prop])
+                self.tag_has_changes = True
+        if self.PLAYBACK_FILENAME in changed:
+            self._set_value(root, 'bink movie on disc', changed[self.PLAYBACK_FILENAME])
+
+        if changed:
+            # Keep the baseline for untouched fields even if the destination differs.
+            self._playback_settings = settings, baseline | changed
+
+    def _write_transition_selection(self, settings):
+        selection = settings.cinematic_transition_settings.strip()
+        if selection:
+            selection = str(Path(utils.relative_path(selection)).with_suffix('.cinematic_transition'))
+        baseline = settings.get(self.TRANSITION_BASELINE)
+        if baseline is not None and baseline:
+            baseline = str(Path(utils.relative_path(baseline)).with_suffix('.cinematic_transition'))
+        explicit = settings.is_property_set('cinematic_transition_settings')
+        root = self.tag.root()
+        unchanged = baseline is not None and Path(selection) == Path(baseline)
+        if not self.tag_is_new and (unchanged or baseline is None and not explicit):
+            # An unchanged Blender selection must not replace destination edits,
+            # including a cleared reference. Reflect that selection after save.
+            reference = self.reference(root, 'transition settings')
+            selection = reference.RelativePathWithExtension if reference is not None else ''
+        elif selection or not explicit:
+            transition = selection or Path(self.tag_path.RelativePath).with_suffix('.cinematic_transition')
+            with TagDocument(transition, tags_root=self.tags_dir, game=self.game,
+                             extension='cinematic_transition', must_exist=False) as document:
+                reference = document.reference_from_path(document.path)
+                self.set_reference(root, 'transition settings', reference)
+                selection = reference.RelativePathWithExtension
+        else:
+            self.set_reference(root, 'transition settings', None)
+        self._transition_selection = settings, selection
     
-    def create(self, name: str, cinematic_scenes, scenario_path: Path | None = None, zone_set: str = "cinematic", scene_nwo=None):
+    def create(self, name: str, cinematic_scenes, scenario_path: Path | None = None, zone_set: str = "cinematic", scene_nwo=None, *, preserve_unexported_scenes=False):
         scene_nwo = scene_nwo or self.scene_nwo
         root = self.tag.root()
         settings = self.required_field(root, 'scenario and zone set').as_struct()
@@ -203,15 +297,20 @@ class CinematicTag(BlenderTag, TagDocument):
         channel_type_value = int(scene_nwo.cinematic_channel_type)
         if not self.corinth:
             channel_type_value = min(4, channel_type_value)
-        self._set_value(root, 'channel type', channel_type_value)
-        self._set_value(root, 'easing in time', int(scene_nwo.cinematic_easing_in_time * 30))
-        self._set_value(root, 'easing out time', int(scene_nwo.cinematic_easing_out_time * 30))
+        if self.game == 'reach':
+            self._write_easing(root, scene_nwo)
+        else:
+            self._set_value(root, 'channel type', channel_type_value)
+            self._set_value(root, 'easing in time', scene_nwo.cinematic_easing_in_time)
+            self._set_value(root, 'easing out time', scene_nwo.cinematic_easing_out_time)
         if self.game in {'halo3', 'halo3odst'}:
             for direction in ('in', 'out'):
                 color = self.required_field(root, f'fade {direction} color')
                 color.set(type(color.value)(*getattr(scene_nwo, f'cinematic_fade_{direction}_color')))
                 fade_frames = round(getattr(scene_nwo, f'cinematic_fade_{direction}_time') * 30)
                 self._set_value(root, f'fade {direction} time', fade_frames)
+        elif self.game in {'reach', 'halo2a'}:
+            self._write_transition_selection(scene_nwo)
         else:
             if scene_nwo.cinematic_transition_settings.strip():
                 transition = Path(utils.relative_path(scene_nwo.cinematic_transition_settings)).with_suffix(".cinematic_transition")
@@ -224,44 +323,49 @@ class CinematicTag(BlenderTag, TagDocument):
                 if not scene_nwo.cinematic_transition_settings.strip():
                     scene_nwo.cinematic_transition_settings = transition_reference.RelativePathWithExtension
             
-        if scene_nwo.cinematic_bink_movie.strip():
+        if self.game in {'reach', 'halo2a'}:
+            self._write_bink_reference(root, scene_nwo)
+        elif scene_nwo.cinematic_bink_movie.strip():
             b_path = Path(utils.relative_path(scene_nwo.cinematic_bink_movie)).with_suffix(".bink")
             self.set_reference(root, 'bink movie', b_path)
             
-        flags = root.field('flags')
-        if flags is not None:
-            flags.set_flag("Outro", scene_nwo.cinematic_outro)
-        elif scene_nwo.cinematic_outro:
-            raise ValueError(f'{self.path}: outro is unavailable in this tag layout')
-        if self.corinth:
-            flags.set_flag("Extra Memory Bink", scene_nwo.cinematic_extra_memory_bink)
-            flags.set_flag("Opaque Bink", scene_nwo.cinematic_opaque_bink)
-            flags.set_flag("Don't Stretch Bink", scene_nwo.cinematic_dont_stretch_bink)
-            flags.set_flag("Don't Force Hologram Render", scene_nwo.cinematic_dont_force_hologram_render)
-            self._set_value(root, 'bink movie on disc', scene_nwo.cinematic_bink_movie_on_disc)
+        if self.game == 'halo2a':
+            self._write_playback_settings(root, scene_nwo)
+        elif self.game != 'reach':
+            flags = root.field('flags')
+            if self.corinth:
+                for name, prop in self.PLAYBACK_FLAGS.items():
+                    flags.set_flag(name, getattr(scene_nwo, prop))
+                self._set_value(root, 'bink movie on disc', scene_nwo.cinematic_bink_movie_on_disc)
+            elif flags is not None:
+                flags.set_flag("Outro", scene_nwo.cinematic_outro)
+            elif scene_nwo.cinematic_outro:
+                raise ValueError(f'{self.path}: outro is unavailable in this tag layout')
 
-        header = script_from_text(
-            self.corinth, scene_nwo.cinematic_header, scene_nwo.cinematic_header_text,
-            scene_nwo.cinematic_header_use_text)
+        scripts = self._root_scripts(scene_nwo)
         if self.game in {'halo3', 'halo3odst', 'halo4'} and scene_nwo.cinematic_disable_letterbox:
             letterbox = script_from_text(self.corinth, 'cinematic_show_letterbox_immediate 0')
-            header = f'{letterbox}\n{header}' if header else letterbox
-        self._set_script(root, 'header', header)
-        self._set_script(root, 'footer', script_from_text(
-            self.corinth, scene_nwo.cinematic_footer, scene_nwo.cinematic_footer_text,
-            scene_nwo.cinematic_footer_use_text))
-        self._set_script(root, 'early exit', script_from_text(
-            self.corinth, scene_nwo.cinematic_skip_footer, scene_nwo.cinematic_skip_footer_text,
-            scene_nwo.cinematic_skip_footer_use_text))
+            header = scripts['header']
+            scripts['header'] = f'{letterbox}\n{header}' if header else letterbox
+        if self.game == 'reach':
+            self._write_reach_root_metadata(root, scene_nwo, channel_type_value, scripts)
+        else:
+            for field, text in scripts.items():
+                self._set_script(root, field, text)
 
         # Add scenes to cinematic
         scene_paths = [cs.name for cs in cinematic_scenes]
         if scene_paths:
             scenes = self.block(root, 'scenes')
-            scenes.clear()
+            if not preserve_unexported_scenes:
+                scenes.clear()
+            existing = {Path(reference.RelativePathWithExtension): index
+                        for index, row in enumerate(scenes)
+                        if (reference := self.reference(row, 'scene')) is not None}
             for sp in scene_paths:
-                element = scenes[scenes.add()]
                 scene_path = Path(Path(self.tag_path.RelativePath).parent, sp)
+                index = existing.get(scene_path.with_suffix('.cinematic_scene'))
+                element = scenes[scenes.add() if index is None else index]
                 self.set_reference(element, 'scene', scene_path.with_suffix(".cinematic_scene"))
                 if self.corinth:
                     self.set_reference(element, 'data', scene_path.with_suffix(".cinematic_scene_data"))
@@ -311,6 +415,12 @@ class NativeCinematicTag(CinematicTag):
         settings = self.required_field(self.tag.root(), 'scenario and zone set').as_struct()
         return self.reference(settings, 'scenario'), self.value(settings, 'zone set')
 
+    def resolve_environment(self, zone_set=''):
+        reference, index = self.scenario_reference()
+        with CinematicImportDocument(self.path, tags_root=self.tags_root,
+                game=self.game, definitions=self.definitions, must_exist=True) as document:
+            return document.resolve_environment(reference, index, zone_set=zone_set)
+
     def playback_bsp_zone_flags(self):
         playback = self.required_field(self.tag.root(), 'cinematic playback').as_struct()
         if playback is None:
@@ -318,35 +428,56 @@ class NativeCinematicTag(CinematicTag):
         field = playback.field('bsp zone flags')
         return field.value if field is not None else None
 
-    def to_blender(self, film_aperture, import_scenario=False, specific_scene=''):
+    def to_blender(self, film_aperture, import_scenario=False, specific_scene='', *, zone_set=''):
         root = self.tag.root()
         settings = self.scene_nwo
+        if self.game in {'reach', 'halo2a'}:
+            transition = self.reference(root, 'transition settings')
+            selection = transition.RelativePathWithExtension if transition is not None else ''
+            settings.cinematic_transition_settings = selection
+            settings[self.TRANSITION_BASELINE] = selection
         channel = self.required_field(root, 'channel type')
         value = channel.value
         settings.cinematic_channel_type = str(channel.options().names.index(value) if isinstance(value, str) else value)
         for direction in ('in', 'out'):
-            setattr(settings, f'cinematic_easing_{direction}_time', self.value(root, f'easing {direction} time') / 30)
+            setattr(settings, f'cinematic_easing_{direction}_time', self.value(root, f'easing {direction} time'))
             color = root.field(f'fade {direction} color')
             if color is not None:
                 value = color.value
                 setattr(settings, f'cinematic_fade_{direction}_color', (value.red, value.green, value.blue))
                 setattr(settings, f'cinematic_fade_{direction}_time', self.value(root, f'fade {direction} time') / 30)
-        for field, prop in (('header', 'cinematic_header'), ('footer', 'cinematic_footer'),
-                            ('early exit', 'cinematic_skip_footer')):
+        if self.game == 'reach':
+            settings[self.EASING_BASELINES] = {'imported': {
+                direction: getattr(settings, f'cinematic_easing_{direction}_time')
+                for direction in ('in', 'out')
+            }}
+        for field, prop in self.ROOT_SCRIPTS.items():
             script = self.required_field(root, field).as_struct()
             setattr(settings, prop, bytes(self.value(script, 'script')).rstrip(b'\x00').decode('utf-8-sig'))
             setattr(settings, prop + '_use_text', False)
         bink = self.reference(root, 'bink movie') if root.field('bink movie') is not None else None
         settings.cinematic_bink_movie = bink.RelativePathWithExtension if bink is not None else ''
+        if self.game in {'reach', 'halo2a'}:
+            settings[self.BINK_REFERENCE_BASELINES] = {'imported': settings.cinematic_bink_movie}
         flags = root.field('flags')
-        settings.cinematic_outro = bool(flags is not None and flags.get_flag('Outro'))
-        scenario_path, zone_set = None, ''
+        if self.game == 'halo2a':
+            playback = {prop: flags.get_flag(name) for name, prop in self.PLAYBACK_FLAGS.items()}
+            playback[self.PLAYBACK_FILENAME] = self.value(root, 'bink movie on disc')
+            for prop, value in playback.items():
+                setattr(settings, prop, value)
+            settings[self.PLAYBACK_BASELINE] = playback
+        else:
+            settings.cinematic_outro = bool(flags is not None and flags.get_flag('Outro'))
+        if self.game == 'reach':
+            settings[self.ROOT_METADATA_BASELINES] = {'imported': {
+                'channel type': min(4, int(settings.cinematic_channel_type)),
+                'Outro': settings.cinematic_outro,
+                **self._root_scripts(settings),
+            }}
         self.scenario_bsp_mask = None
         # Scenario metadata supplies placement even when scenery is not imported.
-        reference, index = self.scenario_reference()
-        with CinematicImportDocument(self.path, tags_root=self.tags_root,
-                game=self.game, definitions=self.definitions, must_exist=True) as document:
-            environment = document.resolve_environment(reference, index)
+        reference, _ = self.scenario_reference()
+        environment = self.resolve_environment(zone_set)
         scenario_path, zone_set = environment.scenario, environment.zone_set
         self.scenario_bsp_mask = environment.bsp_mask
         if environment.warning:

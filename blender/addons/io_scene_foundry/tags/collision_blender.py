@@ -21,9 +21,13 @@ class CollisionTag(BlenderTag, CollisionDocument):
         meshes = select_model_records(meshes, variant)
         if not meshes and not spheres:
             return []
-        for record in (*meshes, *spheres):
-            if armature is not None and record.bone not in armature.pose.bones:
-                raise ValueError(f'Collision bone {record.bone!r} is missing from the armature')
+        if armature is not None:
+            for record in (*meshes, *spheres):
+                if record.bone == '':
+                    # RenderArmature gives unnamed tag nodes this Blender name.
+                    record.bone = 'frame'
+                if record.bone is not None and record.bone not in armature.pose.bones:
+                    raise ValueError(f'Collision bone {record.bone!r} is missing from the armature')
         objects = []
         for record in meshes:
             bsp = ModelCollision.from_native(record)
@@ -42,16 +46,17 @@ class CollisionTag(BlenderTag, CollisionDocument):
         for record in spheres:
             sphere = PathfindingSphere.from_native(record)
             ob = sphere.to_object()
-            if armature is not None:
-                ob.parent = armature
-                ob.parent_type = 'BONE'
-                ob.parent_bone = sphere.bone
             local_matrix = import_transform.object_matrix(
                 Matrix.LocRotScale(Vector(sphere.center) * 100, Euler((0, 0, 0)), Vector.Fill(3, 1)),
                 rotate=armature is None)
-            ob.matrix_world = import_transform.marker_local_axes(
-                armature.matrix_world @ armature.pose.bones[sphere.bone].matrix @ local_matrix
-                if armature is not None else local_matrix)
+            if armature is not None:
+                ob.parent = armature
+                if sphere.bone is not None:
+                    ob.parent_type = 'BONE'
+                    ob.parent_bone = sphere.bone
+                    local_matrix = armature.pose.bones[sphere.bone].matrix @ local_matrix
+                local_matrix = armature.matrix_world @ local_matrix
+            ob.matrix_world = import_transform.marker_local_axes(local_matrix)
             collection.objects.link(ob)
             objects.append(ob)
         return objects

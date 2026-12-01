@@ -21,6 +21,15 @@ CG_PROP_PREFIX = "bungie_"
 FORCED_SHADER_PERMUTATION = "Forced Shader Permutation"
 IK_INFLUENCE_ROUNDING_TOLERANCE = 1.0e-4
 
+POSE_CONTROL_PANEL_ITEMS = (
+    ('ik', 'IK / FK', 'Blend between inverse and forward kinematics, adjust follow and twist', 'CON_KINEMATIC', 1),
+    ('feet', 'Feet', 'Foot roll, planting and contact controls', 'CON_LOCLIKE', 2),
+    ('hands', 'Hands', 'Hand attachment, finger posing and finger follow', 'VIEW_PAN', 32),
+    ('look', 'Look & Weapon', 'Head and eye tracking, look follow and weapon controls', 'VIEWZOOM', 64),
+    ('other', 'Other Controls', 'Additional rig controls', 'PROPERTIES', 256),
+    ('collections', 'Bone Collections', 'Select and show bone collections', 'GROUP_BONE', 512),
+)
+
 IDENTITY_MATRIX = Matrix.Identity(4)
 
 OBJECT_TAG_EXTS = {'.biped', '.crate', '.creature', '.device_control', '.device_dispenser', '.effect_scenery', '.equipment', '.giant', '.device_machine', '.projectile', '.scenery', '.spawner', '.sound_scenery', '.device_terminal', '.vehicle', '.weapon'}
@@ -47,7 +56,7 @@ LIGHT_FORWARD_IDENTITY = Matrix(((1.0, 0.0, 0.0, 0.0),
         (0.0, -1.0, 0, 0.0),
         (0.0, 0.0, 0.0, 1.0)))
 
-class NormalType:
+class NormalType(Enum):
     OPENGL = 0
     DIRECTX = 1
 
@@ -67,6 +76,7 @@ class object_type(Enum):
 # MATERIALS
 
 MATERIAL_SHADERS_DIR = r'shaders\material_shaders'
+DECORATOR_PREVIEW_MATERIAL_KEY = 'foundry_decorator_preview_material'
 
 MAT_SEAMSEALER = '+seamsealer'
 MAT_SKY = '+sky'
@@ -130,7 +140,7 @@ LEGACY_ANIMATION_TYPES = (
 object_asset_validation = {
     # Mesh
     '_connected_geometry_mesh_type_default': ('model', 'scenario', 'sky', 'particle_model', 'polyart', 'decorator_set', 'animation', 'prefab', 'resource', 'multi_model', 'multi_prefab'),
-    '_connected_geometry_mesh_type_collision': ('model', 'scenario', 'resource', 'multi_model'),
+    '_connected_geometry_mesh_type_collision': ('model', 'scenario', 'resource', 'multi_model', 'prefab', 'multi_prefab'),
     '_connected_geometry_mesh_type_physics': ('model', 'resource', 'multi_model'),
     '_connected_geometry_mesh_type_object_instance': ('model', 'resource', 'multi_model'),
     '_connected_geometry_mesh_type_structure': ('scenario', 'resource'),
@@ -156,7 +166,7 @@ object_asset_validation = {
     '_connected_geometry_marker_type_target': ('model', 'resource', 'multi_model'),
     '_connected_geometry_marker_type_game_instance': ('scenario', 'prefab', 'resource', 'multi_prefab'),
     **{f'_connected_geometry_marker_type_{kind}': ('scenario', 'resource')
-       for kind in ('decal', 'decorator', 'player_start', 'cutscene_flag', 'scenario_object')},
+       for kind in ('decal', 'decorator', 'player_start', 'cutscene_flag', 'scenario_object', 'cubemap')},
     '_connected_geometry_marker_type_airprobe': ('scenario', 'prefab', 'resource', 'multi_prefab'),
     '_connected_geometry_marker_type_envfx': ('scenario', 'prefab', 'resource', 'multi_prefab'),
     '_connected_geometry_marker_type_lightCone': ('scenario', 'prefab', 'resource', 'multi_prefab'),
@@ -193,7 +203,7 @@ object_game_validation = {
     '_connected_geometry_marker_type_target': ('reach', 'corinth'),
     '_connected_geometry_marker_type_game_instance': ('reach', 'corinth'),
     **{f'_connected_geometry_marker_type_{kind}': ('reach', 'corinth')
-       for kind in ('decal', 'decorator', 'player_start', 'cutscene_flag', 'scenario_object')},
+       for kind in ('decal', 'decorator', 'player_start', 'cutscene_flag', 'scenario_object', 'cubemap')},
     '_connected_geometry_marker_type_airprobe': ('reach', 'corinth'),
     '_connected_geometry_marker_type_envfx': ('corinth',),
     '_connected_geometry_marker_type_lightCone': ('corinth',),
@@ -226,6 +236,8 @@ LIGHTMAP_TRANSPARENCY_OVERRIDE = False
 LIGHTMAP_LIGHTING_FROM_BOTH_SIDES = False
 LIGHTMAP_CHART_GROUP_INDEX = 0
 
+PREFAB_NORMAL_SOURCE = '.foundry_prefab_normal_source'
+
 face_mode_items = (
     'render_only',
     'collision_only',
@@ -234,6 +246,18 @@ face_mode_items = (
     'breakable',
     'lightmap_only',
 )
+
+# Water properties describe the rendered surface, never its physics volume.
+WATER_SURFACE_FACE_PROPS = frozenset({
+    'face_sides', 'transparent', 'draw_distance', 'decal_offset', 'no_shadow',
+    'precise_position', 'uncompressed', 'additional_compression', 'no_pvs',
+    'mesh_tessellation_density', 'no_lightmap', 'lightmap_resolution_scale',
+    'lightmap_ignore_default_resolution_scale', 'lightmap_chart_group',
+    'lightmap_type', 'lightmap_additive_transparency',
+    'lightmap_transparency_override', 'lightmap_analytical_bounce_modifier',
+    'lightmap_general_bounce_modifier', 'lightmap_translucency_tint_color',
+    'lightmap_lighting_from_both_sides', 'lightmap_photon_fidelity', 'emissive',
+})
 
 # Blender stores these enum numbers in .blend files. Keep them stable and never
 # reuse removed values (6 was collision_type). Give new properties new numbers.
@@ -316,7 +340,7 @@ face_prop_descriptions = {
     'mesh_tessellation_density': "Not sure this actually does anything",
     'lightmap_resolution_scale': "Determines how much texel space the faces will be given on the lightmap. Lowest means less space for the faces, while highest means more space for the faces. The resolutions can be tweaked in the .scenario tag under the bsp tag block, by default the lowest represents 1, and the highest 512. The default is 16. This is balance, you can't just give everything the highest resolution as there's only so much resolution to go around. Prioritise resolution in areas you want the best quality, and take it away from places where it matters less (such as a non-playable space)",
     'lightmap_ignore_default_resolution_scale': "Different render mesh types can have different default lightmap resolutions. Enabling this prevents the default for a given type being used",
-    'lightmap_chart_group': "Per-face lightmap chart ID (0 to 31). Faces with the same value bake into one lightmap chart/UV island; different values force separate charts (controls seams & packing)",
+    'lightmap_chart_group': "Per-face lightmap chart group (0 to 31). Different groups mark chart seams. The lightmapper may split faces within the same group into multiple charts",
     'lightmap_type': "Whether to add faces to the lightmap bitmap or store their lightmap data in the per-vertex lightmap budget",
     'lightmap_additive_transparency': "Overrides the amount and color of light that will pass through the surface. Tint color will override the alpha blend settings in the shader",
     'lightmap_transparency_override': "Disables the transparency of any mesh faces this property is applied to for the purposes of lightmapping. For example on a mesh using an invisible shader/material, shadow will still be cast",

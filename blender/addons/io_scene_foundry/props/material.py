@@ -48,12 +48,13 @@ def _shader_type_setter(property_name):
 
 
 class NWO_MaterialPropertiesGroup(PropertyGroup):
+    # Kept only to migrate files saved before texture sources lived on nodes.
     use_texture_camera: BoolProperty(
-        name="Texture Camera Feed", default=False, options=set(),
-        description="Display the live game texture-camera feed through a shader bitmap input",
+        name="Texture Camera Feed", default=False, options={'HIDDEN'},
+        description="Legacy texture-camera override",
     )
     texture_camera_parameter: StringProperty(
-        name="Feed Parameter", default="self_illum_map", options=set(),
+        name="Feed Parameter", default="self_illum_map", options={'HIDDEN'},
         description="Shader bitmap input names to replace with the live camera feed, separated by commas",
     )
 

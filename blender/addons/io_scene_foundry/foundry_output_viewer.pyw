@@ -39,6 +39,8 @@ EM_GETFIRSTVISIBLELINE = 0x00CE
 EM_SETLIMITTEXT = 0x00C5
 EM_SETREADONLY = 0x00CF
 WM_USER = 0x0400
+PBM_SETPOS = WM_USER + 2
+PBM_SETRANGE32 = WM_USER + 6
 EM_SETBKGNDCOLOR = WM_USER + 67
 EM_SETCHARFORMAT = WM_USER + 68
 EM_GETSCROLLPOS = WM_USER + 221
@@ -64,7 +66,10 @@ BS_PUSHBUTTON = 0x00000000
 BS_AUTOCHECKBOX = 0x00000003
 BS_AUTORADIOBUTTON = 0x00000009
 BS_PUSHLIKE = 0x00001000
+ICC_PROGRESS_CLASS = 0x0020
+SW_HIDE = 0
 SW_SHOW = 5
+SW_SHOWNA = 8
 CW_USEDEFAULT = -2147483648
 COLOR_WINDOW = 5
 OPAQUE = 2
@@ -126,16 +131,30 @@ MAX_DISPLAY_LINES = 100_000
 ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 
 EXPORT_BANNER_LINE = re.compile(r"^[>►]{3}\s+.*\b(?:EXPORT|IMPORT)\b.*[<◄]{3}$", re.IGNORECASE)
-EXPORT_PROGRESS_LINE = re.compile(r"^---\s+.+\(\d+\s*/\s*\d+\)")
-EXPORT_COMPLETE_LINE = re.compile(r"^(?:Export|Import) Completed in\s+(.+)$", re.IGNORECASE)
-CANCELLED_LINE = re.compile(r"^(?:EXPORT|IMPORT) CANCELLED(?: BY USER)?$", re.IGNORECASE)
+MATERIAL_BUILD_PREFIX = "--- Building Material Nodes for "
+EXPORT_PROGRESS_LINE = re.compile(r"^---\s+(.+?)\s+\((\d+)\s*/\s*(\d+)\)")
+BITMAP_PROGRESS_LINE = re.compile(r"^Progress:.*\s(\d+(?:\.\d+)?)%$")
+TOOL_LEAVES_PROGRESS_LINE = re.compile(
+    r"\s*fixing leaves with poor color\.{2,}\s*\d+(?:\.\d+)?%\s*[-|/\\]?\s*"
+    r"\(fixed\s+\d+\s+leaves\)\s*", re.IGNORECASE,
+)
+EXPORT_COMPLETE_LINE = re.compile(r"^(?:Export|Import|Cache Build) Completed in\s+(.+)$", re.IGNORECASE)
+CANCELLED_LINE = re.compile(r"^(?:EXPORT|IMPORT|CACHE BUILD) CANCELLED(?: BY USER)?$", re.IGNORECASE)
 FAILURE_LINE = re.compile(
-    r"(?:^(?:EXPORT|IMPORT)\s+(?:CANCELLED|FAILED)\b|FAILED TO CREATE TAGS|### ASSERTION FAILED|"
+    r"(?:^(?:EXPORT|IMPORT|CACHE BUILD)\s+(?:CANCELLED|FAILED)\b|FAILED TO CREATE TAGS|### ASSERTION FAILED|"
     r"FATAL ERROR!|^\s*-FATAL-(?=\s|$)|Export crashed and burned|Import failed spectacularly|Tool exited with code|"
     r"Lightmapping aborted|Lightmapper did not run|Exception hit|No Folders/Filepaths supplied)",
     re.IGNORECASE,
 )
 SECTION_LINE = re.compile(r"^[-=]{8,}$")
+CACHE_BUILD_PROGRESS = (
+    (re.compile(r"^adding bitmaps.*\bdone\b", re.IGNORECASE), 30),
+    (re.compile(r"^adding sounds.*\bdone\b", re.IGNORECASE), 45),
+    (re.compile(r"^streaming tags.*\bdone\b", re.IGNORECASE), 65),
+    (re.compile(r"^writing tags.*\bdone\b", re.IGNORECASE), 85),
+    (re.compile(r"^finalizing\b", re.IGNORECASE), 95),
+    (re.compile(r"^successfully built cache file\b", re.IGNORECASE), 100),
+)
 WARNING_LINE = re.compile(r"^(?:\s*###\s+warning\b|(?:\[?warning\]?|warn)\s*[:\-])", re.IGNORECASE)
 ERROR_LINE = re.compile(r"^(?:\s*###\s+)?(?:\[?error\]?|fatal(?: error)?|critical|traceback|exception|assertion failed|Tool exited with code)\b", re.IGNORECASE)
 WRL_SAVED_LINE = re.compile(r"^\s*error geometry saved to\s+.+\.wrl\s*$", re.IGNORECASE)
@@ -167,6 +186,7 @@ gdiplus = ctypes.windll.gdiplus
 shell32 = ctypes.windll.shell32
 dwmapi = ctypes.windll.dwmapi
 uxtheme = ctypes.windll.uxtheme
+comctl32 = ctypes.windll.comctl32
 user32.CreateWindowExW.restype = wintypes.HWND
 user32.DefWindowProcW.restype = ctypes.c_ssize_t
 user32.LoadCursorW.restype = wintypes.HANDLE
@@ -174,6 +194,10 @@ kernel32.GetModuleHandleW.restype = wintypes.HMODULE
 kernel32.OpenProcess.restype = wintypes.HANDLE
 gdi32.CreateFontW.restype = wintypes.HFONT
 gdi32.CreateSolidBrush.restype = wintypes.HBRUSH
+
+
+class INITCOMMONCONTROLSEX(ctypes.Structure):
+    _fields_ = [("dwSize", wintypes.DWORD), ("dwICC", wintypes.DWORD)]
 
 
 class WNDCLASSW(ctypes.Structure):
@@ -269,6 +293,9 @@ user32.SendMessageW.restype = ctypes.c_ssize_t
 user32.GetScrollInfo.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.POINTER(SCROLLINFO)]
 user32.GetScrollInfo.restype = wintypes.BOOL
 user32.GetCapture.restype = wintypes.HWND
+user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+comctl32.InitCommonControlsEx.argtypes = [ctypes.POINTER(INITCOMMONCONTROLSEX)]
 user32.MoveWindow.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.BOOL]
 user32.RedrawWindow.argtypes = [wintypes.HWND, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT]
 user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p]
@@ -426,11 +453,13 @@ class OutputSources:
         primary_source = TailSource(primary_path, "Foundry")
         self.sources = [primary_source]
         self.source_by_path = {primary_path: primary_source}
-        self.watch_path = Path(watch_path)
+        self.watch_path = Path(watch_path) if watch_path else None
         self.watch_position = 0
         self.watch_remainder = ""
 
     def _load_watched_sources(self):
+        if self.watch_path is None:
+            return
         try:
             size = self.watch_path.stat().st_size
             if size < self.watch_position:
@@ -599,6 +628,12 @@ class BonoboOutput:
             return None
         tag = root.tag.rpartition("}")[2]
         attributes = root.attrib
+        if tag == "foundry_operation" and attributes.get("event") == "end":
+            message = attributes.get("message")
+            if message:
+                level = {"success": "success", "failed": "error"}.get(attributes.get("state"), "warning")
+                return [LogEntry(message, level, bold=True)]
+            return []
         if tag in {"block_begin", "block_end", "modify", "wait_for_keypress"}:
             return []
         if tag == "output":
@@ -717,7 +752,8 @@ class BonoboOutput:
             previous = self.entries[-1]
             heading = previous.text.strip()
             if heading and not SECTION_LINE.match(heading):
-                terminal_heading = EXPORT_COMPLETE_LINE.match(heading) or FAILURE_LINE.search(heading)
+                terminal_heading = (previous.level == "success" or EXPORT_COMPLETE_LINE.match(heading)
+                                    or FAILURE_LINE.search(heading))
                 if not terminal_heading:
                     previous.level = "status"
                     previous.context = ()
@@ -767,10 +803,11 @@ class BonoboOutput:
             self.pending_overwrite = False
 
     def _is_overwritable(self, entry):
-        # Tool uses a trailing ellipsis for temporary progress output. Keep
-        # diagnostics in the log even when their message ends in an ellipsis.
+        # Tool's leaf-fixing tracker adds percentages and a fixed-leaf count
+        # after the ellipsis. Keep these temporary updates on the same line.
         return (self._filter_level(entry.level) == "message"
-                and entry.text.rstrip().endswith("..."))
+                and (entry.text.rstrip().endswith("...")
+                     or TOOL_LEAVES_PROGRESS_LINE.fullmatch(entry.text) is not None))
 
     @staticmethod
     def _filter_level(level):
@@ -875,6 +912,17 @@ class BonoboOutput:
             append_node(tree, 1, ())
         return result
 
+def progress_time(seconds):
+    seconds = max(0, int(seconds))
+    minutes, seconds = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours}h {minutes:02d}m"
+    if minutes:
+        return f"{minutes}m {seconds:02d}s"
+    return f"{seconds}s"
+
+
 class ExportStatus:
     def __init__(self):
         self.clear()
@@ -883,7 +931,14 @@ class ExportStatus:
         self.status = "Ready"
         self.state = "idle"
         self.started_at = None
+        self.operation = ""
+        self.operation_id = None
         self.completed_duration = None
+        self.overall_progress = 0.0
+        self.stage_bounds = (0.0, 0.0)
+        self.stage_name = ""
+        self.tool_progress_label= ""
+        self.cancelling = ""
         self.finished = False
         self.current_line = ""
         self.previous_line = ""
@@ -915,15 +970,122 @@ class ExportStatus:
 
     def _update_progress(self):
         # Progress is rewritten with carriage returns, often without a newline.
-        if EXPORT_PROGRESS_LINE.match(self.current_line.strip()):
-            if self.started_at is None:
-                self.started_at = time.monotonic()
-            self.state = "active"
-            self.finished = False
+        line = self.current_line.strip()
+        if (self.operation and self.finished) or line.startswith(MATERIAL_BUILD_PREFIX):
+            return
+        counts = EXPORT_PROGRESS_LINE.match(line)
+        if counts:
+            if self.operation:
+                label, completed, total = counts.groups()
+                self._set_progress(label, int(completed), int(total))
+            else:
+                self._activate()
+                self.finished = False
+        elif self.operation and (percentage := BITMAP_PROGRESS_LINE.fullmatch(line)):
+            self._set_progress(self.status, float(percentage[1]), 100)
+
+    def _activate(self):
+        if self.started_at is None:
+            self.started_at = time.monotonic()
+        self.state = "active"
+
+    def _set_progress(self, label, completed, total):
+        if total <= 0 or not 0 <= completed <= total:
+            return
+        self.status = label
+        start, end = self.stage_bounds
+        position = start + (end - start) * completed / total
+        self.overall_progress = min(0.99, max(self.overall_progress, position))
+
+    def _structured_line(self, line):
+        if not line.startswith(("<foundry_operation ", "<progress_")):
+            return False
+        try:
+            element = ET.fromstring(line)
+        except ET.ParseError:
+            return False
+        if element.tag == "foundry_operation":
+            event = element.get("event")
+            operation_id = element.get("operation_id")
+            if event == "begin":
+                self.clear()
+                self.operation = element.attrib["operation"]
+                self.operation_id = operation_id
+                self.started_at = float(element.attrib["timestamp"])
+                self.status = f"Preparing {self.operation.lower()}"
+                self.state = "active"
+            elif self.operation and not self.finished and operation_id == self.operation_id:
+                if event == "status":
+                    self.status = element.attrib["message"]
+                    if "fraction" in element.attrib:
+                        fraction = float(element.attrib["fraction"])
+                        self.overall_progress = min(0.99, max(self.overall_progress, fraction))
+                elif event == "stage":
+                    self.stage_name = self.status = element.attrib["message"]
+                    if "start" in element.attrib and "end" in element.attrib:
+                        start = float(element.attrib["start"])
+                        self.stage_bounds = start, float(element.attrib["end"])
+                        self.overall_progress = min(0.99, max(self.overall_progress, start))
+                    self.tool_progress_label = ""
+                elif event == "progress":
+                    self._set_progress(self.status, int(element.attrib["completed"]), int(element.attrib["total"]))
+                elif event == "end":
+                    self.cancelling = ""
+                    self.finished = True
+                    outcome = element.attrib["state"]
+                    self.state = "success" if outcome == "success" else "failed"
+                    if message := element.get("message"):
+                        self.status = message
+                    elif outcome == "success":
+                        elapsed = float(element.attrib["timestamp"]) - self.started_at
+                        duration = self.completed_duration or progress_time(elapsed)
+                        self.status = f"{self.operation} completed in {duration}"
+                    else:
+                        self.status = f"{self.operation} {outcome}"
+        elif self.operation and not self.finished:
+            if element.tag == "progress_begin":
+                self.tool_progress_label = element.get("message", "").strip() or self.status
+                self.status = self.tool_progress_label
+            elif element.tag == "progress_update":
+                try:
+                    percentage = float(element.get("progress", ""))
+                except ValueError:
+                    return True
+                self._set_progress(self.tool_progress_label or self.status, percentage, 100)
+            elif element.tag == "progress_end":
+                self.tool_progress_label = ""
+        return True
+
+    def presentation(self):
+        """Return the footer text and the fraction of the whole operation."""
+        if not self.operation or self.state != "active":
+            return self.status, None
+        return self.cancelling or self.status, self.overall_progress
 
     def _finish_line(self):
+        self._update_progress()
         line = self.current_line.strip()
         self.current_line = ""
+        if self._structured_line(line):
+            return
+        if self.operation:
+            if not self.finished:
+                if completed := EXPORT_COMPLETE_LINE.match(line):
+                    self.completed_duration = completed.group(1)
+                elif line.startswith(MATERIAL_BUILD_PREFIX):
+                    self.status = line[4:]
+                elif self.stage_name == "Building cache file":
+                    for pattern, value in CACHE_BUILD_PROGRESS:
+                        if pattern.match(line):
+                            self._set_progress(self.status, value, 100)
+                            break
+                if SECTION_LINE.match(line):
+                    heading = self.previous_line
+                    if heading and not SECTION_LINE.match(heading) and not EXPORT_COMPLETE_LINE.match(heading):
+                        self.status = heading
+                        self.tool_progress_label = ""
+            self.previous_line = line
+            return
         if TRACEBACK_START_LINE.search(line) or FATAL_PYTHON_LINE.match(line):
             self.status = "Python crash / traceback — see Messages"
             self.state = "failed"
@@ -933,23 +1095,18 @@ class ExportStatus:
             self.state = "failed"
             self.finished = True
         if EXPORT_BANNER_LINE.match(line) and not self.finished:
-            if self.started_at is None:
-                self.started_at = time.monotonic()
-            self.state = "active"
+            self._activate()
         if SECTION_LINE.match(line):
             heading = self.previous_line.strip()
             if heading and not SECTION_LINE.match(heading):
                 completed = EXPORT_COMPLETE_LINE.match(heading)
                 if completed and not self.finished:
                     self.status = f"{heading} at {time.strftime('%H:%M:%S')}"
-                    self.completed_duration = completed.group(1)
                     self.state = "success"
                     self.finished = True
                 elif not self.finished:
-                    if self.started_at is None:
-                        self.started_at = time.monotonic()
                     self.status = heading
-                    self.state = "active"
+                    self._activate()
         self.previous_line = line
 
 class FoundryOutputWindow:
@@ -977,6 +1134,8 @@ class FoundryOutputWindow:
         self.status_border = None
         self.status_label = None
         self.rendered_status = None
+        self.progress_bar = None
+        self.rendered_progress = None
         self.show_messages = False
         self.enabled_levels = {"message", "warning", "error"}
         self.collapsed_message_nodes = set()
@@ -1066,6 +1225,8 @@ class FoundryOutputWindow:
             0, "BUTTON", "Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
             204, 536, 100, 28, hwnd, BUTTON_CANCEL, None, None,
         )
+        if self.arguments.build_log:
+            user32.ShowWindow(self.cancel_button, 0)
         self.status_border = user32.CreateWindowExW(
             0, "STATIC", "", WS_CHILD | WS_VISIBLE,
             312, 536, 570, 28, hwnd, None, None, None,
@@ -1074,6 +1235,15 @@ class FoundryOutputWindow:
             0, "STATIC", "Ready", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE | SS_ENDELLIPSIS,
             314, 538, 566, 24, hwnd, None, None, None,
         )
+        if not self.arguments.build_log:
+            common_controls = INITCOMMONCONTROLSEX(ctypes.sizeof(INITCOMMONCONTROLSEX), ICC_PROGRESS_CLASS)
+            if comctl32.InitCommonControlsEx(ctypes.byref(common_controls)):
+                self.progress_bar = user32.CreateWindowExW(
+                    0, "msctls_progress32", "", WS_CHILD,
+                    0, 0, 0, 0, hwnd, None, None, None,
+                )
+                if self.progress_bar:
+                    user32.SendMessageW(self.progress_bar, PBM_SETRANGE32, 0, 1000)
         self.font = gdi32.CreateFontW(
             -16, 0, 0, 0, 400, False, False, False, DEFAULT_CHARSET,
             0, 0, 0, FIXED_PITCH | FF_MODERN, "Consolas",
@@ -1096,7 +1266,12 @@ class FoundryOutputWindow:
         filter_height = 26
         margin = 8
         control_top = max(margin, height - margin - button_height)
-        filter_top = max(margin, control_top - margin - filter_height)
+        progress_height = 8
+        progress_space = progress_height + margin if self.rendered_progress is not None else 0
+        if self.progress_bar:
+            user32.MoveWindow(self.progress_bar, margin, control_top - progress_space,
+                              max(100, width - margin * 2), progress_height, True)
+        filter_top = max(margin, control_top - progress_space - margin - filter_height)
         edit_height = max(80, filter_top - margin * 2)
         user32.MoveWindow(self.edit, margin, margin, max(100, width - margin * 2), edit_height, True)
         user32.MoveWindow(self.output_button, margin, filter_top, 78, filter_height, True)
@@ -1110,21 +1285,47 @@ class FoundryOutputWindow:
         user32.MoveWindow(self.clear_button, margin, control_top, 90, button_height, True)
         user32.MoveWindow(self.copy_button, margin + 98, control_top, 90, button_height, True)
         user32.MoveWindow(self.cancel_button, margin + 196, control_top, 100, button_height, True)
-        status_left = margin + 304
+        status_left = margin + (196 if self.arguments.build_log else 304)
         status_width = max(80, width - status_left - margin)
         user32.MoveWindow(self.status_border, status_left, control_top, status_width, button_height, True)
         user32.MoveWindow(self.status_label, status_left + 2, control_top + 2, max(76, status_width - 4), button_height - 4, True)
         user32.RedrawWindow(self.hwnd, None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN)
 
     def _update_status_controls(self):
-        rendered_status = (self.export_status.status, self.export_status.state)
+        status, fraction = self.export_status.presentation()
+        state = self.export_status.state
+        progress = None
+        if self.export_status.operation:
+            if state == "active":
+                progress = round(fraction * 1000)
+            elif state == "success":
+                progress = 1000
+        self._update_progress_bar(progress)
+
+        rendered_status = (status, state)
         if rendered_status == self.rendered_status:
             return
         self.rendered_status = rendered_status
-        user32.SetWindowTextW(self.status_label, self.export_status.status)
+        user32.SetWindowTextW(self.status_label, status)
         flags = RDW_INVALIDATE | RDW_ERASE
         user32.RedrawWindow(self.status_border, None, None, flags)
         user32.RedrawWindow(self.status_label, None, None, flags)
+
+    def _update_progress_bar(self, progress):
+        previous = self.rendered_progress
+        if not self.progress_bar or previous == progress:
+            return
+        self.rendered_progress = progress
+        was_visible = previous is not None
+        visible = progress is not None
+
+        if visible:
+            user32.SendMessageW(self.progress_bar, PBM_SETPOS, progress, 0)
+        if was_visible != visible:
+            rect = wintypes.RECT()
+            user32.GetClientRect(self.hwnd, ctypes.byref(rect))
+            self._resize_controls(rect.right, rect.bottom)
+            user32.ShowWindow(self.progress_bar, SW_SHOWNA if visible else SW_HIDE)
 
     @staticmethod
     def _colorref(rgb):
@@ -1265,7 +1466,8 @@ class FoundryOutputWindow:
             self.output.feed(text, source)
             if source == "Foundry":
                 self.export_status.feed(text)
-        if self.output.has_traceback and self.export_status.state != "failed":
+        if (self.output.has_traceback and not self.export_status.operation
+                and self.export_status.state != "failed"):
             self.export_status.status = "Python crash / traceback — see Messages"
             self.export_status.state = "failed"
             self.export_status.finished = True
@@ -1313,6 +1515,8 @@ class FoundryOutputWindow:
                 user32.SendMessageW(self.edit, WM_COPY, 0, 0)
                 return 0
             if command == BUTTON_CANCEL:
+                if self.arguments.build_log:
+                    return 0
                 self._update_output()
                 process_count = cancel_active_tool_processes(self.arguments.parent_pid)
                 blender_phase_active = self.export_status.state == "active"
@@ -1322,9 +1526,11 @@ class FoundryOutputWindow:
                 if process_count or cancellation_requested:
                     suffix = "es" if process_count != 1 else ""
                     detail = f" ({process_count} Tool process{suffix})" if process_count else ""
-                    message = f"Cancelling import / export{detail}..."
+                    operation = self.export_status.operation or "operation"
+                    message = f"Cancelling {operation.lower()}{detail}..."
+                    self.export_status.cancelling = message
                 else:
-                    message = "No active import / export to cancel"
+                    message = "No active operation to cancel"
                 self.export_status.status = message
                 self.output._add_entry(LogEntry(message, "status", bold=True))
                 self._render_output()
@@ -1447,8 +1653,9 @@ class FoundryOutputWindow:
 def parse_arguments():
     parser = argparse.ArgumentParser()
     parser.add_argument("--log", required=True)
-    parser.add_argument("--watch", required=True)
+    parser.add_argument("--watch")
     parser.add_argument("--cancel", default="")
+    parser.add_argument("--build-log", action="store_true")
     parser.add_argument("--parent-pid", required=True, type=int)
     parser.add_argument("--title", required=True)
     return parser.parse_args()

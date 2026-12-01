@@ -9,11 +9,12 @@ import subprocess
 import time
 from mathutils import Vector
 
-from .connected_material import Function, AnimatedParameterType, FunctionEditorColorGraphType, FunctionEditorMasterType, RotateNodeInputs, TilingNodeInputs, game_functions
+from .connected_material import Function, AnimatedParameterType, FunctionEditorColorGraphType, FunctionEditorMasterType, RotateNodeInputs, TilingNodeInputs, function_attributes, game_functions
 
 from .render_method_option import OptionParameter
 
 from ..constants import FORCED_SHADER_PERMUTATION, NormalType
+from ..bitmap_color_space import DATA, bitmap_color_space_id, set_bitmap_color_space
 from .backend import TagDocument, TagReference
 from .blender import BlenderTag
 from .field_view import NativeTagStruct
@@ -53,7 +54,7 @@ DEFAULT_CUBEMAP = r"shaders\default_bitmaps\bitmaps\default_cube.bitmap"
 
 srgb_names = "base_map", "palette", "self_illum_map"
 
-def build_templates(shader_paths, do_print=False, *, from_options=False, report=None):
+def build_templates(shader_paths, do_print=False, *, from_options=False, report=None, progress=None):
     new_template_count = 0
     processes = []
     max_process_count = multiprocessing.cpu_count()
@@ -90,7 +91,9 @@ def build_templates(shader_paths, do_print=False, *, from_options=False, report=
         return 1
     
     if do_print: print("--- Validating templates for shaders")
-    for spath in shader_paths:
+    for index, spath in enumerate(shader_paths):
+        if progress is not None:
+            progress(index, len(shader_paths))
         with ShaderTag(path=spath) as shader:
             path_template = shader._template_path(from_options=from_options)
             if path_template is None:
@@ -113,6 +116,8 @@ def build_templates(shader_paths, do_print=False, *, from_options=False, report=
                     process = utils.run_tool(["generate-specified-template", "win", definition.Path.RelativePath, template_name], in_background=True)
                     processes.append((process, path_template, time.perf_counter()))
                     
+    if progress is not None:
+        progress(len(shader_paths), len(shader_paths))
     if do_print and processes: print("--- Waiting for Tool processes to complete")
     for job in processes:
         new_template_count += finish(job)
@@ -463,6 +468,10 @@ class ShaderTag(BlenderTag, TagDocument):
     def write_tag(self, blender_material, linked_to_blender, material_shader=''):
         self.blender_material = blender_material
         self.material_shader = material_shader
+        self._camera_node_parameters = set()
+        if linked_to_blender and self.game not in {'halo1', 'halo2'}:
+            from ..tools.texture_source import migrate_material
+            migrate_material(blender_material)
         self.group_node = self._find_group_node(blender_material)
         if self.corinth:
             self.custom = self._group_node_is_export_candidate(self.group_node)
@@ -487,8 +496,12 @@ class ShaderTag(BlenderTag, TagDocument):
             self._native_root.SelectField("Reference:material shader").Path = self._TagPath_from_string(self.material_shader)
         if self.game not in {'halo1', 'halo2'}:
             from .texture_camera import write_texture_camera_source
-            write_texture_camera_source(self, blender_material.nwo.texture_camera_parameter,
-                                        blender_material.nwo.use_texture_camera)
+            nwo = blender_material.nwo
+            names = self._camera_node_parameters
+            if nwo.use_texture_camera:
+                names.update(name.strip() for name in nwo.texture_camera_parameter.split(',') if name.strip())
+            if linked_to_blender or nwo.use_texture_camera:
+                write_texture_camera_source(self, ', '.join(sorted(names)), bool(names))
             
         return self.tag_path.RelativePathWithExtension
         
@@ -1041,13 +1054,11 @@ class ShaderTag(BlenderTag, TagDocument):
                 score['specular'] += 5.0
                 score['alpha'] += 2.0
             
-            if image and image.colorspace_settings:
-                color_space = image.colorspace_settings.name.lower()
-                if 'non' in color_space:
-                    score['diffuse'] -= 1.5
-                    score['normal'] += 1.0
-                    score['specular'] += 1.0
-                    score['alpha'] += 0.5
+            if image and bitmap_color_space_id(image) == DATA:
+                score['diffuse'] -= 1.5
+                score['normal'] += 1.0
+                score['specular'] += 1.0
+                score['alpha'] += 0.5
             
             return score
         
@@ -1378,6 +1389,14 @@ class ShaderTag(BlenderTag, TagDocument):
         element.SelectField('parameter type').SetValue(parameter_type)
         match parameter_type:
             case 'bitmap':
+                from ..tools.texture_source import is_camera
+                if self.game not in {'halo1', 'halo2'} and is_camera(source):
+                    # A runtime feed needs no source bitmap. Keep any existing
+                    # bitmap reference as a fallback without exporting previews.
+                    if not hasattr(self, '_camera_node_parameters'):
+                        self._camera_node_parameters = set()
+                    self._camera_node_parameters.add(parameter_name)
+                    return element
                 if isinstance(source, bpy.types.Node) and source.get('h3_transform_only') and source.image is None:
                     # ODST window_room uses this bitmap parameter's transform,
                     # even when its bitmap reference is intentionally empty.
@@ -1617,21 +1636,34 @@ class ShaderTag(BlenderTag, TagDocument):
         if self.game == 'halo2':
             self._to_nodes_halo2(blender_material)
             self._import_classic_emission(blender_material)
-            utils.update_foundry_material(blender_material, self.game, arrange_nodes=False)
+            from ..rendering.halo2_preview import finish_material_import, import_resource
+            utils.update_foundry_material(blender_material, self.game, arrange_nodes=False,
+                                          group_override=import_resource('shared_nodes', 'Foundry Node'))
+            finish_material_import(blender_material)
             if layout:
                 layout_nodes(blender_material.node_tree)
             return
         from .texture_camera import texture_camera_parameters
         feed_parameters = texture_camera_parameters(self)
+        self._camera_import_parameters = set(feed_parameters)
         blender_material.nwo.use_texture_camera = bool(feed_parameters)
         if feed_parameters:
             blender_material.nwo.texture_camera_parameter = ', '.join(feed_parameters)
-        self._get_info(self.reference_material_shader.Path if self.corinth else self.definition.Path)
+        is_material = self.system_path.suffix.casefold() == '.material'
+        definition = self.reference_material_shader if is_material else self.definition
+        definition_path = definition.Path if definition is not None else None
+        if definition_path and not self.path_exists(definition_path):
+            utils.print_warning(
+                f'{self.path}: missing shader definition {definition_path.RelativePathWithExtension}. '
+                'Building a preview from the parameters stored on the tag.')
+            definition_path = None
+        self._get_info(definition_path)
         from .halo3_shader_io import render_method_family
         family = render_method_family(self)
-        has_group = self.group_supported and (
-            self.game not in {'halo3', 'halo3odst'}
-            or family in self.h3_group_families
+        has_group = self.group_supported and definition_path is not None and (
+            is_material or not self.corinth and (
+                self.game not in {'halo3', 'halo3odst'} or family in self.h3_group_families
+            )
         )
         if has_group:
             if self.game in {'halo3', 'halo3odst'}:
@@ -1644,12 +1676,15 @@ class ShaderTag(BlenderTag, TagDocument):
                 self._to_nodes_group(blender_material)
         else:
             self._to_nodes_bsdf(blender_material)
+
+        from ..tools.texture_source import migrate_material
+        migrate_material(blender_material)
         
-        if self.corinth:
+        if is_material:
             from ..tools.wrinkle_tension import setup_material_users
             setup_material_users(blender_material)
 
-        if not self.corinth:
+        if not is_material:
             flags = self._native_root.SelectField("Struct:render_method[0]/WordFlags:shader flags")
             if flags is not None and flags.TestBit("only render for shields"):
                 utils.material_add_shield(blender_material, arrange_nodes=False)
@@ -1685,9 +1720,13 @@ class ShaderTag(BlenderTag, TagDocument):
             utils.update_classic_emissive_material(blender_material, self.game, arrange_nodes=False)
 
     def _setup_sequence_driver(self, tree, image_node, sequence_length, function=None):
-        from .function_driver import set_scalar_driver_expression
+        from .function_driver import object_function_expression, set_scalar_driver_expression
         if sequence_length <= 1 or image_node.image is None or image_node.image.source != 'SEQUENCE':
             return
+        # Eevee versions with a per-image GPU cache cannot display independent
+        # ImageUser frames from the same image (e.g. ammo ones and tens).
+        if image_node.image.users > 1:
+            image_node.image = image_node.image.copy()
         user = image_node.image_user
         user.frame_duration = sequence_length
         user.frame_start = 1
@@ -1698,38 +1737,26 @@ class ShaderTag(BlenderTag, TagDocument):
         driver.type = 'SCRIPTED'
         while driver.variables:
             driver.variables.remove(driver.variables[0])
-        variables = {}
-
-        def variable(name):
-            if name in {'one', 'zero', 'none', ''}:
-                return '1.0' if name == 'one' else '0.0'
-            if name not in variables:
-                var = driver.variables.new()
-                var.name = f'v{len(variables)}'
-                var.type = 'SINGLE_PROP'
-                var.targets[0].data_path = f'["{bpy.utils.escape_identifier(name)}"]'
-                if name != FORCED_SHADER_PERMUTATION:
-                    self.game_functions.add(name)
-                    if name not in game_functions:
-                        self.object_functions.add(name)
-                variables[name] = var.name
-                self.sequence_drivers.setdefault((name, tree), []).append((driver, sequence_length))
-            return variables[name]
-
-        scene = bpy.context.scene
-        fps = scene.render.fps / scene.render.fps_base
         if function is None:
             if self.game == 'halo1':
-                value = variable(FORCED_SHADER_PERMUTATION)
-                index = f'min(max(floor({value}),0),{sequence_length-1})'
+                variables = {'v0': FORCED_SHADER_PERMUTATION}
+                index = f'min(max(floor(v0),0),{sequence_length-1})'
             else:
-                value = variable('variant')
-                index = f'floor(min(max({value},0),1)*{sequence_length-1}+0.500001)'
+                variables = {'v0': 'variant'}
+                index = f'floor(min(max(v0,0),1)*{sequence_length-1}+0.500001)'
         else:
             # Authored bitmap-index functions output zero-based frame numbers,
             # e.g. the weapon digit mapping scales a 0..0.9 input by ten.
-            value = function.driver_expression(variable, f'frame/{fps:.9g}')
+            scene = bpy.context.scene
+            value, variables, _ = object_function_expression(function, scene.render.fps / scene.render.fps_base)
             index = f'floor(min(max({value},0),{sequence_length-1})+0.000001)'
+        for token, name in variables.items():
+            var = driver.variables.new()
+            var.name = token
+            var.type = 'SINGLE_PROP'
+            var.targets[0].data_path = f'["{bpy.utils.escape_identifier(name)}"]'
+            (self.game_functions if name in game_functions else self.object_functions).add(name)
+            self.sequence_drivers.setdefault((name, tree), []).append((driver, sequence_length))
         # Blender clamps the scene frame to 0..duration BEFORE applying the
         # offset. Cancel that clamped contribution, including past the sequence.
         expression = f'{index}+1-min(max(floor(frame),0),{sequence_length})'
@@ -1773,6 +1800,9 @@ class ShaderTag(BlenderTag, TagDocument):
             function.input = function.input or 'one'
             function.range = self.value(animation, 'range name')
             function.time_period = float(self.value(animation, 'time period'))
+            if kind == 'color':
+                from .halo2_shader_io import color_animation_source
+                function.h2_color_animation = color_animation_source(animation, self.value(element, 'name'))
             return function
 
     def _to_nodes_halo1_group(self, blender_material: bpy.types.Material, shader_type: str):
@@ -1841,7 +1871,7 @@ class ShaderTag(BlenderTag, TagDocument):
             image_node.image = result.image
             self._setup_sequence_driver(tree, image_node, result.sequence_length)
             if non_color:
-                image_node.image.colorspace_settings.name = 'Non-Color'
+                set_bitmap_color_space(image_node.image, DATA)
             socket_name = socket_name or name.title()
             tree.links.new(image_node.outputs['Color'], group.inputs[socket_name])
             alpha_input = group.inputs.get(socket_name + ' Alpha')
@@ -1989,7 +2019,8 @@ class ShaderTag(BlenderTag, TagDocument):
                 0.0 if enum_name(illumination, 'animation function') == 'zero' else 1.0)
             if group.inputs.get('Animation Function') is not None:
                 copy_menu(illumination, 'animation function', 'Animation Function')
-                model_input('Animation Period', float(self.value(illumination, 'animation period')) or 1.0)
+                # The animation node group applies the zero-period fallback for preview.
+                copy_value(illumination, 'animation period', 'Animation Period')
                 model_input('No Random Phase', self.required_field(illumination, 'flags').get_flag('no random phase'))
                 model_input('Use Animation Function', True)
                 if group.inputs.get('Animation Time') is not None:
@@ -2079,7 +2110,7 @@ class ShaderTag(BlenderTag, TagDocument):
                     0.0 if enum_name(illumination, layer + ' animation function') == 'zero' else 1.0)
                 if group.inputs.get(layer.title() + ' Animation Function') is not None:
                     copy_menu(illumination, layer + ' animation function', layer.title() + ' Animation Function')
-                    environment_input(layer.title() + ' Animation Period', float(self.value(illumination, layer + ' animation period')) or 1.0)
+                    copy_value(illumination, layer + ' animation period', layer.title() + ' Animation Period')
                     copy_value(illumination, layer + ' animation phase', layer.title() + ' Animation Phase')
             illumination_scale = scale(illumination, 'map scale')
             illumination_node = bitmap(illumination, 'map', 'Self-Illumination Map', non_color=True,
@@ -2394,7 +2425,7 @@ class ShaderTag(BlenderTag, TagDocument):
                 image_node.extension = 'CLIP'
             self._setup_sequence_driver(tree, image_node, result.sequence_length)
             if non_color and image_node.image is not None:
-                image_node.image.colorspace_settings.name = 'Non-Color'
+                set_bitmap_color_space(image_node.image, DATA)
             return image_node
 
         base = bump = emission = detail = multipurpose = environment = None
@@ -2491,7 +2522,7 @@ class ShaderTag(BlenderTag, TagDocument):
                 # 0.5 is the neutral multiplier in this blend. Treat the map
                 # as numeric factors so sRGB decoding does not darken it.
                 base.image = base.image.copy()
-                base.image.colorspace_settings.name = 'Non-Color'
+                set_bitmap_color_space(base.image, DATA)
             if base is not None and self.generated_uvs:
                 coordinates = nodes.new(type='ShaderNodeTexCoord')
                 coordinates.location = (-760, 160)
@@ -2719,6 +2750,7 @@ class ShaderTag(BlenderTag, TagDocument):
         if bump is not None:
             bump.location = (-520, -180)
             normal = nodes.new(type='ShaderNodeNormalMap')
+            normal.convention = 'DIRECTX'
             normal.location = (-180, -180)
             tree.links.new(bump.outputs['Color'], normal.inputs['Color'])
             tree.links.new(normal.outputs['Normal'], bsdf.inputs['Normal'])
@@ -2905,15 +2937,16 @@ class ShaderTag(BlenderTag, TagDocument):
                          if template_reference is not None else '')
         # As with H4, prefer the named template resource. Keep the basic shader
         # available as the established fallback for templates not reviewed yet.
-        group_tree = (utils.add_node_from_resources('h2_nodes', template_name)
+        from ..rendering.halo2_preview import import_resource
+        group_tree = (import_resource('h2_nodes', template_name)
                       if template_name else None)
         if group_tree is None and template_name == 'illum_detail':
             from .halo2_illumination import illum_detail_group
             group_tree = illum_detail_group()
         if group_tree is None:
-            if 'change_color' in template_name:
-                utils.print_warning(f'Halo 2 template {template_name} has no reviewed node group; using Basic H2 shader')
-            group_tree = utils.add_node_from_resources('h2_nodes', 'Basic H2 shader')
+            if template_name:
+                utils.print_warning(f'Halo 2 template {template_name} has no Blender node group; using Basic H2 shader')
+            group_tree = import_resource('h2_nodes', 'Basic H2 shader')
         if group_tree is None:
             utils.print_warning('Missing Basic H2 shader node group in h2_nodes.blend')
             return
@@ -3000,7 +3033,12 @@ class ShaderTag(BlenderTag, TagDocument):
                         mask_image = result.image.copy()
                         mask_image.name = mask_name
                     image.image = mask_image
-                    image.image.colorspace_settings.name = 'Non-Color'
+                    set_bitmap_color_space(image.image, DATA)
+                    image.image.alpha_mode = 'CHANNEL_PACKED'
+                elif name == 'self_illum_map' and image.image.alpha_mode != 'CHANNEL_PACKED':
+                    # The pass reads RGB independently. Some H2 glow maps have
+                    # an all-zero alpha channel, including the Elite's arms.
+                    image.image = image.image.copy()
                     image.image.alpha_mode = 'CHANNEL_PACKED'
                 if image.type == 'TEX_IMAGE':
                     modes = address_modes.get(name)
@@ -3017,7 +3055,7 @@ class ShaderTag(BlenderTag, TagDocument):
                 image.location = (-400, -row * 280)
                 row += 1
                 if name in {'bump_map', 'active_camo_bump_map'}:
-                    image.image.colorspace_settings.name = 'Non-Color'
+                    set_bitmap_color_space(image.image, DATA)
                 for suffix, output_name in (('', 'Color'), ('.rgb', 'Color'),
                                             ('.a', 'Alpha'), ('.alpha', 'Alpha')):
                     target = group.inputs.get(name + suffix)
@@ -3038,7 +3076,7 @@ class ShaderTag(BlenderTag, TagDocument):
                     if texcoord is None:
                         texcoord = nodes.new('ShaderNodeTexCoord')
                         texcoord.location = (-1000, 0)
-                    vector = texcoord.outputs['Reflection' if reflection else 'UV']
+                    vector = texcoord.outputs['Reflection' if reflection else 'Generated' if self.generated_uvs else 'UV']
                     if not reflection:
                         mapping = nodes.new('ShaderNodeMapping')
                         mapping.location = (-700, image.location.y)
@@ -3104,6 +3142,9 @@ class ShaderTag(BlenderTag, TagDocument):
             from .halo2_shader_io import finish_import
             finish_import(self, blender_material, group)
         setup_detail_fade(self, tree, group)
+
+        from .bitmap_source_normals import preserve_source_normal_channels
+        preserve_source_normal_channels(tree)
 
     def _setup_h2_cubemap_reflector(self, tree, group):
         cubemaps = [node for node in tree.nodes if node.type == 'TEX_ENVIRONMENT']
@@ -3285,7 +3326,7 @@ class ShaderTag(BlenderTag, TagDocument):
     
     def _normal_type_from_parameter_name(self, name):
         if not self.corinth:
-            return NormalType.DIRECTX # Reach normals are always directx
+            return NormalType.DIRECTX # Halo CE through Reach use DirectX normals
         if type(name) == str:
             element = self._Element_from_field_value(self.block_parameters, 'parameter name', name)
         else:
@@ -3332,6 +3373,12 @@ class ShaderTag(BlenderTag, TagDocument):
             func = Function()
             func.from_element(element, self.animated_function)
             return func
+
+        # Integer and boolean overrides are stored directly, including zero.
+        # A local entry must win over the reference even without a function.
+        # Reals retain their separate legacy-field/function inheritance rules.
+        if value_type == AnimatedParameterType.VALUE and parameter.type in {3, 4}:
+            return default_value
 
         if not self.corinth and self.reference.Path:
             with ShaderTag(path=self.reference.Path) as shader:
@@ -3511,16 +3558,20 @@ class ShaderTag(BlenderTag, TagDocument):
                         animated_parameters[value_type] = func
                     
     def group_set_image(self, tree: bpy.types.NodeTree, node: bpy.types.Node, parameter: OptionParameter, channel_type=ChannelType.DEFAULT, specified_input=None):
+        from ..tools.texture_source import set_source
+        camera = parameter.name in getattr(self, '_camera_import_parameters', ())
         result = self._image_from_parameter(parameter)
         if result is None:
-            return
+            if not camera:
+                return
+            result = (None, 'REPEAT', 1)
         
         data, wrap_mode, sequence_length = result
         
-        if data is None:
+        if data is None and not camera:
             return
         
-        is_equirectangular = "equirectangular" in data.name
+        is_equirectangular = data is not None and "equirectangular" in data.name
         
         if is_equirectangular:
             data_node = tree.nodes.new('ShaderNodeTexEnvironment')
@@ -3532,6 +3583,10 @@ class ShaderTag(BlenderTag, TagDocument):
                 data_node['foundry_address_modes'] = list(wrap_mode)
             
         data_node.image = data
+        set_source(data_node, camera)
+        data_node['foundry_shader_parameter'] = parameter.name
+        if camera:
+            data_node.label = parameter.ui_name or parameter.name
         
         if sequence_length > 1:
             value = self._value_from_parameter(parameter, AnimatedParameterType.FRAME_INDEX)
@@ -3564,6 +3619,8 @@ class ShaderTag(BlenderTag, TagDocument):
                         if is_equirectangular:
                             data_node = tree.nodes.new('ShaderNodeTexImage')
                             data_node.image = data
+                            set_source(data_node, camera)
+                            data_node['foundry_shader_parameter'] = parameter.name
                             
                         tree.links.new(input=alpha_input, output=data_node.outputs[1])
                             
@@ -3681,7 +3738,7 @@ class ShaderTag(BlenderTag, TagDocument):
                 alpha = pixels[index + 3]
                 pixels[index:index + 4] = array('f', (alpha, alpha, alpha, 1.0))
             alpha_image = bpy.data.images.new(alpha_name, width=image.size[0], height=image.size[1], float_buffer=True)
-            alpha_image.colorspace_settings.name = 'Non-Color'
+            set_bitmap_color_space(alpha_image, DATA)
             alpha_image.pixels.foreach_set(pixels)
             alpha_image.pack()
         alpha_environment = tree.nodes.new('ShaderNodeTexEnvironment')
@@ -3901,12 +3958,14 @@ class ShaderTag(BlenderTag, TagDocument):
                         
             return
         
-        if data.master_type == FunctionEditorMasterType.Basic and not data.is_ranged:
+        if data.master_type == FunctionEditorMasterType.Basic and not data.is_ranged and not data.output_modifier:
             if data.color_type != FunctionEditorColorGraphType.Scalar and end_input.type == 'RGBA':
                 end_input.default_value = data.colors[0]
             elif data.color_type == FunctionEditorColorGraphType.Scalar and end_input.type in {'VALUE', 'INT', 'BOOLEAN', 'ROTATION'}:
                 if end_input.type == 'INT':
                     end_input.default_value = int(data.clamp_min)
+                elif end_input.type == 'BOOLEAN':
+                    end_input.default_value = bool(data.clamp_min)
                 else:
                     end_input.default_value = data.clamp_min
             return
@@ -3925,17 +3984,11 @@ class ShaderTag(BlenderTag, TagDocument):
         function = tree.nodes.new('ShaderNodeGroup')
         function.node_tree = group
         function.label = end_input.name + ' function'
+        if hasattr(data, 'h2_color_animation'):
+            function['h2_color_animation'] = json.dumps(data.h2_color_animation)
         tree.links.new(function.outputs[0], end_input)
-        if data.input.strip():
-            if data.input_uses_group_node:
-                self.object_functions.add(data.input)
-            else:
-                self.game_functions.add(data.input)
-        if data.is_ranged and data.range.strip():
-            if data.range_uses_group_node:
-                self.object_functions.add(data.range)
-            else:
-                self.game_functions.add(data.range)
+        for name in function_attributes(group):
+            (self.game_functions if name in game_functions else self.object_functions).add(name)
     
     def populate_chiefster_node(self, tree: bpy.types.NodeTree, node: bpy.types.Node, start_input=0, excluded_parameters=frozenset()):
         last_parameter_name = None
@@ -4045,30 +4098,11 @@ class BSDFParameter:
             normal_map_node = self.tree.nodes.new('ShaderNodeNormalMap')
             normal_map_node.location = vector
             self.tree.links.new(input=self.input, output=normal_map_node.outputs[0])
-            if self.normal_type == NormalType.OPENGL:
-                data_node.location.x = normal_map_node.location.x - 300
-                data_node.location.y = normal_map_node.location.y
-                self.tree.links.new(input=normal_map_node.inputs[1], output=data_node.outputs[0])
-            else:
-                combine_rgb = self.tree.nodes.new('ShaderNodeCombineColor')
-                combine_rgb.location.x = normal_map_node.location.x - 200
-                combine_rgb.location.y = normal_map_node.location.y
-                self.tree.links.new(input=normal_map_node.inputs[1], output=combine_rgb.outputs[0])
-                invert_color = self.tree.nodes.new('ShaderNodeInvert')
-                invert_color.location.x = combine_rgb.location.x - 200
-                invert_color.location.y = combine_rgb.location.y + 80
-                self.tree.links.new(input=combine_rgb.inputs[1], output=invert_color.outputs[0])
-                separate_rgb = self.tree.nodes.new('ShaderNodeSeparateColor')
-                separate_rgb.location.x = invert_color.location.x - 200
-                separate_rgb.location.y = combine_rgb.location.y
-                self.tree.links.new(input=combine_rgb.inputs[0], output=separate_rgb.outputs[0])
-                self.tree.links.new(input=invert_color.inputs[1], output=separate_rgb.outputs[1])
-                self.tree.links.new(input=combine_rgb.inputs[2], output=separate_rgb.outputs[2])
-                
-                self.tree.links.new(input=separate_rgb.inputs[0], output=data_node.outputs[0])
-                data_node.location.x = separate_rgb.location.x - 300
-                data_node.location.y = separate_rgb.location.y
-                
+            normal_map_node.convention = self.normal_type.name
+            data_node.location.x = normal_map_node.location.x - 300
+            data_node.location.y = normal_map_node.location.y
+            self.tree.links.new(input=normal_map_node.inputs['Color'], output=data_node.outputs[0])
+
         elif self.link_node_type == 'ShaderNodeTexImage':
             self.tree.links.new(input=self.input, output=data_node.outputs[output_index])
             if self.diffspec:

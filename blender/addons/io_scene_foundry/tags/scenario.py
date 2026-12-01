@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from .backend import TagDocument, TagPathInput, TagReference
 from .blender import BlenderTag
 from .scenario_markers import block_definition, block_fields
+from .scenario_node_orientations import ScenarioNodeOrientations, read_node_orientations
 
 if TYPE_CHECKING:
     import blam_tags
@@ -44,6 +45,7 @@ class ScenarioObjectPlacement:
     parent_index: int
     bsps: frozenset[int]
     not_automatically: bool = False
+    node_orientations: ScenarioNodeOrientations | None = None
 
 
 @dataclass(frozen=True)
@@ -83,6 +85,7 @@ class ScenarioMarkerPlacement:
     position: tuple[float, float, float]
     rotation: tuple[float, float, float]
     options: dict[str, int | str]
+    imported_occurrence: int = -1
 
 
 @dataclass(frozen=True)
@@ -122,6 +125,9 @@ class ScenarioDecoratorPlacement:
     cluster_index: int = -1
     bsp_index: int = -1
     sprite_index: int = 0
+    surface_point: tuple[float, float, float] | None = None
+    surface_normal: tuple[float, float, float] | None = None
+    surface_hit_is_fallback: bool = False
 
 
 @dataclass(frozen=True)
@@ -144,26 +150,32 @@ class ScenarioDocument(TagDocument):
             field.set(value)
         self.tag_has_changes = True
 
+    def structure_bsp_references(self):
+        """Return referenced BSPs keyed by their original scenario slots."""
+        return {index: reference for index, row in enumerate(self.block(self.tag.root(), 'structure bsps'))
+                if (reference := self.reference(row, 'structure bsp')) is not None}
+
     def camera_points(self) -> list[ScenarioCameraPoint]:
-        fields = block_fields(self.game, 'cutscene camera points')
         points = []
         for row in self.block(self.tag.root(), 'cutscene camera points'):
             orientation = self.value(row, 'orientation')
             flags = row.field('flags')
+            # Existing tags retain their own layout, not the current kit schema.
+            fov = row.field('field of view')
+            camera_type = row.field('type')
+            zone = row.field('zone set')
             points.append(ScenarioCameraPoint(str(self.value(row, 'name')),
                 tuple(self.value(row, 'position').to_array()),
                 (orientation.yaw, orientation.pitch, orientation.roll),
-                float(self.value(row, 'field of view')) if 'field of view' in fields else 0.,
-                camera_type=self.required_field(row, 'type').options().current if 'type' in fields else 0,
-                zone_set_index=int(self.value(row, 'zone set')) if 'zone set' in fields else -1,
+                float(fov.value) if fov is not None else 0.,
+                camera_type=camera_type.options().current if camera_type is not None else 0,
+                zone_set_index=int(zone.value) if zone is not None else -1,
                 edit_as_relative=any(name == 'edit as relative' and enabled for _, name, enabled in flags.options().flags) if flags is not None else False))
         return points
 
-    def replace_camera_points(self, points: Iterable[ScenarioCameraPoint]) -> None:
-        """Replace the camera points block after validating every authored camera."""
+    def _validate_camera_points(self, points):
         from .scenario_markers import enum_options
         from .scenario_objects import context_block
-        points = list(points)
         block_name = 'cutscene camera points'
         fields = block_fields(self.game, block_name)
         if len(points) > block_definition(self.game, block_name)['max_count']:
@@ -189,22 +201,43 @@ class ScenarioDocument(TagDocument):
             if ('zone set' in fields and point.zone_set_index != -1 and
                     not 0 <= point.zone_set_index < len(context_block(self, 'zone sets'))):
                 raise ValueError(f'{point.name}: invalid camera point zone set')
-        self.block(root, block_name).clear()
+        return fields
+
+    def _write_camera_point(self, row, point, fields):
+        self._set_value(row, 'name', point.name)
+        for name, values in (('position', point.position), ('orientation', point.orientation)):
+            field = self.required_field(row, name)
+            field.set(type(field.value)(*values))
+        if 'field of view' in fields:
+            self._set_value(row, 'field of view', point.field_of_view)
+        if 'type' in fields:
+            self._set_value(row, 'type', point.camera_type)
+            self._set_value(row, 'flags', int(point.edit_as_relative))
+        if 'zone set' in fields:
+            self._set_value(row, 'zone set', point.zone_set_index)
+
+    def replace_camera_points(self, points: Iterable[ScenarioCameraPoint]) -> None:
+        """Replace the camera points block after validating every authored camera."""
+        points = list(points)
+        fields = self._validate_camera_points(points)
+        rows = self.block(self.tag.root(), 'cutscene camera points')
+        rows.clear()
         for point in points:
-            index = self.block(root, block_name).add()
-            row = self.block(root, block_name)[index]
-            self._set_value(row, 'name', point.name)
-            for name, values in (('position', point.position), ('orientation', point.orientation)):
-                field = self.required_field(row, name)
-                field.set(type(field.value)(*values))
-            if 'field of view' in fields:
-                self._set_value(row, 'field of view', point.field_of_view)
-            if 'type' in fields:
-                self._set_value(row, 'type', point.camera_type)
-                self._set_value(row, 'flags', int(point.edit_as_relative))
-            if 'zone set' in fields:
-                self._set_value(row, 'zone set', point.zone_set_index)
+            self._write_camera_point(rows[rows.add()], point, fields)
         self.tag_has_changes = True
+
+    def upsert_camera_point(self, point: ScenarioCameraPoint) -> None:
+        """Write one named point while preserving existing camera point indices."""
+        fields = self._validate_camera_points([point])
+        block_name = 'cutscene camera points'
+        rows = self.block(self.tag.root(), block_name)
+        index = next((i for i, row in enumerate(rows)
+                      if self.value(row, 'name').casefold() == point.name.casefold()), None)
+        if index is None:
+            if len(rows) >= block_definition(self.game, block_name)['max_count']:
+                raise ValueError('Too many cutscene camera points')
+            index = rows.add()
+        self._write_camera_point(rows[index], point, fields)
 
     def replace_decals(self, placements: Iterable[ScenarioDecalExport]) -> None:
         """Rebuild palette and placements, including clearing an empty export."""
@@ -303,6 +336,7 @@ class ScenarioDocument(TagDocument):
         from .scenario_markers import PLAYER_FIELDS, editor_folder_name
         fields = block_fields(self.game, block_name)
         result = []
+        occurrences = {}
         for index, row in enumerate(self.block(self.tag.root(), block_name)):
             # Serialized older tags may omit optional authoring fields that
             # exist in the current editing kit's schema.
@@ -326,10 +360,15 @@ class ScenarioDocument(TagDocument):
             # Retain native BSP membership only for partial-import filtering.
             if block_name == 'player starting locations' and 'bsp index' in row_fields:
                 options['bsp index'] = int(row_fields['bsp index'].value)
-            result.append(ScenarioMarkerPlacement(name, tuple(point), rotation, options))
+            occurrence = -1
+            if block_name == 'cutscene flags':
+                occurrence = occurrences.get(name, 0)
+                occurrences[name] = occurrence + 1
+            result.append(ScenarioMarkerPlacement(name, tuple(point), rotation, options, occurrence))
         return result
 
-    def write_marker_placements(self, block_name: str, placements: Iterable[ScenarioMarkerPlacement]) -> None:
+    def write_marker_placements(self, block_name: str, placements: Iterable[ScenarioMarkerPlacement],
+                                *, replace=False, preserve_imported=False) -> None:
         """Replace opted-in starts; merge named flags to preserve cinematic anchors."""
         placements = list(placements)
         if block_name not in {'player starting locations', 'cutscene flags'}:
@@ -337,16 +376,20 @@ class ScenarioDocument(TagDocument):
         fields = block_fields(self.game, block_name)
         root = self.tag.root()
         from .scenario_markers import editor_folder_index
-        folders = {name: editor_folder_index(self, name)
-                   for name in {p.options.get('editor folder', '') for p in placements}}
         rows = self.block(root, block_name)
-        names = {str(self.value(row, 'name')): index for index, row in enumerate(rows)} if block_name == 'cutscene flags' else {}
-        if block_name == 'cutscene flags' and len({p.name for p in placements}) != len(placements):
-            raise ValueError('Cutscene flag names must be unique')
-        count = len(names.keys() | {p.name for p in placements}) if names else len(placements)
+        if block_name == 'cutscene flags':
+            from .scenario_markers import cutscene_flag_plan
+            plan = cutscene_flag_plan([str(self.value(row, 'name')) for row in rows], placements,
+                                      replace=replace, preserve_imported=preserve_imported)
+            count = (0 if replace else len(rows)) + sum(index is None for _, index in plan)
+        else:
+            plan = [(placement, None) for placement in placements]
+            count = len(placements)
         if count > block_definition(self.game, block_name)['max_count']:
             raise ValueError(f'Too many {block_name}')
-        for placement in placements:
+        folders = {name: editor_folder_index(self, name)
+                   for name in {p.options.get('editor folder', '') for p, _ in plan}}
+        for placement, _ in plan:
             if not all(isfinite(v) for v in (*placement.position, *placement.rotation)):
                 raise ValueError(f'{placement.name}: invalid marker transform')
             if block_name == 'cutscene flags' and (not placement.name.strip() or
@@ -365,11 +408,10 @@ class ScenarioDocument(TagDocument):
                 target = 'editor folders' if name == 'editor folder' else 'structure bsps' if name in {'bsp index', 'source bsp'} else None
                 if target is not None and value != -1 and not 0 <= value < len(self.block(root, target)):
                     raise ValueError(f'Invalid {name}: {value}')
-        if block_name == 'player starting locations':
+        if block_name == 'player starting locations' or replace:
             rows.clear()
-        for placement in placements:
+        for placement, index in plan:
             rows = self.block(root, block_name)
-            index = names.get(placement.name)
             if index is None:
                 index = rows.add()
             row = self.block(root, block_name)[index]
@@ -391,7 +433,7 @@ class ScenarioDocument(TagDocument):
                     value = folders[value]
                 if row.field(name) is not None:
                     self._set_value(row, name, value)
-        if placements or block_name == 'player starting locations':
+        if plan or replace or block_name == 'player starting locations':
             self.tag_has_changes = True
 
     def update_halo1_decal_placements(self, updates: Iterable[ScenarioDecalUpdate]) -> int:
@@ -587,11 +629,14 @@ class ScenarioDocument(TagDocument):
                 value, value)
         self._set_value(self.tag.root(), 'type', value)
 
-    def create_default_profile(self) -> None:
-        root = self.tag.root()
-        self.block(root, 'player starting locations').add()
+    def create_default_starting_location(self) -> None:
+        self.block(self.tag.root(), 'player starting locations').add()
+        self.tag_has_changes = True
 
-        profiles = self.block(root, 'player starting profile')
+    def create_default_profile(self) -> None:
+        self.create_default_starting_location()
+
+        profiles = self.block(self.tag.root(), 'player starting profile')
         profile_index = profiles.add()
         profile = profiles[profile_index]
         self._set_value(profile, 'name', 'default_single')
@@ -680,15 +725,16 @@ class ScenarioMetadataTag(BlenderTag, ScenarioDocument):
                 return bsps[index]
 
     def _sky_name(self, element):
-        if self.game not in {'halo1', 'halo2'}:
+        name_field = element.field('name')
+        if self.game not in {'halo1', 'halo2'} and name_field is not None:
             root = self.tag.root()
             object_names = self.block(root, 'object names')
-            index = self.value(element, 'name')
+            index = name_field.value
             if isinstance(index, int) and 0 <= index < len(object_names):
                 name = self.value(object_names[index], 'name')
                 if name:
                     return name
-        reference = self.reference(element, 'sky')
+        reference = self.reference(element, 'sky', skip_unsupported=True)
         return reference.ShortName if reference is not None else None
 
     @staticmethod
@@ -700,6 +746,85 @@ class ScenarioMetadataTag(BlenderTag, ScenarioDocument):
         field = struct.field(name)
         return field.as_block() if field is not None else None
 
+    def _copy_template_block(self, destination, source):
+        try:
+            destination.copy_from(source)
+            return
+        except ValueError as exc:
+            if 'LayoutMismatch(' not in str(exc):
+                raise
+        # Stock tags can retain older layouts (e.g. H3 palette entries with
+        # 32 bytes of padding). Keep the destination schema and copy values.
+        path = destination.path
+        destination.clear()
+        for row in source:
+            destination = self.tag.root().field_path(path).as_block()
+            index = destination.add()
+            self._copy_template_struct(destination[index], row)
+
+    def _copy_template_struct(self, destination, source):
+        path = destination.path
+        for original in source.fields():
+            if not original.clean_name:
+                continue
+            # Adding nested block entries invalidates outstanding tag handles.
+            destination = self.tag.root().descend(path)
+            field = destination.field(original.clean_name)
+            if field is None:
+                continue
+            kind = field.type_name
+            if kind == 'block':
+                self._copy_template_block(field.as_block(), original.as_block())
+            elif kind == 'struct':
+                self._copy_template_struct(field.as_struct(), original.as_struct())
+            elif kind == 'array':
+                count = min(len(field.as_array()), len(original.as_array()))
+                for index in range(count):
+                    field = self.tag.root().descend(path).field(original.clean_name)
+                    self._copy_template_struct(field.as_array()[index], original.as_array()[index])
+            elif kind in {'byte flags', 'word flags', 'long flags'}:
+                names = original.options().names
+                for name in field.options().names:
+                    field.set_flag(name, name in names and original.get_flag(name))
+            else:
+                field.set(original.value)
+
+    def initialize_template_starting_profiles(self, template) -> bool:
+        from .scenario_markers import editor_folder_index, editor_folder_name
+
+        source = self._optional_block(template.tag.root(), 'player starting profile')
+        if source is None:
+            return False
+
+        # Profile folder indices belong to the template's scenario.
+        folders = {}
+        for index, row in enumerate(source):
+            field = row.field('editor folder')
+            if field is not None:
+                path = editor_folder_name(template, field.value)
+                folders[index] = editor_folder_index(self, path)
+        destination = self.block(self.tag.root(), 'player starting profile')
+        self._copy_template_block(destination, source)
+        for index, folder in folders.items():
+            if destination[index].field('editor folder') is not None:
+                self._set_value(destination[index], 'editor folder', folder)
+        self.tag_has_changes = True
+        return True
+
+    def initialize_template_header(self, template):
+        root = self.tag.root()
+        source = template.tag.root()
+        fields = ('map id', 'sandbox budget', 'Scenario sound bank', 'Scenario sound bank Number 2',
+                  'Scenario sound bank Number 3', 'Scenario sound bank Number 4', 'Scenario Ordnance List')
+        if self.game == 'halo4':
+            fields += ('Spawn Settings', 'game performance throttles', 'performance throttles')
+        elif self.game == 'halo2a':
+            fields += ('Ordnance drop count', 'Ordnance max active count')
+        for name in fields:
+            field = source.field(name)
+            if field is not None and root.field(name) is not None:
+                self._set_value(root, name, field.value)
+
     def copy_template_data(self, template):
         root = self.tag.root()
         template_root = template.tag.root()
@@ -707,7 +832,7 @@ class ScenarioMetadataTag(BlenderTag, ScenarioDocument):
         skies = self._optional_block(root, 'skies')
         template_skies = self._optional_block(template_root, 'skies')
         if skies is not None and template_skies is not None and not len(skies) and len(template_skies):
-            skies.copy_from(template_skies)
+            self._copy_template_block(skies, template_skies)
             template_names = template.block(template_root, 'object names')
             for sky_index in range(len(template_skies)):
                 name_index = template.value(template_skies[sky_index], 'name')
@@ -716,9 +841,9 @@ class ScenarioMetadataTag(BlenderTag, ScenarioDocument):
                 if not isinstance(name_index, int) or not 0 <= name_index < len(template_names):
                     self._set_value(skies[sky_index], 'name', -1)
                     continue
-                snapshot = template_names.snapshot(name_index)
                 object_names = self.block(root, 'object names')
-                new_name_index = object_names.paste(len(object_names), snapshot)
+                new_name_index = object_names.add()
+                self._copy_template_struct(object_names[new_name_index], template_names[name_index])
                 root = self.tag.root()
                 skies = self.block(root, 'skies')
                 self._set_value(skies[sky_index], 'name', new_name_index)
@@ -730,7 +855,7 @@ class ScenarioMetadataTag(BlenderTag, ScenarioDocument):
             source = self._optional_block(template_root, name)
             if destination is None or source is None or len(destination) or not len(source):
                 continue
-            destination.copy_from(source)
+            self._copy_template_block(destination, source)
             self.tag_has_changes = True
 
         root = self.tag.root()
@@ -788,7 +913,7 @@ class ScenarioMetadataTag(BlenderTag, ScenarioDocument):
     def survival_mode(self):
         if self.game in {'halo1', 'halo2', 'halo3', 'halo3odst'}:
             return False
-        return self.scenario_type() == 0 and self.required_field(self.tag.root(), 'flags').get_flag('survival')
+        return self.scenario_type() == 0 and self.optional_flag(self.tag.root(), 'flags', 'survival')
 
     def get_bsp_names(self):
         _, bsps, _ = self._blocks()
@@ -818,21 +943,22 @@ class ScenarioMetadataTag(BlenderTag, ScenarioDocument):
             return None
         for element in zone_sets:
             if self.value(element, 'name') == zone_set:
-                return int(self.value(element, name))
+                # Older layouts may not store this selection mask. In that
+                # case, leave the corresponding geometry unfiltered.
+                field = element.field(name)
+                return int(field.value) if field is not None else None
         return None
 
     def get_bsp_paths(self, zone_set='', *, bsp_mask=None):
+        return list(self.bsp_paths_by_index(zone_set, bsp_mask=bsp_mask).values())
+
+    def bsp_paths_by_index(self, zone_set='', *, bsp_mask=None, include_missing=False):
+        """Keep original BSP slot indices when filtering unavailable tags."""
         _, bsps, _ = self._blocks()
         mask = self._zone_mask(zone_set, 'bsp zone flags') if bsp_mask is None else bsp_mask
         active = self._active_indices(mask, len(bsps)) if mask is not None else None
-        paths = []
-        for index, element in enumerate(bsps):
-            if active is not None and index not in active:
-                continue
-            reference = self.reference(element, 'structure bsp')
-            if self.path_exists(reference):
-                paths.append(reference.Filename)
-        return paths
+        return {index: reference.Filename for index, reference in self.structure_bsp_references().items()
+                if (active is None or index in active) and (include_missing or self.path_exists(reference))}
 
     def get_design_assignments(self, zone_set='', *, bsp_mask=None):
         _, bsps, designs = self._blocks()
@@ -849,6 +975,10 @@ class ScenarioMetadataTag(BlenderTag, ScenarioDocument):
         assignments = []
         for index, element in enumerate(designs):
             if active is not None and index not in active:
+                continue
+            # Stock tags can retain a BSP layout from before structure designs
+            # were supported, even within the same game.
+            if element.field('structure design') is None:
                 continue
             reference = self.reference(element, 'structure design')
             if self.path_exists(reference):
@@ -999,14 +1129,14 @@ class ScenarioMetadataTag(BlenderTag, ScenarioDocument):
     def get_sky_paths(self):
         root = self.tag.root()
         return [reference.RelativePathWithExtension for element in self.block(root, 'skies')
-                if (reference := self.reference(element, 'sky')) is not None
+                if (reference := self.reference(element, 'sky', skip_unsupported=True)) is not None
                 and self.path_exists(reference)]
 
     def get_sky_references(self):
         """Return every sky slot in tag order, including unresolved references."""
         return [reference.RelativePathWithExtension if reference is not None else ""
                 for element in self.block(self.tag.root(), 'skies')
-                for reference in (self.reference(element, 'sky'),)]
+                for reference in (self.reference(element, 'sky', skip_unsupported=True),)]
 
     def child_scenario_paths(self):
         root = self.tag.root()
@@ -1014,7 +1144,7 @@ class ScenarioMetadataTag(BlenderTag, ScenarioDocument):
         if children is None:
             return []
         return [reference for element in children
-                if (reference := self.reference(element, 'tag')) is not None
+                if (reference := self.reference(element, 'child scenario' if self.game == 'halo1' else 'tag')) is not None
                 and self.path_exists(reference)]
 
     def object_placements(self):
@@ -1110,6 +1240,7 @@ class ScenarioMetadataTag(BlenderTag, ScenarioDocument):
                     parent_index=parent_index,
                     bsps=frozenset(bsps),
                     not_automatically=not_automatically,
+                    node_orientations=read_node_orientations(object_data),
                 ))
         return len(object_names), folders, placements
 
@@ -1253,6 +1384,9 @@ class ScenarioMetadataTag(BlenderTag, ScenarioDocument):
                 tint = self.value(placement, 'tint color')
                 motion_scale = int(self.value(placement, 'motion scale'))
                 ground_tint = int(self.value(placement, 'ground tint'))
+                type_index = int(self.value(placement, 'type index'))
+                if self.game == 'reach':
+                    type_index &= 0xFF
                 if not self.corinth:
                     motion_scale &= 0xFF
                     ground_tint &= 0xFF
@@ -1260,7 +1394,7 @@ class ScenarioMetadataTag(BlenderTag, ScenarioDocument):
                     position=(position.x, position.y, position.z),
                     rotation=(rotation.i, rotation.j, rotation.k, rotation.w),
                     scale=float(self.value(placement, 'scale')),
-                    type_index=int(self.value(placement, 'type index')),
+                    type_index=type_index,
                     motion_scale=motion_scale,
                     ground_tint=ground_tint,
                     tint=(tint.x, tint.y, tint.z),
@@ -1500,24 +1634,7 @@ class ScenarioMetadataTag(BlenderTag, ScenarioDocument):
         self._set_point(self.required_field(cubemaps[index], 'cubemap position'), point)
         self.tag_has_changes = True
 
-        resources = self.block(root, 'scenario resources')
-        if not len(resources):
-            return True
-        split_resources = self.block(resources[0], 'new split resources')
-        if not len(split_resources):
-            return True
-        reference = self.reference(split_resources[0], 'cubemap reference resource')
-        if not self.path_exists(reference):
-            return True
-        with TagDocument(reference, tags_root=self.tags_root, game=self.game,
-                         must_exist=True) as resource:
-            resource_root = resource.tag.root()
-            resource_cubemaps = resource.block(resource_root, 'cubemaps')
-            resource_index = resource_cubemaps.add()
-            resource_cubemaps = resource.block(resource_root, 'cubemaps')
-            self._set_point(resource.required_field(
-                resource_cubemaps[resource_index], 'cubemap position'), point)
-            resource.tag_has_changes = True
+        # Existing cubemap resources are synchronized with the scenario on save.
         return True
 
     def set_cubemap_bitmap_references(self):

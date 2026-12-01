@@ -9,8 +9,9 @@ import threading
 import time
 import bpy
 
-from .. import utils
+from .. import foundry_output, utils
 from ..bitmap_usage import CLASSIC_GAMES, bitmap_import_command, image_bitmap_type
+from ..bitmap_color_space import bitmap_color_space_id
 from ..tags.backend import TagDocument
 
 from ..icons import get_icon_id
@@ -49,7 +50,8 @@ def bitmap_duplicate_key(image, data_dir, bitmaps_data_dir):
         return None
     return (os.path.normcase(str(source)), os.path.normcase(str(destination)),
             image_bitmap_type(image), image.nwo.bitmap_shape,
-            image.colorspace_settings.name, image.alpha_mode, image.is_float, tuple(image.size))
+            image.colorspace_settings.name, bitmap_color_space_id(image),
+            image.alpha_mode, image.is_float, tuple(image.size))
 
 
 def bitmap_pixel_digest(image, cache):
@@ -158,8 +160,17 @@ class NWO_FarmShaders(bpy.types.Operator):
         return False
 
     def execute(self, context):
+        corinth = utils.is_corinth(context)
+        tag_type = 'Material' if corinth else 'Shader'
+        utils.clear_output()
+        scene_nwo_export = utils.get_export_props()
+        if scene_nwo_export.show_output:
+            utils.show_output()
+        return foundry_output.OutputOperation(f"{tag_type} Farm").run(self._farm, corinth, tag_type)
+
+    def _farm(self, corinth, tag_type):
         with utils.ExportManager():
-            self.corinth = utils.is_corinth(context)
+            self.corinth = corinth
             self.game = utils.get_game()
             self.bitmap_errors = []
             self.thread_max = multiprocessing.cpu_count()
@@ -176,13 +187,7 @@ class NWO_FarmShaders(bpy.types.Operator):
             self.data_dir = utils.get_data_path()
             self.asset_path = utils.get_asset_path()
             blend_asset_path = utils.asset_path_from_blend_location()
-            tag_type = 'Material' if self.corinth else 'Shader'
-            start = time.perf_counter()
-            utils.clear_output()
-            scene_nwo_export = utils.get_export_props()
-            if scene_nwo_export.show_output:
-                utils.show_output()  # open Foundry Output so users can see progress
-                scene_nwo_export.show_output = False
+            foundry_output.operation_stage("Finding materials and bitmaps", 0.0, 0.08)
 
             export_title = f"►►► {tag_type.upper()} FARM ◄◄◄"
 
@@ -238,7 +243,10 @@ class NWO_FarmShaders(bpy.types.Operator):
 
             import_batch = BitmapImportBatch(self.game) if self.game in CLASSIC_GAMES else None
             prepared_bitmap_paths = set()
+            bitmap_end = 0.55 if self.farm_type == "both" else 0.98
             if self.farm_type == "both" or self.farm_type == "bitmaps":
+                bitmap_sources_end = 0.40 if self.farm_type == "both" else 0.75
+                foundry_output.operation_stage("Exporting bitmap sources", 0.08, bitmap_sources_end)
                 # Create a bitmap folder in the asset directory
                 if self.asset_path:
                     self.bitmaps_data_dir = os.path.join(self.data_dir, self.asset_path, "bitmaps")
@@ -259,6 +267,7 @@ class NWO_FarmShaders(bpy.types.Operator):
                 exported_images = {}
                 pixel_digests = {}
                 for idx, bitmap in enumerate(valid_bitmaps):
+                    foundry_output.operation_progress(idx, bitmap_count)
                     try:
                         bitmap = bitmap_export_image(bitmap)
                         duplicate_key = bitmap_duplicate_key(bitmap, self.data_dir, self.bitmaps_data_dir)
@@ -297,6 +306,7 @@ class NWO_FarmShaders(bpy.types.Operator):
                         utils.print_warning(f"Skipping bitmap {bitmap.name}: {error}")
                         skipped_bitmaps += 1
                         continue
+                foundry_output.operation_stage("Reimporting source TIFFs", bitmap_sources_end, bitmap_end)
                 if import_batch is not None and self.farm_type == 'bitmaps':
                     completed, errors = import_batch.compile()
                     self.exported_bitmaps.extend(str(path) for path in completed)
@@ -309,9 +319,9 @@ class NWO_FarmShaders(bpy.types.Operator):
                 spinner = itertools.cycle(["|", "/", "—", "\\"])
                 total_p = self.bitmap_processes
                 while self.running_check:
-                    utils.update_job_count(
-                        job, next(spinner), total_p - self.running_check, total_p
-                    )
+                    completed_count = total_p - self.running_check
+                    foundry_output.operation_progress(completed_count, total_p)
+                    utils.update_job_count(job, next(spinner), completed_count, total_p)
                     time.sleep(0.1)
                 utils.update_job_count(job, "", total_p, total_p)
                 skipped_bitmaps += len(self.bitmap_errors)
@@ -334,7 +344,9 @@ class NWO_FarmShaders(bpy.types.Operator):
                 else:
                     shaders_dir = "materials" if self.corinth else 'shaders'
                 shader_count = len(valid_shaders)
-                print(f"{shader_count} {tag_type}s in Scope")
+                shader_start = bitmap_end if self.farm_type == "both" else 0.08
+                foundry_output.operation_stage(f"Exporting {tag_type.lower()}s", shader_start, 0.9)
+                print(f"{shader_count}{tag_type}s in Scope")
                 print(f"{tag_type}s Directory = {shaders_dir}\n")
                 job = f"Exporting {tag_type}s"
                 # Share the bitmap-stage batch so images discovered while
@@ -342,6 +354,7 @@ class NWO_FarmShaders(bpy.types.Operator):
                 shader_bitmap_batch = import_batch
                 skipped_shaders = 0
                 for idx, shader in enumerate(valid_shaders):
+                    foundry_output.operation_progress(idx, shader_count)
                     utils.update_progress(job, idx / shader_count)
                     shader.nwo.uses_blender_nodes = self.link_shaders
                     if self.default_material_shader and Path(self.tags_dir, self.default_material_shader).exists():
@@ -356,6 +369,7 @@ class NWO_FarmShaders(bpy.types.Operator):
                     if result == {'CANCELLED'}:
                         skipped_shaders += 1
                 if shader_bitmap_batch is not None:
+                    foundry_output.operation_stage("Compiling referenced bitmaps", 0.9, 0.98)
                     completed, errors = shader_bitmap_batch.compile()
                     self.exported_bitmaps.extend(str(path) for path in completed)
                     if self.farm_type == 'both':
@@ -372,17 +386,6 @@ class NWO_FarmShaders(bpy.types.Operator):
                 self.report({'INFO'}, f"Exported {shader_count - skipped_shaders} {tag_type}s")
                 if skipped_shaders:
                     self.report({'WARNING'}, f"Skipped {skipped_shaders} {tag_type}s; see Foundry Output for details")
-
-            end = time.perf_counter()
-
-            print(
-                "\n-----------------------------------------------------------------------"
-            )
-            print(f"{tag_type} Farm Completed in {round(end - start, 3)} seconds")
-
-            print(
-                "-----------------------------------------------------------------------\n"
-            )
 
             self.report({'INFO'}, "Farm Complete")
         
@@ -444,7 +447,7 @@ class NWO_FarmShaders(bpy.types.Operator):
             path_no_ext = str(Path(image.nwo.filepath).with_suffix(""))
             bitmap_path = path_no_ext + '.bitmap'
             with BitmapTag(path=bitmap_path) as bitmap:
-                bitmap.new_bitmap(Path(path_no_ext).name, image_bitmap_type(image), image.colorspace_settings.name)
+                bitmap.new_bitmap(Path(path_no_ext).name, image_bitmap_type(image), bitmap_color_space_id(image))
                 
             self.exported_bitmaps.append(bitmap_path)
             print(f"{job} {bitmap_path}")

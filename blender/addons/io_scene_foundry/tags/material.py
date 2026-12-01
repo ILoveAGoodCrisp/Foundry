@@ -12,13 +12,14 @@ from .backend import TagReference
 from .field_view import NativeTagStruct
 
 from .bitmap import BitmapTag
+from ..bitmap_color_space import DATA, set_bitmap_color_space
 from .material_shader import MaterialShaderParameter, MaterialShaderTag, convert_argb
 from .shader_converter import BSDFParameter, ChannelType, ShaderTag
 from .. import utils
 import bpy
 
 from ..constants import MATERIAL_SHADERS_DIR
-from ..material_shader_library import (MATERIAL_LIBRARIES, find_shader_tag,
+from ..rendering.material_shader_library import (MATERIAL_LIBRARIES, find_shader_tag,
                                        group_name, parameter_key, source_shader)
 
 srgb_names = "color map", "control map", "self illum"
@@ -179,7 +180,7 @@ class MaterialTag(ShaderTag):
                 sample = sample.inputs[0].links[0].from_node
             original = sample.inputs.get(sample.get('foundry_material_texture_input', ''))
             if original is not None:
-                return super()._source_from_input_and_parameter_type(original, parameter_type, sample)
+                return self._source_from_input_and_parameter_type(original, parameter_type, sample)
         return super()._source_from_input_and_parameter_type(input, parameter_type, source_node)
 
     def _function_parameters_from_node(self, source, parameter_type):
@@ -220,6 +221,13 @@ class MaterialTag(ShaderTag):
             if parameter_name:
                 name_type_node_dict[parameter_name] = [value.type_name, self._source_from_input_and_parameter_type(i, value.type_name, self.group_node)]
 
+        blend_input = inputs.get('blend mode')
+        if blend_input is None or (blend_input.type == 'MENU' and not blend_input.default_value):
+            mode = self.group_node.get('foundry_material_blend_mode')
+            blend_modes = [item.EnumName for item in self.alpha_blend_mode.Items]
+            if mode in blend_modes:
+                self.alpha_blend_mode.Value = blend_modes.index(mode)
+
         for upstream_node in self._iter_upstream_group_nodes(self.group_node):
             for i in upstream_node.inputs:
                 ignored_parameters = {
@@ -232,9 +240,14 @@ class MaterialTag(ShaderTag):
 
         if self.group_node.node_tree.get('foundry_source_compiled'):
             from .material_source_io import textures
+            # Source declarations can differ in case from the kit metadata
+            # (control_map_SpGlRf versus control_map_spglrf). Serialize the
+            # metadata spelling, as we already do for exposed group sockets.
+            parameter_names = {parameter_key(name): name for name in parameters}
             for name, source in textures(self.group_node).items():
-                if name in parameters:
-                    name_type_node_dict[name] = ['bitmap', source]
+                parameter_name = parameter_names.get(parameter_key(name))
+                if parameter_name is not None:
+                    name_type_node_dict[parameter_name] = ['bitmap', source]
 
         for name, value in name_type_node_dict.items():
             param_type, source = value
@@ -265,11 +278,14 @@ class MaterialTag(ShaderTag):
             element.SelectField('color').Data = RealArgbColor(*argb_color)
         if mapping.get(self.scale_u) is not None:
             element.SelectField('real').Data = mapping.get(self.scale_u)
-        if mapping.get(self.scale_v) is not None:
-            if mapping.get(self.translation_u) is not None:
-                element.SelectField('vector').Data = RealVector3d(mapping.get(self.scale_v), mapping.get(self.translation_u), mapping.get(self.translation_v))
-            else:
-                element.SelectField('vector').Data = RealVector3d(mapping.get(self.scale_v), 0, 0)
+        vector_keys = (self.scale_v, self.translation_u, self.translation_v)
+        if any(mapping.get(key) is not None for key in vector_keys):
+            # Animated source transforms omit the driven components. Preserve
+            # their authored values instead of zeroing them or writing None.
+            field = element.SelectField('vector')
+            original = tuple(field.Data)
+            field.Data = RealVector3d(*(mapping[key] if mapping.get(key) is not None else value
+                                       for key, value in zip(vector_keys, original)))
         
         value = mapping.get('value')
         if value is not None:
@@ -363,7 +379,7 @@ class MaterialTag(ShaderTag):
         if has_normal_map:
             normal = BSDFParameter(tree, bsdf, bsdf.inputs['Normal'], 'ShaderNodeTexImage', data=self._image_from_parameter_name('normal_map', True), normal_type=self._normal_type_from_parameter_name('normal_map'), mapping=self._mapping_from_parameter_name('normal_map'))
             if normal.data:
-                normal.data.colorspace_settings.name = 'Non-Color'
+                set_bitmap_color_space(normal.data, DATA)
             else:
                 normal = None
         
@@ -375,7 +391,7 @@ class MaterialTag(ShaderTag):
         elif has_specular_map:
             specular = BSDFParameter(tree, bsdf, bsdf.inputs['Specular IOR Level'], 'ShaderNodeTexImage', data=self._image_from_parameter_name('specular_map'), mapping=self._mapping_from_parameter_name('specular_map'))
             if specular.data:
-                specular.data.colorspace_settings.name = 'Non-Color'
+                set_bitmap_color_space(specular.data, DATA)
             else:
                 specular = None
                 
@@ -481,6 +497,10 @@ class MaterialTag(ShaderTag):
             from .material_source_io import make_instance, populate
             make_instance(tree, group_node)
             populate(self, group_node, material_parameters_true)
+            from .material_normals import setup_material_normals
+            setup_material_normals(self, tree, group_node, material_parameters_true)
+            from .material_detail_mips import setup_material_detail_fade
+            setup_material_detail_fade(self, tree, group_node, material_parameters_true)
             output = nodes.new('ShaderNodeOutputMaterial')
             tree.links.new(group_node.outputs['Shader'], output.inputs['Surface'])
             if group_node.outputs.get('Displacement') is not None:
@@ -566,6 +586,16 @@ class MaterialTag(ShaderTag):
 
         from .material_vectors import setup_material_vectors
         setup_material_vectors(self, tree, group_node, material_parameters, material_parameters_true)
+        from .material_detail_mips import setup_material_detail_fade
+        setup_material_detail_fade(self, tree, group_node, material_parameters_true)
+
+        # Includes auxiliary reflection/UV groups; do this after vector and mip
+        # setup, which need direct access to the original texture samplers.
+        from .material_normals import parameter_conventions, setup_material_normals
+        conventions = parameter_conventions(self, material_parameters_true)
+        for surface in list(tree.nodes):
+            if surface.type == 'GROUP' and surface.node_tree:
+                setup_material_normals(self, tree, surface, material_parameters_true, conventions)
 
         # Make the Output
         node_output = nodes.new(type='ShaderNodeOutputMaterial')
@@ -600,8 +630,22 @@ class MaterialTag(ShaderTag):
     def populate_chiefster_node(self, tree: bpy.types.NodeTree, node: bpy.types.Node, material_parameters: dict[MaterialParameter], material_parameters_true: dict[MaterialParameter]):
         parameters = {parameter_key(p.name): p for p in material_parameters_true.values()}
         display_parameters = {parameter_key(p.ui_name): p for p in material_parameters.values()}
+        shader_name = self.reference_material_shader.Path.ShortName.casefold()
+        # The multiplayer visor .fx overrides these authored constants with
+        # object channels 2/3. Older resource groups expose the constant names
+        # rather than dedicated Change Color sockets. Campaign visors retain
+        # their authored tints; PBR visors only override front/rim, not specular.
+        visor_colors = ({'frontcolor': 'Tertiary Color', 'frontcolortint': 'Tertiary Color',
+                         'rimcolor': 'Quaternary Color', 'rimcolortint': 'Quaternary Color'}
+                        if shader_name in {'srf_char_visor_mp', 'srf_pbr_visor'} else {})
+        if shader_name == 'srf_char_visor_mp':
+            visor_colors['specularcolor'] = 'Tertiary Color'
         populated_bitmaps = set()
         for input in cast(list[bpy.types.NodeSocket], node.inputs):
+            visor_color = visor_colors.get(parameter_key(input.name))
+            if visor_color:
+                link_change_color(tree, input, visor_color)
+                continue
             match input.name:
                 case 'blend mode':
                     if input.type != 'MENU':
@@ -620,7 +664,7 @@ class MaterialTag(ShaderTag):
                     link_change_color(tree, input, "Secondary Color")
                 case 'Tertiary Change Color':
                     link_change_color(tree, input, "Tertiary Color")
-                case 'Quaternary Color':
+                case 'Quaternary Change Color' | 'Quaternary Color':
                     link_change_color(tree, input, "Quaternary Color")
                 case _:
                     parameter_name_ui = input.name.lower() if "." not in input.name else input.name.partition(".")[0].lower()

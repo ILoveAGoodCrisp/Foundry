@@ -1,4 +1,4 @@
-"""Match the connected-geometry importer's weight quantization before export."""
+"""Weight compression policy and quantization for export preparation."""
 import numpy as np
 
 
@@ -6,8 +6,13 @@ COMPRESSED_WEIGHT_GAMES = frozenset({'halo2', 'halo3', 'halo3odst', 'reach'})
 
 
 def uses_compressed_weights(game, *, allow_tool_patches=False,
-                            uncompressed_vertex_weights=False):
+                            uncompressed_vertex_weights=False, source_format=None):
+    """Whether export preparation should round weights before serialization."""
     # H1 has a different importer. H4/H2AMP already retain uncompressed weights.
+    # H3/ODST JMS must retain source weights for Tool's vertex processing.
+    # ASS keeps its existing policy; its importer handles these values differently.
+    if game in {'halo3', 'halo3odst'} and source_format == 'jms':
+        return False
     return (game in COMPRESSED_WEIGHT_GAMES
             and not (allow_tool_patches and uncompressed_vertex_weights))
 

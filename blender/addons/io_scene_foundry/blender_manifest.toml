@@ -1,9 +1,9 @@
 schema_version = "1.0.0"
 
 id = "io_scene_foundry"
-version = "2.0.0"
+version = "2.0.4"
 name = "Foundry"
-tagline = "An import and export pipeline for the Halo: The Masterchief Collection games"
+tagline = "Halo MCC asset import and export pipeline"
 maintainer = "Crisp"
 type = "add-on"
 
@@ -11,7 +11,7 @@ website = "https://c20.reclaimers.net/general/community-tools/foundry/"
 
 tags = ["Import-Export", "Pipeline"]
 
-blender_version_min = "5.2.0"
+blender_version_min = "5.3.0"
 
 license = ["SPDX:GPL-3.0-or-later"]
 
@@ -29,5 +29,13 @@ clipboard = "Copy tag paths and asset references"
 paths_exclude_pattern = [
   "/.git/",
   "__pycache__/",
-  "*.blend[0-9]*"
+  "*.blend[0-9]*",
+  "/native/gpu_fixture*.dll",
+  "/native/masks_test*.exe",
+  "/native/profile_test*.exe",
+  "/native/scale_test*.exe",
+  "/native/foundry_game_capture*.exe",
+  "/native/foundry_game_depth*",
+  "/native/foundry_game_gpu.dll",
+  "/resources/Mantini/"
 ]

@@ -2,9 +2,66 @@
 from dataclasses import dataclass
 import ast
 import hashlib
+import math
 
 
 CHANGE_COLOR_PROPERTIES = ('Primary Color', 'Secondary Color', 'Tertiary Color', 'Quaternary Color')
+VARIANT_DEFAULT_PROPERTY = '_foundry_variant_default'
+OBJECT_FUNCTIONS_PROPERTY = '_foundry_object_functions'
+OBJECT_FUNCTION_PHASE = '_foundry_object_function_phase'
+
+_DRIVER_MATH = dict(min=min, max=max, pow=pow, floor=math.floor, cos=math.cos,
+                    sin=math.sin, sqrt=math.sqrt, abs=abs, pi=math.pi)
+
+
+def object_function_expression(function, fps):
+    """Prepare a driver and retain only dependencies present in its expression."""
+    variables = {}
+
+    def variable(name):
+        if name in {'', 'none', 'zero', 'one'}:
+            return '1.0' if name == 'one' else '0.0'
+        return variables.setdefault(name, f'v{len(variables)}')
+
+    time = f'frame/{fps:.9g}'
+    if getattr(function, 'is_object_function', False) and getattr(function, 'random_time_offset', False):
+        time = f'({time}+{variable(OBJECT_FUNCTION_PHASE)})'
+    expression = function.driver_expression(variable, time)
+    names = {node.id for node in ast.walk(ast.parse(expression, mode='eval'))
+             if isinstance(node, ast.Name)}
+    inputs = {token: name for name, token in variables.items() if token in names}
+    default = evaluate_scalar_expression(expression, {}) if names <= _DRIVER_MATH.keys() else None
+    return expression, inputs, default
+
+
+def passthrough_clamp(expression, variable):
+    """Return whether an identity mapping clamps to 0..1, or None for other mappings."""
+    def check(node):
+        match node:
+            case ast.Name(id=name) if name == variable:
+                return False
+            case (ast.BinOp(left=inner, op=ast.Add() | ast.Sub(), right=ast.Constant(value=0))
+                  | ast.BinOp(left=ast.Constant(value=0), op=ast.Add(), right=inner)
+                  | ast.BinOp(left=inner, op=ast.Mult() | ast.Div(), right=ast.Constant(value=1))
+                  | ast.BinOp(left=ast.Constant(value=1), op=ast.Mult(), right=inner)):
+                return check(inner)
+            case ast.Call(func=ast.Name(id='min'),
+                          args=[ast.Call(func=ast.Name(id='max'), args=[inner, ast.Constant(value=0)]),
+                                ast.Constant(value=1)]):
+                return True if check(inner) is not None else None
+        return None
+
+    return check(ast.parse(expression, mode='eval').body)
+
+
+def evaluate_scalar_expression(expression, variables):
+    # Expressions contain only locally generated arithmetic. Tag names are
+    # represented by variable tokens and never become Python code.
+    try:
+        value = float(eval(expression, {'__builtins__': {}, **_DRIVER_MATH}, variables))
+    except (ArithmeticError, ValueError, TypeError):
+        return None
+    return value if math.isfinite(value) else None
 
 
 def refresh_driver_dependencies(owner, *sources):
@@ -19,7 +76,7 @@ def refresh_driver_dependencies(owner, *sources):
                 data.update_tag()
 
 
-def bind_property_driver(owner, source, name, source_name=None):
+def bind_property_driver(owner, source, name, source_name=None, *, clamp=False):
     """Bind scalar or array properties after refreshing the source ID's data."""
     import bpy
     path = f'["{bpy.utils.escape_identifier(name)}"]'
@@ -40,7 +97,7 @@ def bind_property_driver(owner, source, name, source_name=None):
         variable.targets[0].id_type = 'SCENE' if isinstance(source, bpy.types.Scene) else 'OBJECT'
         variable.targets[0].id = source
         variable.targets[0].data_path = source_path + (f'[{index}]' if is_array else '')
-        driver.expression = variable.name
+        driver.expression = 'min(max(var,0),1)' if clamp else variable.name
     refresh_driver_dependencies(owner)
 
 
@@ -106,12 +163,6 @@ def set_scalar_driver_expression(owner, curve, expression):
     refresh_driver_dependencies(owner)
 
 
-class ObjectFunctions(dict):
-    def __init__(self, *args, decoded=None, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.decoded = decoded or {}
-
-
 @dataclass
 class Halo1NumericCounter:
     limit: int
@@ -147,7 +198,15 @@ def linear_expression(points, value):
     for (x0, y0), (x1, y1) in zip(points, points[1:]):
         if y1 != y0 and x1 > x0:
             terms.append(f'{(y1-y0)/(x1-x0):.9g}*min(max(({value})-{x0:.9g},0),{x1-x0:.9g})')
-    return '(' + '+'.join(terms) + ')'
+    # A flat sum creates a deep AST when a curve has many sampled points.
+    # Pair the terms so Blender's driver-splitting code can traverse it.
+    def sum_terms(start, end):
+        if end - start == 1:
+            return terms[start]
+        middle = (start + end) // 2
+        return f'({sum_terms(start, middle)}+{sum_terms(middle, end)})'
+
+    return sum_terms(0, len(terms))
 
 
 def periodic_expression(name, value):

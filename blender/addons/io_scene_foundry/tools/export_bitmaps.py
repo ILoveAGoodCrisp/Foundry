@@ -6,6 +6,7 @@ from subprocess import CalledProcessError
 from pathlib import Path
 import bpy
 from ..tags.bitmap import BitmapTag
+from ..bitmap_color_space import SRGB_IDS, bitmap_color_space_id
 from ..bitmap_usage import CLASSIC_GAMES, bitmap_import_command, image_bitmap_type
 from .bitmap_tiff import write_image_tiff, write_cube_tiff
 
@@ -77,7 +78,13 @@ class NWO_ExportBitmapsSingle(bpy.types.Operator):
         return {'FINISHED'}
 
 def bitmap_export_image(image):
-    """Resolve Foundry's cubemap preview to its original cube-layout source."""
+    """Resolve private previews to their authored, exportable image source."""
+    # Source-built material previews sample raw pixels and perform their own
+    # gamma conversion. Export their authored image with its original colour
+    # space, rather than the private Non-Color view used by the preview.
+    authored = image.get('foundry_bitmap_export_source')
+    if isinstance(authored, bpy.types.Image) and authored != image:
+        image = authored
     source = image.get('foundry_cubemap_source')
     candidates = [Path(source)] if source else []
     preview = False
@@ -259,7 +266,7 @@ def export_bitmap(image: bpy.types.Image, report=None, *, bitmaps_data_dir=None,
         path_no_ext = nwo_path.with_suffix("")
         bitmap_path = nwo_path.with_suffix(".bitmap")
         with BitmapTag(path=bitmap_path) as bitmap:
-            bitmap.new_bitmap(nwo_path.stem, image_bitmap_type(image), image.colorspace_settings.name,
+            bitmap.new_bitmap(nwo_path.stem, image_bitmap_type(image), bitmap_color_space_id(image),
                               preserve_size=converted or bool(image.get('foundry_cubemap_export')),
                               bitmap_shape=image.nwo.bitmap_shape)
 
@@ -307,7 +314,7 @@ def save_image_as(image, dir, tiff_name=""):
         settings.color_depth = "16" if image.is_float and utils.get_game() not in CLASSIC_GAMES else "8"
         settings.tiff_codec = "NONE"
         temp_scene.view_settings.view_transform = (
-            'Standard' if image.colorspace_settings.name == 'sRGB' else 'Raw')
+            'Standard' if bitmap_color_space_id(image) in SRGB_IDS else 'Raw')
         temp_scene.view_settings.look = 'None'
         dir.mkdir(parents=True, exist_ok=True)
         full_path = Path(dir, tiff_name)

@@ -219,6 +219,8 @@ class Granny:
                         vertex_data = bone.node.granny_vertex_data_copies.get(animation.anim)
                         if bone.node.mesh.pca_granny_tri_topology is not None:
                             primary_topology = bone.node.mesh.pca_granny_tri_topology
+                            if vertex_data is None:
+                                vertex_data = bone.node.make_granny_vertex_data(scene, pca=True)
                         
                     if vertex_data is None:
                         vertex_data = bone.node.granny_vertex_data

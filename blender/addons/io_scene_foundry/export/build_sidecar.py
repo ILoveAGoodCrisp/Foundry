@@ -4,6 +4,7 @@ from datetime import datetime
 from getpass import getuser
 import os
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 import bpy
 import xml.etree.cElementTree as ET
 import xml.dom.minidom
@@ -81,6 +82,7 @@ class Sidecar:
         self.has_armature = False
         self.regions = []
         self.global_materials = []
+        self.physics_materials = {}
         self.file_data: dict[list[SidecarFileData]] = defaultdict(list)
         self.child_sidecar_paths = []
         self.child_animation_elements = []
@@ -262,12 +264,15 @@ class Sidecar:
         except:
             utils.print_warning("Failed to write clone xml")
         
-    def build(self, actor_render_model_path=None, cleanup=False):
+    def build(self, actor_render_model_path=None, cleanup=False, *, graph_only=False):
         m_encoding = "utf-8"
         m_standalone = "yes"
         metadata = ET.Element("Metadata")
         self._write_header(metadata)
-        if actor_render_model_path is not None:
+        if graph_only:
+            asset = ET.SubElement(metadata, "Asset", Name=self.asset_name, Type="model")
+            ET.SubElement(asset, "OutputTagCollection")
+        elif actor_render_model_path is not None:
             self._get_object_output_types(metadata, "model", for_actor=True)
         else:
             match self.asset_type:
@@ -292,8 +297,15 @@ class Sidecar:
 
         # self._write_folders(metadata)
         self._write_face_collections(metadata)
+        if self.game == 'reach':
+            from .physics_materials import write_materials
+            write_materials(metadata, self.physics_materials)
         
-        if actor_render_model_path is not None:
+        if graph_only:
+            contents = ET.SubElement(metadata, "Contents")
+            content = ET.SubElement(contents, "Content", Name=self.asset_name, Type="model")
+            self._write_animation_content(content)
+        elif actor_render_model_path is not None:
             self._write_actor_contents(metadata, actor_render_model_path)
         else:
             match self.asset_type:
@@ -600,19 +612,21 @@ class Sidecar:
         ##### STRUCTURE #####
         shared_data = self.file_data.get("shared")
         bsp_data = self.file_data.get("structure")
+        design_data = self.file_data.get("design")
         this_contents = {}
         network_names = set()
         for bsp in self.structure:
+            if not bsp_data:
+                continue
+            region_files = [data for data in bsp_data if data.region == bsp]
+            if not region_files and not shared_data:
+                continue
             content_name = bsp
             content = ET.SubElement(contents, "Content", Name=content_name, Type="bsp")
             this_contents[content_name] = content
             content_object = ET.SubElement(content, "ContentObject", Name="", Type="scenario_structure_bsp")
-            bsp_data = self.file_data.get("structure")
-            if not bsp_data:
-                continue
-            for data in bsp_data:
-                if data.region == bsp:
-                    network_names.add(self._write_network_files_bsp(content_object, data))
+            for data in region_files:
+                network_names.add(self._write_network_files_bsp(content_object, data))
             if shared_data:
                 for data in shared_data:
                     network_names.add(self._write_network_files_bsp(content_object, data, True))
@@ -623,16 +637,18 @@ class Sidecar:
 
         ##### STRUCTURE DESIGN #####
         for bsp in self.design:
-            design_data = self.file_data.get("design")
+            if not design_data:
+                continue
+            region_files = [data for data in design_data if data.region == bsp]
+            if not region_files:
+                continue
             content_name = bsp
             content = ET.SubElement(contents, "Content", Name=content_name, Type="design")
             this_contents[content_name] = content
             content_object = ET.SubElement(content, "ContentObject", Name="", Type="structure_design")
 
-            if not design_data: continue
-            for data in design_data:
-                if data.region == bsp:
-                    network_names.add(self._write_network_files_bsp(content_object, data, design=True))
+            for data in region_files:
+                network_names.add(self._write_network_files_bsp(content_object, data, design=True))
 
             output = ET.SubElement(content_object, "OutputTagCollection")
             ET.SubElement(output, "OutputTag", Type="structure_design").text = f"{self.relative_asset_path}\\{content_name}"
@@ -720,8 +736,36 @@ class Sidecar:
 
             output = ET.SubElement(content_object, "OutputTagCollection")
             ET.SubElement(output, "OutputTag", Type="scenario_structure_bsp").text = self.tag_path
-            if self.asset_type == AssetType.PREFAB:
-                ET.SubElement(output, "OutputTag", Type="scenario_structure_lighting_info").text = self.tag_path
+            ET.SubElement(output, "OutputTag", Type="scenario_structure_lighting_info").text = self.tag_path
+
+    def ensure_prefab_lighting_output(self):
+        """Repair the missing output in previously generated Multi Prefab sidecars."""
+        path = Path(self.sidecar_path_full)
+        tree = ET.parse(path)
+        changed = False
+        for outputs in tree.findall(
+            "./Contents/Content[@Type='prefab']/ContentObject[@Type='scenario_structure_bsp']/OutputTagCollection"
+        ):
+            lighting = outputs.find("OutputTag[@Type='scenario_structure_lighting_info']")
+            if lighting is not None and (lighting.text or '').strip():
+                continue
+            if lighting is None:
+                lighting = ET.SubElement(outputs, "OutputTag", Type="scenario_structure_lighting_info")
+            lighting.text = self.tag_path
+            changed = True
+        if not changed:
+            return
+
+        ET.indent(tree, space="  ")
+        temporary = None
+        try:
+            with NamedTemporaryFile(mode='wb', dir=path.parent, delete=False) as stream:
+                temporary = Path(stream.name)
+                tree.write(stream, encoding='utf-8', xml_declaration=True)
+            temporary.replace(path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
     def _write_animation_contents(self, metadata):
         # NULL RENDER

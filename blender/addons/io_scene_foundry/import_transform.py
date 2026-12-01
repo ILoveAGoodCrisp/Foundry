@@ -4,6 +4,20 @@ from . import utils, marker_axis
 from .coordinate_system import CoordinateSystem, axis_rotation, geometry_matrix, placement_matrix
 
 
+SOURCE_BONE_X_ROTATION = "foundry_source_basis_x_rotation"
+
+
+def source_bone_basis(bones) -> dict:
+    """Find the local basis changes needed to import motion onto reoriented bones."""
+    rotations = {bone: Matrix.Rotation(bone.bone[SOURCE_BONE_X_ROTATION], 4, 'X')
+                 for bone in bones if SOURCE_BONE_X_ROTATION in bone.bone}
+    if not rotations:
+        return {}
+    identity = Matrix.Identity(4)
+    return {bone: (rotations.get(bone.parent, identity).transposed(), rotations.get(bone, identity))
+            for bone in bones if bone in rotations or bone.parent in rotations}
+
+
 def scale_factor(scene_nwo=None) -> float:
     scene_nwo = scene_nwo or utils.get_scene_props()
     return CoordinateSystem.from_scene(scene_nwo).from_halo_scale

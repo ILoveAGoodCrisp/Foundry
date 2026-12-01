@@ -1,9 +1,12 @@
 
 
 import bpy
-from . import collection, image, light, material, mesh, object, scene
+from . import collection, image, light, material, mesh, object, scene, render_culling
 
 classes = [
+    render_culling.NWO_RenderCullingCollection,
+    render_culling.NWO_RenderCullingVisibility,
+    render_culling.NWO_RenderCullingSettings,
     collection.NWO_CollectionPropertiesGroup,
     image.NWO_ImagePropertiesGroup,
     light.NWO_LightPropertiesGroup,
@@ -15,7 +18,17 @@ classes = [
     object.NWO_ActorAttachmentItems,
     object.NWO_CinematicLightItems,
     object.NWO_CinematicLightingTemplate,
+    object.NWO_AuthoredCinematicLighting,
+    object.NWO_CinematicAnimationEvent,
+    object.NWO_CinematicScreenEffect,
+    object.NWO_CinematicInputConstraint,
+    object.NWO_CinematicTextureMovie,
+    object.NWO_Halo1ScreenTreatment,
+    object.NWO_CinematicClipSubject,
+    object.NWO_CinematicClipPlane,
     object.NWO_ObjectPropertiesGroup,
+    scene.NWO_EnvironmentObjectID,
+    scene.NWO_ParticleVariant,
     scene.NWO_AnimationCopiesItems,
     scene.NWO_AnimationLeavesItems,
     scene.NWO_AnimationGroupItems,
@@ -113,8 +126,25 @@ def register():
         name="Halo Mesh Properties",
         description="Set Halo Properties",
     )
+    from ..tools.texture_source import source_index, set_source_index
+    for node_type in (bpy.types.ShaderNodeTexImage, bpy.types.ShaderNodeTexEnvironment):
+        node_type.nwo_texture_source = bpy.props.EnumProperty(
+            name="Texture Source",
+            description="Source for this texture input when writing the Halo shader tag",
+            items=(
+                ('BITMAP', "Bitmap", "Use this node's image as the exported bitmap"),
+                ('GAME_CAMERA', "Game Camera (in-game only)",
+                 "Use Halo's active texture camera in-game; Blender continues to preview the image, if assigned"),
+            ),
+            default='BITMAP',
+            get=source_index,
+            set=set_source_index,
+            options=set(),
+        )
     
 def unregister():
+    del bpy.types.ShaderNodeTexImage.nwo_texture_source
+    del bpy.types.ShaderNodeTexEnvironment.nwo_texture_source
     del bpy.types.Scene.nwo
     del bpy.types.Object.nwo
     del bpy.types.Light.nwo

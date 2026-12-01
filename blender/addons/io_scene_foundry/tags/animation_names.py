@@ -210,6 +210,20 @@ def _strip_trailing_any(tokens: list[str]) -> list[str]:
     return tokens
 
 
+def convert_animation_copy_for_project(
+        prefix: str, source_game: str, target_game: str) -> str | None:
+    """Convert a hierarchy prefix using the same rules as its state names."""
+    tokens = _strip_trailing_any(prefix.replace(':', ' ').split())
+    # Supplying a state avoids treating the last hierarchy label as a state.
+    converted = convert_animation_name_for_project(
+        ' '.join(tokens + ['copyplaceholder']), source_game, target_game)
+    tokens = converted.replace(':', ' ').split()
+    size = 3 if target_game in LEGACY_GAMES else 4
+    if not tokens or tokens.pop() != 'copyplaceholder' or len(tokens) > size:
+        return None
+    return ' '.join(tokens + ['any'] * (size - len(tokens)))
+
+
 def minimal_animation_path(tokens: Iterable[str]) -> list[str]:
     """Remove variants and redundant trailing ``any`` graph levels."""
     tokens = [token for token in tokens
@@ -261,14 +275,15 @@ def renames_from_paths(
 
 def copies_from_paths(
         name_to_paths: Mapping[str, Iterable[str]],
+        *, prefix_size: int = 4,
         ) -> list[tuple[str, str, frozenset[tuple[str, str]]]]:
-    """Find complete animation-set copies among graph aliases.
+    """Find complete hierarchy copies among graph aliases.
 
-    The first four path components are mode, class, type and set. A copy is
+    The prefix contains mode, class, type and (only for Reach+) set. A copy is
     inferred only when at least two distinct source animations have canonical
     paths in the source set and every source entry occurs in the destination
     with the same animation reference and remainder. Tool merges these entries,
-    preserving additional destination states. All four labels must exist
+    preserving additional destination states. All prefix labels must exist
     literally; ``any`` is not a wildcard or a request to copy a whole mode.
     """
     paths: dict[tuple[str, ...], set[str]] = defaultdict(set)
@@ -278,7 +293,7 @@ def copies_from_paths(
         normalized_name = normalized_animation_graph_path(name)
         for path in graph_paths:
             tokens = tuple(token for token in path.replace(' ', ':').split(':') if token)
-            if len(tokens) < 5:
+            if len(tokens) <= prefix_size:
                 continue
             paths[tokens].add(name)
             paths_by_name[name].add(tokens)
@@ -287,15 +302,15 @@ def copies_from_paths(
 
     source_groups: dict[tuple[str, ...], dict[tuple[str, ...], set[str]]] = defaultdict(dict)
     for path, names in paths.items():
-        source_groups[path[:4]][path[4:]] = names
+        source_groups[path[:prefix_size]][path[prefix_size:]] = names
 
     candidates = set()
     for source_path, source_name in canonical.items():
         for destination_path in paths_by_name[source_name]:
-            source_prefix = source_path[:4]
-            destination_prefix = destination_path[:4]
+            source_prefix = source_path[:prefix_size]
+            destination_prefix = destination_path[:prefix_size]
             if (source_prefix == destination_prefix or
-                    source_path[4:] != destination_path[4:]):
+                    source_path[prefix_size:] != destination_path[prefix_size:]):
                 continue
             members = source_groups[source_prefix]
             if len(set().union(*members.values())) < 2:

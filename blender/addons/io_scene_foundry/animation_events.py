@@ -1,5 +1,44 @@
-"""Shared frame-event names, independent of tag enum ordering."""
+"""Shared animation event identifiers and authoring helpers."""
 from functools import lru_cache
+from uuid import uuid4
+
+
+CUSTOM_OBJECT_FUNCTION = 'custom'
+EVENT_TYPE_OBJECT_FUNCTION = '_connected_geometry_animation_event_type_object_function'
+EVENT_TYPE_WRINKLE_MAP = '_connected_geometry_animation_event_type_wrinkle_map'
+CINEMATIC_ANIMATION_EVENT_TYPES = {EVENT_TYPE_OBJECT_FUNCTION, EVENT_TYPE_WRINKLE_MAP}
+
+WRINKLE_FACE_REGIONS = (
+    'Upper Brow', 'Center Brow', 'Left Squint', 'Right Squint',
+    'Right Smile', 'Left Smile', 'Right Sneer', 'Left Sneer',
+)
+
+OBJECT_FUNCTION_ITEMS = [
+    (f'animation_event_function_{letter}', letter.upper(), 'Halo 4+ only' if letter > 'd' else '')
+    for letter in 'abcdefghijklmnopqrstuvwxyz'
+] + [
+    ('animation_event_function_left_grip', 'Left Grip', 'Halo 4+ only'),
+    ('animation_event_function_right_grip', 'Right Grip', 'Halo 4+ only'),
+    (CUSTOM_OBJECT_FUNCTION, 'Custom', 'Named function from a Halo 4 or newer animation'),
+]
+REACH_OBJECT_FUNCTION_NAMES = frozenset(item[0] for item in OBJECT_FUNCTION_ITEMS[:4])
+
+
+def object_function_identifier(event):
+    name = getattr(event, 'object_function_name', '')
+    return event.object_function_custom_name if name == CUSTOM_OBJECT_FUNCTION else name
+
+
+def add_cinematic_animation_event(actor, shot, value=1.0):
+    nwo = actor.nwo
+    event = nwo.cinematic_animation_events.add()
+    event.name = f'Animation Event {uuid4().hex}'
+    event.shot = shot
+    # Keyframe a named actor property so moving an event in the list leaves its curve bound.
+    nwo[event.name] = float(value)
+    nwo.id_properties_ui(event.name).update(min=0.0, max=1.0, subtype='FACTOR')
+    actor.update_tag()
+    return event
 
 
 # H1 stores single events in scalar slots rather than a frame-event block.

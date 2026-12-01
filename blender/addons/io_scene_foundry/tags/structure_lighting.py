@@ -98,18 +98,43 @@ class ScenarioStructureLightingInfoTag(BlenderTag, TagDocument):
         struct.pack_into('<f', payload, 4, value)
         field.set(bytes(payload))
 
+    def _import_light_function(self, parameters, name, *, animate=False):
+        """Decode import previews without relaxing the export mapping checks."""
+        from .connected_material import Function
+        from .light_functions import constant_light_value
+
+        element = self.required_field(parameters, name).as_struct()
+        function = Function()
+        try:
+            function.from_native_light(self, element)
+            value = constant_light_value(function)
+            if value is not None:
+                return value, None
+            if not function.is_color and all(math.isfinite(v) for v in (function.clamp_min, function.clamp_max)):
+                maximum = max(function.clamp_min, function.clamp_max)
+                if animate and maximum > 0:
+                    return maximum, function
+            reason = 'animation has no supported Blender preview'
+        except (NotImplementedError, ValueError) as error:
+            reason = str(error)
+
+        # Ignore only the unsupported function, retaining the light and BSP.
+        # A scalar mapping's first endpoint is its authored static value.
+        value = function.clamp_min if not function.is_color and math.isfinite(function.clamp_min) else 0.0
+        self._warn_static_function(parameters, name, value, reason)
+        return value, None
+
+    def _warn_static_function(self, parameters, name, value, reason):
+        utils.print_warning(
+            f'{self.path}: {self.value(parameters, "haloLightNode")} {name}: '
+            f'{reason}; importing static value {value:g}')
+
     def _preflight_import(self):
         for element in self.block_generic_light_definitions:
             parameters = self.required_field(element, 'Midnight_Light_Parameters').as_struct() if self.corinth else element
             kind = self._index(parameters, 'Light Type' if self.corinth else 'type')
             if kind not in range(3):
                 raise NotImplementedError(f'{self.path}: light type {kind} has no Blender mapping')
-            if self.corinth:
-                for name in ('Intensity', 'Distance Attenuation End', 'Outer Cone End') if kind == 1 else ('Intensity', 'Distance Attenuation End'):
-                    function = self.required_field(parameters, name).as_struct()
-                    if any(self.value(function, n).strip() for n in ('Input Variable', 'Range Variable', 'Output Modifier Input')):
-                        raise NotImplementedError(f'{self.path}: driven lighting-info functions are not implemented')
-                    self._mapping_min(self.required_field(function, 'Mapping'))
         for element in self.block_generic_light_instances:
             index = self.value(element, 'Light Definition Index' if self.corinth else 'definition index')
             if not 0 <= index < len(self.block_generic_light_definitions):
@@ -226,6 +251,9 @@ class ScenarioStructureLightingInfoTag(BlenderTag, TagDocument):
         self._set(element, 'Definition Identifier', light.id )
         parameters_struct  = self.required_field(element, 'Midnight_Light_Parameters')
         parameters = parameters_struct.as_struct()
+        cinema_objects = parameters.field('Cinema Objects Only')
+        if cinema_objects is None and light.cinema_objects_only:
+            raise NotImplementedError(f'{self.path}: this light layout does not support Cinema Objects Only')
         initialize_cone = initialize or self._index(parameters, 'Light Type') != 1
         self._set(parameters, 'haloLightNode', light.data_name)
         self._set(parameters, 'Light Type', light.type)
@@ -262,7 +290,8 @@ class ScenarioStructureLightingInfoTag(BlenderTag, TagDocument):
         self._set(parameters, 'Shadows', light.shadows)
         self._set(parameters, 'Screenspace Light', light.screen_space)
         self._set(parameters, 'Ignore Dynamic Objects', light.ignore_dynamic_objects)
-        self._set(parameters, 'Cinema Objects Only', light.cinema_objects_only)
+        if cinema_objects is not None:
+            self._set(parameters, 'Cinema Objects Only', light.cinema_objects_only)
         self._set(parameters, 'Cinema Only', light.cinema_only)
         self._set(parameters, 'Cinema Exclude', light.cinema_exclude)
         self._set(parameters, 'Specular Contribution', light.specular_contribution)
@@ -370,8 +399,15 @@ class ScenarioStructureLightingInfoTag(BlenderTag, TagDocument):
             if light.lens_flare:
                 self.set_reference(element, 'lens flare reference', light.lens_flare)
 
+    def lightmap_region_names(self):
+        regions = self.tag.root().field('regions')
+        if regions is None:
+            return []
+        return list(dict.fromkeys(name for region in regions.as_block()
+                                  if (name := self.value(region, 'name'))))
+
     def lightmap_regions_to_blender(self, parent_collection=None):
-        if self.corinth:
+        if self.corinth or self.tag.root().field('regions') is None:
             return []
         records = []
         for region in self.block(self.tag.root(), 'regions'):
@@ -458,6 +494,7 @@ class ScenarioStructureLightingInfoTag(BlenderTag, TagDocument):
         return objects
 
     def _from_corinth_light_instances(self, definitions: dict[int: bpy.types.Light], cinematic_cameras: list[bpy.types.Object]):
+        from ..rendering.corinth_lighting import configure_object
         objects = []
 
         def decode_shot_flags(value, base_shot=1):
@@ -508,6 +545,15 @@ class ScenarioStructureLightingInfoTag(BlenderTag, TagDocument):
 
             if cinematic_cameras:
                 nwo.is_cinematic_light = True
+            function = self._imported_intensity_functions.get(def_index)
+            if function is not None:
+                from ..tools.importer import add_function
+                names = {function.input if function.uses_input else '',
+                         function.range if function.is_ranged else '',
+                         function.output_modifier if function.output_modifier_type.value else ''}
+                for name in sorted(names - {''}):
+                    add_function(bpy.context.scene, name, name, ob)
+            configure_object(ob)
 
         if cinematic_cameras:
             for element in self.block(self.tag.root(), 'cinematic light instances'):
@@ -530,6 +576,7 @@ class ScenarioStructureLightingInfoTag(BlenderTag, TagDocument):
 
     def _from_corinth_light_definitions(self):
         definitions: dict[int: bpy.types.Light] = {}
+        self._imported_intensity_functions = {}
         gobo_images = {}
         for element_index, element in enumerate(self.block_generic_light_definitions):
             parameters = self.required_field(element, 'Midnight_Light_Parameters').as_struct()
@@ -540,16 +587,18 @@ class ScenarioStructureLightingInfoTag(BlenderTag, TagDocument):
                                           if self.path_exists(gobo) else None)
             gobo_image = gobo_images[gobo_path]
             name = self.value(parameters, 'haloLightNode')
-            match self._index(parameters, 'Light Type'):
+            physically_correct = self._index(parameters, 'Lighting Mode') == 0
+            kind = self._index(parameters, 'Light Type')
+            intensity, intensity_function = self._import_light_function(
+                parameters, 'Intensity', animate=not physically_correct and kind in {0, 1})
+            attenuation, _ = self._import_light_function(parameters, 'Distance Attenuation End')
+            match kind:
                 case 0:
                     blender_light = cast(bpy.types.Light, bpy.data.lights.new(name, 'POINT'))
                 case 1:
                     blender_light = cast(bpy.types.Light, bpy.data.lights.new(name, 'SPOT'))
                     inner_cone = self._data(parameters, 'Inner Cone Angle')
-                    hotpot_struct = self.required_field(parameters, 'Outer Cone End')
-                    hotspot = hotpot_struct.as_struct()
-                    hotspot_mapping = self.required_field(hotspot, 'Mapping')
-                    outer_cone = self._mapping_min(hotspot_mapping)
+                    outer_cone, _ = self._import_light_function(parameters, 'Outer Cone End')
                     blender_light.spot_size = radians(outer_cone)
                     if outer_cone > 0.0:
                         blender_light.spot_blend = 1 - inner_cone / outer_cone
@@ -560,29 +609,29 @@ class ScenarioStructureLightingInfoTag(BlenderTag, TagDocument):
 
             blender_light.color = [utils.srgb_to_linear(c) for c in self._data(parameters, 'Light Color')]
 
-            intensity_struct = self.required_field(parameters, 'Intensity')
-            intensity = intensity_struct.as_struct()
-            intensity_mapping = self.required_field(intensity, 'Mapping')
-
-            blender_light.nwo.light_intensity = self._mapping_min(intensity_mapping)
-
-            nwo.light_physically_correct = self._index(parameters, 'Lighting Mode') == 0
+            nwo.light_intensity = intensity
+            nwo.light_physically_correct = physically_correct
 
             nwo.light_far_attenuation_start = import_transform.distance(self._data(parameters, 'Distance Attenuation Start'))
-            atten_struct = self.required_field(parameters, 'Distance Attenuation End')
-            atten = atten_struct.as_struct()
-            atten_mapping = self.required_field(atten, 'Mapping')
-
-            nwo.light_far_attenuation_end = import_transform.distance(self._mapping_min(atten_mapping))
+            nwo.light_far_attenuation_end = import_transform.distance(attenuation)
+            nwo.light_use_authored_attenuation = True
 
             nwo.light_cone_projection_shape = '_connected_geometry_cone_projection_shape_cone' if self._index(parameters, 'Cone Projection Shape') == 0 else '_connected_geometry_cone_projection_shape_frustum'
 
             # Dynamic props
 
-            nwo.light_shadow_near_clipplane = self._data(parameters, 'Shadow Near Clip Plane')
-            nwo.light_shadow_far_clipplane = self._data(parameters, 'Shadow Far Clip Plane')
-            nwo.light_shadow_bias_offset = self._data(parameters, 'Shadow Bias Offset')
-            nwo.light_dynamic_shadow_quality = '_connected_geometry_dynamic_shadow_quality_normal' if self._index(parameters, 'Dynamic Shadow Quality') == 0 else '_connected_geometry_dynamic_shadow_quality_expensive'
+            # Older Midnight layouts predate these fields. Match standalone
+            # .light imports: retain defaults when absent, validate when present.
+            # Their legacy Shadow Edge Filter is not a Dynamic Shadow Quality.
+            for field_name, property_name in (
+                ('Shadow Near Clip Plane', 'light_shadow_near_clipplane'),
+                ('Shadow Far Clip Plane', 'light_shadow_far_clipplane'),
+                ('Shadow Bias Offset', 'light_shadow_bias_offset'),
+            ):
+                if parameters.field(field_name) is not None:
+                    setattr(nwo, property_name, self._data(parameters, field_name))
+            if parameters.field('Dynamic Shadow Quality') is not None:
+                nwo.light_dynamic_shadow_quality = '_connected_geometry_dynamic_shadow_quality_normal' if self._index(parameters, 'Dynamic Shadow Quality') == 0 else '_connected_geometry_dynamic_shadow_quality_expensive'
             nwo.light_shadows = self._index(parameters, 'Shadows') == 1
             nwo.light_screenspace = self._index(parameters, 'Screenspace Light') == 1
             nwo.light_ignore_dynamic_objects = self._index(parameters, 'Ignore Dynamic Objects') == 1
@@ -601,8 +650,9 @@ class ScenarioStructureLightingInfoTag(BlenderTag, TagDocument):
             # Static Props
 
             nwo.light_amplification_factor = self._data(element, 'indirect amplification factor')
-            blender_light.shadow_soft_size = self._data(element, 'jitter sphere radius') * import_transform.scale_factor()
-            nwo.light_jitter_angle = radians(self._data(element, 'jitter angle'))
+            blender_light.shadow_soft_size = import_transform.distance(self._data(element, 'jitter sphere radius'))
+            jitter_angle = self._data(element, 'jitter angle')
+            nwo.light_jitter_angle = jitter_angle if self.game == 'halo4' else radians(jitter_angle)
 
             match self._index(element, 'jitter quality'):
                 case 0:
@@ -618,33 +668,25 @@ class ScenarioStructureLightingInfoTag(BlenderTag, TagDocument):
 
             definitions[element_index] = blender_light
 
-            if blender_light.type == 'SUN':
-                blender_light.energy = blender_light.nwo.light_intensity
-                if gobo_image is not None:
-                    self._apply_physical_gobo(blender_light, gobo_image)
-            elif nwo.light_physically_correct:
-                blender_light.energy = blender_light.nwo.light_intensity * (utils.get_import_scale(bpy.context) ** 2)
-                if gobo_image is not None:
-                    self._apply_physical_gobo(blender_light, gobo_image)
-            else:
-                utils.make_halo_light(blender_light, gobo_image=gobo_image)
+            light_node = utils.make_halo_light(blender_light, gobo_image=gobo_image, game=self.game, new_import=True)
+            if intensity_function is not None:
+                tree = blender_light.node_tree
+                original_nodes = set(tree.nodes)
+                try:
+                    # Build only in this newly imported light, never in a saved
+                    # function group with a potentially matching name.
+                    output = intensity_function.to_blend_nodes(tree=tree, normalize=True)
+                    tree.links.new(output, light_node.inputs['Strength'])
+                except (NotImplementedError, ValueError, KeyError) as error:
+                    for node in set(tree.nodes) - original_nodes:
+                        tree.nodes.remove(node)
+                    nwo.light_intensity = intensity_function.clamp_min
+                    self._warn_static_function(parameters, 'Intensity', nwo.light_intensity, str(error))
+                else:
+                    self._imported_intensity_functions[element_index] = intensity_function
+                    utils.arrange(tree)
 
         return definitions
-
-    @staticmethod
-    def _apply_physical_gobo(light, image):
-        # Keep Blender's physical falloff and energy; only modulate emission color.
-        tree = light.node_tree
-        emission = next(node for node in tree.nodes if node.type == 'EMISSION')
-        texture = tree.nodes.new('ShaderNodeTexImage')
-        texture.image = image
-        multiply = tree.nodes.new('ShaderNodeMixRGB')
-        multiply.blend_type = 'MULTIPLY'
-        multiply.inputs[0].default_value = 1.0
-        multiply.inputs[1].default_value = emission.inputs['Color'].default_value
-        tree.links.new(texture.outputs['Color'], multiply.inputs[2])
-        tree.links.new(multiply.outputs['Color'], emission.inputs['Color'])
-        utils.arrange(tree)
 
     def _from_reach_light_instances(self, definitions: dict[int: bpy.types.Light]):
         objects = []

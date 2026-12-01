@@ -1,4 +1,4 @@
-"""A native Blender window containing the Foundry sidebar and bar."""
+"""Native Blender pop-out windows for the Foundry sidebar tabs."""
 
 from functools import partial
 from pathlib import Path
@@ -9,6 +9,11 @@ from .. import startup
 
 
 _SCREEN_FLAG = "foundry_window"
+_PANEL_CATEGORIES = {
+    'FOUNDRY': 'Foundry',
+    'POSE_CONTROLS': 'Foundry Pose Controls',
+    'HALO_BRIDGE': 'Halo Bridge',
+}
 
 
 def is_foundry_window(context):
@@ -16,7 +21,7 @@ def is_foundry_window(context):
     return bool(screen and screen.get(_SCREEN_FLAG, False))
 
 
-def _select_foundry_tab(window, attempts=20):
+def _select_foundry_tab(window, category, attempts=20):
     # Categories only become writable after Blender has drawn the new sidebar.
     if window not in bpy.context.window_manager.windows[:]:
         return
@@ -26,20 +31,30 @@ def _select_foundry_tab(window, attempts=20):
     region = next((region for region in area.regions if region.type == 'UI'), None)
     if region is not None and not region.is_property_readonly('active_panel_category'):
         try:
-            region.active_panel_category = 'Foundry'
+            region.active_panel_category = category
             area.tag_redraw()
             return
         except (AttributeError, TypeError):
             pass
     if attempts:
-        bpy.app.timers.register(partial(_select_foundry_tab, window, attempts - 1), first_interval=0.1)
+        bpy.app.timers.register(partial(_select_foundry_tab, window, category, attempts - 1), first_interval=0.1)
 
 
 class NWO_OT_OpenFoundryWindow(bpy.types.Operator):
     bl_idname = "nwo.open_foundry_window"
     bl_label = "Open Foundry Window"
-    bl_description = "Open the Foundry Panel and Foundry Bar in their own Blender window"
     bl_options = set()
+
+    panel: bpy.props.EnumProperty(
+        name="Sidebar Tab",
+        items=tuple((identifier, category, "") for identifier, category in _PANEL_CATEGORIES.items()),
+        default='FOUNDRY',
+        options={'SKIP_SAVE'},
+    )
+
+    @classmethod
+    def description(cls, context, properties):
+        return f"Open {_PANEL_CATEGORIES[properties.panel]} in a separate Blender window"
 
     @classmethod
     def poll(cls, context):
@@ -107,9 +122,9 @@ class NWO_OT_OpenFoundryWindow(bpy.types.Operator):
             if not startup.load_handler_complete:
                 with context.temp_override(window=window, area=area):
                     startup.load_handler(None)
-                    startup.load_set_output_state(None)
             area.tag_redraw()
-            bpy.app.timers.register(partial(_select_foundry_tab, window), first_interval=0.1)
+            bpy.app.timers.register(partial(_select_foundry_tab, window, _PANEL_CATEGORIES[self.panel]),
+                                    first_interval=0.1)
         except Exception as exc:
             with context.temp_override(window=window):
                 bpy.ops.wm.window_close()

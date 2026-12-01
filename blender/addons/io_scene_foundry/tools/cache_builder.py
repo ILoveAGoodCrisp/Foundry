@@ -12,14 +12,14 @@ from .cubemap import CubemapFarm
 
 from .imposter_farm import ImposterFarm
 
-from ..patches import ToolPatcher
+from ..game.patches import ToolPatcher
 
 from .scenario.lightmap import run_lightmapper, run_halo1_lightmapper
 from .cache_profiles import CACHE_PROFILES, cache_build_command
 from ..game_capabilities import LEGACY_GAMES, CORINTH_GAMES
 
 from ..tags.scenario import ScenarioMetadataTag
-from .. import utils
+from .. import foundry_output, utils
 
 mcc_reach_sounds = {
        "english.fsb",
@@ -241,7 +241,9 @@ class CacheBuilder:
         farm = ImposterFarm(str(self.scenario.with_suffix(".scenario")))
         farm.launch_game(True)
         start = time.perf_counter()
-        farm.process_imposter()
+        error = farm.process_imposter()
+        if error:
+            raise RuntimeError(error)
         end = time.perf_counter()
         print("\n-----------------------------------------------------------------------")
         print(f"Imposters generated in {utils.human_time(end - start, True)}")
@@ -253,7 +255,9 @@ class CacheBuilder:
         farm.ensure_cubemap_points()
         farm.launch_game()
         start = time.perf_counter()
-        farm.write_cubemap_bitmaps()
+        error = farm.write_cubemap_bitmaps()
+        if error:
+            raise RuntimeError(error)
         end = time.perf_counter()
         print("\n-----------------------------------------------------------------------")
         print(f"Cubemaps generated in {utils.human_time(end - start, True)}")
@@ -287,9 +291,9 @@ class CacheBuilder:
                 event_level=event_level,
                 force_tool=True,
             )
-        except:
+        except Exception:
             return False
-        
+
         return self.map.exists()
     
     def build_mod(self):
@@ -908,21 +912,27 @@ class NWO_OT_CacheBuild(bpy.types.Operator):
                 return {'CANCELLED'}
         
         scene_nwo_export = utils.get_export_props()
-        scene_nwo = utils.get_scene_props()
         utils.clear_output()
         if scene_nwo_export.show_output:
             utils.show_output()
-            scene_nwo_export.show_output = False
         
 
-        start = time.perf_counter()
-        title = f"►►► CACHE BUILDER ◄◄◄"
-        print(title)
+        reexport = force_asset_export or (self.rexport_scenario and own_asset)
+        return foundry_output.OutputOperation("Cache Build").run(
+            self._build, context, relative_path, full_path, own_asset, reexport)
 
+    def _build(self, context, relative_path, full_path, own_asset, reexport):
+        scene_nwo = utils.get_scene_props()
+        scene_nwo_export = utils.get_export_props()
+        print("►►► CACHE BUILDER ◄◄◄")
+        preparation_end = 0.24 if reexport else 0.05
         try:
-            if force_asset_export or (self.rexport_scenario and own_asset):
+            if reexport:
+                foundry_output.operation_stage("Exporting scenario", 0.02, 0.22)
                 if bpy.ops.nwo.export_scene.poll():
-                    if bpy.ops.nwo.export_scene(for_cache_build=True) != {'FINISHED'}:
+                    with foundry_output.operation_range(0.02, 0.22):
+                        result = bpy.ops.nwo.export_scene(for_cache_build=True)
+                    if result != {'FINISHED'}:
                         self.report({'ERROR'}, 'Scenario export failed; cache compilation stopped')
                         return {'CANCELLED'}
                 else:
@@ -933,31 +943,69 @@ class NWO_OT_CacheBuild(bpy.types.Operator):
                 self.report({'WARNING'}, f"Scenario file does not exist: {full_path}")
                 return {'CANCELLED'}
             
+            foundry_output.operation_stage("Preparing scenario", preparation_end - 0.02, preparation_end)
             builder = CacheBuilder(relative_path, context, self.validate_multiplayer, own_asset, self.halo1_mode)
-            
-            if self.wetness_farm and utils.supports_game_feature('wetness'):
+            wetness = self.wetness_farm and utils.supports_game_feature('wetness')
+            imposters = self.imposter_farm and utils.supports_game_feature('imposter_farm')
+            cubemaps = self.cubemap_farm and utils.supports_game_feature('cubemap_farm')
+            texture_analysis = utils.is_corinth(context) and self.texture_analysis
+            build_cache = self.rebuild_cache or not builder.map.exists()
+            sounds = self.sounds if builder.profile.separate_sound_banks else 'NONE'
+            # Reserve more of the bar for lightmapping and map compilation.
+            weights = (
+                ("Generating wetness", 8 if wetness else 0),
+                ("Lightmapping", 55 if self.lightmap else 0),
+                ("Generating imposters", 25 if imposters else 0),
+                ("Generating cubemaps", 20 if cubemaps else 0),
+                ("Analysing textures", 10 if texture_analysis else 0),
+                ("Building cache file", 40 if build_cache else 0),
+                ("Generating multiplayer object types", 5 if builder.do_mp_validation else 0),
+                ("Building MCC mod files", 10 if self.build_mod else 0),
+                ("Copying sounds", 10 if sounds != 'NONE' else 0),
+                ("Launching MCC", 1 if self.launch_mcc else 0),
+            )
+            total_weight = sum(weight for _, weight in weights)
+            bounds = {}
+            position = preparation_end
+            for name, weight in weights:
+                if weight:
+                    end = position + (0.98 - preparation_end) * weight / total_weight
+                    bounds[name] = position, end
+                    position = end
+
+            def stage(name):
+                foundry_output.operation_stage(name, *bounds[name])
+
+            if wetness:
+                stage("Generating wetness")
                 builder.wetness()
-            
+
             if self.lightmap:
                 if not scene_nwo_export.lightmap_all_bsps and scene_nwo_export.lightmap_specific_bsp not in builder.bsps:
                     utils.print_error(f"Skipping Lightmap. Specified BSP [{scene_nwo_export.lightmap_specific_bsp}] does not exist in the scenario tag: {builder.scenario.with_suffix('.scenario')}")
                 else:
+                    stage("Lightmapping")
                     if not builder.lightmap():
                         self.report({'ERROR'}, 'Lightmapping failed; cache compilation stopped')
                         return {'CANCELLED'}
                     
-            if self.imposter_farm and utils.supports_game_feature('imposter_farm'):
-                builder.imposters()
-                
-            if self.cubemap_farm and utils.supports_game_feature('cubemap_farm'):
+            if imposters:
+                stage("Generating imposters")
+                with foundry_output.operation_range(*bounds["Generating imposters"]):
+                    builder.imposters()
+
+            if cubemaps:
+                stage("Generating cubemaps")
                 builder.cubemaps()
-            
-            if utils.is_corinth(context) and self.texture_analysis:
+
+            if texture_analysis:
+                stage("Analysing textures")
                 print("\n\nFaux Texture Analysis")
                 print("-----------------------------------------------------------------------\n")
                 builder.texture_analysis()
                 
-            if self.rebuild_cache or not builder.map.exists(): 
+            if build_cache:
+                stage("Building cache file")
                 print("\n\nBuilding Cache File")
                 print("-----------------------------------------------------------------------\n")
                 if not builder.build_cache(self.event_level if self.event_level != 'DEFAULT' else None):
@@ -966,6 +1014,7 @@ class NWO_OT_CacheBuild(bpy.types.Operator):
                     return {'CANCELLED'}
             
             if builder.do_mp_validation and builder.map.exists():
+                stage("Generating multiplayer object types")
                 print("\n\nGenerating Multiplayer Object Types")
                 print("-----------------------------------------------------------------------\n")
                 builder.generate_multiplayer_object_types()
@@ -976,6 +1025,7 @@ class NWO_OT_CacheBuild(bpy.types.Operator):
                     self.report({'WARNING'}, "Failed to determine game engine")
                     return {'CANCELLED'}
                 
+                stage("Building MCC mod files")
                 print("\n\nBuilding MCC Mod Files")
                 print("-----------------------------------------------------------------------\n")
                 report = builder.build_mod()
@@ -988,29 +1038,25 @@ class NWO_OT_CacheBuild(bpy.types.Operator):
                 
                 scene_nwo.mod_name = builder.mod_name
                 
-            match self.sounds if builder.profile.separate_sound_banks else 'NONE':
+            match sounds:
                 case 'CUSTOM':
+                    stage("Copying sounds")
                     print("\n\nCopying Custom Sounds")
                     print("-----------------------------------------------------------------------\n")
                     builder.copy_sounds(True)
                 case 'ALL':
+                    stage("Copying sounds")
                     print("\n\nCopying All Sounds")
                     print("-----------------------------------------------------------------------\n")
                     builder.copy_sounds(False)
                 
-            print("\n-----------------------------------------------------------------------")
-            print(f"Cache Build Completed in {utils.human_time(time.perf_counter() - start, True)}")
-            print("-----------------------------------------------------------------------\n")
-            
             if self.launch_mcc:
+                stage("Launching MCC")
                 print("Launching MCC...")
                 os.startfile("steam://launch/976730/option2")
             
             self.report({'INFO'}, "Cache Build Successful")
         
-        except KeyboardInterrupt:
-            utils.print_warning("\n\nCANCELLED BY USER")
-            return {'CANCELLED'}
         except (OSError, ValueError, RuntimeError, CalledProcessError) as error:
             self.report({'ERROR'}, f'Cache build failed: {error}')
             return {'CANCELLED'}

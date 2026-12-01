@@ -676,27 +676,24 @@ def add_change_color_attributes(shader, tree, node, *, decal=False):
         tree.links.new(attribute.outputs['Color'], socket)
     
 def add_attribute_node(tree: bpy.types.NodeTree, function_name: str):
-    group = bpy.data.node_groups.get(f"function -> {function_name}")
-    if group is None:
-        func = game_functions.get(function_name)
-        if func is None:
-            attr_node = tree.nodes.new('ShaderNodeAttribute')
-            attr_node.attribute_name = function_name
-            # utils.print_warning(f"Failed to find game function: {function_name}")
-            attr_node.attribute_type = 'INSTANCER'
-        elif func.function_type == GameFunctionType.CONSTANT:
-            attr_node = tree.nodes.new('ShaderNodeValue')
-            attr_node.outputs[0].default_value = func.default_value
-        else:
-            attr_node = tree.nodes.new('ShaderNodeAttribute')
-            attr_node.attribute_name = function_name
-            attr_node.attribute_type = func.attribute_type
+    func = game_functions.get(function_name)
+    if function_name in {'', 'none'} or (func and func.function_type == GameFunctionType.CONSTANT):
+        node = tree.nodes.new('ShaderNodeValue')
+        node.outputs[0].default_value = func.default_value if func else 0.0
+        return node
+    node = tree.nodes.new('ShaderNodeAttribute')
+    node.attribute_name = function_name
+    node.attribute_type = func.attribute_type if func else 'INSTANCER'
+    return node
 
-        return attr_node
-    else:
-        group_node = tree.nodes.new('ShaderNodeGroup')
-        group_node.node_tree = group
-        return group_node
+
+def function_attributes(tree):
+    """Names read from object and scene properties by a generated function."""
+    if tree is None:
+        return set()
+    return {node.attribute_name for node in tree.nodes if node.type == 'ATTRIBUTE'
+            and node.attribute_type in {'INSTANCER', 'VIEW_LAYER'}
+            and node.attribute_name and any(output.is_linked for output in node.outputs)}
     
 class ControlPoint:
     def __init__(self, graph_index, point_index):
@@ -789,8 +786,6 @@ class Function:
         self.uses_input = False
         self.range = ""
         self.graph_count = 0
-        self.input_uses_group_node = False
-        self.range_uses_group_node = False
         self.is_ranged = False
         self.master_type = FunctionEditorMasterType.Basic
         self.is_color = False
@@ -856,6 +851,12 @@ class Function:
             self.range = '' if range_name is None else range_name.GetStringData()
             self.uses_input = bool(self.input)
             self.input = self.input or 'one'
+            modifier = element.SelectField('Output Modifier Input')
+            if modifier is not None:
+                self.output_modifier = modifier.GetStringData()
+                mode = element.SelectField('Output Modifier')
+                if self.output_modifier and mode is not None:
+                    self.output_modifier_type = OutputModifierType(mode.Value)
             return
         editor = element.SelectField(block_name).Value
         self.editor = editor
@@ -1157,18 +1158,30 @@ class Function:
             return
 
         if function_type == 4:
-            if len(data) < 28:
+            # H2 authored graphs store two XY endpoints followed by the
+            # cached slope and intercept. The compact form has only the pair
+            # of coefficients after the header.
+            compact = len(data) == 28
+            self.is_ranged = bool(flags & 1) and not compact
+            self.graph_count = 2 if self.is_ranged else 1
+            if not compact and len(data) < 20 + 24 * self.graph_count:
                 raise ValueError(f'Halo 2 linear mapping data is too short: {len(data)} bytes')
-            slope, offset = struct.unpack_from('<2f', data, 20)
             self.master_type = FunctionEditorMasterType.Curve
-            segment = Segment(0, 0)
-            segment.type = FunctionEditorSegmentType.Linear
-            for index, value in enumerate((0.0, 1.0)):
-                point = ControlPoint(0, index)
-                point.x = value
-                point.y = slope * value + offset
-                segment.control_points.append(point)
-            self.graph_segments = [[segment]]
+            self.graph_segments = []
+            for graph_index in range(self.graph_count):
+                if compact:
+                    slope, offset = struct.unpack_from('<2f', data, 20)
+                    points = ((0.0, offset), (1.0, slope + offset))
+                else:
+                    x0, y0, x1, y1 = struct.unpack_from('<4f', data, 20 + 24 * graph_index)
+                    points = ((x0, y0), (x1, y1))
+                segment = Segment(graph_index, 0)
+                segment.type = FunctionEditorSegmentType.Linear
+                for index, (x, y) in enumerate(points):
+                    point = ControlPoint(graph_index, index)
+                    point.x, point.y = x, y
+                    segment.control_points.append(point)
+                self.graph_segments.append([segment])
             return
 
         if function_type == 5:
@@ -1371,7 +1384,7 @@ class Function:
             sampled_points.append((x, y, 'VECTOR'))
         return sampled_points
     
-    def _graph_to_nodes(self, tree: bpy.types.NodeTree, graph_index: int, uses_time_period: bool) -> list[bpy.types.NodeSocket]:
+    def _graph_to_nodes(self, tree: bpy.types.NodeTree, graph_index: int, uses_time_period: bool, input_socket=None) -> list[bpy.types.NodeSocket]:
         final_output = None
         if self.master_type in (FunctionEditorMasterType.Periodic, FunctionEditorMasterType.Exponent, FunctionEditorMasterType.Transition):
             map_range_node = tree.nodes.new('ShaderNodeGroup')
@@ -1435,8 +1448,11 @@ class Function:
                 tree.links.new(input=map_range_node.inputs[0], output=transition_node.outputs[0])
                 first_node_input = transition_node.inputs[0]
                 
-        if uses_time_period:
-            clock = tree.nodes.new('GeometryNodeInputSceneTime')
+        if input_socket is not None:
+            tree.links.new(input_socket, first_node_input)
+        elif uses_time_period:
+            from .scene_time import scene_time_node
+            clock = scene_time_node(tree)
             time_output = clock.outputs['Seconds']
             if self.input == 'unique_id' or (self.is_object_function and self.random_time_offset):
                 random = tree.nodes.new('ShaderNodeObjectInfo')
@@ -1459,7 +1475,6 @@ class Function:
             tree.links.new(time_output, first_node_input)
         else:
             attribute_node = add_attribute_node(tree, self.input)
-            self.input_uses_group_node = attribute_node.bl_idname == 'ShaderNodeGroup'
             tree.links.new(input=first_node_input, output=attribute_node.outputs[2] if attribute_node.bl_idname == 'ShaderNodeAttribute' else attribute_node.outputs[0])
         
         return final_output
@@ -1477,7 +1492,7 @@ class Function:
                 
         return tree
         
-    def to_blend_nodes(self, tree: bpy.types.NodeTree=None, name="", force_time_period=False, normalize=False) -> list[bpy.types.Nodes]:
+    def to_blend_nodes(self, tree: bpy.types.NodeTree=None, name="", force_time_period=False, normalize=False, *, input_socket=None, range_socket=None) -> list[bpy.types.Nodes]:
         '''Creates blender nodes for a game function, returns the output'''
         
         clamp_min = self.clamp_min
@@ -1504,10 +1519,11 @@ class Function:
                     node_mix = tree.nodes.new('ShaderNodeMix')
                     node_mix.clamp_factor = self.is_clamped
                     node_attribute = add_attribute_node(tree, self.range)
-                    self.range_uses_group_node = node_attribute.bl_idname == 'ShaderNodeGroup'
                     tree.links.new(input=node_mix.inputs["A"], output=node.outputs[0])
                     tree.links.new(input=node_mix.inputs["B"], output=node_range.outputs[0])
                     tree.links.new(input=node_mix.inputs["Factor"], output=node_attribute.outputs[2] if node_attribute.bl_idname == 'ShaderNodeAttribute' else node_attribute.outputs[0])
+                    if range_socket is not None:
+                        tree.links.new(range_socket, node_mix.inputs['Factor'])
             else:
                 node = tree.nodes.new('ShaderNodeRGB')
                 node.outputs[0].default_value = self.colors[0]
@@ -1518,8 +1534,9 @@ class Function:
                     for index in range(count):
                         node_mix.inputs[index + 1].default_value = self.colors[0 if self.color_type == FunctionEditorColorGraphType.OneColor else index]
                     node_attribute = add_attribute_node(tree, self.range)
-                    self.range_uses_group_node = node_attribute.bl_idname == 'ShaderNodeGroup'
                     tree.links.new(input=node_mix.inputs[0], output=node_attribute.outputs[2] if node_attribute.bl_idname == 'ShaderNodeAttribute' else node_attribute.outputs[0])
+                    if range_socket is not None:
+                        tree.links.new(range_socket, node_mix.inputs[0])
                     tree.nodes.remove(node)
             
             if self.is_ranged:
@@ -1610,7 +1627,7 @@ class Function:
             and (not self.uses_input or self.input in {'time', 'unique_id'})
         )
         uses_time_period = uses_object_periodic_time or uses_shader_time_period
-        outputs = [self._graph_to_nodes(tree, i, uses_time_period) for i in range(self.graph_count)]
+        outputs = [self._graph_to_nodes(tree, i, uses_time_period, input_socket) for i in range(self.graph_count)]
         if len(outputs) > 1:
             graph_mix_node = tree.nodes.new('ShaderNodeMix')
             graph_mix_node.clamp_factor = False
@@ -1620,7 +1637,8 @@ class Function:
             if self.range:
                 node_attribute = add_attribute_node(tree, self.range)
                 tree.links.new(input=graph_mix_node.inputs["Factor"], output=node_attribute.outputs[2] if node_attribute.bl_idname == 'ShaderNodeAttribute' else node_attribute.outputs[0])
-                self.range_uses_group_node = node_attribute.bl_idname == 'ShaderNodeGroup'
+            if range_socket is not None:
+                tree.links.new(range_socket, graph_mix_node.inputs['Factor'])
             tree.links.new(input=first_node_input, output=graph_mix_node.outputs[0])
         else:
             tree.links.new(input=first_node_input, output=outputs[0])

@@ -1,0 +1,274 @@
+"""Author marker choices; display a derived attachment transform in Blender."""
+import json
+import math
+from importlib import import_module
+from pathlib import Path
+from types import SimpleNamespace
+
+import bpy
+from mathutils import Matrix, Quaternion, Vector
+
+from ... import import_transform, utils
+from ...tags.scenario_attachments import PARENT
+from ...tags.scenario_attachment_markers import Catalog
+from ...tags.scenario_objects import object_fields
+
+MANAGED = 'scenario_marker_attachment'
+CHOICE = 'scenario_attachment_choice'
+_catalogs = {}
+
+
+def catalog(context, ob):
+    root = Path(utils.get_tags_path()).resolve()
+    key = str(root).casefold()
+    if key not in _catalogs:
+        # Own-asset markers may not have a scenario identity yet. Reading
+        # model metadata needs the project's tag API, not a bound scenario.
+        _catalogs[key] = Catalog(SimpleNamespace(api=import_module('blam_tags'), tags_root=root))
+    return _catalogs[key]
+
+
+def fields(ob):
+    return {f.path[-1]: f for f in object_fields('reach', ob.nwo.scenario_object_type)
+            if f.path[:-1] == PARENT and f.path[-1] in {'parent marker', 'connection marker'}}
+
+
+def choices(ob):
+    return {name: getattr(ob.nwo, f.property_name()) for name, f in fields(ob).items()}
+
+
+def attached(ob):
+    from .objects import SCENARIO_OBJECT
+    return bool(ob.parent and ob.parent.nwo.marker_type == SCENARIO_OBJECT and ob.nwo.marker_type == SCENARIO_OBJECT)
+
+
+def selected_ancestor(ob, selection):
+    parent = ob.parent
+    while parent is not None and parent not in selection:
+        parent = parent.parent
+    return parent
+
+
+def signature(ob):
+    if not attached(ob): return ''
+    parent = ob.parent
+    return json.dumps((parent.nwo.scenario_object_identifier, parent.name,
+        parent.nwo.marker_game_instance_tag_name, parent.nwo.marker_game_instance_tag_variant_name,
+        ob.nwo.marker_game_instance_tag_name, ob.nwo.marker_game_instance_tag_variant_name, choices(ob)), sort_keys=True)
+
+
+def bind_pose(position, rotation, label):
+    if not all(math.isfinite(v) for v in (*position, *rotation)):
+        raise ValueError(f'{label} has a non-finite transform')
+    q = Quaternion((rotation[3], *rotation[:3]))
+    if q.magnitude < 1e-6:
+        raise ValueError(f'{label} has an invalid rotation')
+    return Matrix.LocRotScale(Vector(position), q.normalized(), Vector.Fill(3, 1.))
+
+
+def node_matrix(data, node):
+    result = Matrix.Identity(4)
+    seen = set()
+    while node != -1:
+        if node in seen or not 0 <= node < len(data['nodes']): raise ValueError('Invalid attachment marker node hierarchy')
+        seen.add(node)
+        label = f'Model node {node}'
+        node, position, rotation = data['nodes'][node]
+        result = bind_pose(position, rotation, label) @ result
+    return result
+
+
+def marker_matrix(data, name):
+    if not name: return Matrix.Identity(4)
+    entries = data['markers'].get(name)
+    if not entries: raise ValueError(f'Attachment marker {name!r} does not exist')
+    # Marker scale is its display size. The bind pose works without geometry.
+    node, position, rotation, _, _, _ = entries[0]
+    return node_matrix(data, node) @ bind_pose(position, rotation, f'Attachment marker {name!r}')
+
+
+def local_preview(context, ob, values=None):
+    values = values or choices(ob)
+    source = catalog(context, ob)
+    parent = marker_matrix(source.get(ob.parent.nwo.marker_game_instance_tag_name), values['parent marker']) if values['parent marker'] else Matrix.Identity(4)
+    child = marker_matrix(source.get(ob.nwo.marker_game_instance_tag_name), values['connection marker']) if values['connection marker'] else Matrix.Identity(4)
+    result = parent @ child.inverted()
+    result.translation *= 100
+    return import_transform.marker_matrix(result, context.scene.nwo)
+
+
+def manage(ob, matrix):
+    if 'sapien_attachment_locks' not in ob:
+        ob['sapien_attachment_locks'] = tuple(ob.lock_location) + tuple(ob.lock_rotation) + tuple(ob.lock_scale)
+    ob.nwo[MANAGED] = True
+    ob.matrix_basis = Matrix.Identity(4)
+    ob.matrix_parent_inverse = matrix
+    ob.lock_location = ob.lock_rotation = ob.lock_scale = (True, True, True)
+    ob.nwo[CHOICE] = signature(ob)
+
+
+def release(ob):
+    ob.nwo.pop(MANAGED, None)
+    ob.nwo.pop(CHOICE, None)
+    locks = ob.pop('sapien_attachment_locks', None)
+    if locks is not None:
+        ob.lock_location, ob.lock_rotation, ob.lock_scale = locks[:3], locks[3:6], locks[6:9]
+
+
+def validate_basis(ob):
+    if ob.nwo.get(MANAGED) and attached(ob):
+        if any(abs(ob.matrix_basis[i][j] - (i == j)) > 1e-4 for i in range(4) for j in range(4)):
+            raise ValueError(f'{ob.name}: detach before moving an attached object')
+        if ob.constraints: raise ValueError(f'{ob.name}: remove transform constraints before authoring its attachment')
+
+
+def prepare(context, markers):
+    """Refresh derived bind poses only when the authored marker choices change."""
+    updated = False
+    for ob in markers:
+        if not attached(ob): continue
+        if ob.nwo.get(MANAGED): validate_basis(ob)
+        if not ob.nwo.get(MANAGED) or ob.nwo.get(CHOICE) != signature(ob):
+            manage(ob, local_preview(context, ob)); updated = True
+    if updated: context.view_layer.update()
+
+
+def draw(layout, context, ob):
+    if not attached(ob): return
+    box = layout.box(); box.label(text='Attachment · ' + ob.parent.name, icon='LINKED')
+    for name, field in fields(ob).items():
+        row = box.row(align=True); row.label(text=name.title())
+        row.operator('nwo.pick_attachment_marker', text=getattr(ob.nwo, field.property_name()) or 'Object Origin',
+                     icon='DOWNARROW_HLT').field = name
+    box.label(text='Live View resolves animation and variants', icon='INFO')
+
+
+_items = []
+_numbers = {'': 0}
+class NWO_OT_PickAttachmentMarker(bpy.types.Operator):
+    bl_idname = 'nwo.pick_attachment_marker'
+    bl_label = 'Choose Attachment Marker'
+    bl_options = {'UNDO'}
+    bl_property = 'marker'
+    field: bpy.props.EnumProperty(items=[('parent marker','Parent Marker',''),('connection marker','Connection Marker','')])
+    target: bpy.props.StringProperty(options={'HIDDEN'})
+    def items(self, context):
+        global _items
+        ob = context.scene.objects.get(self.target) if self.target else context.object
+        names = ()
+        if ob is not None and attached(ob):
+            owner = ob.parent if self.field == 'parent marker' else ob
+            try: names = catalog(context, ob).get(owner.nwo.marker_game_instance_tag_name)['markers']
+            except (ValueError, RuntimeError, OSError): pass
+        _items = [('ORIGIN','Object Origin','',0)] + [(name,name,'',_numbers.setdefault(name,len(_numbers))) for name in sorted(names)]
+        return _items
+    marker: bpy.props.EnumProperty(items=items)
+    def invoke(self, context, event):
+        global _items
+        ob = context.object
+        if ob is None or not attached(ob): return {'CANCELLED'}
+        self.target = ob.name
+        owner = ob.parent if self.field == 'parent marker' else ob
+        try: names = catalog(context, ob).get(owner.nwo.marker_game_instance_tag_name)['markers']
+        except (ValueError, RuntimeError, OSError) as exc:
+            self.report({'ERROR'}, str(exc)); return {'CANCELLED'}
+        _items = [('ORIGIN','Object Origin','',0)] + [(name,name,'',_numbers.setdefault(name,len(_numbers))) for name in sorted(names)]
+        context.window_manager.invoke_search_popup(self); return {'RUNNING_MODAL'}
+    def execute(self, context):
+        ob = context.scene.objects.get(self.target) if self.target else context.object
+        if ob is None or not attached(ob) or ob.library or ob.override_library: return {'CANCELLED'}
+        values = choices(ob); values[self.field] = '' if self.marker == 'ORIGIN' else self.marker
+        try: matrix = local_preview(context, ob, values)
+        except (ValueError, RuntimeError, OSError) as exc:
+            self.report({'ERROR'}, str(exc)); return {'CANCELLED'}
+        setattr(ob.nwo, fields(ob)[self.field].property_name(), values[self.field])
+        manage(ob, matrix)
+        from ..game_view_sapien_objects import changed
+        changed()
+        return {'FINISHED'}
+
+
+def parent_move_pending(ob, queued):
+    """An attachment pose depends on every placement above it."""
+    parent = ob.parent
+    while parent is not None:
+        if parent.session_uid in queued:
+            return True
+        parent = parent.parent
+    return False
+
+
+class Preview:
+    """Rate-limited read-only runtime poses, never copied into saved offsets."""
+    def __init__(self, controller):
+        self.controller = controller
+        self.next_tick = 0.
+        self.cursor = 0
+        self.applying = False
+        self.request = {}
+        self.candidates = ()
+        self.targets = ()
+
+    def sample(self, context, now):
+        c = self.controller
+        if now < self.next_tick or c.placements.dirty or c.placements.error: return ()
+        if context.window and any(op.bl_idname.startswith('TRANSFORM_OT_') for op in context.window.modal_operators): return ()
+        rows = [o for o in self.candidates if attached(o) and o.nwo.get(MANAGED)]
+        if not rows: return ()
+        self.next_tick = now + .1
+        self.cursor %= len(rows)
+        batch = (rows[self.cursor:] + rows[:self.cursor])[:32]
+        self.cursor += len(batch)
+        queued = c.changed_objects
+        # A queued parent outside the current pose batch still has its old
+        # transform in Sapien, even when Blender's matrix has stopped changing.
+        self.targets = tuple(o for o in batch if not queued or not parent_move_pending(o, queued))
+        self.request = {o.nwo.scenario_object_identifier: (o.session_uid, signature(o), o.parent.matrix_world.copy())
+                        for o in self.targets}
+        return tuple(self.request)
+
+    def consume(self, context, data):
+        if not data: return
+        from ..game_view_scene import same_matrix
+
+        c = self.controller
+        context.view_layer.update()
+        if c.placements.dirty or c.placements.error or c.view.undoing: return
+        updates = []
+        for ob in self.targets:
+            identity = ob.nwo.scenario_object_identifier
+            raw = data.get(identity)
+            requested = self.request.get(identity)
+            if raw is None or requested is None or raw[15] == 0xffffffff: continue
+            if not attached(ob) or not ob.nwo.get(MANAGED): continue
+            if requested[:2] != (ob.session_uid, signature(ob)): continue
+            # Sapien sampled a world pose. Applying it against a newer Blender
+            # parent would move the child backwards until the next reply.
+            if not same_matrix(requested[2], ob.parent.matrix_world): continue
+            if c.changed_objects and parent_move_pending(ob, c.changed_objects): continue
+            try: validate_basis(ob)
+            except ValueError: continue
+            scale = raw[0] * raw[13]
+            matrix = Matrix(((raw[1]*scale,raw[4]*scale,raw[7]*scale,raw[10]*100),
+                             (raw[2]*scale,raw[5]*scale,raw[8]*scale,raw[11]*100),
+                             (raw[3]*scale,raw[6]*scale,raw[9]*scale,raw[12]*100),(0,0,0,1)))
+            world = import_transform.marker_matrix(matrix, context.scene.nwo)
+            updates.append((ob, world))
+        if not updates: return
+        # Parents precede children so nested attachments share one coherent
+        # snapshot. The graph update is explicitly excluded from authoring.
+        def depth(ob):
+            count = 0
+            while ob.parent: count += 1; ob = ob.parent
+            return count
+        self.applying = True
+        try:
+            worlds = {ob: world for ob, world in updates}
+            changed = False
+            for ob, world in sorted(updates, key=lambda item: depth(item[0])):
+                local = worlds.get(ob.parent, ob.parent.matrix_world).inverted() @ world
+                if any(abs(a-b)>1e-5 for row, other in zip(local,ob.matrix_parent_inverse) for a,b in zip(row,other)):
+                    ob.matrix_parent_inverse = local
+                    changed = True
+            if changed: context.view_layer.update()
+        finally: self.applying = False

@@ -13,6 +13,7 @@ from functools import lru_cache
 from types import TracebackType
 from typing import TYPE_CHECKING, Protocol, Self, cast, runtime_checkable
 import zlib
+import warnings
 
 if TYPE_CHECKING:
     import blam_tags
@@ -22,6 +23,7 @@ class BlamTagsModule(Protocol):
     """Runtime module surface used by the backend's lazy wheel import."""
 
     TagFile: type[blam_tags.TagFile]
+    TagReadError: type[Exception]
 
     def format_group_tag(self, tag: int) -> str: ...
 
@@ -176,12 +178,19 @@ class TagDocument:
             self._tag = self.api.TagFile.new(schema)
             self.tag_has_changes = True
         else:
-            if game in {'halo1', 'halo2'}:
-                if not schema.is_file():
-                    raise FileNotFoundError(f'Missing blam-tags schema: {schema}')
-                self._tag = self.api.TagFile.read_classic(self.system_path, schema)
-            else:
-                self._tag = self.api.TagFile.read(self.system_path)
+            try:
+                if game in {'halo1', 'halo2'}:
+                    if not schema.is_file():
+                        raise FileNotFoundError(f'Missing blam-tags schema: {schema}')
+                    self._tag = self.api.TagFile.read_classic(self.system_path, schema)
+                else:
+                    from .scenario_save_history import current, read_bytes
+                    scope = current()
+                    self._tag = (self.api.TagFile.read_from_bytes(read_bytes(self.system_path))
+                                 if scope and self.system_path in scope.reads else self.api.TagFile.read(self.system_path))
+            except self.api.TagReadError as exc:
+                exc.add_note(f'Failed to read tag: {self.system_path}')
+                raise
         self.valid = True
 
     @property
@@ -210,8 +219,14 @@ class TagDocument:
             raise RuntimeError('Cannot save tags during a read-only operation')
         if not self.valid:
             raise RuntimeError('Cannot save a closed tag')
-        self.system_path.parent.mkdir(parents=True, exist_ok=True)
-        self.tag.write_atomic(self.system_path)
+        resources = (self.tag.root().field('scenario resources')
+                     if self.system_path.suffix.lower() == '.scenario' else None)
+        if resources is not None and len(resources.as_block()):
+            from .scenario_resources import save_scenario
+            save_scenario(self)
+        else:
+            self.system_path.parent.mkdir(parents=True, exist_ok=True)
+            self.tag.write_atomic(self.system_path)
         self.tag_has_changes = False
 
     def required_field(self, struct: blam_tags.TagStruct, name: str) -> blam_tags.TagField:
@@ -223,13 +238,27 @@ class TagDocument:
     def value(self, struct: blam_tags.TagStruct, name: str) -> object:
         return self.required_field(struct, name).value
 
+    def optional_flag(self, struct: blam_tags.TagStruct, name: str, flag: str) -> bool:
+        """Treat feature flags absent from an older stored layout as disabled."""
+        field = struct.field(name)
+        if field is None:
+            return False
+        options = field.options()
+        if options is None or not options.is_flags:
+            raise TypeError(f'{self.path}: {name!r} is not flags')
+        try:
+            return bool(field.get_flag(flag))
+        except KeyError:
+            return False
+
     def block(self, struct: blam_tags.TagStruct, name: str) -> blam_tags.TagBlock:
         block = self.required_field(struct, name).as_block()
         if block is None:
             raise TypeError(f'{self.path}: {name!r} is not a block')
         return block
 
-    def reference(self, struct: blam_tags.TagStruct, name: str) -> TagReference | None:
+    def reference(self, struct: blam_tags.TagStruct, name: str, *,
+                  skip_unsupported: bool = False) -> TagReference | None:
         value = self.value(struct, name)
         if value is None:
             return None
@@ -239,6 +268,10 @@ class TagDocument:
         group = self.api.format_group_tag(group)
         extension = group_names(str(self.definitions / PROFILES[self.game] / '_meta.json')).get(group)
         if extension is None:
+            if skip_unsupported:
+                warnings.warn(f'{self.path}: skipping unsupported {name!r} reference '
+                              f'{path!r} (tag group {group!r})', stacklevel=2)
+                return None
             raise ValueError(f'{self.path}: unknown tag group {group!r}')
         return TagReference(self.tags_root, path.replace('/', '\\'), extension)
 

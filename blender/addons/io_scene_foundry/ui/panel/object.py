@@ -11,7 +11,7 @@ from gpu_extras.batch import batch_for_shader
 from mathutils import Matrix
 import numpy as np
 
-from ...constants import VALID_MESHES, face_prop_type_items, face_prop_descriptions, face_mode_items
+from ...constants import VALID_MESHES, WATER_SURFACE_FACE_PROPS, face_prop_type_items, face_prop_descriptions, face_mode_items
 
 from ...icons import get_icon_id
 from ... import utils, face_attributes
@@ -335,6 +335,9 @@ class NWO_MT_FaceAttributeAddMenu(bpy.types.Menu):
 
         available_items = {}
         for name, display_name, mask, _ in face_prop_type_items:
+            if (context.object.data.nwo.mesh_type == '_connected_geometry_mesh_type_water_surface'
+                    and name not in WATER_SURFACE_FACE_PROPS):
+                continue
             games, asset_types = mask.split(":")
             games = games.split(",")
             asset_types = asset_types.split(",")
@@ -615,6 +618,11 @@ class NWO_OT_FaceAttributeAdd(bpy.types.Operator):
         nwo = mesh.nwo
         scene_nwo = utils.get_scene_props()
         
+        if (nwo.mesh_type == '_connected_geometry_mesh_type_water_surface'
+                and self.options not in WATER_SURFACE_FACE_PROPS):
+            self.report({'WARNING'}, "Water surfaces only support render and lighting properties")
+            return {'CANCELLED'}
+
         kind = 'face_mode' if self.options in face_mode_items else self.options
         selection = None
         if ob.type == 'MESH' and context.mode == 'EDIT_MESH':
@@ -787,13 +795,67 @@ class NWO_MT_FacePropOperatorsMenu(bpy.types.Menu):
     
     @classmethod
     def poll(self, context):
-        return context.object and context.object.type in VALID_MESHES and context.object.data.nwo.face_props and context.mode != 'EDIT_MESH'
+        return context.object and context.object.type in VALID_MESHES and context.mode != 'EDIT_MESH'
 
     def draw(self, context):
         layout = self.layout
         layout.operator("nwo.face_prop_copy_to_selected", icon='COPYDOWN')
         layout.operator("nwo.face_props_copy_to_selected", icon='COPYDOWN')
+        layout.separator()
+        layout.operator("nwo.face_props_clear", icon='TRASH')
+        layout.operator("nwo.face_props_clear_selected", icon='TRASH')
+        layout.separator()
         layout.operator("nwo.update_foundry_node", icon='MATERIAL')
+
+
+def clear_face_props(mesh):
+    if isinstance(mesh, bpy.types.Mesh):
+        for index in reversed(range(len(mesh.nwo.face_props))):
+            face_attributes.delete(mesh, index)
+    else:
+        mesh.nwo.face_props.clear()
+    mesh.nwo.face_props_active_index = 0
+
+
+class NWO_OT_FacePropsClear(bpy.types.Operator):
+    bl_idname = "nwo.face_props_clear"
+    bl_label = "Clear All Face Properties"
+    bl_description = "Clear all face properties from the active object's mesh"
+    bl_options = {'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return (context.object and context.object.type in VALID_MESHES
+                and context.object.data.nwo.face_props and context.mode == 'OBJECT')
+
+    def execute(self, context):
+        clear_face_props(context.object.data)
+        if context.area:
+            context.area.tag_redraw()
+        return {'FINISHED'}
+
+
+class NWO_OT_FacePropsClearSelected(bpy.types.Operator):
+    bl_idname = "nwo.face_props_clear_selected"
+    bl_label = "Clear All Face Properties from Selected"
+    bl_description = "Clear all face properties from all selected objects, including the active object"
+    bl_options = {'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'OBJECT' and any(
+            ob.type in VALID_MESHES and ob.data.nwo.face_props
+            for ob in context.selected_objects)
+
+    def execute(self, context):
+        meshes = {ob.data for ob in context.selected_objects
+                  if ob.type in VALID_MESHES and ob.data.nwo.face_props}
+        for mesh in meshes:
+            clear_face_props(mesh)
+        if context.area:
+            context.area.tag_redraw()
+        self.report({'INFO'}, f"Cleared all face properties from {len(meshes)} meshes")
+        return {'FINISHED'}
         
 class NWO_OT_FacePropCopyToSelected(bpy.types.Operator):
     bl_idname = "nwo.face_prop_copy_to_selected"
@@ -1698,16 +1760,20 @@ def _active_actor_attachment(nwo):
 def _actor_attachment_marker_items_from_tag_path(tag_path):
     try:
         with ObjectTag(path=tag_path) as object_tag:
-            model_tag = object_tag.get_model_tag_path()
-        if not model_tag or not Path(utils.get_tags_path(), model_tag).exists():
+            halo1 = object_tag.game == 'halo1'
+            model_tag = object_tag.get_model_tag_path_full() if halo1 else object_tag.get_model_tag_path()
+        if not model_tag or not Path(utils.get_tags_path(), model_tag).is_file():
             return [("", "None", "")]
-        with ModelTag(path=model_tag) as model:
-            render_tag = model.get_render_model()
-        if not render_tag or not Path(utils.get_tags_path(), render_tag).exists():
+        if halo1:
+            render_tag = model_tag
+        else:
+            with ModelTag(path=model_tag) as model:
+                render_tag = model.get_render_model()
+        if not render_tag or not Path(utils.get_tags_path(), render_tag).is_file():
             return [("", "None", "")]
         with RenderModelMetadataTag(path=render_tag) as render:
-            markers = render.get_markers()
-    except (AttributeError, TypeError, ValueError, RuntimeError, FileNotFoundError):
+            markers = [group.name for group in render.marker_groups()] if halo1 else render.get_markers()
+    except (AttributeError, TypeError, ValueError, RuntimeError, OSError):
         return [("", "None", "")]
 
     if not markers:

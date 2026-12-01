@@ -53,7 +53,10 @@ class CollisionDocument(TagDocument):
                         break
                     current = following
                 if len(polygon) < 3 or len(set(polygon)) != len(polygon):
-                    raise ValueError('Collision surface has a degenerate polygon')
+                    if not self.optional_flag(surface, 'flags', 'invalid'):
+                        raise ValueError(f'Collision surface {surface_index} has a degenerate polygon')
+                    # Keep the original indices for surfaces after this placeholder.
+                    polygon = []
                 flags = self.required_field(surface, 'flags')
                 def optional_flag(name: str) -> bool:
                     try:
@@ -120,7 +123,8 @@ class CollisionDocument(TagDocument):
             radius = self.value(element, 'radius')
             if not all(isfinite(v) for v in (*center, radius)) or radius < 0:
                 raise ValueError('Invalid pathfinding sphere dimensions')
-            spheres.append(Record(index=index, node_index=node, bone=bone(node), center=center, radius=radius,
+            spheres.append(Record(index=index, node_index=node, bone=None if node == -1 else bone(node),
+                                  center=center, radius=radius,
                                   when_open=sphere_flag('remains when open'), vehicle=sphere_flag('vehicle only'),
                                   sectors=sphere_flag('with sectors')))
         return meshes, spheres

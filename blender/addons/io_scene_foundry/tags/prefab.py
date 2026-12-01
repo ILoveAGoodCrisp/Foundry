@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from math import isfinite
 from pathlib import Path
+import warnings
 from types import SimpleNamespace as Record
 from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
 
@@ -25,6 +26,7 @@ from ..constants import (
 from .backend import TagDocument, TagReference
 from .blender import BlenderTag
 from .metadata import enum_index
+from .render_geometry import with_legacy_index_topology
 from .. import utils
 
 
@@ -71,7 +73,7 @@ class StructureBspEmissive:
 @dataclass(frozen=True)
 class StructureBspRenderMaterial:
     index: int
-    render_method: TagReference
+    render_method: TagReference | None
     emissive_index: int
     lightmap_resolution: float
     additive_transparency: int
@@ -116,6 +118,7 @@ class StructureBspEnvironmentObject:
     scale: float
     definition: TagReference | None
     variant: str
+    unique_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -185,6 +188,8 @@ class StructureBspInstance:
     disallow_lighting_samples: bool
     streaming: int
     world_bound_sphere_radius: float
+    fade_pixels_start: int = 0
+    fade_pixels_end: int = 0
 
 
 @dataclass(frozen=True)
@@ -390,7 +395,7 @@ class ScenarioStructureBspMetadataTag(BlenderTag, TagDocument):
         field.set(type(field.value)(*(float(value) for value in values)))
 
     def prefabs(self) -> list[StructureBspPrefab]:
-        if not self.corinth:
+        if not self.corinth or self.tag.root().field('external references') is None:
             return []
         records = []
         for element in self.block(self.tag.root(), 'external references'):
@@ -413,22 +418,28 @@ class ScenarioStructureBspMetadataTag(BlenderTag, TagDocument):
         records = []
         for index, element in enumerate(self.block(self.tag.root(), 'collision materials')):
             override = element.field('override material name')
-            flags = element.field('flags')
+            reference = None
+            # Early H3 tags kept separate old/new shader references.
+            for name in ('render method', 'new shader', 'old shader'):
+                if element.field(name) is not None:
+                    reference = self.reference(element, name)
+                    if reference is not None:
+                        break
             records.append(StructureBspCollisionMaterial(
                 index=index,
-                render_method=self.reference(element, 'render method'),
+                render_method=reference,
                 override_material_name='' if override is None else str(override.value),
-                is_seam=False if flags is None else flags.get_flag('is seam'),
+                is_seam=self.optional_flag(element, 'flags', 'is seam'),
             ))
         return records
 
     def structure_lighting_info(self):
-        if not self.corinth:
+        if not self.corinth or self.tag.root().field('structure lighting_info') is None:
             return None
         return self.reference(self.tag.root(), 'structure lighting_info')
 
     def structure_meta_data(self):
-        if not self.corinth:
+        if not self.corinth or self.tag.root().field('structure meta data') is None:
             return None
         return self.reference(self.tag.root(), 'structure meta data')
 
@@ -446,19 +457,18 @@ class ScenarioStructureBspMetadataTag(BlenderTag, TagDocument):
         return records
 
     def emissive_materials(self) -> list[StructureBspEmissive]:
-        if not self.corinth:
+        if not self.corinth or self.tag.root().field('emissive materials') is None:
             return []
         records = []
         for element in self.block(self.tag.root(), 'emissive materials'):
-            flags = self.required_field(element, 'flags')
             color = self.value(element, 'emissive color')
             records.append(StructureBspEmissive(
                 power=float(self.value(element, 'emissive power')),
                 color=(float(color.red), float(color.green), float(color.blue)),
                 quality=float(self.value(element, 'emissive quality')),
                 focus=float(self.value(element, 'emissive focus')),
-                power_per_unit_area=flags.get_flag('power per unit area'),
-                use_shader_gel=flags.get_flag('use shader gel'),
+                power_per_unit_area=self.optional_flag(element, 'flags', 'power per unit area'),
+                use_shader_gel=self.optional_flag(element, 'flags', 'use shader gel'),
                 attenuation_falloff=float(self.value(element, 'attenuation falloff')),
                 attenuation_cutoff=float(self.value(element, 'attenuation cutoff')),
                 bounce_ratio=float(self.value(element, 'bounce ratio')),
@@ -470,7 +480,9 @@ class ScenarioStructureBspMetadataTag(BlenderTag, TagDocument):
         for index, element in enumerate(self.block(self.tag.root(), 'materials')):
             render_method = self.reference(element, 'render method')
             if render_method is None:
-                raise ValueError(f'{self.path}: material {index} has no render method')
+                # Keep the slot so subsequent face material indices stay valid.
+                warnings.warn(f'{self.path}: material {index} has no render method; '
+                              'using a placeholder material', stacklevel=2)
 
             resolution = LIGHTMAP_RESOLUTION_SCALE
             additive = LIGHTMAP_ADDITIVE_TRANSPARENCY_COLOR
@@ -506,20 +518,20 @@ class ScenarioStructureBspMetadataTag(BlenderTag, TagDocument):
                 normal_field = element.field('lightmap normal light absorb')
                 if normal_field is not None:
                     normal = float(normal_field.value)
-                flags = self.required_field(element, 'lightmap flags')
-                both_sides = flags.get_flag('lighting from both sides')
-                transparency_override = flags.get_flag('transparency override')
-                ignore_default = flags.get_flag('ignore default resolution scale')
+                both_sides = self.optional_flag(element, 'lightmap flags', 'lighting from both sides')
+                transparency_override = self.optional_flag(element, 'lightmap flags', 'transparency override')
+                ignore_default = self.optional_flag(element, 'lightmap flags', 'ignore default resolution scale')
                 # Older Reach material records
                 # predate the chart-group field. Keep the default for that layout.
                 chart_field = element.field('lightmap chart group index')
                 if chart_field is not None:
                     chart_group = int(chart_field.value)
 
+            imported_material = element.field('imported material index')
             records.append(StructureBspRenderMaterial(
                 index=index,
                 render_method=render_method,
-                emissive_index=int(self.value(element, 'imported material index')),
+                emissive_index=int(imported_material.value) if imported_material is not None else -1,
                 lightmap_resolution=resolution,
                 additive_transparency=additive,
                 translucency_tint=translucency,
@@ -536,22 +548,23 @@ class ScenarioStructureBspMetadataTag(BlenderTag, TagDocument):
     def portals(self) -> list[StructureBspPortal]:
         records = []
         for index, element in enumerate(self.block(self.tag.root(), 'cluster portals')):
-            flags = self.required_field(element, 'flags')
+            def flag(name):
+                return self.optional_flag(element, 'flags', name)
+
             if self.game == 'halo1':
                 one_way = no_way = blocks_sounds = is_door = False
-                ai_deafening = flags.get_flag("ai cant hear through this shit")
+                ai_deafening = flag("ai cant hear through this shit")
             else:
-                one_way = (flags.get_flag('one-way')
-                           or flags.get_flag('one-way-reversed'))
-                no_way = flags.get_flag('no-way')
-                ai_deafening = flags.get_flag("ai can't hear through this shit")
-                blocks_sounds = flags.get_flag('no one can hear through this')
-                is_door = flags.get_flag('door')
+                one_way = flag('one-way') or flag('one-way-reversed')
+                no_way = flag('no-way')
+                ai_deafening = flag("ai can't hear through this shit")
+                blocks_sounds = flag('no one can hear through this')
+                is_door = flag('door')
             vertices = tuple(
                 tuple(self.value(vertex, 'point').to_array())
                 for vertex in self.block(element, 'vertices')
             )
-            if self.game != 'halo1' and flags.get_flag('one-way-reversed'):
+            if self.game != 'halo1' and flag('one-way-reversed'):
                 vertices = tuple(reversed(vertices))
             records.append(StructureBspPortal(
                 index=index,
@@ -590,40 +603,31 @@ class ScenarioStructureBspMetadataTag(BlenderTag, TagDocument):
             palette_index = int(self.value(element, 'palette_index'))
             definition = (palette[palette_index]
                           if 0 <= palette_index < len(palette) else None)
+            exported_type = element.field('exported object type')
+            if definition is not None and exported_type is not None and self.game in {'halo3', 'halo3odst'}:
+                # The palette can retain a scenery group for typed ASS objects.
+                # Each placement records the actual type (e.g. ODST's crates).
+                extension = {'scen': 'scenery', 'mach': 'device_machine', 'bloc': 'crate'}.get(
+                    self.api.format_group_tag(int(exported_type.value)))
+                if extension is not None:
+                    definition = TagReference(definition.root, definition.RelativePath, extension)
             variant = element.field('variant name')
+            scale = element.field('scale')
+            identity = element.field('unique id') if self.game in {'halo3', 'halo3odst'} else None
             records.append(StructureBspEnvironmentObject(
                 name=str(self.value(element, 'name')),
                 rotation=tuple(self.value(element, 'rotation').to_array()),
                 translation=tuple(self.value(element, 'translation').to_array()),
-                scale=float(self.value(element, 'scale')),
+                scale=float(scale.value) if scale is not None else 1.0,
                 definition=definition,
                 variant='' if variant is None else str(variant.value),
+                unique_id=int(identity.value) if identity is not None else None,
             ))
         return records
 
     def _raw_resource_items(self) -> list[blam_tags.TagStruct]:
-        interface_field = self.tag.root().field('resource interface')
-        if interface_field is None:
-            return []
-        interface = interface_field.as_struct()
-        if interface is None:
-            raise TypeError(f'{self.path}: resource interface is not a struct')
-        raw_resources_field = interface.field('raw_resources')
-        if raw_resources_field is None:
-            return []
-        raw_resources = raw_resources_field.as_block()
-        if raw_resources is None:
-            raise TypeError(f'{self.path}: raw resources is not a block')
-        items = []
-        for raw_resource in raw_resources:
-            raw_items_field = raw_resource.field('raw_items')
-            if raw_items_field is None:
-                continue
-            raw_items = raw_items_field.as_struct()
-            if raw_items is None:
-                raise TypeError(f'{self.path}: raw resource items is not a struct')
-            items.append(raw_items)
-        return items
+        from .bsp_collision_tree import raw_resource_items
+        return raw_resource_items(self)
 
     def _collision_bsp(self, collision: blam_tags.TagStruct, *, large: bool,
                        label: str) -> StructureBspCollision:
@@ -705,70 +709,8 @@ class ScenarioStructureBspMetadataTag(BlenderTag, TagDocument):
         return StructureBspCollision(vertices, tuple(surfaces), tuple(polygons), planes)
 
     def portal_collision_tree(self):
-        """Read portal collision data, including packed nodes and supernode roots.
-
-        Classic tags keep collision inline; later games keep it in resources.
-        Keep leaf labels only when the collision and visibility counts match.
-        """
-        from .reach_portals import unpack_collision_node
-        raw_items = [self.tag.root()] if self.game in {'halo1', 'halo2'} else self._raw_resource_items()
-        for raw in raw_items:
-            for name in ('collision bsp', 'large collision bsp'):
-                field = raw.field(name)
-                if field is None or field.as_block() is None or not len(field.as_block()):
-                    continue
-                bsp = field.as_block()[0]
-                planes = [(p.i, p.j, p.k, p.d) for element in self.block(bsp, 'planes')
-                          for p in (self.value(element, 'plane'),)]
-                nodes = []
-                for node in self.block(bsp, 'bsp3d nodes'):
-                    if node.field('plane') is not None:
-                        nodes.append(tuple(int(self.value(node, field))
-                                           for field in ('plane', 'back child', 'front child')))
-                    elif node.field('node data designator') is not None:
-                        nodes.append(unpack_collision_node(int(self.value(node, 'node data designator'))))
-                    elif self.game == 'halo2' and node.size == 8:
-                        # H2's schema exposes its packed 16/24/24-bit node as
-                        # skipped bytes. Use the tag's actual byte order.
-                        order = 'little' if self.tag.endian == self.api.Endian.Le else 'big'
-                        nodes.append(unpack_collision_node(int.from_bytes(node.raw_bytes, order)))
-                    else:
-                        return None
-                supernodes = []
-                super_field = bsp.field('bsp3d supernodes')
-                for node in super_field.as_block() if super_field is not None else ():
-                    # Wire order: 15 plane values, 16 children, packed axes.
-                    # Reach's editor labels put "plane dimensions" on the first
-                    # child and "child index15" on the axes word. Read by layout
-                    # so those misleading labels cannot change the traversal.
-                    values = [field.value for field in node.fields()]
-                    if len(values) != 32:
-                        return None
-                    supernodes.append((tuple(values[:15]), tuple(map(int, values[15:31])),
-                                       int(values[31])))
-                leaf_field = self.tag.root().field('leaves')
-                clusters = [int(self.value(leaf, 'cluster'))
-                            for leaf in leaf_field.as_block()] if leaf_field is not None else []
-                vertices = [tuple(self.value(vertex, 'point').to_array())
-                            for vertex in self.block(bsp, 'vertices')]
-                leaf_count = len(self.block(bsp, 'leaves'))
-                if not vertices or not planes or not (nodes or supernodes):
-                    continue
-                if len(clusters) != leaf_count:
-                    clusters = []
-                # Reject unrecognised packing or corrupt child indices before
-                # any outline expansion can use this tree as a solid proof.
-                if any(not 0 <= plane < len(planes) or any(
-                        (child & 0xffffffff) != 0xffffffff and
-                        ((child & 0x7fffffff) >= leaf_count if child & 0x80000000
-                         else (child & 0x3fffffff) >= len(nodes))
-                        for child in (back, front)) for plane, back, front in nodes):
-                    return None
-                bounds = [(min(p[i] for p in vertices) - 1, max(p[i] for p in vertices) + 1)
-                          for i in range(3)]
-                return dict(planes=planes, nodes=nodes, supernodes=supernodes,
-                            clusters=clusters, bounds=bounds, vertices=vertices)
-        return None
+        from .bsp_collision_tree import portal_collision_tree
+        return portal_collision_tree(self)
 
     def structure_collision(self) -> StructureBspCollision | None:
         """Read the first standard or large structure collision BSP natively."""
@@ -794,6 +736,25 @@ class ScenarioStructureBspMetadataTag(BlenderTag, TagDocument):
         return self._collision_bsp(
             collision, large=large, label='structure collision')
 
+    def _direct_triangle_mapping(self, element) -> tuple[int, int]:
+        triangle = int(self.value(element, 'triangle_index'))
+        section = int(self.value(element, 'section_index'))
+        if self.game in {'halo3', 'halo3odst'}:
+            # The schema exposes a signed short, but native corner offsets use
+            # all 16 bits (large ODST clusters exceed 32767 corners).
+            if element.field('triangle_index').type_name == 'short integer':
+                triangle &= 0xffff
+            # H3's unpacked fields use the last corner in the triangle list,
+            # just like the high bits of the packed mapping. Detached direct
+            # mappings use triangle ordinals, including generated H2/Havok
+            # mappings, so convert only at this native tag-reading boundary.
+            if triangle < 2 or triangle % 3 != 2 or section < 0:
+                raise ValueError(
+                    f'{self.path}: invalid collision triangle mapping '
+                    f'(corner {triangle}, section {section})')
+            triangle //= 3
+        return triangle, section
+
     def surface_triangle_mappings(self) -> list[StructureBspSurfaceMapping]:
         root = self.tag.root()
         surfaces_field = root.field('large structure surfaces')
@@ -813,10 +774,7 @@ class ScenarioStructureBspMetadataTag(BlenderTag, TagDocument):
             if packed is not None:
                 packed_values.append(int(packed.value))
             else:
-                direct_values.append((
-                    int(self.value(element, 'triangle_index')),
-                    int(self.value(element, 'section_index')),
-                ))
+                direct_values.append(self._direct_triangle_mapping(element))
         value_count = len(packed_values) or len(direct_values)
         records = []
         for index, surface in enumerate(surfaces):
@@ -868,7 +826,20 @@ class ScenarioStructureBspMetadataTag(BlenderTag, TagDocument):
             value_field = element.field(name)
             if value_field is None:
                 return default
-            return enum_index(value_field.value, options)
+            value = value_field.value
+            # These older names describe policies that still have equivalents.
+            if name == 'lightmapping policy' and value == 'per-pixel':
+                return 0
+            if name == 'imposter policy' and value == 'never' and self.corinth:
+                value = 'none'
+            index = enum_index(value, options)
+            if (name == 'lightmapping policy' and self.game in {'halo3', 'halo3odst'}
+                    and index == 3):
+                # Halo 3's shared per-pixel slot is Reach's exclude slot.
+                # Both older per-pixel modes need an explicit Per Pixel
+                # setting in Blender; leaving it unset selects Automatic.
+                return 0
+            return index
 
         lightmapping_options = (
             ('per-pixel seperate', 'per-vertex', 'single-probe', 'per-pixel shared')
@@ -884,7 +855,6 @@ class ScenarioStructureBspMetadataTag(BlenderTag, TagDocument):
         )
         records = []
         for index, element in enumerate(block):
-            flags = self.required_field(element, 'flags')
             vectors = {
                 name: tuple(cast('blam_tags.RealVector3d', self.value(element, name)).to_array())
                 for name in ('forward', 'left', 'up')
@@ -896,10 +866,10 @@ class ScenarioStructureBspMetadataTag(BlenderTag, TagDocument):
                 definition_index=int(self.value(element, 'instance definition')),
                 scale=float(self.value(element, 'scale')),
                 position=tuple(position.to_array()),
-                not_in_lightprobes=flags.get_flag('not in lightprobes'),
-                render_only=flags.get_flag('render only'),
-                not_block_aoe=flags.get_flag('does not block aoe damage'),
-                decal=('decal spacing' in flags.options().names and flags.get_flag('decal spacing')),
+                not_in_lightprobes=self.optional_flag(element, 'flags', 'not in lightprobes'),
+                render_only=self.optional_flag(element, 'flags', 'render only'),
+                not_block_aoe=self.optional_flag(element, 'flags', 'does not block aoe damage'),
+                decal=self.optional_flag(element, 'flags', 'decal spacing'),
                 imposter_transition=float(optional_value(
                     element, 'imposter transition complete distance', 0.0)),
                 pathfinding=optional_enum(
@@ -912,25 +882,25 @@ class ScenarioStructureBspMetadataTag(BlenderTag, TagDocument):
                     element, 'lightmap resolution scale', 1.0)),
                 name=str(optional_value(element, 'name', f'instance_{index}')),
                 remove_from_shadow=(self.corinth and
-                                    flags.get_flag('remove from shadow geometry')),
-                cinema_type=(1 if self.corinth and flags.get_flag('cinema only')
-                             else 2 if self.corinth and flags.get_flag('exclude from cinema')
+                                    self.optional_flag(element, 'flags', 'remove from shadow geometry')),
+                cinema_type=(1 if self.corinth and self.optional_flag(element, 'flags', 'cinema only')
+                             else 2 if self.corinth and self.optional_flag(element, 'flags', 'exclude from cinema')
                              else 0),
                 imposter_brightness=float(optional_value(
                     element, 'imposter brightness', 0.0)),
                 disallow_lighting_samples=(self.corinth and
-                                           flags.get_flag('disallow object lighting samples')),
+                                           self.optional_flag(element, 'flags', 'disallow object lighting samples')),
                 streaming=optional_enum(
                     element, 'streaming priority', ('default', 'higher', 'highest'), 0),
                 world_bound_sphere_radius=float(optional_value(
                     element, 'world bounding sphere radius', 0.0)),
+                fade_pixels_start=int(optional_value(element, 'fade pixels start', 0)),
+                fade_pixels_end=int(optional_value(element, 'fade pixels end', 0)),
                 **vectors,
             ))
         return records
 
-    def instance_definitions(self) -> list[StructureBspInstanceDefinition]:
-        """Detach BSP instance-definition metadata; render meshes remain resources."""
-        definitions = None
+    def _instance_definition_block(self):
         for raw_items in self._raw_resource_items():
             field = raw_items.field('instanced geometries definitions')
             if field is None:
@@ -939,10 +909,12 @@ class ScenarioStructureBspMetadataTag(BlenderTag, TagDocument):
             if definitions is None:
                 raise TypeError(
                     f'{self.path}: instanced geometries definitions is not a block')
-            break
-        if definitions is None:
-            return []
+            return definitions
+        return ()
 
+    def instance_definitions(self) -> list[StructureBspInstanceDefinition]:
+        """Detach BSP instance-definition metadata; render meshes remain resources."""
+        definitions = self._instance_definition_block()
         records = []
         for index, element in enumerate(definitions):
             collision_field = element.field('collision info')
@@ -970,10 +942,7 @@ class ScenarioStructureBspMetadataTag(BlenderTag, TagDocument):
                     if packed is not None:
                         packed_values.append(int(packed.value))
                     else:
-                        direct_values.append((
-                            int(self.value(value, 'triangle_index')),
-                            int(self.value(value, 'section_index')),
-                        ))
+                        direct_values.append(self._direct_triangle_mapping(value))
                 for surface_index, surface in enumerate(mapping_surfaces):
                     first = int(self.value(
                         surface, 'first_structure_surface_to_triangle_mapping_index'))
@@ -1058,31 +1027,40 @@ class ScenarioStructureBspMetadataTag(BlenderTag, TagDocument):
             ))
         return records
 
-    def render_meshes(
-            self, definitions: list[StructureBspInstanceDefinition]
-            ) -> list[StructureBspRenderMesh]:
-        """Decode renderer-ready BSP meshes through the blam-tags core."""
+    def decode_render_meshes(self, definitions=None):
+        """Read renderer-ready arrays without materializing instance collision."""
         geometry = self.required_field(self.tag.root(), 'render geometry').as_struct()
         if geometry is None:
             raise TypeError(f'{self.path}: render geometry is not a struct')
         mesh_count = len(self.block(geometry, 'meshes'))
         compression_indices = [-1] * mesh_count
-        for definition in definitions:
-            if definition.mesh_index < 0 or definition.mesh_index >= mesh_count:
+        if definitions is None:
+            layout = ((int(self.value(row, 'mesh index')), int(self.value(row, 'compression index')))
+                      for row in self._instance_definition_block())
+        else:
+            layout = ((definition.mesh_index, definition.compression_index) for definition in definitions)
+        for index, (mesh_index, compression_index) in enumerate(layout):
+            if not 0 <= mesh_index < mesh_count:
                 raise ValueError(
-                    f'{self.path}: instance definition {definition.index} mesh '
-                    f'index {definition.mesh_index} is out of range')
-            previous = compression_indices[definition.mesh_index]
-            if previous not in {-1, definition.compression_index}:
+                    f'{self.path}: instance definition {index} mesh index {mesh_index} is out of range')
+            previous = compression_indices[mesh_index]
+            if previous not in {-1, compression_index}:
                 raise ValueError(
-                    f'{self.path}: mesh {definition.mesh_index} uses conflicting '
+                    f'{self.path}: mesh {mesh_index} uses conflicting '
                     'compression bounds')
-            compression_indices[definition.mesh_index] = definition.compression_index
+            compression_indices[mesh_index] = compression_index
 
-        decoded = self.tag.sbsp_render_meshes(compression_indices)
+        decoded = with_legacy_index_topology(self.tag).sbsp_render_meshes(compression_indices)
         if len(decoded) != mesh_count:
             raise ValueError(
                 f'{self.path}: decoded {len(decoded)} of {mesh_count} render meshes')
+        return decoded
+
+    def render_meshes(
+            self, definitions: list[StructureBspInstanceDefinition]
+            ) -> list[StructureBspRenderMesh]:
+        """Decode renderer-ready BSP meshes through the blam-tags core."""
+        decoded = self.decode_render_meshes(definitions)
         records = []
         for index, mesh in enumerate(decoded):
             parts = tuple(StructureBspRenderPart(
@@ -1122,6 +1100,7 @@ class ScenarioStructureBspMetadataTag(BlenderTag, TagDocument):
                 water=water,
             ))
         from .source_shapes import attach_source_shapes
+        geometry = self.tag.root().field('render geometry').as_struct()
         return attach_source_shapes(records, geometry, self.game)
 
     def havok_geometry(self) -> list[StructureBspHavokGeometry]:
@@ -1225,31 +1204,9 @@ class ScenarioStructureBspMetadataTag(BlenderTag, TagDocument):
 
     def fix_collision_render_surface_mapping(self):
         """Create the proxy-collision surface mapping omitted by older tools."""
-        if self.corinth:
-            return
-        resource_interface = self.required_field(
-            self.tag.root(), 'resource interface').as_struct()
-        if resource_interface is None:
-            raise TypeError(f'{self.path}: resource interface is not a struct')
-        raw_resources = self.block(resource_interface, 'raw_resources')
-        if not len(raw_resources):
-            return
-        raw_items = self.required_field(raw_resources[0], 'raw_items').as_struct()
-        if raw_items is None:
-            raise TypeError(f'{self.path}: raw_items is not a struct')
+        from .structure_proxy_decals import fill
 
-        changed = False
-        for definition in self.block(raw_items, 'instanced geometries definitions'):
-            surfaces = self.block(definition, 'surfaces')
-            if len(surfaces):
-                continue
-            collision_info = self.required_field(definition, 'collision info').as_struct()
-            if collision_info is None:
-                raise TypeError(f'{self.path}: collision info is not a struct')
-            for _ in self.block(collision_info, 'surfaces'):
-                surfaces.add()
-                changed = True
-        if changed:
+        if not self.corinth and fill(self):
             self.tag_has_changes = True
 
     def write_prefabs(self, prefabs):

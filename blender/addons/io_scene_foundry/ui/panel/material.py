@@ -9,6 +9,147 @@ from ...tags.halo1_emissive import (asset_shader_folder, localize_shader_environ
                                     write_material_emissive, read_material_emissive)
 
 
+class NWO_OT_MaterialPreviewToggle(bpy.types.Operator):
+    bl_idname = 'nwo.material_preview_toggle'
+    bl_label = 'Simple BSDF Preview'
+    bl_description = ('Use simple Principled BSDF materials, including hidden and instanced objects. '
+                      'Optionally retain terrain base textures and blend maps. Originals are preserved')
+    bl_options = {'REGISTER', 'UNDO'}
+
+    restore: bpy.props.BoolProperty(name='Restore Materials', default=False, options={'HIDDEN'})
+    keep_emission: bpy.props.BoolProperty(name='Keep Simple Emission', default=True)
+    material_colors: bpy.props.BoolProperty(name='Use Material Colours', default=False)
+    terrain_blending: bpy.props.BoolProperty(name='Keep Terrain Blending', default=True,
+        description='Keep terrain base textures, UV mapping and blend maps with a single Principled shader')
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene is not None and context.mode == 'OBJECT'
+
+    def execute(self, context):
+        from ...rendering.emissive_conversion import scene_objects_with_instances
+        from ...rendering.material_preview import switch_materials, TERRAIN_ERROR
+        objects = list(scene_objects_with_instances(context.scene))
+        converted, skipped = switch_materials(objects, self.restore, keep_emission=self.keep_emission,
+            material_colors=self.material_colors, terrain_blending=self.terrain_blending)
+        message = (f'Restored original materials on {converted} objects' if self.restore else
+                   f'Applied simple Principled BSDF materials to {converted} objects')
+        if skipped:
+            message += f'; skipped {skipped} objects that could not be edited'
+        fallback = {slot.material for ob in objects for slot in ob.material_slots
+                    if slot.material and slot.material.get(TERRAIN_ERROR)} if not self.restore else set()
+        if fallback:
+            message += f'; {len(fallback)} terrain materials used plain colours because their blend setup is unsupported'
+        self.report({'INFO'}, message)
+        return {'FINISHED'}
+
+
+class NWO_OT_EmissiveAreaLights(bpy.types.Operator):
+    bl_idname = 'nwo.emissive_area_lights'
+    bl_label = 'Emission to Area Lights'
+    bl_description = ('Convert Foundry emissive face and material properties or constant Blender emission to fitted area lights. '
+                      'Keep the visible glow and preserve original materials for restoration. Run again to rebuild')
+    bl_options = {'REGISTER', 'UNDO'}
+
+    restore: bpy.props.BoolProperty(default=False, options={'HIDDEN'})
+    selected_only: bpy.props.BoolProperty(name='Selected Only', default=False,
+        description='Only affect selected objects')
+    coverage: bpy.props.FloatProperty(name='Minimum Surface Coverage', default=.65, min=.1, max=1,
+        subtype='FACTOR', description='Higher values fit irregular surfaces more closely using more lights')
+    merge_gap: bpy.props.FloatProperty(name='Merge Gap', default=.1, min=0, subtype='DISTANCE',
+        description='Merge close coplanar patches on the same object when their combined rectangle stays mostly filled')
+    plane_distance: bpy.props.FloatProperty(name='Plane Tolerance', default=.01, min=.000001, subtype='DISTANCE')
+    angle: bpy.props.FloatProperty(name='Normal Tolerance', default=0.08726646, min=0, max=.52359878, subtype='ANGLE')
+    offset: bpy.props.FloatProperty(name='Surface Offset', default=.001, min=0, subtype='DISTANCE')
+    both_sides: bpy.props.BoolProperty(name='Emit From Both Sides', default=False,
+        description='Create a pair of lights per patch for freestanding emissive surfaces')
+    power_scale: bpy.props.FloatProperty(name='Power Multiplier', default=1, min=0, soft_max=10)
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene is not None and context.mode == 'OBJECT'
+
+    def invoke(self, context, event):
+        title = 'Restore Surface Emission' if self.restore else 'Emission to Area Lights'
+        return context.window_manager.invoke_props_dialog(self, width=380, title=title)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.prop(self, 'selected_only')
+        if not self.restore:
+            for prop in ('coverage', 'merge_gap', 'plane_distance', 'angle', 'offset', 'both_sides', 'power_scale'):
+                layout.prop(self, prop)
+
+    def execute(self, context):
+        from ...rendering.emissive_conversion import scene_objects_with_instances
+        from ...rendering.emissive_lights import convert_to_area_lights, restore_area_lights
+        from ...rendering.material_preview import suspend_previews, resume_previews
+        objects = list(context.selected_objects if self.selected_only else scene_objects_with_instances(context.scene))
+        previews = suspend_previews(objects)
+        level = 'INFO'
+        try:
+            if self.restore:
+                count = restore_area_lights(objects)
+                message = f'Restored surface emission on {count} objects and removed their generated area lights'
+            else:
+                lights, count, skipped = convert_to_area_lights(context, objects, coverage=self.coverage,
+                    merge_gap=self.merge_gap, plane_distance=self.plane_distance, angle=self.angle,
+                    offset=self.offset, both_sides=self.both_sides, power_scale=self.power_scale)
+                if lights:
+                    message = f'Created {lights} area lights for {count} emissive objects'
+                else:
+                    level = 'WARNING'
+                    message = 'No area lights created. Check emissive face assignments and material power'
+                if skipped:
+                    message += f'. Skipped {skipped} objects that could not be converted'
+        finally:
+            resume_previews(previews)
+        self.report({level}, message)
+        return {'FINISHED'}
+
+
+class NWO_OT_EmissivePreviewToggle(bpy.types.Operator):
+    bl_idname = 'nwo.emissive_preview_toggle'
+    bl_label = 'Emissive Preview Toggle'
+    bl_description = ('Replace emitting surfaces with a single Emission shader using constant color and strength. '
+                      'Face variations use separate materials. Restore the original Halo materials with Halo Emissives')
+    bl_options = {'REGISTER', 'UNDO'}
+
+    halo: bpy.props.BoolProperty(name='Halo Emissives', default=False)
+    selected_only: bpy.props.BoolProperty(name='Selected Only', default=False,
+        description='Only affect selected objects')
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene is not None and context.mode == 'OBJECT'
+
+    def invoke(self, context, event):
+        title = 'Halo Emissives' if self.halo else 'Simple Emission'
+        return context.window_manager.invoke_props_dialog(self, width=320, title=title)
+
+    def draw(self, context):
+        self.layout.prop(self, 'selected_only')
+
+    def execute(self, context):
+        from ...rendering.emissive_conversion import scene_objects_with_instances, switch_emissives
+        from ...rendering.material_preview import resume_previews, suspend_previews
+        objects = list(context.selected_objects if self.selected_only else scene_objects_with_instances(context.scene))
+        previews = suspend_previews(objects)
+        try:
+            from ...rendering.emissive_lights import restore_area_lights
+            objects = [ob for ob in objects if not ob.get('foundry_area_light_source_object')]
+            restore_area_lights(objects)
+            converted, skipped = switch_emissives(objects, self.halo)
+        finally:
+            resume_previews(previews)
+        mode = 'Halo' if self.halo else 'simple'
+        message = f'Switched emission previews on {converted} objects to {mode}'
+        if skipped:
+            message += f'; skipped {skipped} objects that could not be edited'
+        self.report({'INFO'}, message)
+        return {'FINISHED'}
+
+
 class NWO_OT_RebuildFoundryMeshPreviews(bpy.types.Operator):
     bl_idname = 'nwo.rebuild_foundry_mesh_previews'
     bl_label = 'Rebuild Foundry Mesh Previews'

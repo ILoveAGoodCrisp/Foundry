@@ -1,5 +1,6 @@
 from collections import Counter, defaultdict
 from contextlib import contextmanager
+from contextvars import ContextVar
 import colorsys
 import copy
 import ctypes
@@ -43,6 +44,8 @@ from .project_config import (
 )
 from . import foundry_output, marker_axis, face_attributes
 from .coordinate_system import CoordinateSystem, axis_rotation, geometry_matrix, rotation_between
+from .exceptions import ExportCancelled
+from .path_utils import resolved_disk_path, without_windows_extended_prefix
 from .tool_process import check_tool_process, shader_prompt_error, MonitoredToolProcess, ToolOutputNormalizer
 from .tools.node_layout import layout_nodes as arrange
 from .constants import OBJECT_TAG_EXTS, VALID_MESHES, VALID_OBJECTS, WU_SCALAR
@@ -74,8 +77,6 @@ zero_vector = Vector.Fill(3, 0)
 ###########
 ##GLOBALS##
 ###########
-
-foundry_output_state = True
 
 _external_project: ExternalProject | None = None
 
@@ -337,9 +338,12 @@ def relative_path(path: str | Path):
     path = Path(path)
     if path.is_absolute():
         path = path.resolve()
+        ordinary_path = without_windows_extended_prefix(path)
         for root in (get_tags_path(), get_data_path()):
-            if root and path.is_relative_to(Path(root).resolve()):
-                return str(path.relative_to(Path(root).resolve()))
+            if root:
+                root = resolved_disk_path(root)
+                if ordinary_path.is_relative_to(root):
+                    return str(ordinary_path.relative_to(root))
     return str(path)
 
 
@@ -381,10 +385,7 @@ def color_3p_str(color):
 
 
 def color_3p(color):
-    red = linear_to_srgb(color.r)
-    green = linear_to_srgb(color.g)
-    blue = linear_to_srgb(color.b)
-    return red, green, blue
+    return tuple(linear_to_srgb(channel) for channel in color[:3])
 
 def color_3p_int(color):
     red = color.r * 255
@@ -548,6 +549,36 @@ def set_tool_event_level(event_level):
                 init.write(f"events_global_debugger {level_txt}\n")
     except:
         print("Unable to replace bonobo_init.txt to set event level. It is currently read only")
+
+def run_invader_model(asset_path, event_level=None, *, model_type='gbxmodel'):
+    """Compile an H1 asset folder without Tool flags or patches."""
+    if model_type not in {'model', 'gbxmodel'}:
+        raise ValueError(f'Unsupported Halo 1 model tag type: {model_type}')
+    project = get_project()
+    if project is None or not getattr(project, 'available', True):
+        raise ValueError('Select an available Foundry project before running Invader')
+    executable = Path(project.project_path, 'invader-model.exe')
+    if not executable.is_file():
+        raise ExportCancelled(
+            f'Invader model compiler not found: {executable}. '
+            'Place invader-model.exe in the project root or disable '
+            'Use Invader for Halo 1 Models in Foundry Preferences')
+    # Like Tool, Invader takes the asset folder, not the output tag filename.
+    command = [str(executable), '-d', str(project.data_directory),
+               '-t', str(project.tags_directory), '-T', model_type, str(asset_path)]
+    log_warnings = event_level == 'LOG'
+    tmp_log = Path(tempfile.gettempdir(), 'halo_errors.txt') if log_warnings else None
+    try:
+        return _run_prepared_tool(
+            command, project.project_path, foundry_output.child_stream(),
+            'invader-model', 'model', in_background=False, null_output=False,
+            log_file=None, tool_patches=None, input_data=None,
+            log_warnings=log_warnings, tmp_log=tmp_log)
+    except subprocess.CalledProcessError as error:
+        raise ExportCancelled(
+            f'Invader model compilation failed (exit code {error.returncode}). '
+            'Review the compiler output above for details') from error
+
 
 def run_tool(tool_args: list, in_background=False, null_output=False, event_level=None, force_tool=False, log_file=None, force_tool_fast=False, tool_patches=None, input_data=None, console_output=False):
     """Runs Tool using the specified function and arguments. Do not include 'tool' in the args passed"""
@@ -755,6 +786,7 @@ class _PatchedToolProcess:
         self.stdout = stdout_file
         self.stderr = stderr_file
         self.returncode = None
+        self.crash_monitor = None
 
     def poll(self):
         if self.returncode is not None:
@@ -767,6 +799,9 @@ class _PatchedToolProcess:
             return None
 
         self.returncode = code.value
+        if self.crash_monitor is not None:
+            self.crash_monitor.finish()
+            self.crash_monitor = None
         return self.returncode
 
     def wait(self, timeout=None):
@@ -780,9 +815,14 @@ class _PatchedToolProcess:
         return self.poll()
 
     def kill(self):
+        if self.crash_monitor is not None:
+            self.crash_monitor.stop()
+            self.crash_monitor = None
         kernel32, _ntdll = _windows_patch_api()
         kernel32.TerminateProcess(self._process_handle, 1)
         self.returncode = 1
+
+    terminate = kill
 
     def __del__(self):
         try:
@@ -848,8 +888,9 @@ def _check_windows_call(result):
 
 
 def _popen_tool(command, cwd, stdout=None, stderr=None, tool_patches=None, stdin=None):
-    if tool_patches and os.name == "nt":
-        return _create_patched_tool_process(command, cwd, stdout, stderr, tool_patches, stdin=stdin)
+    from . import crash_report
+    if os.name == "nt" and (tool_patches or crash_report.ENABLED):
+        return _create_patched_tool_process(command, cwd, stdout, stderr, tool_patches or (), stdin=stdin)
 
     creationflags = _CREATE_NO_WINDOW if os.name == "nt" and (stdout is not None or stderr is not None) else 0
     process = Popen(command, stdin=stdin, stdout=stdout, stderr=stderr, cwd=cwd, creationflags=creationflags)
@@ -857,7 +898,7 @@ def _popen_tool(command, cwd, stdout=None, stderr=None, tool_patches=None, stdin
     return process
 
 
-def _create_patched_tool_process(command, cwd, stdout, stderr, tool_patches, stdin=None):
+def _create_patched_tool_process(command, cwd, stdout, stderr, tool_patches, stdin=None, *, register_tool=True, mouse_plan=None, version_plan=None, sapien_plan=None, h1_reload_plan=None):
     kernel32, _ntdll = _windows_patch_api()
     startup = _STARTUPINFO()
     startup.cb = ctypes.sizeof(startup)
@@ -867,6 +908,8 @@ def _create_patched_tool_process(command, cwd, stdout, stderr, tool_patches, std
     handles_to_close = []
     files_to_close = []
     inherit_handles = False
+    h1_reload_session = None
+    crash_monitor = None
 
     try:
         if stdin is not None or stdout is not None or stderr is not None:
@@ -893,7 +936,8 @@ def _create_patched_tool_process(command, cwd, stdout, stderr, tool_patches, std
             ctypes.byref(startup),
             ctypes.byref(process_info),
         ))
-        foundry_output.register_tool_process_handle(process_info.hProcess)
+        if register_tool:
+            foundry_output.register_tool_process_handle(process_info.hProcess)
     except Exception:
         for handle in handles_to_close:
             if handle:
@@ -914,9 +958,30 @@ def _create_patched_tool_process(command, cwd, stdout, stderr, tool_patches, std
 
     try:
         _apply_tool_memory_patches(process_info.hProcess, Path(command[0]), tool_patches)
+        if mouse_plan is not None:
+            from .game.mouse_capture import install
+            install(process_info.hProcess, _get_remote_image_base(process_info.hProcess), mouse_plan)
+        if version_plan is not None:
+            from .game.build_version import install
+            install(process_info.hProcess, _get_remote_image_base(process_info.hProcess), version_plan)
+        if sapien_plan is not None:
+            from .game.sapien_launch import install
+            install(process_info.hProcess, _get_remote_image_base(process_info.hProcess), sapien_plan)
+        if h1_reload_plan is not None:
+            from .game.h1_tag_reload import install
+            h1_reload_session = install(process_info.hProcess, _get_remote_image_base(process_info.hProcess), h1_reload_plan)
+        from . import crash_report
+        crash_monitor = crash_report.start(process_info.dwProcessId, command[0], cwd,
+                                           foundry_output.child_stream())
         if kernel32.ResumeThread(process_info.hThread) == 0xFFFFFFFF:
             raise ctypes.WinError(ctypes.get_last_error())
-    except Exception as e:
+        if h1_reload_session is not None:
+            h1_reload_session.start()
+    except BaseException as e:
+        if crash_monitor is not None:
+            crash_monitor.stop()
+        if h1_reload_session is not None:
+            h1_reload_session.stop()
         kernel32.TerminateProcess(process_info.hProcess, 1)
         kernel32.CloseHandle(process_info.hThread)
         kernel32.CloseHandle(process_info.hProcess)
@@ -926,10 +991,14 @@ def _create_patched_tool_process(command, cwd, stdout, stderr, tool_patches, std
             stderr_file.close()
         if isinstance(e, _ToolMemoryPatchError):
             raise
+        if not isinstance(e, Exception):
+            raise
         raise _ToolMemoryPatchError(f"Failed to apply in-memory Tool patch: {e}") from e
 
     kernel32.CloseHandle(process_info.hThread)
-    return _PatchedToolProcess(process_info.hProcess, process_info.dwProcessId, stdout_file, stderr_file)
+    process = _PatchedToolProcess(process_info.hProcess, process_info.dwProcessId, stdout_file, stderr_file)
+    process.crash_monitor = crash_monitor
+    return process
 
 
 def _stdio_child_handle(stream, std_handle_id, devnull_mode, handles_to_close, files_to_close):
@@ -993,6 +1062,8 @@ def _duplicate_inheritable_handle(handle):
 
 
 def _apply_tool_memory_patches(process_handle, tool_path: Path, tool_patches):
+    if not tool_patches:
+        return
     image_base = _get_remote_image_base(process_handle)
     sections = _read_pe_sections(tool_path)
     for offset, patch, original in tool_patches:
@@ -1420,6 +1491,7 @@ def _tool_structured_output_text(line):
 
 def is_error_line(line):
     return (line.startswith("IMPORT FAILED") or "### ASSERTION FAILED" in line or "FATAL ERROR!" in line
+            or line.casefold().rstrip().endswith(", import aborted")
             or bool(re.match(r"^\s*(?:###\s+ERROR\b|-(?:ERROR|FATAL)-(?=\s|$))", line, re.IGNORECASE)))
 
 def get_error_explanation(line):
@@ -1435,7 +1507,7 @@ def get_error_explanation(line):
         return "You need to add a render mesh that has the region referenced above or change the named region on collision meshes to one in use by any render mesh"
     elif "no corresponding model region (will not be physical)" in line:
         return "You need to add a render mesh that has the region referenced above or change the named region on physics meshes to one in use by any render mesh"
-    elif re.match(r"^\s*(?:###\s+ERROR\b|-(?:ERROR|FATAL)-(?=\s|$))", line, re.IGNORECASE):
+    elif is_error_line(line):
         return line.strip()
     
     
@@ -1478,8 +1550,13 @@ def set_project_in_registry(project=None):
     except (OSError, ET.ParseError):
         pass
 
-def run_ek_cmd(args: list, in_background=False):
+def run_ek_cmd(args: list, in_background=False, *, reach_remote=False, background_tool=None,
+               mouse_tool=None, start_mouse_unlocked=True, version_tool=None, snapshot_tool=None,
+               sapien_plan=None, h1_tag_reload=False, reach_font_scale=1.0, start_hidden=False, close_with_parent=False,
+               tagtest_profile_patches=()):
     """Executes a cmd line argument at the root editing kit directory"""
+    if start_hidden and not reach_remote:raise ValueError('Hidden game launches require the HaloScript connection')
+    if close_with_parent and not reach_remote:raise ValueError('Game View lifetime requires the HaloScript connection')
     project = get_project()
     if project is None or not getattr(project, 'available', True):
         raise ValueError('Select an available Foundry project before launching editing kit tools')
@@ -1489,12 +1566,93 @@ def run_ek_cmd(args: list, in_background=False):
     if not executable.is_absolute():
         executable = Path(project.project_path) / executable
     command = [str(executable), *content_directory_args(project, executable), *[str(arg) for arg in args[1:]]]
+    if sapien_plan is not None and not in_background:
+        raise ValueError('Scenario selection requires an asynchronous Sapien launch')
+    runtime_patches = []
+    if tagtest_profile_patches:
+        if not in_background or mouse_tool not in {'tag_test', 'tag_play'}:
+            raise ValueError('Player profiles require an asynchronous TagTest or TagPlay launch')
+        runtime_patches.extend(tagtest_profile_patches)
+    if project.game == 'halo1' and '-windowed' in command[1:]:
+        from .game.halo1_window import resize_patch_records
+        runtime_patches.extend(resize_patch_records(executable))
+    if project.game == 'reach' and mouse_tool in {'tag_test', 'tag_play'} and reach_font_scale != 1.0:
+        if not in_background:
+            raise ValueError('Debug font scaling requires an asynchronous TagTest launch')
+        from .game.reach_font import patch_records
+        runtime_patches.extend(patch_records(executable, project.game, mouse_tool, reach_font_scale))
+    mouse_plan = None
+    version_plan = None
+    h1_reload_plan = None
+    if h1_tag_reload and project.game == 'halo1' and executable.stem.casefold() == 'sapien':
+        if not in_background:
+            raise ValueError('H1 tag reload requires an asynchronous Sapien launch')
+        from .game.h1_tag_reload import prepare
+        h1_reload_plan = prepare(executable, project.game, 'sapien', project.tags_directory)
+        if h1_reload_plan is None:
+            print_warning('No verified H1 tag reload patch for this Sapien build; using its native behaviour')
+    if version_tool is not None:
+        if not in_background:
+            raise ValueError('Build labels require an asynchronous editor/game launch')
+        from .game.build_version import prepare
+        version_plan = prepare(executable, project.game, version_tool)
+    if mouse_tool is not None:
+        if not in_background:
+            raise ValueError('Mouse capture options require an asynchronous TagTest launch')
+        from .game.mouse_capture import prepare
+        mouse_plan = prepare(executable, project.game, mouse_tool, start_mouse_unlocked)
+    if background_tool is not None:
+        if not in_background:
+            raise ValueError('Run in Background requires an asynchronous editor/game launch')
+        from .game.game_runtime_patches import background_patch_records
+        runtime_patches.extend(background_patch_records(executable, project.game, background_tool))
+    if snapshot_tool is not None and project.game in {'reach', 'halo4'} and snapshot_tool in {'tag_test', 'sapien'}:
+        if not in_background:
+            raise ValueError('Snapshot fixes require an asynchronous editor/game launch')
+        from .game.object_snapshot_patch import patch_records
+        records = patch_records(executable, project.game, snapshot_tool)
+        if not records:
+            print_warning(f'No verified object_snapshot fix for {executable.name}; using its native behaviour')
+        runtime_patches.extend(records)
+    if reach_remote:
+        if project.game not in {'halo1', 'halo2', 'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'} or not in_background:
+            raise ValueError('HaloScript connections require an asynchronous supported tool launch')
+        from .game import reach_remote as remote
+        runtime_options = {'mouse_plan': mouse_plan} if mouse_plan is not None else {}
+        if start_hidden:runtime_options['start_hidden']=True
+        if close_with_parent:runtime_options['close_with_parent']=True
+        if version_plan is not None:
+            runtime_options['version_plan'] = version_plan
+        if sapien_plan is not None:
+            runtime_options['sapien_plan'] = sapien_plan
+        return remote.launch(command, project.project_path, memory_patches=runtime_patches, game=project.game, **runtime_options)
     # Keep editor/game/watcher output out of Foundry's console. Tool retains
     # its output even when launched through this general editing-kit helper.
     output_stream = (foundry_output.child_stream()
                      if executable.stem.casefold() in {"tool", "tool_fast"}
                      else subprocess.DEVNULL)
     creationflags = _CREATE_NO_WINDOW if os.name == "nt" and output_stream is not None else 0
+    from . import crash_report
+    diagnose_crashes = crash_report.ENABLED and os.name == 'nt' and (background_tool is not None or version_tool is not None or
+        executable.stem.casefold() in {'tool', 'tool_fast', 'sapien', 'sapien_play',
+            'tag_test', 'tag_play', 'halo_tag_test', 'halo_tag_play', 'halo2_tag_test', 'halo2_tag_play',
+            'halo3_tag_test', 'halo3_tag_play', 'atlas_tag_test', 'atlas_tag_play',
+            'reach_tag_test', 'reach_tag_play', 'reach_tag_test_telnet', 'reach_sapien',
+            'halo4_tag_test', 'halo4_tag_play', 'halo2a_tag_test', 'halo2a_tag_play'})
+    if runtime_patches or mouse_plan is not None or version_plan is not None or sapien_plan is not None or h1_reload_plan is not None or diagnose_crashes:
+        # Editors are independent of import cancellation and must survive the
+        # import-console job being stopped, just like ordinary editor launches.
+        runtime_options = {'mouse_plan': mouse_plan} if mouse_plan is not None else {}
+        if version_plan is not None:
+            runtime_options['version_plan'] = version_plan
+        if sapien_plan is not None:
+            runtime_options['sapien_plan'] = sapien_plan
+        if h1_reload_plan is not None:
+            runtime_options['h1_reload_plan'] = h1_reload_plan
+        process = _create_patched_tool_process(
+            command, project.project_path, output_stream, output_stream,
+            runtime_patches, register_tool=False, **runtime_options)
+        return process if in_background else process.wait()
     # print(command)
     if in_background:
         return Popen(command, cwd=project.project_path, stdout=output_stream, stderr=output_stream, creationflags=creationflags)
@@ -1600,6 +1758,10 @@ def get_prop_from_collection(ob, valid_type):
             if ob in tuple(c.objects):
                 for collection_list in get_collection_parent_chains(c, all_collections):
                     value = get_prop_from_collection_chain(collection_list, valid_type)
+                    # Sapien's generated type/folder hierarchy organizes existing
+                    # markers without overriding their authored BSP/category links.
+                    if not value and c.get('nwo_scenario_objects_path'):
+                        continue
                     if valid_type == 'exclude' and value:
                         return True
                     matches.append(value)
@@ -1677,6 +1839,23 @@ def bpy_enum_list(name, index):
 def bpy_enum_seam(name, index):
     return (name, name, "", get_icon_id("seam"), index)
 
+def export_object_scope(context, scene_settings):
+    """Snapshot the user's object scope before export preparation changes the view."""
+    visible_only = scene_settings.export_visible_only
+    selected_only = scene_settings.export_selected_only
+    if not (visible_only or selected_only):
+        return None
+
+    view_layer = context.view_layer
+    space = context.space_data
+    viewport = space if isinstance(space, bpy.types.SpaceView3D) else None
+    return {
+        ob for ob in view_layer.objects
+        if (not visible_only or ob.visible_get(view_layer=view_layer, viewport=viewport))
+        and (not selected_only or ob.select_get(view_layer=view_layer))
+    }
+
+
 def export_objects(context):
     return {ob for ob in context.view_layer.objects if not ob.nwo.ignore_for_export}
 
@@ -1709,6 +1888,12 @@ def export_objects_mesh_only():
             export_obs.append(ob)
 
     return export_obs
+
+
+def skylight_sort_key(ob):
+    """Sort numbered sky samples numerically so the final sun stays last."""
+    return tuple(int(part) if part.isdigit() else part
+                 for part in re.split(r'(\d+)', ob.name.casefold()))
 
 
 def sort_alphanum(var_list):
@@ -1906,6 +2091,8 @@ def clear_output():
 
 
 def show_output():
+    if bpy.app.background:
+        return False
     return foundry_output.show()
 
 
@@ -2029,6 +2216,7 @@ valid_mesh_types = (
     "_connected_geometry_mesh_type_structure",
     '_connected_geometry_mesh_type_collision',
     '_connected_geometry_mesh_type_object_instance',
+    '_connected_geometry_mesh_type_water_surface',
 )
 
 def has_face_props(ob) -> bool:
@@ -2307,7 +2495,6 @@ class ProjectJSON():
                 return print_warning(f"{project_root} is not a valid Halo project. Expected tool.exe in the project root")
             game = identify_game(tool_path)
             settings = read_kit_settings(self.project_json, Path(project_root).name, bpy.app.binary_path)
-            write_kit_settings(self.project_json, settings)
         except (OSError, ValueError) as ex:
             return print_warning(f"Failed to load Foundry project settings in {project_root}: {ex}")
         self.name = settings['name']
@@ -2359,7 +2546,6 @@ def setup_projects_list(report=None):
             if report is not None:
                 report({'WARNING'}, warning)
     if records:
-        write_projects_list(records)
         # Refreshing the list is not a user selection; preserve the saved scene.
         set_project_list_index(prefs, max(0, min(prefs.current_project_index, len(prefs.projects) - 1)))
         return prefs.projects
@@ -2506,6 +2692,8 @@ def get_marker_display(mesh_type, ob):
             return 'Player Starting Location', get_icon_id('marker')
         case '_connected_geometry_marker_type_cutscene_flag':
             return 'Cutscene Flag', get_icon_id('marker')
+        case '_connected_geometry_marker_type_cubemap':
+            return 'Cubemap Point', get_icon_id('cubemap')
         case '_connected_geometry_marker_type_scenario_object':
             return 'Scenario Object', get_icon_id('scenario')
         case '_connected_geometry_marker_type_effects':
@@ -2880,25 +3068,29 @@ def get_light_intensity_factor(light_type=""):
         
 def calc_light_intensity(light_data, scale):
     if get_game() in {'halo3', 'halo3odst'} and light_data.type in {'POINT', 'SPOT', 'SUN'}:
-        from .lighting import h3_baked_intensity
+        from .rendering.lighting import h3_baked_intensity
         return h3_baked_intensity(light_data.energy, light_data.type, 3.048 * scale)
     if light_data.type == 'SUN':
         return light_data.energy
 
     if is_corinth():
-        return light_data.energy * (scale ** 2) / 10
+        from .rendering.lighting import corinth_light_intensity
+        return corinth_light_intensity(light_data.energy, light_data.type, scale,
+                                       light_data.nwo.light_physically_correct)
     else:
         return light_data.energy * (scale ** 2) / 100
 
 def calc_light_energy(light_data, intensity, scale):
     if get_game() in {'halo3', 'halo3odst'} and light_data.type in {'POINT', 'SPOT', 'SUN'}:
-        from .lighting import h3_baked_energy
+        from .rendering.lighting import h3_baked_energy
         return h3_baked_energy(intensity, light_data.type, 3.048 * scale)
     if light_data.type == 'SUN':
         return intensity
 
     if is_corinth():
-        return intensity / (scale ** 2) * 10
+        from .rendering.lighting import corinth_light_energy
+        return corinth_light_energy(intensity, light_data.type, scale,
+                                    light_data.nwo.light_physically_correct)
     else:
         return intensity / (scale ** 2) * 100
 
@@ -3190,19 +3382,48 @@ material_shader_fallbacks = {
     "srf_char_skin_tension_detail_normal": "srf_char_blinn_detailnormal"
 }
 
-def add_node_from_resources(blend_name, name, check_multiple=False) -> bpy.types.NodeGroup | None:
-    if blend_name in {'h4_nodes', 'h2amp_nodes'}:
-        from .material_shader_library import load_group
-        library = Path(MATERIAL_RESOURCES, f'{blend_name}.blend')
-        if library.is_file():
-            return load_group(library, name, link=get_prefs().link_resource_nodes, fallback=check_multiple)
+def _load_reach_shader_group(library: Path, name: str) -> bpy.types.NodeTree | None:
+    """Find an audited Reach template even when an older group shares its name."""
+    link = get_prefs().link_resource_nodes
+    groups = bpy.data.node_groups
+    group = groups.get((name, str(library) if link else None))
+    if group is not None and group.get('reach_source_revision'):
+        return group
+
+    if not link:
+        # Appending beside an old local template gives the new group a numeric suffix.
+        for group in groups:
+            base, _, suffix = group.name.rpartition('.')
+            if (group.library is None and base == name and suffix.isdigit()
+                    and group.get('reach_source_revision')):
+                return group
+
+    if not library.is_file():
         return None
+    with bpy.data.libraries.load(str(library), link=link) as (source, destination):
+        if name not in source.node_groups:
+            return None
+        destination.node_groups = [name]
+    group = destination.node_groups[0]
+    if group is not None and group.get('reach_source_revision'):
+        return group
+    return None
+
+
+def add_node_from_resources(blend_name, name, check_multiple=False) -> bpy.types.NodeGroup | None:
+    lib_blend = Path(MATERIAL_RESOURCES, f'{blend_name}.blend')
+    if blend_name in {'h4_nodes', 'h2amp_nodes'}:
+        from .rendering.material_shader_library import load_group
+        if lib_blend.is_file():
+            return load_group(lib_blend, name, link=get_prefs().link_resource_nodes, fallback=check_multiple)
+        return None
+    if (blend_name == 'reach_nodes' and name.startswith('foundry_reach.')
+            and name.removeprefix('foundry_reach') in shader_exts_reach):
+        return _load_reach_shader_group(lib_blend, name)
     node_group = bpy.data.node_groups.get(name)
     if node_group is not None:
         return node_group
-    
-    lib_blend = Path(MATERIAL_RESOURCES, f'{blend_name}.blend')
-    
+
     if not lib_blend.exists():
         return
     
@@ -3450,7 +3671,17 @@ def reset_control_rig_props(armature: bpy.types.Object):
         return
 
     for key in settings_bone.keys():
-        settings_bone[key] = 0.0
+        value = settings_bone[key]
+        if isinstance(value, bool):
+            settings_bone[key] = bool(settings_bone.id_properties_ui(key).as_dict().get('default', False))
+        elif isinstance(value, int):
+            settings_bone[key] = 0
+        elif isinstance(value, float):
+            settings_bone[key] = 0.0
+    for pb in armature.pose.bones:
+        if pb.bone.get('foundry_foot_roll') == 'control':
+            for key in ('Bank', 'Heel Swivel', 'Toe Swivel', 'Toe Bend'):
+                if key in pb: pb[key] = 0.0
 
 def asset_path_from_blend_location() -> str | None:
     blend_path = bpy.data.filepath.lower()
@@ -3915,6 +4146,7 @@ def transform_scene(context: bpy.types.Context, scale_factor, rotation, old_forw
                 camera.ortho_scale *= scale_factor
                 camera.dof.focus_distance *= scale_factor
                 
+            from .rendering.corinth_lighting import GROUP_NAMES
             for light in lights:
                 light.nwo.light_far_attenuation_start *= scale_factor
                 light.nwo.light_far_attenuation_end *= scale_factor
@@ -3924,10 +4156,15 @@ def transform_scene(context: bpy.types.Context, scale_factor, rotation, old_forw
                 light.nwo.light_directional_hotspot *= scale_factor
                 light.nwo.light_directional_falloff *= scale_factor
                 for node in light.node_tree.nodes:
-                    if node.type == 'GROUP' and node.node_tree and node.node_tree.name == 'Halo Light':
+                    if node.type == 'GROUP' and node.node_tree and node.node_tree.name in GROUP_NAMES:
+                        node.inputs['Scene Scale'].default_value *= scale_factor
+                    if node.type == 'GROUP' and node.node_tree and (node.node_tree.name == 'Halo Light'
+                            or node.node_tree.get('foundry_h2_source_group') == 'Halo Light'):
                         units = node.inputs.get('Scene Units Per WU')
                         if units is not None:
                             units.default_value *= scale_factor
+                        if node.node_tree.get('foundry_h2_source_group') == 'Halo Light':
+                            node.inputs['H2 Near Width'].default_value *= scale_factor
                 light.shadow_soft_size *= scale_factor
                 if scale_light_energy and light.type != 'SUN':
                     light.energy *= energy_factor
@@ -4551,7 +4788,7 @@ def area_light_to_emissive(light_ob: bpy.types.Object, corinth: bool):
     prop.material_lighting_attenuation_cutoff = light_nwo.light_far_attenuation_end
     prop.material_lighting_attenuation_falloff = light_nwo.light_far_attenuation_start
     prop.material_lighting_emissive_focus = light.spread
-    prop.material_lighting_emissive_per_unit = light.normalize
+    prop.material_lighting_emissive_per_unit = not light.normalize
     if light.use_custom_distance:
         intensity = light_nwo.light_intensity
     else:
@@ -4561,7 +4798,7 @@ def area_light_to_emissive(light_ob: bpy.types.Object, corinth: bool):
         
     prop.material_lighting_emissive_quality = light_nwo.light_quality
     prop.material_lighting_use_shader_gel = light_nwo.light_use_shader_gel
-    prop.material_lighting_bounce_ratio = plane_ob.nwo.light_bounce_ratio
+    prop.material_lighting_bounce_ratio = light_ob.nwo.light_bounce_ratio
     
     return plane_ob
 
@@ -4809,20 +5046,32 @@ class SetType(IntEnum):
     DEFAULT = 0
     MODEL = 1
     SCENARIO = 2
-    
+
+
+_scene_set_registration = ContextVar('scene_set_registration', default=True)
+
+
+def scene_set_registration_enabled():
+    return _scene_set_registration.get()
+
+
+@contextmanager
+def suspend_scene_set_registration():
+    """Keep preview geometry's model sets out of the owning scene's tables."""
+    token = _scene_set_registration.set(False)
+    try:
+        yield
+    finally:
+        _scene_set_registration.reset(token)
+
+
 def set_region(ob, region, set_type=SetType.DEFAULT):
-    regions_table = get_scene_props().regions_table
-    entry = regions_table.get(region, 0)
-    if not entry:
-        regions_table.add()
-        entry = regions_table[-1]
-        entry.old = region
-        entry.name = region
-        entry.set_type = set_type.name
-        
+    add_region(region, set_type)
     ob.nwo.region_name = region
     
 def add_region(region, set_type=SetType.DEFAULT) -> str:
+    if not scene_set_registration_enabled():
+        return region
     regions_table = get_scene_props().regions_table
     entry = regions_table.get(region, 0)
     if not entry:
@@ -4835,18 +5084,12 @@ def add_region(region, set_type=SetType.DEFAULT) -> str:
     return entry.name
 
 def set_permutation(ob, permutation, set_type=SetType.DEFAULT):
-    permutations_table = get_scene_props().permutations_table
-    entry = permutations_table.get(permutation, 0)
-    if not entry:
-        permutations_table.add()
-        entry = permutations_table[-1]
-        entry.old = permutation
-        entry.name = permutation
-        entry.set_type = set_type.name
-        
+    add_permutation(permutation, set_type)
     ob.nwo.permutation_name = permutation
     
 def add_permutation(permutation, set_type=SetType.DEFAULT) -> str:
+    if not scene_set_registration_enabled():
+        return permutation
     permutations_table = get_scene_props().permutations_table
     entry = permutations_table.get(permutation, 0)
     if not entry:
@@ -5859,11 +6102,14 @@ def consolidate_face_attributes(mesh: bpy.types.Mesh, *, preserve_special_faces=
     if isinstance(mesh, bpy.types.Mesh):
         face_attributes.consolidate(mesh)
         
-def connect_verts_on_edge(mesh: bpy.types.Mesh, do_degen_dissolve=True, *, spatial_search=False, boundary_only=False):
+def connect_verts_on_edge(mesh: bpy.types.Mesh, do_degen_dissolve=True, *, spatial_search=False,
+                          boundary_only=False, distance_tolerance=0.005):
     """Split edges so that stray verts become connected.
 
     Collision import can restrict this to open boundaries. Closed thin parts
     must not be joined merely because their vertices lie near another edge.
+    The distance tolerance is in mesh units. The endpoint margin is a
+    fixed fraction of the edge length.
     """
 
     bm = bmesh.new()
@@ -5885,9 +6131,8 @@ def connect_verts_on_edge(mesh: bpy.types.Mesh, do_degen_dissolve=True, *, spati
         if boundary_only and not boundary_vertices:
             return
 
-        tol=0.005
-
-        tol2 = tol * tol
+        tolerance_squared = distance_tolerance ** 2
+        endpoint_margin = 0.005
 
         vertex_tree = None
         if spatial_search:
@@ -5906,12 +6151,12 @@ def connect_verts_on_edge(mesh: bpy.types.Mesh, do_degen_dissolve=True, *, spati
             if seg.length_squared == 0.0:
                 continue
 
-            bb_min = Vector((min(a.co.x, b.co.x) - tol,
-                             min(a.co.y, b.co.y) - tol,
-                             min(a.co.z, b.co.z) - tol))
-            bb_max = Vector((max(a.co.x, b.co.x) + tol,
-                             max(a.co.y, b.co.y) + tol,
-                             max(a.co.z, b.co.z) + tol))
+            bb_min = Vector((min(a.co.x, b.co.x) - distance_tolerance,
+                             min(a.co.y, b.co.y) - distance_tolerance,
+                             min(a.co.z, b.co.z) - distance_tolerance))
+            bb_max = Vector((max(a.co.x, b.co.x) + distance_tolerance,
+                             max(a.co.y, b.co.y) + distance_tolerance,
+                             max(a.co.z, b.co.z) + distance_tolerance))
 
             stray = []
             candidates = bm.verts
@@ -5921,7 +6166,7 @@ def connect_verts_on_edge(mesh: bpy.types.Mesh, do_degen_dissolve=True, *, spati
                 # This sphere contains the segment's full tolerance cylinder;
                 # retain the original tests and vertex order below.
                 nearby = vertex_tree.find_range((a.co + b.co) * 0.5,
-                                                seg.length * 0.5 + tol)
+                                                seg.length * 0.5 + distance_tolerance)
                 candidates = (vertices[index] for index in sorted(hit[1] for hit in nearby))
             for v in candidates:
                 if not v.is_valid or v in e.verts:
@@ -5936,9 +6181,9 @@ def connect_verts_on_edge(mesh: bpy.types.Mesh, do_degen_dissolve=True, *, spati
                     continue
 
                 closest, t = geom.intersect_point_line(c, a.co, b.co)
-                if (c - closest).length_squared > tol2:
+                if (c - closest).length_squared > tolerance_squared:
                     continue
-                if tol < t < 1 - tol:
+                if endpoint_margin < t < 1 - endpoint_margin:
                     stray.append((t, v))
 
             if not stray:
@@ -5976,7 +6221,10 @@ def connect_verts_on_edge(mesh: bpy.types.Mesh, do_degen_dissolve=True, *, spati
             mesh.normals_split_custom_set(normals)
             mesh.attributes.remove(attribute)
 
-def set_two_sided(mesh, is_io=False, match_collision_patches=False, *, orient_two_sided=False):
+def set_two_sided(mesh, is_io=False, match_collision_patches=False, *, orient_two_sided=False,
+                  vertex_normals=None, source_winding=None):
+    from .two_sided import FaceAttributeMatcher
+    attribute_matcher = FaceAttributeMatcher(mesh, vertex_normals)
     face_dict = {}
     verts = mesh.vertices
     for face in mesh.polygons:
@@ -6023,6 +6271,8 @@ def set_two_sided(mesh, is_io=False, match_collision_patches=False, *, orient_tw
                     if (f1.index in render_only) != (f2.index in render_only):
                         to_remove.add(f1.index if f1.index in render_only else f2.index)
                         break
+                    if not attribute_matcher.compatible(f1, f2):
+                        continue
                     to_remove.add(f2.index)
                     if f1.normal.dot(f2.normal) < -0.98:
                         two_sided[f1.index] = True
@@ -6033,7 +6283,15 @@ def set_two_sided(mesh, is_io=False, match_collision_patches=False, *, orient_tw
         from .two_sided import two_sided_faces_to_flip
         active_faces = {face.index: tuple(verts[v].co.to_tuple() for v in face.vertices)
                         for face in mesh.polygons if face.index not in to_remove}
-        for keep in two_sided_faces_to_flip(active_faces, set(opposite_pairs)):
+        flips = two_sided_faces_to_flip(active_faces, set(opposite_pairs))
+        if source_winding is not None:
+            for face_index in opposite_pairs:
+                flip = source_winding(mesh.polygons[face_index])
+                if flip is True:
+                    flips.add(face_index)
+                elif flip is False:
+                    flips.discard(face_index)
+        for keep in flips:
             remove = opposite_pairs[keep]
             to_remove.remove(remove)
             to_remove.add(keep)
@@ -6266,25 +6524,30 @@ def update_classic_emissive_material(material, game, *, arrange_nodes=True):
 
 
 def material_add_visibility(material, *, arrange_nodes=True):
-    """Force a helper material invisible through the shared visibility group."""
+    """Force helper materials invisible; lightmap regions use the full Foundry Node."""
     material.use_nodes = True
     tree = material.node_tree
-    outputs = [n for n in tree.nodes if n.type == 'OUTPUT_MATERIAL']
+    standard_name = material.get('foundry_standard_material', material.name).split('.')[0]
+    group_names = (('Foundry Node',) if standard_name == 'LightmapRegion'
+                   else ('Foundry Visibility', 'Foundry Visibiliity'))
+    outputs = [n for n in tree.nodes if n.type == 'OUTPUT_MATERIAL'
+               and n.target in {'ALL', 'EEVEE'} and not n.get('foundry_cycles_output')]
     output = next((n for n in outputs if n.is_active_output), None)
     if output is None:
         output = outputs[0] if outputs else tree.nodes.new('ShaderNodeOutputMaterial')
     node = next((n for n in tree.nodes if n.type == 'GROUP' and n.node_tree
-                 and n.node_tree.name in {'Foundry Visibility', 'Foundry Visibiliity'}), None)
+                 and (n.node_tree.name in group_names
+                      or n.node_tree.get('foundry_simple_emission_source_name') in group_names)), None)
     if node is None:
-        group = add_node_from_resources('shared_nodes', 'Foundry Visibility')
-        if group is None:
+        group = add_node_from_resources('shared_nodes', group_names[0])
+        if group is None and len(group_names) > 1:
             # The bundled library currently spells the group with an extra i.
-            group = add_node_from_resources('shared_nodes', 'Foundry Visibiliity')
+            group = add_node_from_resources('shared_nodes', group_names[1])
         if group is None:
-            raise ValueError('Foundry Visibility is missing from shared_nodes.blend')
+            raise ValueError(f'{group_names[0]} is missing from shared_nodes.blend')
         node = tree.nodes.new('ShaderNodeGroup')
         node.node_tree = group
-        node.label = 'Foundry Visibility'
+        node.label = group_names[0]
     surface = output.inputs['Surface']
     if not surface.is_linked or surface.links[0].from_node != node:
         upstream = node.inputs['Shader'].links[0].from_socket if node.inputs['Shader'].is_linked else None
@@ -6302,13 +6565,24 @@ def material_add_visibility(material, *, arrange_nodes=True):
     for link in tuple(invisible.links):
         tree.links.remove(link)
     invisible.default_value = True
+    from .rendering.material_lighting import configure_material
+    configure_material(material)
     if arrange_nodes:
         arrange(tree)
     return node
 
 
-def update_foundry_material(material, game=None, *, arrange_nodes=True):
+def update_foundry_material(material, game=None, *, arrange_nodes=True, group_override=None):
     """Insert the shared Foundry Node and reset all material overrides."""
+    if material.get('foundry_area_light_source_material'):
+        # Refreshing this preview would restore surface illumination alongside
+        # its generated lights. Restore surface emission before rebuilding.
+        return next((node for node in material.node_tree.nodes if node.type in {'GROUP', 'EMISSION'}), None)
+    if material.get('foundry_simple_emission_material'):
+        # This preview deliberately contains only Emission -> Output.
+        return next((node for node in material.node_tree.nodes if node.type == 'EMISSION'), None)
+    if material.get('foundry_simple_bsdf_material'):
+        return next((node for node in material.node_tree.nodes if node.type == 'BSDF_PRINCIPLED'), None)
     if (getattr(material.nwo, 'SpecialMaterial', False)
             or getattr(material.nwo, 'ConventionMaterial', False)):
         return material_add_visibility(material, arrange_nodes=arrange_nodes)
@@ -6334,18 +6608,23 @@ def update_foundry_material(material, game=None, *, arrange_nodes=True):
                 if source is not None:
                     tree.links.new(source, target)
         tree.nodes.remove(legacy)
-    outputs = [n for n in tree.nodes if n.type == 'OUTPUT_MATERIAL']
+    outputs = [n for n in tree.nodes if n.type == 'OUTPUT_MATERIAL'
+               and n.target in {'ALL', 'EEVEE'} and not n.get('foundry_cycles_output')]
     output = next((n for n in outputs if n.is_active_output), None)
     if output is None:
         output = outputs[0] if outputs else tree.nodes.new('ShaderNodeOutputMaterial')
     node = next((n for n in tree.nodes if n.type == 'GROUP' and n.node_tree
-                 and n.node_tree.name == 'Foundry Node'), None)
+                 and (n.node_tree.name == 'Foundry Node'
+                      or n.node_tree.get('foundry_simple_emission_source_name') == 'Foundry Node'
+                      or n.node_tree.get('foundry_h2_source_group') == 'Foundry Node')), None)
     if node is None:
-        group = add_node_from_resources('shared_nodes', 'Foundry Node')
+        group = group_override or add_node_from_resources('shared_nodes', 'Foundry Node')
         if group is None:
             raise ValueError('Foundry Node is missing from shared_nodes.blend')
         node = tree.nodes.new('ShaderNodeGroup')
         node.node_tree = group
+    elif group_override is not None:
+        node.node_tree = group_override
     surface = output.inputs['Surface']
     if not surface.is_linked or surface.links[0].from_node != node:
         upstream = node.inputs['Shader'].links[0].from_socket if node.inputs['Shader'].is_linked else None
@@ -6404,6 +6683,8 @@ def update_foundry_material(material, game=None, *, arrange_nodes=True):
                 for link in tuple(socket.links):
                     tree.links.remove(link)
                 socket.default_value = True
+    from .rendering.material_lighting import configure_material
+    configure_material(material)
     if arrange_nodes:
         arrange(tree)
     return node
@@ -6473,7 +6754,7 @@ def update_foundry_mesh(mesh, game=None, *, arrange_nodes=True, update_materials
             for props in (mesh.nwo.face_props, *(mat.nwo.material_props for mat in mesh.materials if mat is not None))
             for prop in props)
         if needs_patch_area:
-            from .lighting_preview import patch_areas
+            from .rendering.lighting_preview import patch_areas
             values['foundry_emissive_area'] = patch_areas(mesh, values, WU_SCALAR * get_unit_conversion_factor(bpy.context))
         changed = False
         for name in ('foundry_two_sided', 'foundry_invisible', 'foundry_lightmap_only',
@@ -6555,8 +6836,6 @@ class ExportCollection:
             case 'exclude':
                 self.non_export = True
 
-        for ob in collection.objects:
-            ob.nwo.export_collection = collection.name
 
     def inherit(self, parent_export_collection):
         if parent_export_collection.region is not None and self.region is None:
@@ -6572,17 +6851,25 @@ class ExportCollection:
         self.non_export = self.non_export or other.non_export
 
 def create_parent_mapping(context):
+    collection_map, object_collections = export_collection_scope(context.scene)
     for ob in bpy.data.objects:
-        ob.nwo.export_collection = ""
-
-    collection_map: dict[str: ExportCollection] = {}
-    for collection in context.scene.collection.children:
-        recursive_parent_mapper(collection, collection_map, None)
-            
+        ob.nwo.export_collection = object_collections.get(ob, "")
     return collection_map
 
-def recursive_parent_mapper(collection: bpy.types.Collection, collection_map: dict[str: ExportCollection], parent_export_collection: ExportCollection | None):
+
+def export_collection_scope(scene):
+    """Resolve export collection membership and inheritance without writing to objects."""
+    collection_map: dict[str, ExportCollection] = {}
+    object_collections = {}
+    for collection in scene.collection.children:
+        recursive_parent_mapper(collection, collection_map, object_collections, None)
+    return collection_map, object_collections
+
+
+def recursive_parent_mapper(collection: bpy.types.Collection, collection_map: dict[str, ExportCollection],
+                            object_collections, parent_export_collection: ExportCollection | None):
     export_collection = ExportCollection(collection)
+    object_collections.update((ob, collection.name) for ob in collection.objects)
     if parent_export_collection is not None:
         export_collection.inherit(parent_export_collection)
 
@@ -6590,10 +6877,11 @@ def recursive_parent_mapper(collection: bpy.types.Collection, collection_map: di
         collection_map[collection.name].merge(export_collection)
     else:
         collection_map[collection.name] = export_collection
-            
+
     for child in collection.children:
-        recursive_parent_mapper(child, collection_map, export_collection)
-        
+        recursive_parent_mapper(child, collection_map, object_collections, export_collection)
+
+
 def reduce_suffix(name: str) -> str:
     """Reduce Blender's .00X suffix by 1, or strip it if .001"""
     m = re.match(r"^(.*)\.(\d{3})$", name)
@@ -6623,11 +6911,12 @@ def is_child_of_any(potential_child, parents):
     
     return False
 
-def recursive_parentage(ob, collection_map):
+def recursive_parentage(ob, collection_map, object_scope=None):
     if ob.parent:
-        return recursive_parentage(ob.parent, collection_map)
-        
-    return ignore_for_export_fast_no_frame(ob, collection_map, ob)
+        return recursive_parentage(ob.parent, collection_map, object_scope)
+
+    return ((object_scope is not None and ob not in object_scope)
+            or ignore_for_export_fast_no_frame(ob, collection_map, ob))
 
 def ignore_for_export_fast_no_frame(ob, collection_map, instancer):
     nwo = ob.nwo
@@ -6645,7 +6934,15 @@ def ignore_for_export_fast_no_frame(ob, collection_map, instancer):
     
     return False
 
-def ignore_for_export_fast(ob, collection_map, instancer_parent):
+def ignore_for_export_fast(ob, collection_map, instancer_parent, object_scope=None):
+    if object_scope is not None:
+        # A generated instance is selected and hidden through its scene instancer.
+        scope_object = ob if instancer_parent is None else instancer_parent.original
+        if scope_object not in object_scope:
+            return True
+        if scope_object.parent and recursive_parentage(scope_object.parent, collection_map, object_scope):
+            return True
+
     nwo = ob.nwo
     if not nwo.export_this:
         return True
@@ -6681,7 +6978,7 @@ class AnimationStateType(Enum):
     OBJECT_FUNCTION_OVERLAY = 4
 
 class AnimationName:
-    def __init__(self, name: str):
+    def __init__(self, name: str, *, game: str = ''):
         self.data_name = name.replace(":", " ")
         self.tag_name = name.replace(" ", ":")
         self.valid = False
@@ -6699,11 +6996,11 @@ class AnimationName:
         self.custom = False
         self.stance = False
 
-        self._parse(name)
+        self._parse(name, game)
         if not self.valid and not self.custom:
             print_warning(f"Invalid animation name: {name!r}. Keeping the original name.")
 
-    def _parse(self, name: str):
+    def _parse(self, name: str, game: str = ''):
         
         tokens = list(tokenise(name))
         if not tokens:
@@ -6770,6 +7067,9 @@ class AnimationName:
                 self.direction = source_tokens[-2]
                 self.region = source_tokens[-1]
                 source_tokens = source_tokens[:-2]
+
+        if game in {'halo1', 'halo2', 'halo3', 'halo3odst'} and len(source_tokens) > 4:
+            return  # Legacy graphs have no animation-set level.
 
         # Expand the abbreviated source name to the mode / weapon class /
         # weapon type / set / state layout used by the animation graph.
@@ -6898,53 +7198,61 @@ def hide_from_rays(ob: bpy.types.Object):
 def make_halo_emissive(data: bpy.types.Mesh, primary_scale="", secondary_scale="", color_node_tree=None, strength_node_tree=None, gobo_image=None, intensity_from_power=False):
     pass
 
-def make_blender_light(data: bpy.types.Light):
-    if data.type == 'SUN':
-        return
-
-    data.use_custom_distance = False
-    if get_game() in {'halo3', 'halo3odst'}:
-        kind = data.nwo.light_source_type
-        if kind == 'SPOT':
-            data.type = 'SPOT'
-            data.spot_size = data.nwo.light_cone_angle
-            data.spot_blend = max(0.0, min(1.0, 1 - data.nwo.light_hotspot_angle / max(data.spot_size, 1e-8)))
-        if data.nwo.light_preview_model == 'H3_DYNAMIC':
-            units = 3.048 * get_import_scale(bpy.context)
-            data.energy = data.nwo.light_intensity * 4 * math.pi * units ** 2
-        else:
-            data.energy = calc_light_energy(data, data.nwo.light_intensity, get_import_scale(bpy.context))
-    else:
-        data.energy = calc_light_energy(data, data.nwo.light_intensity, get_import_scale(bpy.context))
-    tree = data.node_tree
-    tree.nodes.clear()
-    
-    emission = tree.nodes.new('ShaderNodeEmission')
-    output = tree.nodes.new('ShaderNodeOutputLight')
-    
-    emission.location = (0, 0)
-    output.location = (200, 0)
-
-    tree.links.new(emission.outputs[0], output.inputs[0])
+def make_blender_light(data: bpy.types.Light, *, ob=None):
+    from .rendering.light_conversion import configure_blender_light
+    configure_blender_light(data, ob)
+    if data.get('foundry_h2_specular_light') is not None:
+        from .tags.halo2_light import remove_specular
+        remove_specular(data)
     
     
-def make_halo_light(data: bpy.types.Light, primary_scale="", secondary_scale="", color_node_tree=None, strength_node_tree=None, gobo_image=None, intensity_from_power=False, *, game=None, model=None) -> bpy.types.Node:
-    
+def make_halo_light(data: bpy.types.Light, primary_scale="", secondary_scale="", color_node_tree=None, strength_node_tree=None, gobo_image=None, intensity_from_power=False, *, game=None, model=None, group_override=None, new_import=False) -> bpy.types.Node:
+    if data.get('foundry_h2_specular_light') is not None:
+        from .tags.halo2_light import remove_specular
+        remove_specular(data)
     game = game or get_game()
     h3 = game in {'halo3', 'halo3odst'}
-    if data.type == 'SUN' and not h3:
-        return
+    corinth = game in {'halo4', 'halo2a'}
+    legacy_sun = data.type == 'SUN' and not (h3 or corinth)
     
     # data.use_nodes = True
     data.use_custom_distance = True
     tree = data.node_tree
-    tree.nodes.clear()
+    # A normal Blender emission can feed the Halo color/strength unchanged.
+    # Keep its upstream animation and textures when converting explicitly.
+    original_inputs = None
+    if intensity_from_power:
+        from .rendering.light_conversion import socket_value
+        output = next((n for n in tree.nodes if n.type == 'OUTPUT_LIGHT' and n.is_active_output), None)
+        emission = output.inputs[0].links[0].from_node if output and output.inputs[0].is_linked else None
+        if emission is not None and emission.type == 'EMISSION':
+            original_inputs = {name: socket_value(emission.inputs[name]) for name in ('Color', 'Strength')}
+            for old in tuple(tree.nodes):
+                if old.type == 'OUTPUT_LIGHT' or old == emission:
+                    tree.nodes.remove(old)
+    if original_inputs is None:
+        tree.nodes.clear()
     light_node = tree.nodes.new('ShaderNodeGroup')
-    light_node.node_tree = add_node_from_resources("shared_nodes", 'Halo Light')
+    if group_override is not None:
+        light_node.node_tree = group_override
+    elif legacy_sun:
+        from .rendering.light_conversion import directional_group
+        light_node.node_tree = directional_group()
+    elif corinth:
+        from .rendering.corinth_lighting import node_group
+        # The new H4 model is only selected when an importer creates a light.
+        # Normal conversions retain the previous model; no update path exists.
+        light_node.node_tree = node_group(game if new_import else None)
+    else:
+        light_node.node_tree = add_node_from_resources("shared_nodes", 'Halo Light')
     
     output_node = tree.nodes.new('ShaderNodeOutputLight')
     
     tree.links.new(input=output_node.inputs[0], output=light_node.outputs[0])
+    if original_inputs is not None:
+        from .rendering.light_conversion import connect
+        for name, value in original_inputs.items():
+            connect(tree, value, light_node.inputs[name])
     
     if color_node_tree is not None:
         color_node = tree.nodes.new('ShaderNodeGroup')
@@ -6978,7 +7286,22 @@ def make_halo_light(data: bpy.types.Light, primary_scale="", secondary_scale="",
     scale = get_import_scale(bpy.context)
     
     if intensity_from_power:
-        data.nwo.light_intensity = calc_light_intensity(data, scale)
+        if h3 and data.nwo.light_preview_model == 'H3_DYNAMIC':
+            data.nwo.light_intensity = data.energy / (1 if data.type == 'SUN' else 4 * math.pi * (3.048 * scale) ** 2)
+        else:
+            data.nwo.light_intensity = calc_light_intensity(data, scale)
+
+    if legacy_sun:
+        data.energy = 1
+        data.use_custom_distance = False
+        arrange(tree)
+        return light_node
+
+    if corinth:
+        from .rendering.corinth_lighting import configure
+        configure(data, light_node)
+        arrange(tree)
+        return light_node
     
     # data.energy = 10 * (scale ** 2)
     if is_corinth():
@@ -6989,8 +7312,9 @@ def make_halo_light(data: bpy.types.Light, primary_scale="", secondary_scale="",
     data.use_custom_distance = True
     data.cutoff_distance = data.nwo.light_far_attenuation_end
 
-    from .lighting_preview import configure_light
+    from .rendering.lighting_preview import configure_light
     configure_light(data, light_node, game, model)
+    arrange(tree)
 
     return light_node
     
@@ -7008,12 +7332,14 @@ class ExportObject:
         self.material_slots = None
         self.vertex_groups = None
         self.eval_ob = None
+        self.mesh_bounds = None
         self.empty_display_type = ""
         self.pose = None
         self.empty_display_size = 1
         self.invert_topology = False
         self.for_pca = False
         self.pca_animations = []
+        self.pca_source_keys = None
         self.modifiers = tuple()
         self.transform: Matrix = None
         self.collection_region = ""
@@ -7219,6 +7545,11 @@ def clear_constraints(id):
         id.constraints.remove(con)
         
 def get_scene_props():
+    # A standalone Live View scene has its own project and coordinate settings,
+    # even when the blend contains an asset's designated main scene.
+    current = bpy.context.scene
+    if current is not None and current.nwo.get('game_view_scene', False):
+        return current.nwo
     for s in bpy.data.scenes:
         if s.nwo.is_main_scene:
             return s.nwo

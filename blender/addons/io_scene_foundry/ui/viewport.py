@@ -6,7 +6,7 @@ from ..icons import get_icon_id
 
 from ..tools.instance_proxies import coacd_property_annotations, draw_coacd_settings, run_coacd
 from ..tools.property_apply import apply_prefix, apply_props_material
-from .. import utils
+from .. import object_type_defaults, utils
 from ..game_capabilities import mesh_type_supported, marker_type_supported
 
 from ..constants import VALID_MESHES 
@@ -392,11 +392,8 @@ class NWO_OT_ApplyTypeMesh(bpy.types.Operator):
                         self.report({'ERROR'}, f"CoACD generated no hulls for {ob.name}.")
                         return {'CANCELLED'}
                     decomposition[ob] = parts
-            except ImportError:
-                self.report(
-                    {'ERROR'},
-                    "CoACD module not found. Please rebuild the extension with build_extension.py"
-                )
+            except ImportError as error:
+                self.report({'ERROR'}, str(error))
                 return {'CANCELLED'}
             except Exception as e:
                 self.report({'ERROR'}, f"Physics decomposition failed: {e}")
@@ -423,12 +420,13 @@ class NWO_OT_ApplyTypeMesh(bpy.types.Operator):
                 if apply_materials and self.apply_material:
                     apply_props_material(converted_ob, material)
 
-                converted_ob.select_set(False)
+                if self.convert_mesh == "convex_hull":
+                    utils.to_convex_hull(converted_ob)
+                elif self.convert_mesh == "bounding_box":
+                    utils.to_bounding_box(converted_ob)
 
-            if self.convert_mesh == "convex_hull":
-                utils.to_convex_hull(ob)
-            elif self.convert_mesh == "bounding_box":
-                utils.to_bounding_box(ob)
+                object_type_defaults.apply(converted_ob, mesh_type)
+                converted_ob.select_set(False)
 
         self.report(
             {"INFO"},
@@ -461,6 +459,7 @@ class NWO_OT_ApplyTypeMeshSingle(NWO_OT_ApplyTypeMesh):
         if apply_materials:
             apply_props_material(ob, material)
 
+        object_type_defaults.apply(ob, mesh_type)
         return {"FINISHED"}
 
 class NWO_MT_PIE_ApplyTypeMarker(bpy.types.Menu):
@@ -573,7 +572,7 @@ class NWO_OT_ApplyTypeMarker(bpy.types.Operator):
         if asset_type in {'scenario', 'resource'}:
             for kind, label, icon in (('decal', 'Decal', 'marker'), ('decorator', 'Decorator', 'decorator'),
                                       ('player_start', 'Player Starting Location', 'marker'), ('cutscene_flag', 'Cutscene Flag', 'marker'),
-                                      ('scenario_object', 'Scenario Object', 'scenario')):
+                                      ('scenario_object', 'Scenario Object', 'scenario'), ('cubemap', 'Cubemap Point', 'cubemap')):
                 index += 1
                 items.append(utils.nwo_enum(kind, label, '', icon, index))
         return [item for item in items if marker_type_supported(item[0], utils.get_game(), asset_type)]
@@ -620,6 +619,9 @@ class NWO_OT_ApplyTypeMarker(bpy.types.Operator):
             case "airprobe":
                 marker_type = "_connected_geometry_marker_type_airprobe"
                 display = 'SPHERE'
+            case 'cubemap':
+                marker_type = '_connected_geometry_marker_type_cubemap'
+                display = 'CUBE'
             case "envfx":
                 marker_type = "_connected_geometry_marker_type_envfx"
             case "lightcone":
@@ -647,6 +649,9 @@ class NWO_OT_ApplyTypeMarker(bpy.types.Operator):
             ob.select_set(True)
             nwo = ob.nwo
             nwo.marker_type = marker_type
+            object_type_defaults.apply(ob, marker_type)
+            if self.m_type == 'cubemap' and ob.type == 'EMPTY' and utils.get_prefs().apply_empty_display:
+                ob.empty_display_type = display_type
             apply_prefix(ob, self.m_type, prefix_setting)
             ob.select_set(False)
 
@@ -671,6 +676,7 @@ class NWO_OT_ApplyTypeMarkerSingle(NWO_OT_ApplyTypeMarker):
         ob = context.object
         nwo = ob.nwo
         nwo.marker_type, display_type = self.get_marker_type()
+        object_type_defaults.apply(ob, nwo.marker_type)
         if apply_display and display_type:
             ob.empty_display_type = display_type
         apply_prefix(ob, self.m_type, prefix_setting)
@@ -764,7 +770,7 @@ def collection_context(self, context):
             first_part = 'Layer Collection : ' if is_scenario else 'Permutation Collection : '
             layout.label(text=first_part + coll.nwo.permutation)
 
-        layout.menu("NWO_MT_ApplyCollectionMenu", text="Set Halo Collection", icon_value=get_icon_id("collection"))
+        layout.menu("NWO_MT_ApplyCollectionMenu", text="Set Halo Collection", icon_value=get_icon_id("collection_creator"))
         layout.operator("nwo.open_linked_collection", icon='BLENDER')
 
 def add_halo_join(self, context):
@@ -774,6 +780,11 @@ def add_halo_join(self, context):
 def add_make_meshes_editable(self, context):
     self.layout.operator("nwo.make_meshes_editable", icon='MESH_DATA')
     
+def add_decorator_cloud_button(self, context):
+    if utils.poll_ui(('scenario', 'resource')):
+        self.layout.operator('nwo.create_decorator_cloud', icon='OUTLINER_OB_POINTCLOUD')
+
+
 def add_halo_scale_model_button(self, context):
     self.layout.operator(
         "nwo.add_scale_model",

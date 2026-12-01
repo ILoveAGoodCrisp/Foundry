@@ -15,6 +15,7 @@ from mathutils import Matrix, Quaternion, Vector, bvhtree
 import numpy as np
 
 from ..constants import LIGHTMAP_ADDITIVE_TRANSPARENCY_COLOR, LIGHTMAP_ANALYTICAL_LIGHT_ABSORB, LIGHTMAP_CHART_GROUP_INDEX, LIGHTMAP_IGNORE_DEFAULT_RESOLUTION_SCALE, LIGHTMAP_LIGHTING_FROM_BOTH_SIDES, LIGHTMAP_NORMAL_LIGHT_ABSORD, LIGHTMAP_RESOLUTION_SCALE, LIGHTMAP_TRANSLUCENCY_TINT_COLOR, LIGHTMAP_TRANSPARENCY_OVERRIDE, WU_SCALAR, face_prop_game_supported
+from ..constants import PREFAB_NORMAL_SOURCE
 
 from ..tools.append_foundry_materials import add_special_materials
 
@@ -517,6 +518,8 @@ class Instance:
         instance.not_block_aoe = record.not_block_aoe
         instance.decal = record.decal
         instance.imposter_transition = record.imposter_transition
+        instance.fade_pixels_start = getattr(record, 'fade_pixels_start', 0)
+        instance.fade_pixels_end = getattr(record, 'fade_pixels_end', 0)
         instance.pathfinding = PathfindingPolicy(record.pathfinding)
         instance.lightmapping = LightmappingPolicy(record.lightmapping)
         instance.imposter = ImposterPolicy(record.imposter)
@@ -537,8 +540,11 @@ class Instance:
         else:
             ob = self.definition.blender_render.copy()
         ob.name = utils.any_partition(self.name, "__(")
-        ob.matrix_world = import_transform.object_matrix(self.matrix)
-        ob.scale = Vector.Fill(3, self.scale)
+        # Copies are still unlinked here. Assigning scale separately leaves
+        # matrix_world stale until a dependency-graph update; recentering then
+        # composes from the unscaled matrix and overwrites the native scale.
+        ob.matrix_world = (import_transform.object_matrix(self.matrix)
+                           @ Matrix.Diagonal((self.scale, self.scale, self.scale, 1)))
         nwo = ob.nwo
         from .source_shapes_blender import has_source_shapes, INSTANCE_NAME
         if ob.type == 'MESH' and has_source_shapes(ob.data):
@@ -569,6 +575,8 @@ class Instance:
         nwo.poop_imposter_brightness = self.imposter_brightness
         nwo.poop_imposter_transition_distance = self.imposter_transition * (1 / WU_SCALAR)
         nwo.poop_imposter_transition_distance_auto = self.imposter_transition <= 0
+        nwo.poop_fade_pixels_start = self.fade_pixels_start
+        nwo.poop_fade_pixels_end = self.fade_pixels_end
         nwo.poop_lightmap_resolution_scale = self.lightmap_res
         
         # Large render-only sky meshes can fail Tool's plane-through-point
@@ -674,6 +682,7 @@ class EnvironmentObject:
         self.scale = record.scale
         self.reference = record.definition
         self.variant = record.variant
+        self.unique_id = record.unique_id
         
     def to_object(self):
         if self.reference is None or not Path(self.reference.Filename).exists():
@@ -686,6 +695,8 @@ class EnvironmentObject:
         ob.nwo.marker_type = '_connected_geometry_marker_type_game_instance'
         ob.nwo.marker_game_instance_tag_name = self.reference.RelativePathWithExtension
         ob.nwo.marker_game_instance_tag_variant_name = self.variant
+        from ..environment_object_ids import remember
+        remember(ob, self.unique_id)
         
         return ob
          
@@ -945,6 +956,8 @@ class Ragdoll(Constraint):
         super().__init__(element, nodes)
         self.min_twist = element.SelectField("min twist").Data
         self.max_twist = element.SelectField("max twist").Data
+        minimum = element.SelectField("min cone")
+        self.min_cone = minimum.Data if minimum is not None else 0.0
         self.cone = element.SelectField("max cone").Data
         self.min_plane = element.SelectField("min plane").Data
         self.max_plane = element.SelectField("max plane").Data
@@ -953,6 +966,7 @@ class Ragdoll(Constraint):
         nwo.physics_constraint_type = "_connected_geometry_marker_type_physics_socket_constraint"
         nwo.havok_constraint_type = 'hkNodeRagDollConstraint'
         nwo.physics_constraint_uses_limits = True
+        nwo.cone_angle_minimum = radians(self.min_cone)
         nwo.cone_angle = radians(self.cone)
         nwo.plane_constraint_minimum = radians(self.min_plane)
         nwo.plane_constraint_maximum = radians(self.max_plane)
@@ -1108,10 +1122,8 @@ class Box(Shape):
             setattr(result, name, getattr(record, name))
         result.translation = Vector(record.translation) * 100
         result.width, result.length, result.height = ((v + record.radius) * 200 for v in record.half_extents)
-        ii, ij, ik = record.axes[0]
-        ji, jj, jk = record.axes[1]
-        ki, kj, kk = record.axes[2]
-        rotation = cls.calculate_box_rotation(ii, ik, ij, ji, jj, jk, ki, kj, kk)
+        # The stored I/J/K vectors are the columns of the local shape basis.
+        rotation = Matrix(record.axes).transposed().to_quaternion()
         result.matrix = Matrix.LocRotScale(result.translation, rotation, Vector((result.width, result.length, result.height)))
         return result
 
@@ -1379,7 +1391,9 @@ class RigidBody:
             shape.ob.data.materials.append(render_mat)
             shape.ob.data.nwo.mesh_type = "_connected_geometry_mesh_type_physics"
             if shape.material is not None:
-                shape.ob.nwo.global_material = shape.material.name
+                shape.ob.nwo.global_material = getattr(shape.material, 'global_material', '') or shape.material.name
+                shape.ob.nwo.physics_material_name = shape.material.name
+                shape.ob.nwo.physics_material_override_global = False
             
     def setup_havok_props(self, shape: Shape):
         nwo = shape.ob.nwo
@@ -2697,12 +2711,14 @@ class Material:
         result = cls.__new__(cls)
         result.for_bsp = for_bsp
         result.index = record.index
-        result.name = record.render_method.ShortName
+        result.name = (record.render_method.ShortName if record.render_method is not None
+                       else f'missing_shader_{record.index}')
         permutation = getattr(record, 'shader_permutation', None)
         if permutation:
             result.name += f' permutation {permutation}'
         result.new = not bool(bpy.data.materials.get(result.name, 0))
-        result.shader_path = record.render_method.RelativePathWithExtension
+        result.shader_path = (record.render_method.RelativePathWithExtension
+                              if record.render_method is not None else '')
         result.emissive_index = record.emissive_index
         result.lm_res = int(record.lightmap_resolution)
         result.lm_transparency = record.additive_transparency
@@ -2754,6 +2770,10 @@ class IndexBuffer:
                 for subpart in mesh.subparts:
                     start = subpart.index_start
                     count = subpart.index_count
+                    # BSP mappings address the original triangle buffer, even
+                    # when material spans are visited out of buffer order.
+                    if self.index_layout == IndexLayoutType.TRIANGLE_LIST:
+                        idx = start // 3
                     list_indices = list(self._get_indices(start, count))
                     indices = [list_indices[n:n+3] for n in range(0, len(list_indices), 3) if len(list_indices[n:n+3]) == 3]
                     for i in indices:
@@ -2763,6 +2783,8 @@ class IndexBuffer:
                 for subpart in subparts:
                     start = subpart.index_start
                     count = subpart.index_count
+                    if self.index_layout == IndexLayoutType.TRIANGLE_LIST:
+                        idx = start // 3
                     list_indices = list(self._get_indices(start, count))
                     indices = [list_indices[n:n+3] for n in range(0, len(list_indices), 3) if len(list_indices[n:n+3]) == 3]
                     for i in indices:
@@ -3871,6 +3893,13 @@ class Mesh:
 
         mesh.from_pydata(positions, [], indices)
 
+        prefab_normal_source_base = getattr(self, 'prefab_normal_source_base', None)
+        if prefab_normal_source_base is not None:
+            corners = np.empty(len(mesh.loops), dtype=np.int32)
+            mesh.loops.foreach_get('vertex_index', corners)
+            attribute = mesh.attributes.new(PREFAB_NORMAL_SOURCE, 'INT', 'CORNER')
+            attribute.data.foreach_set('value', corners + idx_start + prefab_normal_source_base)
+
         if getattr(self, 'source_vertex_keys', ()):
             from .source_shapes_blender import store_source_shapes
             store_source_shapes(mesh, self.source_shape_names, self.source_vertex_keys, idx_start)
@@ -4017,6 +4046,8 @@ class Mesh:
             # A compiled plane can contain opposing fragments of one authored
             # polygon. Keep its identity only while repairing the import.
             mapped_planes = [set() for _ in mesh.polygons]
+            mapped_surfaces = ([set() for _ in mesh.polygons]
+                               if isinstance(collision_info, StructureCollision) else None)
             
             for mapping in surface_triangle_mapping:
                 surf = mapping.surface
@@ -4032,6 +4063,9 @@ class Mesh:
                     plane = getattr(surf, 'plane_index', -1)
                     if plane >= 0:
                         mapped_planes[idx].add(plane)
+                    surface_index = getattr(surf, 'index', -1)
+                    if mapped_surfaces is not None and surface_index >= 0:
+                        mapped_surfaces[idx].add(surface_index)
 
                     if surf.slip_surface:
                         slip_mask[idx] = 1
@@ -4084,6 +4118,11 @@ class Mesh:
                 plane_attribute = mesh.attributes.get('.foundry_collision_plane') or mesh.attributes.new('.foundry_collision_plane','INT','FACE')
                 plane_attribute.data.foreach_set('value', [next(iter(values)) if len(values)==1 else -1
                                                          for values in mapped_planes])
+            if mapped_surfaces is not None and any(mapped_surfaces):
+                surface_attribute = (mesh.attributes.get('.foundry_collision_surface')
+                                     or mesh.attributes.new('.foundry_collision_surface', 'INT', 'FACE'))
+                surface_attribute.data.foreach_set('value', [next(iter(values)) if len(values)==1 else -1
+                                                            for values in mapped_surfaces])
 
         # for subpart in water_subparts:
         #     subpart.remove(ob, self.tris)
@@ -4094,7 +4133,14 @@ class Mesh:
             # faces instead of replacing overlaps with geometry face flags.
             from .source_shapes_blender import has_source_shapes
             if not getattr(self, 'preserve_overlapping_faces', False) and not has_source_shapes(mesh):
-                utils.set_two_sided(mesh, is_io, orient_two_sided=not is_bsp_geometry)
+                source_winding = getattr(self, 'source_winding', None)
+                if source_winding is None:
+                    utils.set_two_sided(mesh, is_io, orient_two_sided=not is_bsp_geometry)
+                else:
+                    utils.set_two_sided(
+                        mesh, is_io, orient_two_sided=True, vertex_normals=normals,
+                        source_winding=lambda face: source_winding(
+                            tuple(idx_start + i for i in face.vertices)))
             utils.apply_loop_normals(mesh)
             # utils.loop_normal_magic(mesh)
             
@@ -4275,7 +4321,7 @@ class MarkerGroup:
         for e in element.SelectField("markers").Elements:
             self.markers.append(Marker(e, nodes, regions))
             
-    def to_blender(self, armature: bpy.types.Object, collection: bpy.types.Collection, size_factor: float, allowed_region_permutations: set, *, target_scale_is_radius=True):
+    def to_blender(self, armature: bpy.types.Object, collection: bpy.types.Collection, size_factor: float, allowed_region_permutations: set, *, target_scale_is_radius=True, explicit_empty_permutations=False):
         # Find duplicate markers
         objects = []
         skip_markers = []
@@ -4283,7 +4329,9 @@ class MarkerGroup:
             if marker in skip_markers: continue
             for marker2 in self.markers:
                 if marker2 == marker: continue
-                if marker.region and marker.region == marker2.region and marker.translation == marker2.translation and marker.rotation == marker2.rotation:
+                if (marker.region and marker.region == marker2.region
+                        and marker.translation == marker2.translation and marker.rotation == marker2.rotation
+                        and (target_scale_is_radius or marker.scale == marker2.scale)):
                     marker.linked_to.append(marker2)
                     skip_markers.append(marker2)
                     
@@ -4308,25 +4356,31 @@ class MarkerGroup:
                     marker.permutation_type = "include"
                     marker.permutations = [marker.permutation.name]
                 else:
-                    marker.permutations = [marker.permutation.name]
+                    # The merged marker covers every permutation in this
+                    # region, so there is nothing to exclude.
+                    marker.permutation_type = "exclude"
+                    marker.permutations = []
+
+                if explicit_empty_permutations:
+                    included = set(marker.permutations)
+                    if marker.permutation_type == 'exclude':
+                        included = {p.name for p in marker.region.permutations} - included
+                    if any(p.name in included and (p.mesh_index < 0 or not p.mesh_count)
+                           for p in marker.region.permutations):
+                        # Reach Tool discovers empty permutations from explicit
+                        # includes. An exclusion alone cannot declare them.
+                        marker.permutation_type = 'include'
+                        marker.permutations = [p.name for p in marker.region.permutations if p.name in included]
                     
-            if allowed_region_permutations:
-                skip = False
-                if marker.permutation_type == "include":
-                    for perm in marker.permutations:
-                        region_perm = tuple((marker.region.name, perm))
-                        if region_perm in allowed_region_permutations:
-                            break
-                    else:
-                        skip = True
-                else: # exclude
-                    for perm in marker.permutations:
-                        region_perm = tuple((marker.region.name, perm))
-                        if region_perm in allowed_region_permutations:
-                            skip = True
-                            break
-            
-                if skip:
+            if allowed_region_permutations and marker.region:
+                # A multi-state selection can contain both an excluded and an
+                # included permutation. Keep the marker if any selected part
+                # uses it, without changing its authored membership.
+                permutations = set(marker.permutations)
+                if marker.permutation_type == "exclude":
+                    permutations = {p.name for p in marker.region.permutations} - permutations
+                if not any((marker.region.name, perm) in allowed_region_permutations
+                           for perm in permutations):
                     continue
             
             ob = bpy.data.objects.new(name=self.name, object_data=None)
@@ -4345,6 +4399,8 @@ class MarkerGroup:
 
             nwo = ob.nwo
             nwo.marker_type = self.type.name
+            if not target_scale_is_radius:
+                nwo.marker_scale = marker.scale
             
             nwo.marker_uses_regions = marker.uses_regions
             if marker.uses_regions:
@@ -4371,6 +4427,18 @@ class MarkerGroup:
     
 def get_blender_material(name, shader_path=""):
     mat = bpy.data.materials.get(name)
+    if shader_path:
+        key = shader_path.replace('/', '\\').casefold()
+        project = utils.get_project()
+        game = project.game if project is not None else ''
+        def matches(material):
+            return (material.nwo.shader_path.replace('/', '\\').casefold() == key
+                    and material.get('foundry_source_game', game) == game
+                    and not material.get('foundry_mcc_material_override'))
+        if mat is None or not matches(mat):
+            # Different games often call their visor material simply "visor".
+            # A basename collision must not reuse another game's shader.
+            mat = next((m for m in bpy.data.materials if matches(m)), None)
     if not mat:
         if name == '+sky' or name == '+seamsealer' or name == "+seam":
             add_special_materials('h4' if utils.is_corinth() else 'reach', 'scenario')
@@ -4378,6 +4446,8 @@ def get_blender_material(name, shader_path=""):
         else:
             mat = bpy.data.materials.new(name)
             mat.nwo.shader_path = shader_path
+            if shader_path:
+                mat['foundry_source_game'] = game
         
     return mat
 

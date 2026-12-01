@@ -6,7 +6,7 @@ import bpy
 from mathutils import Matrix, Vector
 
 from .. import utils
-from ..camera_fov import H3_CAMERA_GAMES, observer_hfov_from_render_hfov, render_hfov_from_observer_hfov
+from ..game.camera_fov import H3_CAMERA_GAMES, observer_hfov_from_render_hfov, render_hfov_from_observer_hfov
 
 
 CAMERA_SYNC_NAME = utils.CAMERA_SYNC_DEBUG_NAME
@@ -252,6 +252,23 @@ def viewport_region_3d(context: bpy.types.Context) -> bpy.types.RegionView3D:
     return space.region_3d
 
 
+def view_camera(context: bpy.types.Context) -> bpy.types.Object | None:
+    """Camera shown by this viewport, including its local camera override."""
+    return context.space_data.camera if context.space_data.use_local_camera else context.scene.camera
+
+
+def resolve_camera_target(context: bpy.types.Context, target: str) -> str:
+    if target != 'AUTO':
+        return target
+    return 'CAMERA' if viewport_region_3d(context).view_perspective == 'CAMERA' else 'VIEWPORT'
+
+
+def active_view_camera_state(context: bpy.types.Context) -> CameraState:
+    if resolve_camera_target(context, 'AUTO') == 'CAMERA':
+        return scene_camera_state(context, camera=view_camera(context))
+    return viewport_camera_state(context)
+
+
 def camera_sync_render_aspect(context: bpy.types.Context) -> float:
     """Use the scene's output aspect as the target game display aspect."""
     render = context.scene.render
@@ -314,32 +331,40 @@ def set_viewport_fov(context: bpy.types.Context, fov: float):
     context.space_data.lens = sensor_width / (2.0 * math.tan(clamp_fov(fov) / 2.0))
 
 
-def write_viewport_camera(context: bpy.types.Context) -> Path:
+def viewport_camera_state(context: bpy.types.Context) -> CameraState:
     region_3d = viewport_region_3d(context)
+    region_3d.update()
     matrix = remove_cinematic_anchor_offset(context, region_3d.view_matrix.inverted_safe())
-    return write_camera_state(state_from_blender_matrix(matrix, viewport_fov(context)))
+    return state_from_blender_matrix(matrix, viewport_fov(context))
 
 
-def write_scene_camera(context: bpy.types.Context) -> Path:
-    camera = context.scene.camera
+def scene_camera_state(context: bpy.types.Context, *, camera=None) -> CameraState:
+    if camera is None:
+        camera = context.scene.camera
     if not camera:
         raise CameraSyncError("Scene has no active camera")
+    if camera.data.type != 'PERSP' or camera.data.shift_x or camera.data.shift_y:
+        raise CameraSyncError('Camera sync requires a perspective camera without lens shift')
 
     matrix = remove_cinematic_anchor_offset(context, camera.matrix_world)
     fov = camera.data.angle
     if camera_sync_game() in H3_CAMERA_GAMES:
-        if camera.data.type != 'PERSP' or camera.data.shift_x or camera.data.shift_y:
-            raise CameraSyncError('Camera sync requires a perspective camera without lens shift')
         corners = camera.data.view_frame(scene=context.scene)
         width = (max(v.x for v in corners) - min(v.x for v in corners)) / abs(corners[0].z)
         fov = game_fov_from_blender(context, 2.0 * math.atan(width / 2.0))
-    return write_camera_state(state_from_blender_matrix(matrix, fov))
+    return state_from_blender_matrix(matrix, fov)
 
 
-def read_to_viewport(context: bpy.types.Context):
+def write_viewport_camera(context: bpy.types.Context) -> Path:
+    return write_camera_state(viewport_camera_state(context))
+
+
+def write_scene_camera(context: bpy.types.Context) -> Path:
+    return write_camera_state(scene_camera_state(context))
+
+
+def apply_to_viewport(context: bpy.types.Context, state: CameraState):
     region_3d = viewport_region_3d(context)
-    path = camera_sync_read_path()
-    state = read_camera_state(path)
     matrix = apply_cinematic_anchor_offset(context, blender_matrix_from_state(state))
 
     region_3d.view_perspective = 'PERSP'
@@ -351,15 +376,14 @@ def read_to_viewport(context: bpy.types.Context):
         region_3d.view_distance = 0.0
 
     set_viewport_fov(context, state.fov)
+    region_3d.update()
     if context.area:
         context.area.tag_redraw()
-    return path
 
 
-def read_to_scene_camera(context: bpy.types.Context):
-    path = camera_sync_read_path()
-    state = read_camera_state(path)
-    camera = context.scene.camera
+def apply_to_scene_camera(context: bpy.types.Context, state: CameraState, *, camera=None):
+    if camera is None:
+        camera = context.scene.camera
     if not camera:
         name = "Game Camera"
         camera_data = bpy.data.cameras.new(name)
@@ -368,14 +392,25 @@ def read_to_scene_camera(context: bpy.types.Context):
         context.scene.camera = camera
 
     camera.matrix_world = apply_cinematic_anchor_offset(context, blender_matrix_from_state(state))
+    camera.data.type = 'PERSP'
+    camera.data.shift_x = camera.data.shift_y = 0.0
     if camera_sync_game() in H3_CAMERA_GAMES:
         hfov = blender_fov_from_game(context, state.fov)
-        camera.data.type = 'PERSP'
         camera.data.sensor_fit = 'HORIZONTAL'
-        camera.data.shift_x = camera.data.shift_y = 0.0
         camera.data.lens = camera.data.sensor_width / (2.0 * math.tan(hfov / 2.0))
     else:
         camera.data.angle = state.fov
+
+
+def read_to_viewport(context: bpy.types.Context):
+    path = camera_sync_read_path()
+    apply_to_viewport(context, read_camera_state(path))
+    return path
+
+
+def read_to_scene_camera(context: bpy.types.Context):
+    path = camera_sync_read_path()
+    apply_to_scene_camera(context, read_camera_state(path))
     return path
 
 

@@ -2,8 +2,10 @@
 from dataclasses import dataclass
 from functools import lru_cache
 from hashlib import sha1
+from ..scenario_object_identity import ObjectIdentifier, Halo1PlacementIdentifier
 
 from .scenario_markers import scenario_schema, block_definition, field_name
+from .scenario_node_orientations import ScenarioNodeOrientations, read_node_orientations, write_node_orientations
 
 # Placement block, palette block, object tag extension, native object type.
 OBJECT_TYPES = (
@@ -105,6 +107,23 @@ def native_field(row, path, *, required=True):
     return row.field(path[-1])
 
 
+def object_identifier(row):
+    field = native_field(row, ('object data', 'object id'), required=False)
+    if field is None:
+        return None
+    owner = field.as_struct()
+    uid = owner.field('unique id').value & 0xffffffff
+    if uid == 0xffffffff:
+        return None
+    def value(name):
+        field = owner.field(name)
+        options = field.options()
+        return options.current if options is not None else field.value
+    result = ObjectIdentifier(uid, value('origin bsp index'), value('type'), value('source'))
+    result.pack()
+    return result
+
+
 def authored_default(field):
     if field.kind.endswith('_flags'):
         return 0
@@ -125,7 +144,17 @@ def placement_path(game, block):
     return (('properties', 'placement') if block in {'bipeds', 'vehicles'} else ('placement',)) if game == 'halo1' else ('object data',)
 
 
-def native_object_type(game, block):
+def placement_identifier(game, block, index, row):
+    if game != 'halo1':
+        return object_identifier(row)
+    path = placement_path(game, block)
+    position = tuple(native_field(row, (*path, 'position')).value.to_array())
+    rotation = native_field(row, (*path, 'rotation')).value
+    return Halo1PlacementIdentifier(index, native_object_type(game, block),
+                                    (*position, rotation.yaw, rotation.pitch, rotation.roll))
+
+
+def native_object_type(game, block, row=None):
     spec = next(row for row in object_types(game) if row[0] == block)
     schema = scenario_schema(game)
     if game == 'halo1':
@@ -134,6 +163,10 @@ def native_object_type(game, block):
         name = {'machine': 'device machine', 'control': 'device control',
                 'light_fixture': 'device light fixture', 'sound_scenery': 'sound scenery'}.get(spec[3], spec[3])
     else:
+        if row is not None:
+            options = native_field(row, ('object data', 'object id', 'type')).options()
+            if options is not None:
+                return options.names.index(spec[3])
         struct = block_definition(game, block)['struct']
         for name in ('object data', 'object id'):
             struct = next(f['definition'] for f in schema['structs'][struct]['fields'] if field_name(f.get('name')) == name)
@@ -175,6 +208,9 @@ class ObjectExport:
     mirrored: bool = False
     parent_name: str = ''
     editor_folder: str = ''
+    identifier: ObjectIdentifier | None = None
+    source_scenario: str = ''
+    node_orientations: ScenarioNodeOrientations | None = None
 
 
 def name_metadata(row, game):
@@ -188,7 +224,30 @@ def name_metadata(row, game):
     return row.field('object_type'), row.field('scenario_datum_index')
 
 
-def replace_objects(document, placements, authored_blocks, reserved_ids=None):
+def object_type_indices(document, blocks):
+    game = document.game
+    if game != 'halo3odst' or not blocks:
+        return {block: native_object_type(game, block) for block in blocks}
+
+    # Older ODST tags have a different object-type enum baked into the tag.
+    # Its numeric values also identify the placements in the object name table.
+    root = document.tag.root()
+    specs = object_types(game)
+    rows = next((rows for block, *_ in specs if len(rows := document.block(root, block))), None)
+    if rows is None:
+        rows = document.block(root, min(blocks))
+        index = rows.add()
+        try:
+            options = native_field(rows[index], ('object data', 'object id', 'type')).options().names
+        finally:
+            rows.delete(index)
+    else:
+        options = native_field(rows[0], ('object data', 'object id', 'type')).options().names
+    return {block: options.index(type_) for block, _, _, type_ in specs if block in blocks}
+
+
+def replace_objects(document, placements, authored_blocks, reserved_ids=None, allocation_ids=(), *, reserved_identifiers=None,
+                    preserve_existing=False,preserve_transforms=(),clear_node_poses=()):
     """Replace enabled categories; keep other categories and their name indices intact."""
     from math import isfinite
     import struct
@@ -202,12 +261,77 @@ def replace_objects(document, placements, authored_blocks, reserved_ids=None):
         raise ValueError('Unsupported scenario object authoring type')
     if any(point.block not in authored_blocks for point in placements):
         raise ValueError('Scenario object type is not enabled for authoring')
+    ordnance_scenery = None
+    if game == 'halo4' and 'scenery' in authored_blocks:
+        from .halo4_ordnance_templates import capture_ordnance_scenery, rebind_ordnance_scenery
+        ordnance_scenery = capture_ordnance_scenery(document)
     root = document.tag.root()
+    retained = {}
+    unassigned = {}
+    if preserve_existing:
+        for block in authored_blocks:
+            rows = document.block(root, block)
+            retained[block] = {identity.key: rows.snapshot(i) for i, row in enumerate(rows)
+                               if (identity := object_identifier(row)) is not None}
+            unassigned[block] = [rows.snapshot(i) for i, row in enumerate(rows)
+                                 if document.value(row, 'type') == -1 or object_identifier(row) is None]
+    type_indices = object_type_indices(document, authored_blocks)
+    used_ids = set() if reserved_ids is None else reserved_ids
+    used_identifiers = set() if reserved_identifiers is None else reserved_identifiers
+    if game != 'halo1':
+        for block in specs.keys() - authored_blocks:
+            for row in document.block(root, block):
+                identity = object_identifier(row)
+                if identity is not None:
+                    used_ids.add(identity.uid)
+                    used_identifiers.add(identity.key)
+    identifiers = []
+    # Reserve all preserved IDs before allocating any new ones, even when the
+    # preserved placement occurs later in the export order.
+    for point in placements:
+        identity = point.identifier if game != 'halo1' else None
+        if identity is not None:
+            identity.pack()
+            if identity.type != type_indices[point.block]:
+                raise ValueError(f'{point.name}: object type changed; reset its scenario object ID before exporting')
+            if identity.key in used_identifiers:
+                raise ValueError(f'{point.name}: duplicate scenario UID {identity.uid}; reset the copied object ID before exporting')
+            used_ids.add(identity.uid)
+            used_identifiers.add(identity.key)
+        identifiers.append(identity)
+    for index, point in enumerate(placements):
+        if game == 'halo1' or identifiers[index] is not None:
+            continue
+        uid = zlib.crc32((document.path + '/' + point.block + '/' + point.name + '/' + str(index)).encode()) & 0x7fffffff
+        while uid in used_ids or uid in allocation_ids:
+            uid = (uid + 1) & 0x7fffffff
+        used_ids.add(uid)
+        identifiers[index] = ObjectIdentifier(uid, point.origin_bsp, type_indices[point.block], 1)
+        used_identifiers.add(identifiers[index].key)
     existing_definitions = {block: {
         ref.RelativePathWithExtension.replace('\\', '/').casefold()
         for row in document.block(root, spec[1])
         if (ref := document.reference(row, 'name')) is not None}
         for block, spec in specs.items()}
+    # Asset export rebuilds the placement blocks. Carry forward poses that
+    # Blender has not edited when the placement still uses the same model tag.
+    retained_node_poses = {}
+    if game == 'reach' and not preserve_existing:
+        unedited = {identity.key: point.definition.replace('\\', '/').casefold()
+                    for point, identity in zip(placements, identifiers) if point.node_orientations is None}
+        for block in authored_blocks:
+            palette = document.block(root, specs[block][1])
+            for row in document.block(root, block):
+                identity = object_identifier(row)
+                if identity is None or identity.key not in unedited:
+                    continue
+                index = document.value(row, 'type')
+                if not 0 <= index < len(palette):
+                    continue
+                ref = document.reference(palette[index], 'name')
+                if ref is not None and ref.RelativePathWithExtension.replace('\\', '/').casefold() == unedited[identity.key]:
+                    owner = row.field('object data').as_struct()
+                    retained_node_poses[identity.key] = read_node_orientations(owner)
     from .scenario_markers import editor_folder_index
     folder_indices = {name: editor_folder_index(document, name)
                       for name in {point.editor_folder for point in placements}}
@@ -218,9 +342,22 @@ def replace_objects(document, placements, authored_blocks, reserved_ids=None):
         indices = owned_names if block in authored_blocks else protected_names
         indices.update(index for row in document.block(root, block)
                        if isinstance(index := document.value(row, 'name'), int) and index >= 0)
+        if preserve_existing and block in authored_blocks:
+            protected_names.update(index for row in document.block(root, block)
+                if (document.value(row, 'type') == -1 or object_identifier(row) is None)
+                and isinstance(index := document.value(row, 'name'), int) and index >= 0)
+    light_names = set()
+    if game == 'reach':
+        light_names = {index for row in document.block(root, 'light volumes')
+                       if isinstance(index := document.value(row, 'name'), int) and index >= 0}
+        protected_names.update(light_names)
     named = [point.name for point in placements if point.unique_name]
     if len(set(named)) != len(named):
         raise ValueError('Named scenario objects must have unique names')
+    name_rows = document.block(root, 'object names')
+    reserved = {str(document.value(name_rows[i], 'name')).casefold() for i in light_names if i < len(name_rows)}
+    if any(name.casefold() in reserved for name in named):
+        raise ValueError('A scenario light volume already uses this name.')
     for point in placements:
         if point.unique_name and (not point.name.strip() or game in {'halo1', 'halo2', 'halo3', 'halo3odst'} and len(point.name.encode('utf-8')) > 31):
             raise ValueError(f'{point.name}: scenario object name exceeds the engine name limit')
@@ -262,15 +399,28 @@ def replace_objects(document, placements, authored_blocks, reserved_ids=None):
                                     for i, row in enumerate(document.block(root, 'object names')))
             if not unmodified_parent:
                 raise ValueError(f'{point.name}: parent must be a named Scenario Object in the same scenario')
+    keep_palettes = set(authored_blocks) if preserve_existing else set()
+    shared_palettes = authored_blocks & {'weapons', 'vehicles'}
+    if game == 'reach' and shared_palettes - keep_palettes:
+        from .scenario_resources import _references
+        if any(ref.Extension == 'scenario_performances_resource' for ref, _ in _references(document, existing_only=False)):
+            # Linked performance actors address slots in these main palettes.
+            keep_palettes.update(shared_palettes)
+    palettes = {block: ({ref.RelativePathWithExtension.replace('\\', '/').casefold(): i
+                        for i, row in enumerate(document.block(root, specs[block][1]))
+                        if (ref := document.reference(row, 'name')) is not None} if block in keep_palettes else {})
+                for block in authored_blocks}
     for block in authored_blocks:
         points = [point for point in placements if point.block == block]
         if len(points) > block_definition(game, block)['max_count']:
             raise ValueError(f'Too many {block} placements')
-        if len({point.definition.casefold() for point in points}) > block_definition(game, specs[block][1])['max_count']:
+        palette_size = len(document.block(root, specs[block][1])) if block in keep_palettes else 0
+        new_definitions = {point.definition.replace('\\', '/').casefold() for point in points} - palettes[block].keys()
+        if palette_size + len(new_definitions) > block_definition(game, specs[block][1])['max_count']:
             raise ValueError(f'Too many {block} palette entries')
     names = document.block(root, 'object names')
     existing_names = {str(document.value(row, 'name')): i for i, row in enumerate(names) if document.value(row, 'name')}
-    affected_types = {native_object_type(game, block) for block in authored_blocks}
+    affected_types = set(type_indices.values())
     free_names = []
     for i, row in enumerate(names):
         type_field, index_field = name_metadata(row, game)
@@ -288,39 +438,43 @@ def replace_objects(document, placements, authored_blocks, reserved_ids=None):
             free_names.append(i)
         elif name in named and (i in protected_names or index_field.value >= 0):
             raise ValueError('A scenario object name is already used by a category that is not authored from Blender')
+    # Compiled object literals refer to name slots, including now-empty ones.
+    # Reusing a deleted slot silently redirects an existing script to a new
+    # object. Incremental scenario saves keep tombstones until recompilation.
+    if preserve_existing:
+        free_names = []
     if len(names) + max(0, len(set(named) - existing_names.keys()) - len(free_names)) > block_definition(game, 'object names')['max_count']:
         raise ValueError('Too many scenario object names')
     # Mutations below are committed only if the whole export succeeds.
     for block in authored_blocks:
         document.block(root, block).clear()
-        document.block(root, specs[block][1]).clear()
+        if block not in keep_palettes:
+            document.block(root, specs[block][1]).clear()
     for name in named:
         if name not in existing_names:
             index = free_names.pop(0) if free_names else document.block(root, 'object names').add()
             document._set_value(document.block(root, 'object names')[index], 'name', name)
             existing_names[name] = index
-    used_ids = set() if reserved_ids is None else reserved_ids
-    if game != 'halo1':
-        for block in specs.keys() - authored_blocks:
-            for row in document.block(root, block):
-                used_ids.add(native_field(row, ('object data', 'object id', 'unique id')).value)
-    palettes = {block: {} for block in authored_blocks}
-    for point in placements:
+    for output_index, (point, identity) in enumerate(zip(placements, identifiers)):
         palette = palettes[point.block]
-        key = point.definition.casefold()
+        key = point.definition.replace('\\', '/').casefold()
         if key not in palette:
             index = document.block(root, specs[point.block][1]).add()
             document.set_reference(document.block(root, specs[point.block][1])[index], 'name', point.definition)
             palette[key] = index
-        index = document.block(root, point.block).add()
+        rows = document.block(root, point.block)
+        original = retained.get(point.block, {}).get(identity.key) if identity is not None else None
+        index = rows.paste(len(rows), original) if original is not None else rows.add()
         def row():
             return document.block(document.tag.root(), point.block)[index]
         document._set_value(row(), 'type', palette[key])
         document._set_value(row(), 'name', existing_names[point.name] if point.unique_name else -1)
         transform_path = placement_path(game, point.block)
-        for field_name_, values in (('position', point.position), ('rotation', point.rotation)):
-            field = native_field(row(), (*transform_path, field_name_))
-            field.set(type(field.value)(*values))
+        keep_pose=original is not None and identity.key in preserve_transforms
+        if not keep_pose:
+            for field_name_, values in (('position', point.position), ('rotation', point.rotation)):
+                field = native_field(row(), (*transform_path, field_name_))
+                field.set(type(field.value)(*values))
         for path, value in point.options.items():
             authored_field = next(f for f in object_fields(game, point.block) if f.path == path)
             field = native_field(row(), path, required=False)
@@ -342,24 +496,29 @@ def replace_objects(document, placements, authored_blocks, reserved_ids=None):
         if point.unique_name:
             name_row = document.block(root, 'object names')[existing_names[point.name]]
             type_field, index_field = name_metadata(name_row, game)
-            type_field.set(native_object_type(game, point.block))
+            type_field.set(type_indices[point.block])
             index_field.set(index)
         if game != 'halo1':
             owner = row().field('object data').as_struct()
-            document._set_value(owner, 'scale', point.scale)
-            id_ = zlib.crc32((document.path + '/' + point.block + '/' + point.name + '/' + str(index)).encode()) & 0x7fffffff
-            while id_ in used_ids:
-                id_ = (id_ + 1) & 0x7fffffff
-            used_ids.add(id_)
+            node_pose = point.node_orientations
+            if node_pose is None:
+                node_pose = retained_node_poses.get(identity.key)
+            if node_pose is not None or identity.key in clear_node_poses:
+                if read_node_orientations(owner) != node_pose:
+                    write_node_orientations(owner, node_pose)
+            if not keep_pose:document._set_value(owner, 'scale', point.scale)
             object_id = owner.field('object id').as_struct()
-            document._set_value(object_id, 'unique id', id_)
-            document._set_value(object_id, 'type', native_object_type(game, point.block))
-            document._set_value(object_id, 'source', 'editor')
-            document._set_value(object_id, 'origin bsp index', point.origin_bsp)
+            document._set_value(object_id, 'unique id', identity.uid if identity.uid < 0x80000000 else identity.uid - 0x100000000)
+            document._set_value(object_id, 'type', identity.type)
+            document._set_value(object_id, 'source', identity.source)
+            document._set_value(object_id, 'origin bsp index', identity.origin_bsp)
             if owner.field('editor folder') is not None:
                 document._set_value(owner, 'editor folder', folder_indices[point.editor_folder])
             if owner.field('transform flags') is not None:
-                document._set_value(owner, 'transform flags', int(point.mirrored))
+                if original is not None:
+                    owner.field('transform flags').set_flag('mirrored', point.mirrored)
+                else:
+                    document._set_value(owner, 'transform flags', int(point.mirrored))
             elif game == 'halo2':
                 for field in owner.fields_all():
                     if field.type_name == 'word flags' and field.options() and any(name == 'mirrored' for _, name, _ in field.options().flags):
@@ -368,6 +527,8 @@ def replace_objects(document, placements, authored_blocks, reserved_ids=None):
                 parent = owner.field('parent id').as_struct()
                 document._set_value(parent, 'parent object', existing_names[point.parent_name] if point.parent_name else -1)
             for field_name_, indices in (('manual bsp flags', point.manual_bsps), ('can attach to bsp flags', point.attach_bsps)):
+                if original is not None:
+                    continue
                 field = native_field(row(), ('object data', field_name_), required=False)
                 if field is None:
                     continue
@@ -386,4 +547,13 @@ def replace_objects(document, placements, authored_blocks, reserved_ids=None):
         elif row().field('bsp indices') is not None:
             mask = sum(1 << i for i in point.manual_bsps)
             document._set_value(row(), 'bsp indices', mask if mask < 32768 else mask - 65536)
+        if game == 'halo1':
+            identifiers[output_index] = placement_identifier(game, point.block, index, row())
+    for block, snapshots in unassigned.items():
+        rows = document.block(root, block)
+        for snapshot in snapshots:
+            rows.paste(len(rows), snapshot)
+    if ordnance_scenery is not None:
+        rebind_ordnance_scenery(document, ordnance_scenery)
     document.tag_has_changes = bool(authored_blocks)
+    return tuple(identifiers)

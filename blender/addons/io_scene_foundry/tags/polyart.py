@@ -9,8 +9,9 @@ import numpy as np
 
 from ..constants import VALID_MESHES
 
-from .backend import TagDocument
+from .backend import TagDocument, read_only_tags
 from .blender import BlenderTag
+from .polyart_indices import decode_triangle_strip, encode_triangle_strip
 from .. import utils
 from .. import import_transform
 
@@ -18,42 +19,19 @@ POLYART_SCALE_FROM = 0.001
 POLYART_SCALE_TO = 1000
 POLYART_POSITION_SCALE = POLYART_SCALE_FROM * 100
 POLYART_MAX_VERTEX_INDEX = 32767
+POLYART_MAX_INDEX_COUNT = 32768
 POLYART_DEFAULT_PLACEMENT = (57.355, 32.262, 0.1, 10000.0, (0.0, 0.0, -43.914))
+POLYART_VERTEX_FIELDS = ('half x', 'half y', 'half z', 'half alpha')
+POLYART_UV_FIELDS = ('half u', 'half v')
+POLYART_PLACEMENT_FIELDS = ('horizontal fov', 'vertical fov', 'near z plane distance',
+                            'far z plane distance', 'camera position')
         
-def decode_triangle_strip(indices):
-    tris = []
-    for i in range(len(indices) - 2):
-        a, b, c = indices[i], indices[i + 1], indices[i + 2]
-
-        if a == b or b == c or a == c:
-            continue
-
-        if i % 2 == 0:
-            tris.append((a, b, c))
-        else:
-            tris.append((b, a, c))
-    return tris
-
-def encode_triangle_strip(triangles):
-    if not triangles:
-        return []
-
-    strips = []
-    prev_last = None
-
-    for tri in triangles:
-        a, b, c = tri
-
-        if not strips:
-            strips.extend([a, b, c])
-        else:
-            raw_triangle = (a, b, c) if (len(strips) + 2) % 2 == 0 else (b, a, c)
-            if prev_last is not None:
-                strips.extend([prev_last, raw_triangle[0]])
-            strips.extend(raw_triangle)
-        prev_last = c
-
-    return strips
+def _prepare_indices(triangles, region):
+    indices = encode_triangle_strip(triangles)
+    if len(indices) > POLYART_MAX_INDEX_COUNT:
+        raise RuntimeError(f'Polyart region [{region}] needs {len(indices):,} indices. '
+                           f'The tag limit is {POLYART_MAX_INDEX_COUNT:,}.')
+    return indices
 
 
 def _float_to_short(value: float, label: str) -> int:
@@ -108,7 +86,7 @@ def _object_region(original: bpy.types.Object, instancer_parent: bpy.types.Objec
     )
 
 
-def collect_polyart_meshes(context: bpy.types.Context):
+def collect_polyart_meshes(context: bpy.types.Context, *, object_scope=None):
     """Build one quantized, unified mesh per Foundry region."""
     scene_nwo = utils.get_scene_props()
     regions = [entry.name for entry in scene_nwo.regions_table]
@@ -142,7 +120,7 @@ def collect_polyart_meshes(context: bpy.types.Context):
 
         if original.type not in VALID_MESHES:
             continue
-        if utils.ignore_for_export_fast(original, collection_map, instancer_parent):
+        if utils.ignore_for_export_fast(original, collection_map, instancer_parent, object_scope):
             continue
 
         region, warning = _object_region(original, instancer_parent, collection_map, valid_regions, default_region)
@@ -223,6 +201,7 @@ def export_polyart(context: bpy.types.Context, asset_path: str | Path):
     if not utils.is_corinth(context):
         raise RuntimeError("Polyart assets are only supported by Halo 4 and Halo 2 Anniversary Multiplayer")
 
+    object_scope = utils.export_object_scope(context, context.scene.nwo)
     hidden_objects = {}
     for ob in context.view_layer.objects:
         hidden = ob.hide_get()
@@ -237,7 +216,7 @@ def export_polyart(context: bpy.types.Context, asset_path: str | Path):
     try:
         if hidden_objects:
             context.view_layer.update()
-        meshes, warnings = collect_polyart_meshes(context)
+        meshes, warnings = collect_polyart_meshes(context, object_scope=object_scope)
     finally:
         for ob, (hidden, viewport_hidden) in hidden_objects.items():
             if hidden:
@@ -253,11 +232,9 @@ def export_polyart(context: bpy.types.Context, asset_path: str | Path):
         raise RuntimeError("No exportable Polyart mesh geometry was found")
 
     relative_asset_path = Path(utils.relative_path(asset_path))
-    tag_directory = Path(utils.get_tags_path(), relative_asset_path)
-    tag_directory.mkdir(parents=True, exist_ok=True)
-
     safe_names = {}
-    written = []
+    outputs = []
+    regions = utils.get_scene_props().regions_table
     for region, (vertices, triangles) in meshes.items():
         tag_name = utils.clean_text(region, replace_spaces=True)
         other_region = safe_names.get(tag_name.lower())
@@ -268,12 +245,18 @@ def export_polyart(context: bpy.types.Context, asset_path: str | Path):
         safe_names[tag_name.lower()] = region
 
         tag_path = Path(relative_asset_path, tag_name)
+        region_settings = regions.get(region)
+        template = region_settings.template_polyart_asset if region_settings is not None else ''
+        outputs.append((region, tag_path, vertices, _prepare_indices(triangles, region), template))
+
+    written = []
+    for region, tag_path, vertices, indices, template in outputs:
         with PolyArtTag(path=tag_path) as polyart:
-            polyart.from_blender(vertices, triangles)
+            polyart._write_geometry(vertices, indices, template)
             written.append(polyart.tag_path.RelativePathWithExtension)
             print(
                 f"--- Wrote Polyart tag [{region}]: {len(vertices)} vertices, "
-                f"{len(triangles)} triangles -> {polyart.tag_path.RelativePathWithExtension}"
+                f"{len(indices)} indices -> {polyart.tag_path.RelativePathWithExtension}"
             )
 
     return written
@@ -286,12 +269,26 @@ class PolyArtTag(BlenderTag, TagDocument):
     def __init__(self, path='', **kwargs):
         kwargs.setdefault('tag_must_exist', False)
         super().__init__(path, **kwargs)
+        self._load_blocks()
+
+    def _load_blocks(self):
         self.block_vertices = self.block(self.tag.root(), 'vertices')
         self.block_indices = self.block(self.tag.root(), 'indices')
         self.placement_data = self.block(self.tag.root(), 'placement data')
 
-    def from_blender(self, vertices, triangles):
-        indices = encode_triangle_strip(triangles)
+    def _copy_authoring_settings(self, source):
+        extent = 'antialiasing extent size'
+        self.required_field(self.tag.root(), extent).copy_value_from(self.required_field(source, extent))
+        for placement in self.block(source, 'placement data'):
+            destination = self.placement_data[self.placement_data.add()]
+            for field in POLYART_PLACEMENT_FIELDS:
+                self.required_field(destination, field).copy_value_from(self.required_field(placement, field))
+
+    def from_blender(self, vertices, triangles, *, template=''):
+        indices = _prepare_indices(triangles, self.tag_path.ShortName)
+        self._write_geometry(vertices, indices, template)
+
+    def _write_geometry(self, vertices, indices, template):
         if len(vertices) > POLYART_MAX_VERTEX_INDEX + 1:
             raise RuntimeError(f"Polyart exceeds {POLYART_MAX_VERTEX_INDEX + 1} unique vertices")
         for vertex_index, vertex in enumerate(vertices):
@@ -303,17 +300,34 @@ class PolyArtTag(BlenderTag, TagDocument):
             if index < 0 or index >= len(vertices) or index > POLYART_MAX_VERTEX_INDEX:
                 raise RuntimeError(f"Polyart index {index} is outside the vertex block")
 
+        # The original four-half layout can still represent neutral UVs.
+        # Upgrade it when the edited mesh needs to store an authored UV pair.
+        if self.block_vertices.element_size == 8 and any(
+                value not in (0, -32768) for vertex in vertices for value in vertex[4:]):
+            previous = self.tag
+            schema = self.definitions / self.definitions_profile / 'polyart_asset.json'
+            self._tag = self.api.TagFile.new(schema)
+            self._load_blocks()
+            self._copy_authoring_settings(previous.root())
+
+        fields = POLYART_VERTEX_FIELDS
+        if self.block_vertices.element_size != 8:
+            fields += POLYART_UV_FIELDS
         self.block_vertices.clear()
         for vertex in vertices:
             element = self.block_vertices[self.block_vertices.add()]
-            for name, value in zip(('half x', 'half y', 'half z', 'half alpha', 'half u', 'half v'), vertex):
+            for name, value in zip(fields, vertex):
                 self.required_field(element, name).set(int(value))
 
         self.block_indices.clear()
         for index in indices:
             self.required_field(self.block_indices[self.block_indices.add()], 'index').set(int(index))
 
-        if not len(self.placement_data):
+        if self.tag_is_new and template:
+            with read_only_tags(), TagDocument(template, tags_root=self.tags_root, game=self.game,
+                                               extension=self.tag_ext, must_exist=True, definitions=self.definitions) as source:
+                self._copy_authoring_settings(source.tag.root())
+        elif self.tag_is_new and not len(self.placement_data):
             horizontal_fov, vertical_fov, near, far, camera_position = POLYART_DEFAULT_PLACEMENT
             element = self.placement_data[self.placement_data.add()]
             self.required_field(element, 'horizontal fov').set(horizontal_fov)
@@ -341,9 +355,12 @@ class PolyArtTag(BlenderTag, TagDocument):
             alpha_uint16 = alpha_int16.view(np.uint16)
             alphas.append(alpha_uint16.view(np.float16)[0])
             
-            uv_int16 = np.array([self.value(element, 'half u'), self.value(element, 'half v')], dtype=np.int16)
-            uv_uint16 = uv_int16.view(np.uint16)
-            uvs.append(uv_uint16.view(np.float16))
+            u, v = (element.field(name) for name in POLYART_UV_FIELDS)
+            if u is None and v is None:
+                uvs.append((0.0, 0.0))
+            else:
+                values = [self.value(element, name) for name in POLYART_UV_FIELDS]
+                uvs.append(np.asarray(values, dtype=np.int16).view(np.float16))
             
         indices = decode_triangle_strip([self.value(element, 'index') for element in self.block_indices])
             

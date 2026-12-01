@@ -69,6 +69,8 @@ def gather_airprobes(context):
             proxy.type = "EMPTY"
             proxy.nwo = nwo
             proxy.matrix_world = inst.matrix_world.copy()
+            proxy.nwo_airprobe = getattr(original, 'nwo_airprobe', None)
+            proxy.users_collection = original.users_collection
             proxies.append(proxy)
 
     print(len(proxies), "airprobes found")
@@ -87,6 +89,9 @@ def _airprobe_items(airprobe_objects):
 def _write_airprobes(scenario, airprobe_objects):
     root = scenario.tag.root()
     items = list(_airprobe_items(airprobe_objects))
+    if scenario.game == 'reach':
+        _write_reach_airprobes(scenario, items, explicit_names=hasattr(airprobe_objects, 'items'))
+        return
     records = []
     corinth = scenario.game in {'halo4', 'halo2a'}
     bsps = [reference.ShortName for row in scenario.block(root, 'structure bsps')
@@ -121,6 +126,32 @@ def _write_airprobes(scenario, airprobe_objects):
         scenario.required_field(element, 'airprobe name').set(utils.clean_text(name))
         if corinth:
             scenario.required_field(element, 'BSP index').set(bsp_index)
+        scenario.tag_has_changes = True
+
+
+def _write_reach_airprobes(scenario, items, *, explicit_names):
+    from ..tags import scenario_airprobes as tags
+    from .scenario import airprobes
+
+    if len(items) > 512:
+        utils.print_warning(f'More than 512 airprobes found. Exported first 512 of {len(items)}.')
+    before = tags.read(scenario)
+    points = []
+    for ob, name in items[:512]:
+        props = getattr(ob, 'nwo_airprobe', None)
+        authored = props is not None and props.is_property_set('name')
+        owned = authored and any(col.get(airprobes.COLLECTION) == str(scenario.system_path)
+                                 for col in getattr(ob, 'users_collection', ()))
+        index = props.index if owned and 0 <= props.index < len(before) else -1
+        pos = tags.position(utils.halo_transforms_matrix(ob.matrix_world).translation)
+        lighting = airprobes.lighting_relative(props.lighting, scenario.tags_root) if authored else ''
+        probe_name = props.name if authored and not explicit_names else utils.clean_text(name)
+        points.append(tags.Point(index, probe_name, pos, props.bsp_mask if authored else 0, lighting))
+    points.sort(key=lambda p: (p.index < 0, p.index))
+    edit = tags.Edit(before, tuple(points))
+    if edit.before != edit.after:
+        tags.check_named_users(scenario, edit, {})
+        tags.stage(scenario, edit)
         scenario.tag_has_changes = True
 
 

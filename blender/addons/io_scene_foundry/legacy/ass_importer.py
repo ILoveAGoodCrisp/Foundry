@@ -13,7 +13,8 @@ from .coordinates import axis_rotation
 from .references import ASS_GAMES, ass_reference_type, ass_reference_name, embedded_game_object_tag
 from .jms_format import JMS, Material, Node, Transform, Shape
 from .jms_importer import JMSImporter, TagBoneMappingError, is_frame_name, canonical_bone_name
-from .import_info import BSP_TAG_KINDS, MODEL_TAG_KINDS, main_frame_scope
+from .import_info import BSP_TAG_KINDS, MODEL_TAG_KINDS, main_frame_scope, ass_instance_scope
+from .light_import import ass_light_type, configure_ass_light
 from .. import utils, marker_axis
 from ..constants import face_prop_game_supported
 from ..uv_channels import store_uv_w
@@ -22,12 +23,16 @@ from ..uv_channels import store_uv_w
 class ASSImporter(JMSImporter):
     def __init__(self, owner, path, legacy_type, *, parent_collection=None,
                  tag_armature=None, geometry_only=False, allowed_region_permutations=(), shader_paths=None,
-                 import_info_kind='', render_only=False, game_object_paths=()):
+                 import_info_kind='', render_only=False, game_object_paths=(), model_instance_scopes=None, allowed_instance_names=None):
         self.owner, self.path = owner, Path(path)
         self.ass = ASS.from_file(path)
         self.import_info_kind = import_info_kind
         self.render_only = render_only
         self.source_node_scope = None
+        self.model_node_scope = None
+        self.model_instance_scopes = model_instance_scopes or {}
+        self.allowed_instance_names = (None if allowed_instance_names is None
+                                       else {name.casefold() for name in allowed_instance_names})
         self.used_material_indices = None
         self.scale = owner.scale_factor
         self.rotation = axis_rotation(owner.from_x_rot)
@@ -98,6 +103,12 @@ class ASSImporter(JMSImporter):
             self.source_node_scope = main_frame_scope(
                 [i.name for i in self.ass.instances], [i.parent for i in self.ass.instances],
                 self.order, [i.unique_id for i in self.ass.instances])
+        elif import_info_kind and self.owner.game in {'halo3', 'halo3odst'}:
+            # ASS scope indexes scene instances. The shared JMS mesh builder
+            # sees mesh-local skin palettes, so its node filter must stay unset.
+            self.model_node_scope = main_frame_scope(
+                [i.name for i in self.ass.instances], [i.parent for i in self.ass.instances],
+                self.order, [i.unique_id for i in self.ass.instances])
         if import_info_kind:
             self.used_material_indices = set()
             for index in self.order:
@@ -147,11 +158,6 @@ class ASSImporter(JMSImporter):
         ob.scale = transform.scale
         if reference:
             ob.rotation_quaternion = ob.rotation_quaternion @ axis_rotation(-self.owner.from_x_rot).to_quaternion()
-
-    def remove_import_info_frames(self):
-        if self.hierarchy_units:
-            return  # These editable transforms retain pivots and source precision.
-        super().remove_import_info_frames()
 
     def store_metadata(self):
         # ASS records are import-time data. Blender objects and Foundry
@@ -272,6 +278,15 @@ class ASSImporter(JMSImporter):
                 utils.add_face_prop(ob.data, 'face_mode').face_mode = 'collision_only'
         for index, faces in faces_by_material.items():
             game = getattr(self.owner, 'game', None)
+            if (self.is_model and game in {'halo3', 'halo3odst'} and self.active_kind in {'', 'io'}
+                    and index in self.props and not self.props[index].precise and faces):
+                # An absent ASS Precise flag is an explicit source choice.
+                # Keep it editable instead of inheriting the model export's
+                # Auto Precise default. True values are applied by the base.
+                mask = [False] * len(ob.data.polygons)
+                for face in faces:
+                    mask[face] = True
+                utils.add_face_prop(ob.data, 'precise_position', mask).precise_position = False
             if (index in self.props and self.props[index].ignore_default_resolution and faces
                     and (not game or face_prop_game_supported('lightmap_ignore_default_resolution_scale', game))):
                 mask = [False] * len(ob.data.polygons)
@@ -354,6 +369,11 @@ class ASSImporter(JMSImporter):
             return result
         self.active_kind, self.active_geometry = kind, geometry
         old_rotation, old_arm, old_scale = self.rotation, self.armature, self.scale
+        old_allowed = self.allowed_region_permutations
+        if self.is_model and kind == 'io':
+            # Instance visibility is checked by includes_instance, independently
+            # of the region/permutation encoded in its surface materials.
+            self.allowed_region_permutations = set()
         self.rotation, self.armature = Matrix.Identity(4), None
         self.scale = self.geometry_scale
         before = len(self.objects)
@@ -373,6 +393,7 @@ class ASSImporter(JMSImporter):
                 self.jms.shapes = []
         finally:
             self.rotation, self.armature, self.scale = old_rotation, old_arm, old_scale
+            self.allowed_region_permutations = old_allowed
         result = self.objects[before:]
         self.templates[cache_key] = result
         return result
@@ -515,6 +536,9 @@ class ASSImporter(JMSImporter):
                     tag, fallback = self.owner._resolve_xref_tag_path(XREF(instance.name, path, xref_name))
                 ob.nwo.marker_type = '_connected_geometry_marker_type_game_instance'
                 ob.nwo.marker_game_instance_tag_name = tag or fallback or ''
+                if self.owner.game in {'halo3', 'halo3odst'}:
+                    from ..environment_object_ids import remember
+                    remember(ob, instance.unique_id)
                 objects = [ob]
             elif instance.name.startswith('#') or geometry is None:
                 name = instance.name.lstrip('#')
@@ -523,6 +547,13 @@ class ASSImporter(JMSImporter):
                 ob.empty_display_type = 'ARROWS'
                 ob.empty_display_size = self.scale * (geometry.dimensions[0] if geometry and geometry.kind == 'SPHERE' else 1)
                 ob.nwo.is_frame = not instance.name.startswith('#')
+                if self.is_model and instance.name.startswith('#') and self.owner.game in {'halo3', 'halo3odst'}:
+                    # Native ASS compilation gives render markers scale 1;
+                    # display geometry and instance/pivot scales do not encode
+                    # this field. Retain the pose without baking display scale
+                    # into a subsequent JMS marker export.
+                    ob.nwo.marker_scale = 1.0
+                    matrix = Matrix.LocRotScale(matrix.translation, matrix.to_quaternion(), Vector((1, 1, 1)))
                 if self.is_model and match:
                     self.owner.set_region(ob, match[2])
                     self.owner.set_permutation(ob, match[1])
@@ -543,14 +574,21 @@ class ASSImporter(JMSImporter):
             else:
                 objects = self.geometry_objects(index)
                 for ob in objects:
-                    ob.name = f'{instance.name}:{ob.nwo.permutation_name}:{ob.nwo.region_name}'
+                    ob.name = instance.name
                     if instance.name.startswith('%'):
                         self.owner.set_poop_policies(ob)
                         if self.is_model:
-                            ob.nwo.marker_uses_regions = ob.nwo.region_name != 'default'
+                            name, scope = self.instance_scope(instance.name)
+                            ob.name = name
+                            ob.nwo.marker_uses_regions = scope is not None
                             ob.nwo.marker_permutation_type = 'include'
                             ob.nwo.marker_permutations.clear()
-                            ob.nwo.marker_permutations.add().name = ob.nwo.permutation_name
+                            if scope is not None:
+                                self.owner.set_region(ob, scope['region'])
+                                self.owner.set_permutation(ob, scope['permutations'][0])
+                                for permutation in scope['permutations']:
+                                    self.owner._ensure_permutation_entry(permutation)
+                                    ob.nwo.marker_permutations.add().name = permutation
                     self.bind_skin(ob, instance, geometry)
             for ob in objects:
                 # Skinning already applies the bones' motion. Inheriting that
@@ -570,18 +608,28 @@ class ASSImporter(JMSImporter):
                 else:
                     ob.matrix_world = matrix
             self.instance_objects[index] = objects
-        if not self.import_info_kind and not self.hierarchy_units:
-            self.collapse_frames()
+        # Tag imports use the shared remove_import_info_frames pass after
+        # collision proxies are linked. Direct ASS keeps authored frames.
+        if not self.import_info_kind:
+            self.collapse_frames(unit_frame)
         self.link_collision_proxies()
         bpy.context.view_layer.update()
 
     def embedded_game_object_tag(self, geometry, *, known_only=False):
         return embedded_game_object_tag(geometry.xref_path, geometry.xref_name,
                                         utils.get_tags_path(), utils.get_data_path(), self.game_object_paths,
-                                        known_only=known_only)
+                                        known_only=known_only, game=self.owner.game)
+
+    def instance_scope(self, name):
+        name, scope = ass_instance_scope(name)
+        return name, self.model_instance_scopes.get(name.casefold(), scope)
 
     def includes_instance(self, index):
         instance = self.ass.instances[index]
+        if self.is_model and instance.name.startswith('%') and self.allowed_instance_names is not None:
+            name, _ = self.instance_scope(instance.name)
+            if name.casefold() not in self.allowed_instance_names:
+                return False
         geometry = self.ass.geometries[instance.geometry] if instance.geometry != -1 else None
         reference = ass_reference_type(instance.name) or (
             not self.is_model and geometry is not None and self.embedded_game_object_tag(geometry))
@@ -591,8 +639,15 @@ class ASSImporter(JMSImporter):
                         and self.role(instance, geometry) in {'collision', 'physics'})
                     or (not self.is_model and instance.name.startswith('#'))):
                 return False
+        if self.is_model and instance.name.startswith('%') and self.allowed_region_permutations:
+            _, scope = self.instance_scope(instance.name)
+            if scope is not None and not any((scope['region'], p) in self.allowed_region_permutations
+                                             for p in scope['permutations']):
+                return False
         if not self.import_info_kind:
             return True
+        if self.is_model and self.model_node_scope is not None and index not in self.model_node_scope:
+            return False
         if self.source_node_scope is not None and index not in self.source_node_scope:
             return False
         if not self.is_model and is_frame_name(instance.name):
@@ -607,7 +662,7 @@ class ASSImporter(JMSImporter):
             return not physics
         return True
 
-    def collapse_frames(self):
+    def collapse_frames(self, unit_frame=None):
         """Use the imported object as the hierarchy anchor wherever possible.
 
         A split instance with descendants still needs an independent anchor:
@@ -629,14 +684,12 @@ class ASSImporter(JMSImporter):
             instance = self.ass.instances[index]
             if (instance.unique_id == -1 and instance.parent == -1
                     and any(self.ass.instances[i].parent == index for i in self.frame_instances)):
-                # The Max scene root also owns authoring guides outside the
-                # actual export frame. Keep their exclusion after collapsing
-                # helper frames instead of exporting them as BSP surfaces.
-                for child in list(anchor.children):
-                    if child in (self.anchors[i] for i in self.frame_instances):
-                        child.parent = None
-                        child.matrix_world = world_matrices[child]
-                continue
+                # Guides outside the authored export frame must remain excluded
+                # even after removing the synthetic scene root.
+                authored = {self.anchors[i] for i in self.frame_instances}
+                for child in anchor.children:
+                    if child not in authored:
+                        child.nwo.export_this = False
             objects = self.instance_objects.get(index, [])
             if len(objects) > 1 and index in parents:
                 continue
@@ -653,6 +706,15 @@ class ASSImporter(JMSImporter):
                 ob.matrix_world = world_matrices[ob]
             removed.add(anchor)
             del self.anchors[index]
+        if unit_frame is not None:
+            # The unit conversion belongs on the surviving roots, not on an
+            # extra editable frame. Descendants retain their local transforms.
+            for child in list(unit_frame.children):
+                if child in removed:
+                    continue
+                child.parent = None
+                child.matrix_world = world_matrices[child]
+            removed.add(unit_frame)
         self.objects = [ob for ob in self.objects if ob not in removed]
         bpy.data.batch_remove(removed)
         bpy.context.view_layer.update()
@@ -708,56 +770,21 @@ class ASSImporter(JMSImporter):
             utils.unlink(child)
 
     def light_object(self, instance, light):
-        h3 = self.owner.game in {'halo3', 'halo3odst'}
-        kind = {'SPOT_LGT': 'SPOT', 'DIRECT_LGT': 'AREA', 'OMNI_LGT': 'POINT', 'AMBIENT_LGT': 'SUN'}.get(light.kind)
-        if kind is None:
-            raise ASSError(f'Unsupported ASS light type {light.kind}')
-        if h3 and light.kind == 'DIRECT_LGT':
-            kind = 'SUN'
+        kind = ass_light_type(light, self.owner.game)
         data = bpy.data.lights.new(instance.name, kind)
         ob = self.object(instance.name, data)
-        data.color = tuple(utils.srgb_to_linear(c) for c in light.color) if h3 else light.color
-        data.energy = max(0, light.intensity)
-        if kind == 'SPOT':
-            data.spot_size = radians(max(0, light.falloff))
-            data.spot_blend = max(0, min(1, (light.falloff - light.hotspot) / light.falloff)) if light.falloff > 0 else 0
-        if kind == 'AREA':
-            data.shape = 'RECTANGLE' if light.shape else 'DISK'
-            data.size = max(self.scale, abs(light.hotspot) * self.scale)
-            if light.shape:
-                data.size_y = data.size / max(light.aspect, 0.001)
-        # H3 stores the authored bounds independently of the enable flags.
-        # Zeroing disabled bounds loses data and leaves the default far ramp on.
-        for suffix, value in (('near_attenuation_start', light.near_start if h3 or light.near_enabled else 0),
-                              ('near_attenuation_end', light.near_end if h3 or light.near_enabled else 0),
-                              ('far_attenuation_start', light.far_start if h3 or light.far_enabled else 0),
-                              ('far_attenuation_end', light.far_end if h3 or light.far_enabled else 0)):
-            setattr(data.nwo, 'light_' + suffix, value * self.scale)
-        if h3:
-            nwo = data.nwo
-            nwo.light_preview_model = 'H3_BAKED'
-            nwo.light_source_type = kind
-            nwo.light_use_near_attenuation = bool(light.near_enabled)
-            nwo.light_use_far_attenuation = bool(light.far_enabled)
-            nwo.light_shape = '_connected_geometry_light_shape_circle' if light.shape else '_connected_geometry_light_shape_rectangle'
-            nwo.light_aspect = light.aspect
-            if kind == 'SPOT':
-                nwo.light_cone_angle = data.spot_size
-                nwo.light_hotspot_angle = radians(max(0, light.hotspot))
-            elif kind == 'SUN':
-                nwo.light_directional_hotspot = max(0, light.hotspot) * self.scale
-                nwo.light_directional_falloff = max(0, light.falloff) * self.scale
-        if h3 or (self.owner.game in {'reach', 'halo4', 'halo2a'} and kind != 'SUN'):
-            data.nwo.light_intensity = max(0, light.intensity)
-            utils.make_halo_light(data, game=self.owner.game)
+        configure_ass_light(data, light, self.owner.game, self.scale)
         return ob
 
 
 def import_ass(owner, path, legacy_type, *, parent_collection=None, tag_armature=None,
                geometry_only=False, allowed_region_permutations=(), shader_paths=None, import_info_kind='',
-               render_only=False, game_object_paths=()):
+               render_only=False, game_object_paths=(), model_instance_scopes=None, allowed_instance_names=None,
+               add_biped_controller=False):
     return ASSImporter(owner, path, legacy_type, parent_collection=parent_collection,
                        tag_armature=tag_armature, geometry_only=geometry_only,
                        allowed_region_permutations=allowed_region_permutations, shader_paths=shader_paths,
                        import_info_kind=import_info_kind, render_only=render_only,
-                       game_object_paths=game_object_paths).build()
+                       game_object_paths=game_object_paths, model_instance_scopes=model_instance_scopes,
+                       allowed_instance_names=allowed_instance_names).build(
+                           add_biped_controller=add_biped_controller)

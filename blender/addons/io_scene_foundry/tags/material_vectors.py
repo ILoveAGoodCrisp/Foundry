@@ -2,7 +2,7 @@
 import bpy
 
 from .. import utils
-from ..material_shader_library import MATERIAL_LIBRARIES, parameter_key, source_shader
+from ..rendering.material_shader_library import MATERIAL_LIBRARIES, parameter_key, source_shader
 
 
 def _socket(node, name):

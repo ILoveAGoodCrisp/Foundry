@@ -37,6 +37,7 @@ OBJECT_VISIBILITY_TYPES = (
     ('marker', 'decorator', 'Decorator', 'decorator'),
     ('marker', 'player_start', 'Player Starting Location', 'marker'),
     ('marker', 'cutscene_flag', 'Cutscene Flag', 'marker'),
+    ('marker', 'cubemap', 'Cubemap Point', 'cubemap'),
     ('marker', 'envfx', 'Environment Effect', 'environment_effect'),
     ('marker', 'lightCone', 'Light Cone', 'light_cone'),
     ('object', 'frame', 'Frame', 'frame'),

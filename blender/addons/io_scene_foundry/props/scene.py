@@ -4,14 +4,36 @@ import bpy
 from bpy.types import PropertyGroup
 from mathutils import Matrix
 
-from ..animation_events import frame_event_items_for_game
-from ..constants import get_named_color
+from ..animation_events import (OBJECT_FUNCTION_ITEMS, WRINKLE_FACE_REGIONS,
+                                frame_event_items_for_game, object_function_identifier)
+from ..constants import get_named_color, POSE_CONTROL_PANEL_ITEMS
 
-from ..tools.asset_types import asset_type_items
+from ..tools.asset_types import ANIMATION_GRAPH_TYPES, asset_type_items
 from ..icons import get_icon_id
 from .. import utils
+from ..runtime_state import scene_boolean
 from ..coordinate_system import CoordinateSystem, FORWARD_ITEMS
+from ..tags.cinematic_cues import CUE_SECTIONS
+from ..tags.cinematic_script import cinematic_script_preview
 from .. import game_capabilities as capabilities
+from .render_culling import NWO_RenderCullingSettings
+
+
+class NWO_EnvironmentObjectID(PropertyGroup):
+    object: bpy.props.PointerProperty(type=bpy.types.Object, options={'HIDDEN'})
+    identifier: bpy.props.IntProperty(options={'HIDDEN'})
+
+
+def _merge_pose_panel_flags(self, value, is_set):
+    # Map saved selections and pins from the former separate tabs.
+    if value & 4:
+        value |= 2
+    if value & (8 | 16):
+        value |= 32
+    if value & 128:
+        value |= 1
+    return value & ~(4 | 8 | 16 | 128)
+
 
 def _animation_type_items(self, context):
     return capabilities.animation_type_items(utils.get_game(use_external=False))
@@ -27,20 +49,27 @@ _MOVEMENT_ITEMS = [('none', 'None', 'No root movement (JMM)', 0),
     ('xyyaw', 'Horizontal & Yaw', 'Horizontal movement and yaw (JMT)', 2),
     ('xyzyaw', 'Horizontal, Vertical & Yaw', 'Movement and yaw (JMZ)', 3),
     ('full', 'Full (Vehicle Only)', 'Full movement and rotation (JMV)', 4)]
-_SPACE_ITEMS = [('object', 'Object', 'Object-space replacement (JMR)', 0),
+_SPACE_ITEMS = [('object', 'Object', 'Object-space replacement (JMR). In Reach and later games, '
+                'replacement correction nodes may be set manually. In older games, '
+                'no replacement correction nodes are set', 0),
                 ('local', 'Local', 'Local-space replacement (JMRX)', 1)]
+_REACH_SPACE_ITEMS = [_SPACE_ITEMS[0],
+    ('local', 'Local', 'Automatically calculate replacement correction nodes and their rotation, translation, and scale components from the compiled animation', 1)]
 _RANGE_ITEMS = [('single', 'Single Frame', '', 0), ('range', 'Frame Range', '', 1)]
 
 def _movement_items(self, context):
     return _MOVEMENT_ITEMS[:4] if utils.get_game(use_external=False) == 'halo1' else _MOVEMENT_ITEMS
 
 def _animation_space_items(self, context):
-    return _SPACE_ITEMS[:1] if utils.get_game(use_external=False) == 'halo1' else _SPACE_ITEMS
+    game = utils.get_game(use_external=False)
+    if game == 'reach':
+        return _REACH_SPACE_ITEMS
+    return _SPACE_ITEMS[:1] if game == 'halo1' else _SPACE_ITEMS
 
 def _event_range_items(self, context):
     return _RANGE_ITEMS[:1] if utils.get_game(use_external=False) == 'halo1' else _RANGE_ITEMS
 
-script_object_types = ('WEAPON_TRIGGER_START', 'WEAPON_TRIGGER_STOP', 'SET_VARIANT', 'SET_PERMUTATION', 'SET_REGION_STATE', 'SET_MODEL_STATE_PROPERTY', 'HIDE', 'UNHIDE', 'DESTROY', 'OBJECT_CANNOT_DIE', 'OBJECT_CAN_DIE', 'OBJECT_PROJECTILE_COLLISION_ON', 'OBJECT_PROJECTILE_COLLISION_OFF', 'DAMAGE_OBJECT', 'PLAY_SOUND')
+script_object_types = ('WEAPON_TRIGGER_START', 'WEAPON_TRIGGER_STOP', 'SET_VARIANT', 'SET_PERMUTATION', 'SET_REGION_STATE', 'SET_MODEL_STATE_PROPERTY', 'HIDE', 'UNHIDE', 'DESTROY', 'OBJECT_CANNOT_DIE', 'OBJECT_CAN_DIE', 'OBJECT_PROJECTILE_COLLISION_ON', 'OBJECT_PROJECTILE_COLLISION_OFF', 'DAMAGE_OBJECT', 'PLAY_SOUND', 'MOVE_ATTACHMENTS')
 
 last_used_compo_leaf = {}
 
@@ -51,6 +80,17 @@ scene_specific_props = (
     'is_main_scene',
     'toolset_scene_converted',
 )
+
+def _move_marker_matches(self, _context, text):
+    if self.actor is None or not self.actor.nwo.cinematic_object:
+        return ()
+    from ..tags.backend import read_only_tags
+    from ..ui.panel.object import _actor_attachment_marker_items_from_tag_path
+
+    with read_only_tags():
+        return [name for name, _, _ in _actor_attachment_marker_items_from_tag_path(self.actor.nwo.cinematic_object)
+                if name and text.casefold() in name.casefold()]
+
 
 script_type_map = {
     "CUSTOM": "Custom",
@@ -80,6 +120,7 @@ script_type_map = {
     "START_GLOBAL_EFFECT": "Start Global Sound Effect",
     "STOP_GLOBAL_EFFECT": "Stop Global Sound Effect",
     "SET_GRAVITY": "Set Gravity",
+    **{kind: label for _, cues in CUE_SECTIONS for kind, label, _ in cues},
 }
 
 def poll_armature(self, object: bpy.types.Object):
@@ -109,7 +150,16 @@ def animation_from_leaf(self, context):
     if self.leaves and self.leaves_active_index > -1:
         leaf = self.leaves[self.leaves_active_index]
         animation_from_composite(leaf, context)
-        
+
+
+def clear_animation_companions(scene, context):
+    from ..tools.animation.preview_objects import clear_temporary_objects
+
+    clear_temporary_objects(scene)
+    if context.scene is not None and context.scene != scene and utils.get_scene_props() == scene.nwo:
+        clear_temporary_objects(context.scene)
+
+
 def animation_from_composite(self, context):
     previous_animation = None
     if self.id_data.nwo.active_animation_index > -1 and self.id_data.nwo.animations:
@@ -123,6 +173,9 @@ def animation_from_composite(self, context):
         animations = self.id_data.nwo.animations
         animation = animations.get(animation_name)
         if animation is not None:
+            animation_index = animations.find(animation_name)
+            if animation_index != previous_active_animation_index:
+                clear_animation_companions(self.id_data, context)
             if previous_active_animation_index > -1:
                 if len(animations) > previous_active_animation_index:
                     previous_animation = animations[previous_active_animation_index]
@@ -150,7 +203,7 @@ def animation_from_composite(self, context):
                             track.object.data.animation_data.last_slot_identifier = slot_id
                             track.object.data.animation_data.action = track.action
                             
-            self.id_data.nwo.previous_active_animation_index = animations.find(animation_name)
+            self.id_data.nwo.previous_active_animation_index = animation_index
                             
             if utils.get_prefs().sync_timeline_range:
                 self.id_data.frame_start = animation.frame_start
@@ -833,7 +886,7 @@ class NWO_Animation_ListItems(bpy.types.PropertyGroup):
             case '_connected_geometry_animation_event_type_frame':
                 return "frame_event"
             case '_connected_geometry_animation_event_type_object_function':
-                return self.object_function_name
+                return object_function_identifier(self)
             case '_connected_geometry_animation_event_type_import':
                 "import_event"
             case '_connected_geometry_animation_event_type_wrinkle_map':
@@ -940,16 +993,7 @@ class NWO_Animation_ListItems(bpy.types.PropertyGroup):
     wrinkle_map_face_region: bpy.props.EnumProperty(
         name="Wrinkle Map Face Region",
         options=set(),
-        items=[
-            ('Upper Brow', 'Upper Brow', ''),
-            ('Center Brow', 'Center Brow', ''),
-            ('Left Squint', 'Left Squint', ''),
-            ('Right Squint', 'Right Squint', ''),
-            ('Right Smile', 'Right Smile', ''),
-            ('Left Smile', 'Left Smile', ''),
-            ('Right Sneer', 'Right Sneer', ''),
-            ('Left Sneer', 'Left Sneer', ''),
-        ]
+        items=[(name, name, '') for name in WRINKLE_FACE_REGIONS],
     )
 
     # wrinkle_map_effect: bpy.props.FloatProperty(
@@ -1088,36 +1132,13 @@ class NWO_Animation_ListItems(bpy.types.PropertyGroup):
     object_function_name: bpy.props.EnumProperty(
         name="Object Function",
         options=set(),
-        items=[
-            ('animation_event_function_a', 'A', ''),
-            ('animation_event_function_b', 'B', ''),
-            ('animation_event_function_c', 'C', ''),
-            ('animation_event_function_d', 'D', ''),
-            ('animation_event_function_e', 'E', 'Halo 4+ only'),
-            ('animation_event_function_f', 'F', 'Halo 4+ only'),
-            ('animation_event_function_g', 'G', 'Halo 4+ only'),
-            ('animation_event_function_h', 'H', 'Halo 4+ only'),
-            ('animation_event_function_i', 'I', 'Halo 4+ only'),
-            ('animation_event_function_j', 'J', 'Halo 4+ only'),
-            ('animation_event_function_k', 'K', 'Halo 4+ only'),
-            ('animation_event_function_l', 'L', 'Halo 4+ only'),
-            ('animation_event_function_m', 'M', 'Halo 4+ only'),
-            ('animation_event_function_n', 'N', 'Halo 4+ only'),
-            ('animation_event_function_o', 'O', 'Halo 4+ only'),
-            ('animation_event_function_p', 'P', 'Halo 4+ only'),
-            ('animation_event_function_q', 'Q', 'Halo 4+ only'),
-            ('animation_event_function_r', 'R', 'Halo 4+ only'),
-            ('animation_event_function_s', 'S', 'Halo 4+ only'),
-            ('animation_event_function_t', 'T', 'Halo 4+ only'),
-            ('animation_event_function_u', 'U', 'Halo 4+ only'),
-            ('animation_event_function_v', 'V', 'Halo 4+ only'),
-            ('animation_event_function_w', 'W', 'Halo 4+ only'),
-            ('animation_event_function_x', 'X', 'Halo 4+ only'),
-            ('animation_event_function_y', 'Y', 'Halo 4+ only'),
-            ('animation_event_function_z', 'Z', 'Halo 4+ only'),
-            ('animation_event_function_left_grip', 'Left Grip', 'Halo 4+ only'),
-            ('animation_event_function_right_grip', 'Right Grip', 'Halo 4+ only'),
-        ]
+        items=OBJECT_FUNCTION_ITEMS,
+    )
+
+    object_function_custom_name: bpy.props.StringProperty(
+        name="Function Name",
+        description="Exact function name used in the animation graph",
+        options=set(),
     )
 
     event_value: bpy.props.FloatProperty(
@@ -1900,6 +1921,16 @@ class NWO_Regions_ListItems(PropertyGroup):
         options=set(),
         )
 
+    def clean_polyart_template(self, context):
+        self['template_polyart_asset'] = utils.clean_tag_path(self['template_polyart_asset'], 'polyart_asset')
+
+    template_polyart_asset: bpy.props.StringProperty(
+        name='Polyart Template',
+        description='Use this tag’s antialiasing and camera placement when creating this region’s tag',
+        update=clean_polyart_template,
+        options=set(),
+    )
+
     def update_hidden(self, context):
         bpy.ops.nwo.region_hide(entry_name=self.name)
 
@@ -2086,11 +2117,10 @@ class NWO_CinematicEvent(PropertyGroup):
                 if self.script_type == 'CUSTOM':
                     if self.script_use_text:
                         return f"Using Text File -> {self.text.name}" if self.text else 'NONE'
-                    else:
-                        if self.script.strip():
-                            return self.script
-                        else:
-                            return "NONE"
+                    script = self.script
+                    if '$' in script and cinematic_event_pointer_valid(self.actor):
+                        return cinematic_script_preview(script, self.actor.name)
+                    return script if script.strip() else "NONE"
                 elif self.script_type in script_object_types:
                     if not cinematic_event_pointer_valid(self.actor):
                         if self.script_type == 'PLAY_SOUND':
@@ -2100,6 +2130,8 @@ class NWO_CinematicEvent(PropertyGroup):
                     else:
                         target_name = self.script_target_name()
                         match self.script_type:
+                            case 'MOVE_ATTACHMENTS':
+                                return f"{ui_name} on {self.actor.name}"
                             case 'SET_VARIANT':
                                 return f"{ui_name} of {target_name} to '{self.script_variant}'"
                             case 'SET_PERMUTATION':
@@ -2109,6 +2141,9 @@ class NWO_CinematicEvent(PropertyGroup):
                             case 'SET_MODEL_STATE_PROPERTY':
                                 return f"{ui_name} of {target_name} with state property {self.script_state_property} to {'on' if self.script_bool else 'off'}"
                             case 'DAMAGE_OBJECT':
+                                if utils.get_game() in {'halo1', 'halo2'}:
+                                    damage = Path(self.script_damage_tag).stem or 'No damage tag'
+                                    return f"{damage} -> {target_name}"
                                 return f"{ui_name} -> {target_name} with region '{self.script_region}' by {round(self.script_damage, 2)}"
                             case 'PLAY_SOUND':
                                 return f"{ui_name} on {target_name} with sound tag '{Path(self.sound_tag).with_suffix('').name}'"
@@ -2172,8 +2207,15 @@ class NWO_CinematicEvent(PropertyGroup):
         description="Stop this event rather than starting it at the given frame",
     )
     
+    @staticmethod
+    def clean_dialogue_sound_path(path):
+        extension = "sound"
+        if utils.get_game() == 'halo2a' and path.strip('. "\'').casefold().endswith('.sound_looping'):
+            extension = "sound_looping"
+        return utils.clean_tag_path(path, extension).strip('"')
+
     def sound_tag_clean_tag_path(self, context):
-        self["sound_tag"] = utils.clean_tag_path(self["sound_tag"], "sound").strip('"')
+        self["sound_tag"] = self.clean_dialogue_sound_path(self["sound_tag"])
     
     # Dialogue
     sound_tag: bpy.props.StringProperty(
@@ -2183,12 +2225,19 @@ class NWO_CinematicEvent(PropertyGroup):
     )
     
     def female_tag_sound_clean_tag_path(self, context):
-        self["female_sound_tag"] = utils.clean_tag_path(self["female_sound_tag"], "sound").strip('"')
+        self["female_sound_tag"] = self.clean_dialogue_sound_path(self["female_sound_tag"])
     
     female_sound_tag: bpy.props.StringProperty(
         name="Female Sound Tag",
-        description="Tag relative path to the sound tag to play instead of the default if the actor making the sound is female (such as a female player). If this is not set, the default sound will always be used",
+        description="Tag relative path to the alternate dialogue sound for female actors",
         update=female_tag_sound_clean_tag_path,
+    )
+
+    dialogue_use_fallback: bpy.props.BoolProperty(
+        name="Share Missing Dialogue Fields",
+        description="Reuse the populated sound for a missing sound slot and the primary subtitle for a missing female subtitle",
+        default=True,
+        options=set(),
     )
     
     sound_scale: bpy.props.FloatProperty(
@@ -2196,16 +2245,23 @@ class NWO_CinematicEvent(PropertyGroup):
         description="Scale to apply to the sound",
         default=1,
         min=0,
-        max=1,
+        soft_max=1,
         subtype='FACTOR',
         options=set(),
     )
-    
+
+    def update_dialogue_actor(self, context):
+        if (self.type == 'DIALOGUE' and 'cinematic_lipsync_actor' in self
+                and utils.get_game() in {'reach', 'halo2a'}):
+            # The stored name only applies until the actor is linked or edited.
+            del self['cinematic_lipsync_actor']
+
     actor: bpy.props.PointerProperty(
         name="Actor",
         description="The actor associated with this event",
         type=bpy.types.Object,
         poll=poll_actor,
+        update=update_dialogue_actor,
         options=set(),
     )
     
@@ -2235,14 +2291,18 @@ class NWO_CinematicEvent(PropertyGroup):
     
     sound_strip: bpy.props.StringProperty(
         name="Sound Strip",
-        description="Name of the sound strip to use for this dialogue. When this is set, the frame of this strip will be used instead of the frame declared above",
+        description="The start of the linked sound strip after trimming sets the dialogue frame",
         options=set(),
     )
     
     # Effect
-    
+    cinematic_effect_last_path: bpy.props.StringProperty(options={'HIDDEN'})
+
     def effect_clean_tag_path(self, context):
-        self["effect"] = utils.clean_tag_path(self["effect"], "effect").strip('"')
+        path = utils.clean_tag_path(self["effect"], "effect").strip('"')
+        self["effect"] = path
+        if path and utils.get_game() == 'reach':
+            self.cinematic_effect_last_path = path
     
     effect: bpy.props.StringProperty(
         name="Effect Tag",
@@ -2289,19 +2349,27 @@ class NWO_CinematicEvent(PropertyGroup):
             ("2", "Kill", ""),
         ]
     )
+
+    effect_size_scale: bpy.props.FloatProperty(
+        name="Size Scale",
+        description="Size multiplier for this cinematic effect",
+        default=1.0,
+        soft_min=0.0,
+        options=set(),
+    )
     
     # script
     
     script: bpy.props.StringProperty(
         name="Script",
-        description="The script that should be executed at the given frame"
+        description="The script to execute at this frame. Use $ to refer to the selected actor"
     )
     
     text: bpy.props.PointerProperty(
         name="Script Text",
         type=bpy.types.Text,
         options=set(),
-        description="Use the script located in the referenced blender text file"
+        description="Use a Blender text datablock. Use $ to refer to the selected actor"
     )
     
     script_use_text: bpy.props.BoolProperty(
@@ -2350,7 +2418,66 @@ class NWO_CinematicEvent(PropertyGroup):
             ('STOP_GLOBAL_EFFECT', "Stop Global Sound Effect", "Stops a global sound effect"),
             ('', "Physics", ""),
             ('SET_GRAVITY', "Set Gravity", "Sets gravity relative to Halo gravity"),
+            *(item for section, cues in CUE_SECTIONS for item in (('', section, ''), *cues)),
         ]
+    )
+
+    script_move_from: bpy.props.StringProperty(
+        name="From Actor Marker", search=_move_marker_matches, options=set(),
+    )
+    script_move_to: bpy.props.StringProperty(
+        name="To Actor Marker", search=_move_marker_matches, options=set(),
+    )
+    script_move_child: bpy.props.StringProperty(
+        name="Child Marker", description="Marker to align on each moved child. Leave empty to use its origin",
+        options=set(),
+    )
+    script_screen_light: bpy.props.FloatVectorProperty(
+        name="Light Enhancement", size=2, default=(0, 0), min=0, options=set(),
+    )
+    script_screen_desaturation: bpy.props.FloatVectorProperty(
+        name="Desaturation", size=2, default=(0, 1), min=0, max=1, options=set(),
+    )
+    script_screen_modes: bpy.props.IntVectorProperty(
+        name="Convolution Modes", description="The two HaloScript convolution mode arguments",
+        size=2, default=(1, 2), min=0, max=3, options=set(),
+    )
+    script_screen_amount: bpy.props.FloatVectorProperty(
+        name="Convolution Strength", size=2, default=(0, 10), min=0, options=set(),
+    )
+    script_screen_noise: bpy.props.IntProperty(
+        name="Video Noise Mode", default=1, min=0, max=2, options=set(),
+    )
+    script_screen_overbright: bpy.props.FloatProperty(
+        name="Overbright", description="0 leaves brightness unchanged, 1 doubles it, 2 quadruples it",
+        default=0, min=0, max=2, options=set(),
+    )
+    script_env_attenuation: bpy.props.FloatVectorProperty(
+        name="Attenuation", size=2, default=(1, 0), min=0, options=set(),
+    )
+    def script_env_bitmap_clean_tag_path(self, _context):
+        self["script_env_bitmap"] = utils.clean_tag_path(self["script_env_bitmap"], "bitmap")
+
+    script_env_bitmap: bpy.props.StringProperty(
+        name="Environment Map", description="Bitmap to use on shaders with cinematic environment mapping",
+        update=script_env_bitmap_clean_tag_path, options=set(),
+    )
+    script_env_parallel: bpy.props.FloatVectorProperty(
+        name="Parallel Tint", subtype='COLOR', size=3, default=(1, 1, 1), min=0, max=1, options=set(),
+    )
+    script_env_brightness: bpy.props.FloatVectorProperty(
+        name="Tint Brightness", size=2, default=(1, 1), min=0, options=set(),
+    )
+    script_env_filtering: bpy.props.BoolProperty(
+        name="Filter Reflections", default=True, options=set(),
+    )
+    script_predict_shot: bpy.props.IntProperty(
+        name="Target Shot", description="One-based shot number in this scene",
+        default=1, min=1, options=set(),
+    )
+    script_predict_frame: bpy.props.IntProperty(
+        name="Target Frame", description="One-based animation frame within the target shot at 30 fps",
+        default=1, min=1, options=set(),
     )
 
     script_attachment: bpy.props.EnumProperty(
@@ -2426,6 +2553,16 @@ class NWO_CinematicEvent(PropertyGroup):
         default=0,
         min=0,
     )
+    def script_damage_clean_tag_path(self, context):
+        self["script_damage_tag"] = utils.clean_tag_path(self["script_damage_tag"], "damage_effect")
+
+    script_damage_tag: bpy.props.StringProperty(
+        name="Damage Tag",
+        description="Damage effect tag to apply to the selected object",
+        options=set(),
+        update=script_damage_clean_tag_path,
+    )
+
     script_damage: bpy.props.FloatProperty(
         name="Script Damage",
         default=50,
@@ -2444,9 +2581,13 @@ class NWO_CinematicEvent(PropertyGroup):
     )
     
     # Music
-    
+    foley_last_path: bpy.props.StringProperty(options={'HIDDEN'})
+
     def music_clean_tag_path(self, context):
-        self["music"] = utils.clean_tag_path(self["music"]).strip('"')
+        path = utils.clean_tag_path(self["music"]).strip('"')
+        self["music"] = path
+        if path and utils.get_game() == 'reach':
+            self.foley_last_path = path
     
     music: bpy.props.StringProperty(
         name="Music / Foley",
@@ -2553,7 +2694,22 @@ class NWO_CinematicScene(PropertyGroup):
         description="Use the script located in the referenced blender text file. Executed after this cinematic scene ends"
     )
 
+class NWO_ParticleVariant(PropertyGroup):
+    object: bpy.props.PointerProperty(type=bpy.types.Object, options={'HIDDEN'})
+
+
 class NWO_ScenePropertiesGroup(PropertyGroup):
+    render_culling_expanded: bpy.props.BoolProperty(name='Render Culling', default=False, options=set())
+    render_culling: bpy.props.PointerProperty(type=NWO_RenderCullingSettings)
+    preview_keep_simple_emission: bpy.props.BoolProperty(
+        name='Keep Simple Emission', default=True, options=set(),
+        description='Keep existing two-node emission materials while applying the simple BSDF preview')
+    preview_material_colors: bpy.props.BoolProperty(
+        name='Use Material Colours', default=False, options=set(),
+        description='Use approximate constant material colours and roughness/metallic values; otherwise use shared grey materials')
+    preview_terrain_blending: bpy.props.BoolProperty(
+        name='Keep Terrain Blending', default=True, options=set(),
+        description='Keep terrain base textures, UV mapping and blend maps; omit extra Halo shading')
     workflow_checks_expanded: bpy.props.BoolProperty(name="Asset Check", default=False)
     workflow_export_scope_expanded: bpy.props.BoolProperty(name="Export Scope", default=False)
     workflow_export_result_expanded: bpy.props.BoolProperty(name="Last Export", default=False)
@@ -2748,6 +2904,12 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
         update=cinematic_scenario_clean_tag_path,
     )
     
+    cinematic_bsp: bpy.props.StringProperty(
+        name="BSP",
+        description="BSP to load before starting the cinematic preview",
+        options=set(),
+    )
+
     cinematic_zone_set: bpy.props.StringProperty(
         name="Zone Set",
         description="The name of the zone set which this cinematic should be loaded in. If this zone set doesn't already exist, it will be created for you with all bsps active by default",
@@ -2862,7 +3024,7 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
     cinematic_transition_settings: bpy.props.StringProperty(
         name="Transition Settings",
         options=set(),
-        description="Tag which defines the fade in / out colors and sounds and sound classes to stop/play/fade when this cinematic starts and ends\nIf you leave this empty on export, and new transition settings tag will be generated for you"
+        description="Tag which defines the fade in / out colors and sounds and sound classes to stop/play/fade when this cinematic starts and ends\nA new, unassigned asset generates a default tag. In Reach, clearing an assigned or imported field removes the transition reference"
     )
     
     cinematic_bink_movie: bpy.props.StringProperty(
@@ -2910,7 +3072,7 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
     # ANIMATION
     def update_active_animation_index(self, context):
         previous_animation = None
-        if self.active_animation_index > -1:
+        if 0 <= self.active_animation_index < len(self.animations):
             animation = self.animations[self.active_animation_index]
             is_composite = animation.animation_type == 'composite'
             if is_composite:
@@ -2944,7 +3106,9 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
                                 
                 else:
                     return animation_from_composite(last_used, context)
-                
+
+                if self.active_animation_index != self.previous_active_animation_index:
+                    clear_animation_companions(self.id_data, context)
                 if self.previous_active_animation_index > -1:
                     if len(self.animations) > self.previous_active_animation_index:
                         previous_animation = self.animations[self.previous_active_animation_index]
@@ -2953,6 +3117,8 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
                 last_used_compo_leaf[animation] = None
                 return
                     
+            if self.active_animation_index != self.previous_active_animation_index:
+                clear_animation_companions(self.id_data, context)
             if self.previous_active_animation_index > -1:
                 if len(self.animations) > self.previous_active_animation_index:
                     previous_animation = self.animations[self.previous_active_animation_index]
@@ -2985,7 +3151,9 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
             utils.set_animation_frame(animation, context.scene)
 
             utils.restore_animation_pose(animation, context)
-                
+        elif self.active_animation_index != self.previous_active_animation_index:
+            clear_animation_companions(self.id_data, context)
+
         self.previous_active_animation_index = self.active_animation_index
     
     active_animation_index: bpy.props.IntProperty(
@@ -3164,15 +3332,30 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
     asset_animation_type: bpy.props.EnumProperty(
         name="Animation Type",
         options=set(),
-        items=[
-            ("first_person", "First Person", "For creating a first person animation graph"),
-            ("standalone", "Standalone", "For creating a standalone animation graph, e.g. for use in a vingette"),
-        ]
+        items=ANIMATION_GRAPH_TYPES,
     )
 
     forward_direction: bpy.props.EnumProperty(
         name="Forward", options=set(), default='y-', items=FORWARD_ITEMS,
         description="Describe the forward axis of existing coordinates. Use Convert Scene Coordinates to change it while preserving in-game orientation",
+    )
+
+    export_visible_only: bpy.props.BoolProperty(
+        name="Visible Only", default=False, options=set(),
+        description="Treat objects hidden in the current view layer or viewport as non-export",
+    )
+    export_selected_only: bpy.props.BoolProperty(
+        name="Selected Only", default=False, options=set(),
+        description="Treat objects that are not selected in the current view layer as non-export",
+    )
+
+    halo2_multi_model_type: bpy.props.EnumProperty(
+        name="Object Type",
+        description="Tag created for each exported collection",
+        items=[('crate', 'Crate', 'Create movable crate objects'),
+               ('scenery', 'Scenery', 'Create scenery objects')],
+        default='crate',
+        options=set(),
     )
 
     output_biped: bpy.props.BoolProperty(
@@ -3429,10 +3612,12 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
         description="Adds empty camera and atmosphere globals to the scenario if they do not exist. If a scenario template is in use then these will first be instead copied from the template scenario"
     )
     scenario_auto_bsp_by_origin: bpy.props.BoolProperty(
-        name="Auto BSP by Object Origin",
+        name="Assign BSP by Object Origin",
         default=False,
         options=set(),
-        description="On export, assigns non-BSP-defining scenario objects to the BSP that contains their origin. Objects outside all BSPs use the default BSP only when automatic structure is being generated"
+        description=("On export, assigns non-BSP-defining objects using the nearest BSP floor below their origin. "
+                     "If the origin misses, checks mesh bounds and surface intersections. "
+                     "Objects with no matching BSP use the default BSP only when automatic structure is being generated")
     )
 
     cinematic_fade_in_color: bpy.props.FloatVectorProperty(
@@ -3484,12 +3669,24 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
     asset_editor_pinned: bpy.props.BoolProperty(options=set())
     output_tags_expanded: bpy.props.BoolProperty(default=True, options=set())
     asset_editor_expanded: bpy.props.BoolProperty(default=True, options=set())
+    scenario_settings_tab: bpy.props.EnumProperty(
+        name="Scenario Settings",
+        description="Scenario settings to display in the Asset Editor",
+        items=[
+            ('setup', "Setup", "Scenario template, export setup, and skies"),
+            ('content', "Content", "Objects, markers, cameras, decals, decorators, and prefabs"),
+            ('lighting', "Lighting", "Lights, lightmapping, and airprobes"),
+        ],
+        default='setup',
+        options=set(),
+    )
     # model_overrides_expanded: bpy.props.BoolProperty(default=False, options=set())
-    scenario_expanded: bpy.props.BoolProperty(default=False, options=set())
+    scenario_expanded: bpy.props.BoolProperty(default=True, options=set())
     lighting_expanded: bpy.props.BoolProperty(default=False, options=set())
     decals_expanded: bpy.props.BoolProperty(default=False, options=set())
     decorators_expanded: bpy.props.BoolProperty(default=False, options=set())
     scenario_metadata_expanded: bpy.props.BoolProperty(default=False, options=set())
+    structure_metadata_expanded: bpy.props.BoolProperty(default=False, options=set())
     scenario_objects_expanded: bpy.props.BoolProperty(default=False, options=set())
     airprobes_expanded: bpy.props.BoolProperty(default=False, options=set())
     # zone_sets_expanded: bpy.props.BoolProperty(default=False, options=set())
@@ -3499,6 +3696,7 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
     render_model_expanded: bpy.props.BoolProperty(default=False, options=set())
     collision_model_expanded: bpy.props.BoolProperty(default=False, options=set())
     animation_graph_expanded: bpy.props.BoolProperty(default=False, options=set())
+    animation_graph_settings_expanded: bpy.props.BoolProperty(default=False, options=set())
     physics_model_expanded: bpy.props.BoolProperty(default=False, options=set())
     crate_expanded: bpy.props.BoolProperty(default=False, options=set())
     scenery_expanded: bpy.props.BoolProperty(default=False, options=set())
@@ -3537,14 +3735,34 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
     permutations_table_expanded: bpy.props.BoolProperty(default=True, options=set())
     object_visibility_expanded: bpy.props.BoolProperty(default=True, options=set())
     cinematic_lighting_expanded: bpy.props.BoolProperty(default=True, options=set())
+    cinematic_animation_events_expanded: bpy.props.BoolProperty(default=False, options=set())
     attachments_expanded: bpy.props.BoolProperty(default=True, options=set())
     custom_properties_expanded: bpy.props.BoolProperty(default=False, options=set())
     armature_controls_expanded: bpy.props.BoolProperty(default=True, options=set())
     bone_collections_expanded: bpy.props.BoolProperty(default=False, options=set())
     armature_pose_controls_expanded: bpy.props.BoolProperty(default=True, options=set())
+    rig_pose_active_panels: bpy.props.EnumProperty(
+        name='Pose Panels', items=POSE_CONTROL_PANEL_ITEMS, options={'ENUM_FLAG'}, default={'ik'},
+        get_transform=_merge_pose_panel_flags)
+    rig_pose_pinned_panels: bpy.props.EnumProperty(
+        name='Pinned Pose Panels', items=POSE_CONTROL_PANEL_ITEMS, options={'ENUM_FLAG'}, default=set(),
+        get_transform=_merge_pose_panel_flags)
+    rig_pose_collapsed_panels: bpy.props.EnumProperty(
+        name='Collapsed Pose Panels', items=POSE_CONTROL_PANEL_ITEMS, options={'ENUM_FLAG'}, default=set())
+    rig_pose_ik_expanded: bpy.props.BoolProperty(default=True, options=set())
+    rig_pose_foot_l_expanded: bpy.props.BoolProperty(default=True, options=set())
+    rig_pose_foot_r_expanded: bpy.props.BoolProperty(default=True, options=set())
+    rig_pose_hand_l_expanded: bpy.props.BoolProperty(default=True, options=set())
+    rig_pose_hand_r_expanded: bpy.props.BoolProperty(default=True, options=set())
+    rig_pose_look_expanded: bpy.props.BoolProperty(default=False, options=set())
+    rig_pose_follow_expanded: bpy.props.BoolProperty(default=True, options=set())
+    rig_pose_other_expanded: bpy.props.BoolProperty(default=False, options=set())
     camera_shot_properties_expanded: bpy.props.BoolProperty(default=True, options=set())
     camera_screen_effect_expanded: bpy.props.BoolProperty(default=True, options=set())
     camera_user_input_expanded: bpy.props.BoolProperty(default=True, options=set())
+    camera_texture_movies_expanded: bpy.props.BoolProperty(options=set())
+    camera_clip_planes_expanded: bpy.props.BoolProperty(options=set())
+    halo1_screen_treatment_expanded: bpy.props.BoolProperty(options=set())
     camera_actors_expanded: bpy.props.BoolProperty(default=True, options=set())
     camera_lights_expanded: bpy.props.BoolProperty(default=True, options=set())
 
@@ -3581,6 +3799,38 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
     animation_event_data_expanded: bpy.props.BoolProperty(default=True, options=set())
     animation_nodes_expanded: bpy.props.BoolProperty(default=False, options=set())
     animation_tag_props_expanded: bpy.props.BoolProperty(default=False, options=set())
+
+    def sky_clean_tag_path(self, context):
+        self["template_sky"] = utils.clean_tag_path(self["template_sky"], "sky").strip('"')
+
+    def particle_model_clean_tag_path(self, context):
+        self["template_particle_model"] = utils.clean_tag_path(
+            self["template_particle_model"], "particle_model").strip('"')
+
+    template_particle_model: bpy.props.StringProperty(
+        name="Particle Model Template",
+        description="Source particle model used to preserve shader, effects and other settings when creating a new Halo 2 particle model tag",
+        update=particle_model_clean_tag_path,
+        options=set(),
+    )
+
+    def decorator_set_clean_tag_path(self, context):
+        self["template_decorator_set"] = utils.clean_tag_path(
+            self["template_decorator_set"], "decorator_set").strip('"')
+
+    template_decorator_set: bpy.props.StringProperty(
+        name="Decorator Set Template",
+        description="Source decorator set used to preserve authored types, texture and rendering settings when creating a new tag",
+        update=decorator_set_clean_tag_path,
+        options=set(),
+    )
+
+    template_sky: bpy.props.StringProperty(
+        name="Sky Template",
+        description="Source sky used to preserve fog, ambient lighting and other settings when creating a new sky tag",
+        update=sky_clean_tag_path,
+        options=set(),
+    )
 
     def render_clean_tag_path(self, context):
         path = utils.clean_tag_path(self["template_render_model"]).strip('"')
@@ -3628,10 +3878,17 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
             path = utils.clean_tag_path(path, "render_model").strip('"')
         self["render_model_path"] = path
 
+    copy_referenced_tags: bpy.props.BoolProperty(
+        name="Copy Referenced Tags",
+        description="Copy selected model component tags to the asset folder instead of referencing them directly. Tags being exported always use the selected tag as a template",
+        default=False,
+        options=set(),
+    )
+
     # render_model_from_blend : bpy.props.BoolProperty(name="Render Model built from Blend", default=True)
     template_render_model : bpy.props.StringProperty(
         name="Render Model Template",
-        description="Path to an existing render model tag. If a render model does not already exist for this asset, the specified tag will be copied over prior to export",
+        description="Path to an existing render model tag. Referenced directly unless exporting render geometry, markers or skeleton, or Copy Referenced Tags is enabled; then used as a template for a missing asset tag",
         update=render_clean_tag_path,
         options=set(),
         )
@@ -3639,7 +3896,7 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
     # collision_model_from_blend : bpy.props.BoolProperty(name="Collision Model built from Blend", default=True)
     template_collision_model : bpy.props.StringProperty(
         name="Collision Model Template",
-        description="Path to an existing collision model tag. If a collison model does not already exist for this asset, the specified tag will be copied over prior to export",
+        description="Path to an existing collision model tag. Referenced directly unless exporting collision geometry or Copy Referenced Tags is enabled; then used as a template for a missing asset tag",
         update=collision_clean_tag_path,
         options=set(),
         )
@@ -3647,7 +3904,7 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
     # physics_model_from_blend : bpy.props.BoolProperty(name="Physics Model built from Blend", default=True)
     template_physics_model : bpy.props.StringProperty(
         name="Physics Model Template",
-        description="Path to an existing physics model tag. If a physics model does not already exist for this asset, the specified tag will be copied over prior to export",
+        description="Path to an existing physics model tag. Referenced directly unless exporting physics geometry or Copy Referenced Tags is enabled; then used as a template for a missing asset tag",
         update=physics_clean_tag_path,
         options=set(),
         )
@@ -3655,7 +3912,7 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
     # animation_graph_from_blend : bpy.props.BoolProperty(name="Animation Graph built from Blend", default=True)
     template_model_animation_graph : bpy.props.StringProperty(
         name="Animation Graph Template",
-        description="Path to an existing model animation graph tag. If an animation graph does not already exist for this asset, the specified tag will be copied over prior to export. This also ensures that the imported node order for your render model (and collision/physics) matches that of the nodes in the given graph",
+        description="Path to an existing model animation graph tag. Referenced directly unless exporting animations or Copy Referenced Tags is enabled; then used as a template for a missing asset tag. Also matches the exported node order to this graph",
         update=animation_clean_tag_path,
         options=set(),
         )
@@ -3667,7 +3924,7 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
         options=set(),
         )
     
-    instance_proxy_running : bpy.props.BoolProperty(options=set())
+    instance_proxy_running : bpy.props.BoolProperty(**scene_boolean('instance_proxy_running'))
 
     # shader_sync_active : bpy.props.BoolProperty(
     #     name="Shader Sync",
@@ -3722,9 +3979,21 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
         description="Exports all decorators from Blender whenever the Blend file is saved",
     )
 
+    scenario_objects_export_on_save: bpy.props.BoolProperty(
+        name="Export Scenario Objects on Blender Save",
+        description="Export scenario object categories enabled for authoring in Blender whenever the Blend file is saved",
+        default=False, options=set(),
+    )
+
     scenario_metadata_export_on_save: bpy.props.BoolProperty(
         name="Export Scenario Metadata on Blender Save",
         description="Export enabled player starts, cutscene flags and camera points whenever the Blend file is saved",
+        default=False, options=set(),
+    )
+
+    structure_metadata_export_on_save: bpy.props.BoolProperty(
+        name="Export Structure Metadata on Blender Save",
+        description="Export environment effects, light cones and game instances whenever the Blend file is saved",
         default=False, options=set(),
     )
 
@@ -3753,7 +4022,7 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
     camera_sync_active : bpy.props.BoolProperty(
         name="Camera Sync",
         description="",
-        options=set()
+        **scene_boolean('camera_sync_active'),
     )
 
     scene_project : bpy.props.StringProperty(
@@ -3790,7 +4059,7 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
     # RIG PROPS
     main_armature: bpy.props.PointerProperty(
         name="Main Armature",
-        description="",
+        description="Armature that provides the skeleton exported with this asset. If unset, the first armature found is used, with priority given to the selected armature. If there are no armatures, all objects are exported and a skeleton is generated at export",
         type=bpy.types.Object,
         poll=poll_armature,
         options=set(),
@@ -3888,7 +4157,7 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
         update=scale_update,
     )
     
-    export_in_progress: bpy.props.BoolProperty(options=set())
+    export_in_progress: bpy.props.BoolProperty(**scene_boolean('export_in_progress'))
     transforming: bpy.props.BoolProperty(options=set())
         
     def poll_camera_track_camera(self, object: bpy.types.Object):
@@ -3977,6 +4246,10 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
     
     parent_animation_graph_helper: bpy.props.StringProperty(options=set())
     
+    halo1_scenario_sources: bpy.props.StringProperty(options={'HIDDEN'})
+    halo2_scenario_sources: bpy.props.StringProperty(options={'HIDDEN'})
+    reach_partial_authoring_imports: bpy.props.StringProperty(options={'HIDDEN'})
+
     scenario_type: bpy.props.EnumProperty( # this is only used at asset creation
         name="Scenario Type",
         description="Select whether this is a Solo, Multiplayer, or Main Menu scenario",
@@ -4052,6 +4325,8 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
     connected_geometry_marker_type_player_start_visible: bpy.props.BoolProperty(default=True, options=set(), name="Player Start", update=update_connected_geometry_marker_type_player_start_visible)
     def update_connected_geometry_marker_type_cutscene_flag_visible(self, context): bpy.ops.nwo.hide_object_type(object_type='_connected_geometry_marker_type_cutscene_flag')
     connected_geometry_marker_type_cutscene_flag_visible: bpy.props.BoolProperty(default=True, options=set(), name="Cutscene Flag", update=update_connected_geometry_marker_type_cutscene_flag_visible)
+    def update_connected_geometry_marker_type_cubemap_visible(self, context): bpy.ops.nwo.hide_object_type(object_type='_connected_geometry_marker_type_cubemap')
+    connected_geometry_marker_type_cubemap_visible: bpy.props.BoolProperty(default=True, options=set(), name="Cubemap Point", update=update_connected_geometry_marker_type_cubemap_visible)
     connected_geometry_marker_type_game_instance_visible: bpy.props.BoolProperty(default=True, options=set(), name="Game Object", update=update_connected_geometry_marker_type_game_instance_visible)
     def update_scenario_object_visible(self, context): bpy.ops.nwo.hide_object_type(object_type='_connected_geometry_marker_type_scenario_object')
     connected_geometry_marker_type_scenario_object_visible: bpy.props.BoolProperty(default=True, options=set(), name="Scenario Object", update=update_scenario_object_visible)
@@ -4090,26 +4365,59 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
         get=get_is_valid_asset,
     )
     
+    particle_variants: bpy.props.CollectionProperty(type=NWO_ParticleVariant, options={'HIDDEN'})
+
     particle_uses_custom_points: bpy.props.BoolProperty(
         name="Has Custom Emitter Shape",
         description="Generates a particle_emitter_custom_points tag for this particle model. This can be referenced in an effect tag as a custom emitter shape",
     )
     
     # Animation command stuff
+
+    def get_animation_cmd_object_type(self):
+        # Halo 1 retains the offline copy tool and has no tracked live drops.
+        return self.get("animation_cmd_object_type", 0 if utils.get_game() == 'halo1' else 3)
+
+    def set_animation_cmd_object_type(self, value):
+        self["animation_cmd_object_type"] = value
     
     animation_cmd_object_type: bpy.props.EnumProperty(
         name="Object Type",
         options=set(),
         items=[
-            ('player', "Player", ""),
-            ('unit', "Unit", ""),
-            ('scenery', "Scenery", ""),
-        ]
+            ('last_dropped', "Last Dropped Object", "Use the last object dropped from the HaloScript panel in the selected tool (Reach)", 3),
+            ('player', "Player", "Animate the first player", 0),
+            ('unit', "Unit", "Animate a unit using an object expression", 1),
+            ('scenery', "Scenery", "Animate scenery or a device using an object expression", 2),
+            ('selected', "Selected Blender Object", "Use the active scenario object, linked drop or tracked runtime object", 4),
+        ],
+        default='last_dropped',
+        get=get_animation_cmd_object_type,
+        set=set_animation_cmd_object_type,
     )
     
     animation_cmd_loop: bpy.props.BoolProperty(
         name="Loop Animation",
         options=set(),
+    )
+
+    animation_cmd_interpolate: bpy.props.BoolProperty(
+        name="Interpolate",
+        description="Blend smoothly from the unit's current pose into the custom animation",
+        default=False,
+        options=set(),
+    )
+
+    def animation_cmd_speed_changed(self, context):
+        from ..tools.animation.play_game_animation import update_animation_speed
+        update_animation_speed(self, context)
+
+    animation_cmd_speed: bpy.props.FloatProperty(
+        name="Speed Scale",
+        description="Adjust playback speed live. One is normal speed and zero pauses the animation",
+        default=1.0, min=0.0, soft_max=4.0, precision=3,
+        options=set(),
+        update=animation_cmd_speed_changed,
     )
     
     def animation_cmd_path_clean_tag_path(self, context):
@@ -4117,7 +4425,7 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
     
     animation_cmd_path: bpy.props.StringProperty(
         name="Animation Graph Path",
-        description="Path to the animation graph to get animations from. If left empty, defaults to the expected animation graph from this asset",
+        description="Animation graph for playback and name search. Leave blank to use the last dropped object's model graph when targeting Last Dropped Object, or this asset's graph for other targets",
         update=animation_cmd_path_clean_tag_path,
         options=set(),
     )
@@ -4152,7 +4460,7 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
         options={'HIDDEN'},
     )
     sky_gen_lit_objects_by_sky: bpy.props.BoolProperty(default=False, options={'HIDDEN'})
-    sky_gen_generate_light_count: bpy.props.IntProperty(default=32, min=1, max=1024, options={'HIDDEN'})
+    sky_gen_generate_light_count: bpy.props.IntProperty(default=99, min=0, max=1024, options={'HIDDEN'})
     sky_gen_lattitude_slices: bpy.props.IntProperty(default=24, min=2, max=256, options={'HIDDEN'})
     sky_gen_longitude_slices: bpy.props.IntProperty(default=48, min=2, max=512, options={'HIDDEN'})
     sky_gen_horizontal_fov: bpy.props.FloatProperty(default=360.0, min=1.0, max=360.0, options={'HIDDEN'})
@@ -4235,6 +4543,14 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
     
     show_water_direction: bpy.props.BoolProperty(options={'HIDDEN'})
     
+    single_animation_settings: bpy.props.PointerProperty(type=NWO_AnimationPropertiesGroup)
+    single_animation_settings_source: bpy.props.EnumProperty(
+        name="Animation Settings",
+        items=[('AUTO', 'From Parent or Template', 'Recover the matching animation settings from the parent or template graph'),
+               ('EXPLICIT', 'Custom Settings', 'Use the saved animation type, movement and compression settings')],
+        default='AUTO', options=set(),
+    )
+
     animation_overlay: bpy.props.BoolProperty(
         name="Overlay",
         description="This animation is meant to be an overlay"
@@ -4313,11 +4629,15 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
 
     player_starts_from_blender: bpy.props.BoolProperty(
         name="Player Starts Authored From Blender", options=set(), default=False,
-        description="Replace player starts even when there are no exported Player Start markers. Exported Player Start markers always replace the block",
+        description="Replace player starts with exported Player Start markers, or clear them when no markers are exported",
     )
     cutscene_flags_from_blender: bpy.props.BoolProperty(
         name="Cutscene Flags Authored From Blender", options=set(), default=False,
         description="Replace all cutscene flags with exported Blender markers, including clearing an empty export. Otherwise structure export only updates flags matching exported marker names",
+    )
+    cubemap_points_from_blender: bpy.props.BoolProperty(
+        name="Cubemap Points Authored From Blender", options=set(), default=False,
+        description="Replace the scenario's cubemap points with exported Blender markers, including clearing an empty export",
     )
     camera_points_from_blender: bpy.props.BoolProperty(
         name="Camera Points Authored From Blender", options=set(), default=False,
@@ -4336,11 +4656,18 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
 
 
 from ..tags.scenario_objects import OBJECT_TYPES, authoring_property
-from .scenario_authoring import get_scenario_authoring_all, set_scenario_authoring_all
+from .scenario_authoring import (get_scenario_authoring_all, set_scenario_authoring_all,
+                                 get_scenario_export_all_on_save, set_scenario_export_all_on_save)
 NWO_ScenePropertiesGroup.__annotations__['scenario_authoring_all'] = bpy.props.BoolProperty(
     name="All Scenario Data Authored From Blender", options=set(),
     description="Enable or disable all scenario authoring categories supported by the current game",
     get=get_scenario_authoring_all, set=set_scenario_authoring_all)
+NWO_ScenePropertiesGroup.__annotations__['environment_object_ids'] = bpy.props.CollectionProperty(
+    type=NWO_EnvironmentObjectID, options={'HIDDEN'})
+NWO_ScenePropertiesGroup.__annotations__['scenario_export_all_on_save'] = bpy.props.BoolProperty(
+    name="Export All on Save", options=set(),
+    description="Enable or disable all supported scenario Export on Save options, using the existing authoring choices",
+    get=get_scenario_export_all_on_save, set=set_scenario_export_all_on_save)
 for _block, *_ in OBJECT_TYPES:
     NWO_ScenePropertiesGroup.__annotations__[authoring_property(_block)] = bpy.props.BoolProperty(
         name=f"{_block.title()} Authored From Blender", default=False, options=set(),

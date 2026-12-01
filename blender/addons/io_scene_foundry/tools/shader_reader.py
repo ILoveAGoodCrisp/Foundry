@@ -1,6 +1,5 @@
 import os
 from pathlib import Path
-import time
 import bpy
 
 from .node_layout import layout_nodes
@@ -14,7 +13,7 @@ from ..tags.shader_specialized import ShaderBlackTag, ShaderCortanaTag, ShaderSk
 from ..tags.material import MaterialTag
 from ..tags.shader_converter import ShaderTag, build_templates
 from ..tags.shader_decal import ShaderDecalTag
-from .. import utils
+from .. import foundry_output, utils
 
 class NWO_OT_BuildShaderTemplates(bpy.types.Operator):
     bl_idname = "nwo.build_shader_templates"
@@ -52,9 +51,13 @@ class NWO_OT_BuildShaderTemplates(bpy.types.Operator):
         if scene_nwo_export.show_output:
             utils.show_output()  # open Foundry Output so users can see progress
             
-        print(f"Building Shader Templates\n")
-        start = time.perf_counter()
-        
+        return foundry_output.OutputOperation("Shader Template Build").run(
+            self._build, tags_path, shader_paths)
+
+    def _build(self, tags_path, shader_paths):
+        print("Building Shader Templates\n")
+        foundry_output.operation_stage("Finding shader tags", 0.0, 0.08)
+
         match self.scope:
             case 'BLEND':
                 for mat in bpy.data.materials:
@@ -96,17 +99,16 @@ class NWO_OT_BuildShaderTemplates(bpy.types.Operator):
             self.report({'WARNING'}, "No shader paths in scope")
             return {"FINISHED"}
         
-        new_template_count = build_templates(shader_paths, True)
+        foundry_output.operation_stage("Building shader templates", 0.08, 0.90)
+        new_template_count = build_templates(
+            shader_paths, True, progress=foundry_output.operation_progress)
         
         if new_template_count == 0:
             self.report({'INFO'}, "No new templates to build")
             return {"FINISHED"}
             
-        end = time.perf_counter()
         plural = '' if new_template_count == 1 else 's'
-        print("\n-----------------------------------------------------------------------")
-        print(f"{new_template_count} template{plural} generated in {utils.human_time(end - start, True)}")
-        print("-----------------------------------------------------------------------")
+        print(f"{new_template_count} template{plural} generated")
         self.report({'INFO'}, f"Built {new_template_count} new shader template{plural}")
         return {"FINISHED"}
 
@@ -140,11 +142,16 @@ class NWO_OT_ShaderToNodesBulk(bpy.types.Operator):
         utils.clear_output()
         if utils.get_export_props().show_output:
             utils.show_output()  # open Foundry Output so users can see progress
-        print(f"Building Blender Materials\n")
         
+        return foundry_output.OutputOperation("Material Node Build").run(self._build, corinth)
+
+    def _build(self, corinth):
+        foundry_output.operation_stage("Building material nodes", 0.05, 0.98)
         built_count = 0
         linked_count = 0
-        for mat in bpy.data.materials:
+        total = len(bpy.data.materials)
+        for index, mat in enumerate(bpy.data.materials):
+            foundry_output.operation_progress(index, total)
             if mat.library is not None:
                 linked_count += 1
                 continue
@@ -220,25 +227,30 @@ def tag_to_nodes(corinth: bool, mat: bpy.types.Material, tag_path: str, always_e
     # node trees can affect their appearance for the rest of this session.
     if mat.library is not None:
         return
+    from .mcc_materials import shader_override, configure_shader, finish_material
+    override = shader_override(mat)
+    if override:
+        tag_path = override['shader']
     
     if not Path(utils.get_tags_path(), utils.relative_path(tag_path)).exists():
         return
     
-    print(f"--- Building material nodes for: {mat.name}")
+    print(f"--- Building Material Nodes for {mat.name}")
     if 'foundry_material_conversion_error' in mat:
         del mat['foundry_material_conversion_error']
     shader = None
-    if corinth:
+    shader_type = Path(tag_path).suffix[1:].casefold()
+    if shader_type == 'material':
         with MaterialTag(path=tag_path) as shader:
             shader.to_nodes(mat, always_extract_bitmaps, layout=False)
     else:
-        shader_type = Path(tag_path).suffix[1:]
         match shader_type:
             case 'shader_black':
                 with ShaderBlackTag(path=tag_path) as shader:
                     shader.to_nodes(mat, always_extract_bitmaps, layout=False)
             case 'shader':
                 with ShaderTag(path=tag_path) as shader:
+                    configure_shader(shader, override)
                     shader.to_nodes(mat, always_extract_bitmaps, layout=False)
             case 'shader_decal':
                 with ShaderDecalTag(path=tag_path) as shader:
@@ -280,6 +292,8 @@ def tag_to_nodes(corinth: bool, mat: bpy.types.Material, tag_path: str, always_e
                 with ShaderTag(path=tag_path) as shader:
                     shader.to_nodes(mat, always_extract_bitmaps, layout=False)
     
+    if override:
+        finish_material(mat, override)
     if shader is not None:
         mat.nwo.set_shader_type(Path(shader.system_path).suffix, shader.game)
         mat.nwo.game_functions = ",".join(shader.game_functions)
@@ -300,7 +314,7 @@ def tag_to_nodes(corinth: bool, mat: bpy.types.Material, tag_path: str, always_e
                 mat.nwo.uses_blender_nodes = True
                 for node in mat.node_tree.nodes:
                     if node.type == 'GROUP' and node.node_tree is not None:
-                        family = node.node_tree.name.partition('.')[2]
+                        family = node.node_tree.name.partition('.')[2].partition('.')[0]
                         if family in {'shader', 'shader_custom', 'shader_decal', 'shader_foliage',
                                       'shader_glass', 'shader_halogram', 'shader_terrain'}:
                             mat.nwo.set_shader_type('.' + family, target_game)

@@ -82,6 +82,7 @@ _TAG_EXTENSIONS = {
 class _Token:
     kind: str
     value: str
+    start: int
 
 
 @dataclass
@@ -203,25 +204,26 @@ def _tokenize_lisp(src: str) -> list[_Token]:
         if src.startswith(";*", i):
             end = src.find("*;", i + 2)
             if end == -1:
-                tokens.append(_Token("comment_block", src[i + 2:]))
+                tokens.append(_Token("comment_block", src[i + 2:], i))
                 break
-            tokens.append(_Token("comment_block", src[i + 2:end]))
+            tokens.append(_Token("comment_block", src[i + 2:end], i))
             i = end + 2
             continue
         if char == ";":
             end = src.find("\n", i + 1)
             if end == -1:
-                tokens.append(_Token("comment_line", src[i + 1:]))
+                tokens.append(_Token("comment_line", src[i + 1:], i))
                 break
-            tokens.append(_Token("comment_line", src[i + 1:end]))
+            tokens.append(_Token("comment_line", src[i + 1:end], i))
             i = end
             continue
         if char == '"':
+            start = i
             value, i = _read_quoted(src, i, '"')
-            tokens.append(_Token("atom", value))
+            tokens.append(_Token("atom", value, start))
             continue
         if char in "()":
-            tokens.append(_Token(char, char))
+            tokens.append(_Token(char, char, i))
             i += 1
             continue
 
@@ -233,7 +235,7 @@ def _tokenize_lisp(src: str) -> list[_Token]:
             if char == ";":
                 break
             i += 1
-        tokens.append(_Token("atom", src[start:i]))
+        tokens.append(_Token("atom", src[start:i], start))
 
     return tokens
 
@@ -287,33 +289,34 @@ def _tokenize_corinth(src: str) -> list[_Token]:
         if src.startswith("//", i):
             end = src.find("\n", i + 2)
             if end == -1:
-                tokens.append(_Token("comment_line", src[i + 2:]))
+                tokens.append(_Token("comment_line", src[i + 2:], i))
                 break
-            tokens.append(_Token("comment_line", src[i + 2:end]))
+            tokens.append(_Token("comment_line", src[i + 2:end], i))
             i = end
             continue
         if src.startswith("/*", i):
             end = src.find("*/", i + 2)
             if end == -1:
-                tokens.append(_Token("comment_block", src[i + 2:]))
+                tokens.append(_Token("comment_block", src[i + 2:], i))
                 break
-            tokens.append(_Token("comment_block", src[i + 2:end]))
+            tokens.append(_Token("comment_block", src[i + 2:end], i))
             i = end + 2
             continue
         if char in "\"'":
+            start = i
             value, i = _read_quoted(src, i, char)
-            tokens.append(_Token("atom", value))
+            tokens.append(_Token("atom", value, start))
             continue
         if i + 1 < len(src) and src[i:i + 2] in two_char_ops:
-            tokens.append(_Token("operator", src[i:i + 2]))
+            tokens.append(_Token("operator", src[i:i + 2], i))
             i += 2
             continue
         if char in one_char_ops:
-            tokens.append(_Token("operator", char))
+            tokens.append(_Token("operator", char, i))
             i += 1
             continue
         if char in punctuation:
-            tokens.append(_Token(char, char))
+            tokens.append(_Token(char, char, i))
             i += 1
             continue
 
@@ -325,7 +328,7 @@ def _tokenize_corinth(src: str) -> list[_Token]:
             if src.startswith("//", i) or src.startswith("/*", i):
                 break
             i += 1
-        tokens.append(_Token("atom", src[start:i]))
+        tokens.append(_Token("atom", src[start:i], start))
 
     return tokens
 
@@ -1062,18 +1065,82 @@ def encode_script_data(text: str) -> bytes:
     return text.encode('utf-8') + b'\x00' if text else b''
 
 
-def script_from_text(corinth: bool, raw_text: str = "", text_file: bpy.types.Text = None, use_text_file: bool | None = None):
-    """Returns valid halo script from raw text, or the optional text file."""
-
+def _script_source(raw_text, text_file, use_text_file):
     if use_text_file is None:
         use_text_file = text_file is not None
-
     if use_text_file:
-        if text_file is None:
-            return ""
-        return convert(text_file.as_string(), corinth)
+        return text_file.as_string() if text_file is not None else ""
+    return raw_text
 
-    if raw_text.strip():
-        return convert(raw_text, corinth)
 
-    return ""
+def script_from_text(corinth: bool, raw_text: str = "", text_file: bpy.types.Text = None, use_text_file: bool | None = None):
+    """Returns valid halo script from raw text, or the optional text file."""
+    return convert(_script_source(raw_text, text_file, use_text_file), corinth)
+
+
+def _classic_command_parentheses(script, tokens):
+    """Add parentheses around bare commands at the document's top level."""
+    depth = 0
+    shorthand = False
+    end = 0
+    for token in tokens:
+        if token.kind.startswith('comment_'):
+            continue
+        if shorthand and depth == 0 and '\n' in script[end:token.start]:
+            yield end, end, ')'
+            shorthand = False
+        if depth == 0 and token.kind == 'atom' and not shorthand:
+            yield token.start, token.start, '('
+            shorthand = True
+        depth += (token.kind == '(') - (token.kind == ')')
+        end = token.start + len(token.value)
+    if shorthand:
+        yield end, end, ')'
+
+
+def _actor_placeholder_offsets(tokens):
+    return [token.start for token in tokens if token.kind == 'atom' and token.value == '$']
+
+
+def cinematic_script_preview(source: str, actor_name: str) -> str:
+    if _looks_corinth_document(source) and not _looks_lisp_like(source):
+        tokens = _tokenize_corinth(source)
+    else:
+        tokens = _tokenize_lisp(source)
+    for start in reversed(_actor_placeholder_offsets(tokens)):
+        source = source[:start] + actor_name + source[start + 1:]
+    return source
+
+
+def custom_cinematic_script(corinth, raw_text, text_file, use_text_file, *, actor_name, classic=False):
+    """Resolve the actor operand in a custom cinematic event's script."""
+    source = _script_source(raw_text, text_file, use_text_file)
+    if not classic and '$' not in source:
+        return source
+
+    script = convert(source, corinth)
+    tokens = _tokenize_corinth(script) if corinth else _tokenize_lisp(script)
+    placeholders = _actor_placeholder_offsets(tokens)
+    if not classic and not placeholders:
+        return source
+    if placeholders and not actor_name:
+        raise ValueError('Select an actor available in this shot to use $')
+    if classic:
+        target = actor_name
+    elif corinth:
+        target = f'cinematic_object_get("{actor_name}")'
+    else:
+        target = f'(cinematic_object_get "{actor_name}")'
+
+    edits = [(start, start + 1, target) for start in placeholders]
+    if classic:
+        edits.extend(_classic_command_parentheses(script, tokens))
+    if not edits:
+        return script
+    parts = []
+    offset = 0
+    for start, end, replacement in sorted(edits):
+        parts.extend((script[offset:start], replacement))
+        offset = end
+    parts.append(script[offset:])
+    return ''.join(parts)

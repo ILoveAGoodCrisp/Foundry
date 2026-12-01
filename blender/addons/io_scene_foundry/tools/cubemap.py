@@ -1,115 +1,72 @@
 
 
-import ctypes
 import bpy
 import os
-import time
-import shutil
 
 from ..tags.bitmap import BitmapTag
 from ..tags.scenario import ScenarioMetadataTag
-from .. import utils
+from ..tags.scenario_cubemaps import registration_point
+from .. import foundry_output, utils
 from pathlib import Path
 
-instructions_given = False
+from .tag_farm import FarmOperator, FarmRun, scenario_path
 
 class Cubemap:
     def __init__(self, x, y, z) -> None:
-        self.x = x
-        self.y = y
-        self.z = z
-        self.checksum_pair = self._registration_points()
-        
-    def _registration_points(self):
-        rpx = self._calculate_checksum()
-        rpy = rpx >> 0x10
-        return str(rpx), str(rpy)
-    
-    def _calculate_checksum(self) -> int:
-        x, y, z = int(self.x * 10), int(self.y * 10), int(self.z * 10)
-        uVar1 = (y + -456204533) & 0xFFFFFFFF
-        uVar4 = ((z + -456204533 ^ uVar1) - (uVar1 >> 0x12 ^ uVar1 * 0x4000)) & 0xFFFFFFFF
-        uVar3 = ((-456204533 + x ^ uVar4) - (uVar4 >> 0x15 ^ uVar4 * 0x800)) & 0xFFFFFFFF
-        uVar2 = ((uVar1 ^ uVar3) - (uVar3 * 0x2000000 ^ uVar3 >> 7)) & 0xFFFFFFFF
-        uVar4 = ((uVar4 ^ uVar2) - (uVar2 >> 0x10 ^ uVar2 * 0x10000)) & 0xFFFFFFFF
-        uVar1 = ((uVar4 ^ uVar3) - (uVar4 >> 0x1c ^ uVar4 * 0x10)) & 0xFFFFFFFF
-        uVar1 = ((uVar2 ^ uVar1) - (uVar1 >> 0x12 ^ uVar1 * 0x4000)) & 0xFFFFFFFF
-        return (uVar4 ^ uVar1) - (uVar1 * 0x1000000 ^ uVar1 >> 8)
+        self.checksum_pair = registration_point((x, y, z))
 
 class CubemapFarm:
     def __init__(self, scenario_path) -> None:
+        self.game = utils.get_game()
         self.scenario_path = scenario_path
         self.scenario_path_no_ext = str(Path(scenario_path).with_suffix(""))
         self.project_dir = Path(utils.get_project_path())
         self.cubemaps_dir = Path(self.project_dir, "cubemaps")
         
-    def get_tagplay_exe(self):
-        for file in self.project_dir.iterdir():
-            if str(file).lower().endswith("tag_play.exe"):
-                return str(file)
-            
     def ensure_cubemap_points(self):
         with ScenarioMetadataTag(path=self.scenario_path) as scenario:
             if scenario.ensure_default_cubemap():
                 print("Scenario has no cubemaps, adding default cubemap at position 0.0,0.0,0.6")
     
+    def start_capture(self):
+        return FarmRun(self.scenario_path, 'cubemap', self.cubemaps_dir, clear=True)
+
     def launch_game(self):
-        executable = self.get_tagplay_exe()
-        try:
-            with open(Path(self.project_dir, "bonobo_init.txt"), "w") as init:
-                if utils.is_corinth():
-                    init.write("prune_globals 1\n")
-                else:
-                    init.write("prune_global 1\n")
-                init.write(f"game_start {self.scenario_path_no_ext}\n")
-                init.write("run_game_scripts 0\n")
-                init.write('error_geometry_hide_all\n')
-                init.write('events_enabled 0\n')
-                init.write('ai_hide_actor_errors 1\n')
-                init.write('console_status_string_render 0\n')
-                init.write('events_debug_spam_render 0\n')
-                init.write("motion_blur 0\n")
-        except:
-            print("Unable to replace bonobo_init.txt. It is currently read only")
-        
-        utils.update_debug_menu(update_type=utils.DebugMenuType.CUBEMAP)
-        
-        if self.cubemaps_dir.exists():
-            utils.clear_directory(self.cubemaps_dir)
-                
-        print("Loading game...")
-        use_instructions = "1. Once the game has loaded press HOME on your keyboard to open the debug menu\n2. Scroll to the bottom of the menu and press enter on the Generate Dynamic Cubemaps command\n3. Wait for the process to complete\n4. Exit the game using SHIFT+ESC\n"
-        global instructions_given
-        if not instructions_given:
-            ctypes.windll.user32.MessageBoxW(
-                None,
-                use_instructions,
-                "Cubemap Generation Instructions",
-                0x00000040,
-            )
-            instructions_given = True
-        print("Waiting for the game to close...\n")
-        utils.run_ek_cmd([executable])
-            
+        self.generated_sources = self.start_capture().wait()
+
     def write_cubemap_bitmaps(self):
         if not self.cubemaps_dir.exists():
             return f"No cubemap source files found at {str(Path(self.project_dir, 'cubemaps'))}"
-        cubemaps: list[Cubemap] = []
-        index_map = self._bsp_cubemap_index_map()
-        if not index_map or not any(index_map.values()):
+        is_halo3 = self.game in {"halo3", "halo3odst"}
+        index_map = {}
+        if is_halo3:
+            # H3/ODST write DDS faces directly into cubemaps, without BSP folders.
+            has_sources = any(path.is_file() and path.stat().st_size
+                              for path in self.cubemaps_dir.glob("cubemap_*.dds"))
+        else:
+            index_map = self._bsp_cubemap_index_map()
+            has_sources = any(index_map.values())
+        if not has_sources:
             return f"No valid cubemap source files found at {str(Path(self.project_dir, 'cubemaps'))}"
         with ScenarioMetadataTag(path=self.scenario_path) as scenario:
             positions = scenario.cubemap_positions()
             if not positions:
                 return "Scenario has no cubemaps"
-            cubemaps.extend(Cubemap(*position) for position in positions)
         
             print("--- Generating cubemap bitmap tag")
             utils.run_tool(["cubemaps", self.scenario_path_no_ext, self.cubemaps_dir])
+        with ScenarioMetadataTag(path=self.scenario_path) as scenario:
+            bitmap_references = scenario.set_cubemap_bitmap_references()
+            if is_halo3:
+                return ""
+
+            cubemaps = [Cubemap(*position) for position in positions]
             print("\n--- Fixing up cubemap bitmap checksums")
                 
-            for bsp_index, _, bitmap_reference in scenario.set_cubemap_bitmap_references():
-                bitmap_path = Path(bitmap_reference.Filename)
+            total = len(bitmap_references)
+            for index, (bsp_index, _, bitmap_reference) in enumerate(bitmap_references):
+                foundry_output.operation_progress(index, total)
+                bitmap_path= Path(bitmap_reference.Filename)
                 if bitmap_path.exists():   
                     with BitmapTag(path=bitmap_path) as bitmap:
                         bitmap_cubemap_indices = index_map.get(bsp_index, None)
@@ -119,7 +76,8 @@ class CubemapFarm:
                             current_cubemap_index = bitmap_cubemap_indices[bitmap_index]
                             registration_points[bitmap_index] = cubemaps[current_cubemap_index].checksum_pair
                         bitmap.set_registration_points(registration_points)
-                        
+            foundry_output.operation_progress(total, total)
+
         return ""
                 
     def _bsp_cubemap_index_map(self) -> dict:
@@ -138,11 +96,11 @@ class CubemapFarm:
         return index_map
                         
 
-class NWO_OT_Cubemap(bpy.types.Operator):
+class NWO_OT_Cubemap(FarmOperator, bpy.types.Operator):
     bl_idname = "nwo.cubemap"
     bl_label = "Cubemap Farm"
     bl_description = "Generates Cubemaps for a scenario"
-    bl_options = {"UNDO"}
+    bl_options = {"INTERNAL"}
 
     @classmethod
     def poll(cls, context):
@@ -162,7 +120,7 @@ class NWO_OT_Cubemap(bpy.types.Operator):
     
     launch_game: bpy.props.BoolProperty(
         name="Generate Cubemap Source files",
-        description="Launches Tag Play for dynamic cubemap generation to be ran. Access the debug menu via the home button post launch to execute the command (this should be at the bottom of your debug menu). Close the game when complete to continue the process",
+        description="Launch TagTest, generate cubemap sources automatically, then build their bitmap tags",
         default=True,
     )
 
@@ -170,27 +128,40 @@ class NWO_OT_Cubemap(bpy.types.Operator):
         if not utils.require_game_feature(self, 'cubemap_farm'):
             return {'CANCELLED'}
         scene_nwo_export = utils.get_export_props()
-        if not self.filepath or Path(self.filepath).suffix.lower() != ".scenario":
-            self.report({"WARNING"}, "No scenario path given. Operation cancelled")
+        try:
+            farm = CubemapFarm(scenario_path(self.filepath))
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
-        farm = CubemapFarm(utils.relative_path(self.filepath))
         utils.clear_output()
         if scene_nwo_export.show_output:
             utils.show_output()  # open Foundry Output so users can see progress
             print(f"►►► CUBEMAP FARM ◄◄◄")
-        farm.ensure_cubemap_points()
-        if self.launch_game:
-            farm.launch_game()
-        start = time.perf_counter()
-        message = farm.write_cubemap_bitmaps()
+        output = foundry_output.OutputOperation("Cubemap Farm")
+        return output.run(self._run_farm, context, farm, output)
+
+    def _run_farm(self, context, farm, output):
+        self._farm = farm
+        try:
+            farm.ensure_cubemap_points()
+            if self.launch_game:
+                foundry_output.operation_stage("Capturing cubemaps", 0.05, 0.65)
+                run = farm.start_capture()
+                return self.start_capture(context, farm, run, output)
+            return self.finish_farm()
+        except Exception as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+
+    def finish_farm(self):
+        start = 0.65 if self.launch_game else 0.05
+        foundry_output.operation_stage("Writing cubemap bitmaps", start, 0.98)
+        message = self._farm.write_cubemap_bitmaps()
         if message:
             self.report({'WARNING'}, message)
             utils.print_warning("\n Cubemap farm cancelled")
             return {"CANCELLED"}
-        end = time.perf_counter()
-        print("\n-----------------------------------------------------------------------")
-        print(f"Cubemaps generated in {utils.human_time(end - start, True)}")
-        print("-----------------------------------------------------------------------")
+        self.report({'INFO'}, 'Cubemaps generated')
         return {"FINISHED"}
     
     def invoke(self, context, event):

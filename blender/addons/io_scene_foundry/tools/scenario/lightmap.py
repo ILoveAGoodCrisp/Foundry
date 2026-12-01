@@ -7,13 +7,274 @@ from pathlib import Path
 import bpy
 from subprocess import CalledProcessError
 
-from ...patches import ToolPatcher
+from ...game.patches import ToolPatcher
+from ...game import lightmap_farm
 
 from ...tags.lightmapper_globals import LightmapperGlobalsTag
 
 from ...tags.scenario import ScenarioMetadataTag
-from ... import utils, foundry_output
+from ...tags.structure_lighting import ScenarioStructureLightingInfoTag
+from ...tags.backend import read_only_tags
+from ... import utils, foundry_output, scenario_build_logs
+from ..tag_farm import scenario_path as validated_scenario_path
 import os
+
+_scenario_lightmap_options = {}
+_scenario_region_items = {}
+
+
+def scenario_lightmap_options(filepath, *, refresh=False):
+    """Read the selected scenario's BSPs and their named lighting-info regions."""
+    path = validated_scenario_path(filepath)
+    key = (utils.get_game(use_external=False), str(Path(utils.get_tags_path(), path)))
+    if refresh or key not in _scenario_lightmap_options:
+        regions = {}
+        with read_only_tags(), ScenarioMetadataTag(path=path) as scenario:
+            _, rows, _ = scenario._blocks()
+            for index, row in enumerate(rows):
+                bsp = scenario.reference(row, 'structure bsp')
+                if bsp is None:
+                    continue
+                names = ()
+                if utils.supports_game_feature('lightmap_tag_regions'):
+                    lighting_path = scenario.get_info(index)
+                    if lighting_path is None:
+                        lighting_path = Path(bsp.Filename).with_suffix('.scenario_structure_lighting_info')
+                    if lighting_path.is_file():
+                        with ScenarioStructureLightingInfoTag(path=lighting_path) as lighting:
+                            names = tuple(lighting.lightmap_region_names())
+                regions[bsp.ShortName] = names
+        if not regions:
+            raise ValueError("The selected scenario has no BSPs to lightmap")
+        _scenario_lightmap_options[key] = {
+            'bsps': [(name, name, "") for name in regions],
+            'regions': regions,
+        }
+    return path, _scenario_lightmap_options[key]
+
+
+def show_lightmap_settings(filepath, window, area):
+    """Open the settings in the original window after the file browser closes."""
+    def show():
+        if not any(item == window for item in bpy.context.window_manager.windows):
+            return
+        target = next((item for item in window.screen.areas if item == area), None)
+        if target is None:
+            target = next((item for item in window.screen.areas if item.type == 'VIEW_3D'), None)
+        if target is not None:
+            with bpy.context.temp_override(window=window, area=target):
+                bpy.ops.nwo.lightmap_scenario_settings('INVOKE_DEFAULT', filepath=filepath)
+    bpy.app.timers.register(show, first_interval=0.01)
+
+
+class NWO_OT_LightmapScenario(bpy.types.Operator):
+    bl_idname = "nwo.lightmap_scenario"
+    bl_label = "Select Scenario"
+    bl_description = "Select a scenario tag and generate its lightmaps"
+    bl_options = {"INTERNAL"}
+
+    @classmethod
+    def poll(cls, context):
+        return utils.poll_project(cls)
+
+    filepath: bpy.props.StringProperty(
+        name="Scenario Filepath", subtype='FILE_PATH', options={"HIDDEN", "SKIP_SAVE"},
+    )
+    filter_glob: bpy.props.StringProperty(
+        default="*.scenario", options={"HIDDEN", "SKIP_SAVE"},
+    )
+
+    def invoke(self, context, event):
+        self._return_window = context.window
+        self._return_area = context.area
+        self.filepath = utils.get_tags_path() + os.sep
+        if utils.valid_nwo_asset() and utils.get_scene_props().asset_type == 'scenario':
+            asset_path, asset_name = utils.get_asset_info()
+            path = Path(utils.get_tags_path(), asset_path, asset_name).with_suffix('.scenario')
+            if path.is_file():
+                self.filepath = str(path)
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def draw(self, context):
+        pass  # The file browser only selects the scenario; settings follow separately.
+
+    def execute(self, context):
+        if not utils.require_project(self):
+            return {'CANCELLED'}
+        try:
+            path = validated_scenario_path(self.filepath)
+        except ValueError as error:
+            self.report({'WARNING'}, str(error))
+            return {'CANCELLED'}
+        show_lightmap_settings(
+            str(Path(utils.get_tags_path(), path)),
+            getattr(self, '_return_window', context.window),
+            getattr(self, '_return_area', context.area),
+        )
+        return {'FINISHED'}
+
+
+class NWO_OT_LightmapScenarioSettings(bpy.types.Operator):
+    bl_idname = "nwo.lightmap_scenario_settings"
+    bl_label = "Lightmap Scenario"
+    bl_description = "Generate lightmaps for the selected scenario"
+    bl_options = {"INTERNAL"}
+
+    @classmethod
+    def poll(cls, context):
+        return utils.poll_project(cls)
+
+    def update_bsp_scope(self, context):
+        self.property_unset("lightmap_region")
+
+    def update_filepath(self, context):
+        if self.get("_bsp_filepath") != self.filepath:
+            self.property_unset("lightmap_specific_bsp")
+            self.property_unset("lightmap_region")
+            self["_bsp_filepath"] = self.filepath
+
+    filepath: bpy.props.StringProperty(
+        name="Scenario Filepath",
+        subtype='FILE_PATH',
+        options={"HIDDEN", "SKIP_SAVE"},
+        update=update_filepath,
+    )
+    lightmap_all_bsps: bpy.props.BoolProperty(
+        name="All BSPs",
+        description="Lightmap all BSPs in the selected scenario",
+        default=True,
+        options={"SKIP_SAVE"},
+        update=update_bsp_scope,
+    )
+
+    def bsp_items(self, context):
+        try:
+            _, options = scenario_lightmap_options(self.filepath)
+            return options['bsps']
+        except Exception:
+            # Invoke/execute report the error; RNA callbacks must still be safe.
+            return []
+
+    lightmap_specific_bsp: bpy.props.EnumProperty(
+        name="Specific BSP",
+        description="The BSP to lightmap in the selected scenario",
+        items=bsp_items,
+        options={"SKIP_SAVE"},
+        update=update_bsp_scope,
+    )
+
+    def region_items(self, context):
+        names = ()
+        if utils.supports_game_feature('lightmap_tag_regions'):
+            try:
+                _, options = scenario_lightmap_options(self.filepath)
+                regions = options['regions']
+                bsps = regions if self.lightmap_all_bsps else [self.lightmap_specific_bsp]
+                names = tuple(dict.fromkeys(name for bsp in bsps for name in regions.get(bsp, ())))
+            except Exception:
+                pass
+        # Keep the strings alive for Blender's dynamic enum.
+        if names not in _scenario_region_items:
+            _scenario_region_items[names] = [('__none__', "None", "Lightmap without a region restriction")]
+            _scenario_region_items[names].extend((name, name, "") for name in names)
+        return _scenario_region_items[names]
+
+    lightmap_region: bpy.props.EnumProperty(
+        name="Region",
+        description="Optional lightmap region stored in the selected BSPs' lighting-info tags",
+        items=region_items,
+        options={"SKIP_SAVE"},
+    )
+
+    def invoke(self, context, event):
+        if not utils.require_project(self):
+            return {'CANCELLED'}
+        try:
+            _, options = scenario_lightmap_options(self.filepath, refresh=True)
+        except Exception as error:
+            self.report({'WARNING'}, str(error))
+            return {'CANCELLED'}
+        self.lightmap_specific_bsp = options['bsps'][0][0]
+        self.lightmap_region = '__none__'
+        return context.window_manager.invoke_props_dialog(self, width=420, confirm_text="Lightmap")
+
+    def check(self, context):
+        return True
+
+    def draw(self, context):
+        from ...ui.bar import draw_lightmap_settings
+
+        settings = utils.get_export_props()
+        self.layout.use_property_split = True
+        self.layout.use_property_decorate = False
+        self.layout.label(text=Path(self.filepath).name, icon='FILE')
+        draw_lightmap_settings(self.layout, settings, bsp_settings=self, region_settings=self)
+
+    def execute(self, context):
+        if not utils.require_project(self):
+            return {'CANCELLED'}
+        try:
+            # Capture enum identifiers before refreshing their item lists: saved
+            # indices must not silently select a different BSP or region after a tag edit.
+            specific_bsp = "" if self.lightmap_all_bsps else self.lightmap_specific_bsp
+            region = ""
+            if utils.supports_game_feature('lightmap_tag_regions') and self.lightmap_region != '__none__':
+                region = self.lightmap_region
+            path, options = scenario_lightmap_options(self.filepath, refresh=True)
+            bsps = list(options['regions'])
+            if not self.lightmap_all_bsps and specific_bsp not in bsps:
+                raise ValueError("Choose a BSP from the selected scenario")
+            if region:
+                selected_bsps = bsps if self.lightmap_all_bsps else [specific_bsp]
+                if not any(region in options['regions'][bsp] for bsp in selected_bsps):
+                    raise ValueError("Choose a region from the selected BSPs' lighting-info tags")
+        except Exception as error:
+            self.report({'WARNING'}, str(error))
+            return {'CANCELLED'}
+
+        settings = utils.get_export_props()
+        game = utils.get_game(use_external=False)
+        corinth = utils.is_corinth(context)
+        utils.clear_output()
+        utils.show_output()
+        return foundry_output.OutputOperation("Lightmapping").run(
+            self._lightmap, path, bsps, specific_bsp, region, settings, game, corinth)
+
+    def _lightmap(self, path, bsps, specific_bsp, region, settings, game, corinth):
+        print("►►► LIGHTMAPPER ◄◄◄")
+        foundry_output.operation_stage("Lightmapping", 0.05, 0.98)
+        scenario_path = str(Path(path).with_suffix(''))
+        try:
+            if game == 'halo1':
+                selected_bsps = bsps if self.lightmap_all_bsps else [specific_bsp]
+                run_halo1_lightmapper(scenario_path, selected_bsps, settings)
+            else:
+                result = run_lightmapper(
+                    corinth, scenario_path,
+                    lightmap_quality=settings.lightmap_quality,
+                    lightmap_quality_h4=settings.lightmap_quality_h4,
+                    lightmap_all_bsps=self.lightmap_all_bsps,
+                    lightmap_specific_bsp=specific_bsp,
+                    lightmap_region=region,
+                    cpu_threads=settings.lightmap_threads,
+                    structure_bsps=bsps,
+                )
+                if result.lightmap_failed:
+                    self.report({'WARNING'}, result.lightmap_message)
+                    return {'CANCELLED'}
+        except CalledProcessError as error:
+            message = f"Lightmapping aborted because Tool.exe exited with code {tool_error_code(error)}"
+            utils.print_error(message)
+            self.report({'WARNING'}, message)
+            return {'CANCELLED'}
+        except (OSError, RuntimeError, ValueError) as error:
+            self.report({'WARNING'}, str(error))
+            return {'CANCELLED'}
+
+        self.report({'INFO'}, "Lightmapping complete")
+        return {'FINISHED'}
+
 
 def scenario_exists() -> bool:
     asset_dir, asset_name = utils.get_asset_info()
@@ -93,7 +354,7 @@ def run_halo1_lightmapper(scenario_path, bsps, export_settings):
     with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = {executor.submit(lightmap_bsp, bsp, run): bsp for bsp, run in jobs}
         try:
-            for future in as_completed(futures):
+            for completed, future in enumerate(as_completed(futures), 1):
                 bsp = futures[future]
                 try:
                     future.result()
@@ -101,6 +362,7 @@ def run_halo1_lightmapper(scenario_path, bsps, export_settings):
                     utils.print_error(f"Lightmapping BSP {bsp} failed: Tool.exe exited with code {tool_error_code(error)}")
                     raise
                 print(f"--- Finished lightmapping BSP {bsp}")
+                foundry_output.operation_progress(completed, len(jobs))
         except BaseException:
             # Do not start queued BSPs after failure/cancellation. The executor
             # waits for running Tool jobs before returning control to Blender.
@@ -142,10 +404,13 @@ class NWO_OT_Lightmap(bpy.types.Operator):
         utils.clear_output()
         if scene_nwo_export.show_output:
             utils.show_output()  # open Foundry Output so users can see progress
-            scene_nwo_export.show_output = False
 
-        export_title = f"►►► LIGHTMAPPER ◄◄◄"
-        print(export_title)
+        return foundry_output.OutputOperation("Lightmapping").run(
+            self._lightmap, scenario_path, scene_nwo_export, halo1, is_corinth, asset_type)
+
+    def _lightmap(self, scenario_path, scene_nwo_export, halo1, is_corinth, asset_type):
+        print("►►► LIGHTMAPPER ◄◄◄")
+        foundry_output.operation_stage("Preparing lightmaps", 0.0, 0.05)
         with ScenarioMetadataTag() as scenario:
             bsps = scenario.get_bsp_names()
             if not scene_nwo_export.lightmap_all_bsps and scene_nwo_export.lightmap_specific_bsp not in bsps:
@@ -153,6 +418,7 @@ class NWO_OT_Lightmap(bpy.types.Operator):
                 self.report({'WARNING'}, f"Specified BSP [{scene_nwo_export.lightmap_specific_bsp}] does not exist in the scenario tag: {scenario.tag_path.RelativePathWithExtension}")
                 return {'CANCELLED'}
             
+        foundry_output.operation_stage("Lightmapping", 0.05, 0.98)
         try:
             if halo1:
                 selected_bsps = bsps if scene_nwo_export.lightmap_all_bsps else [scene_nwo_export.lightmap_specific_bsp]
@@ -260,7 +526,7 @@ class LightMapper:
         self.scenario = scenario_path
         self.bsp = self.bsp_to_lightmap(lightmap_all_bsps, lightmap_specific_bsp)
         self.quality = lightmap_quality_h4 if not_bungie_game else lightmap_quality
-        self.light_group = lightmap_region.lower()
+        self.light_group = lightmap_region if not_bungie_game else lightmap_region.lower()
         self.thread_count = cpu_threads
         self.bsps = structure_bsps
         self.tool_patches = []
@@ -304,12 +570,7 @@ class LightMapper:
         os.makedirs(log_dir, exist_ok=True)
         with open(log_filename, "w") as log:
             p = utils.run_tool(
-                    [
-                        "faux_farm_" + stage,
-                        self.blob_dir,
-                        str(thread_index),
-                        str(self.thread_count),
-                    ],
+                    list(lightmap_farm.worker(self.blob_dir, stage, thread_index, self.thread_count)),
                     True,
                     log_file=log,
                     force_tool_fast=True,
@@ -337,18 +598,8 @@ class LightMapper:
                 self.abort_tool_error(stage, returncode=returncode, log_filename=log_filename)
                 return False
 
-        if not self.run_tool_or_abort(
-            [
-                "faux_farm_" + stage + "_merge",
-                self.blob_dir,
-                str(self.thread_count),
-            ],
-            "faux_farm_" + stage + "_merge",
-            force_tool_fast=True,
-        ):
-            return False
-
-        return True
+        args = lightmap_farm.merge(self.blob_dir, stage, self.thread_count)
+        return self.run_tool_or_abort(list(args), args[0], force_tool_fast=True)
 
     def lightmap_halo2(self):
         """Bake individual H2 BSPs, farming only when multiple workers are requested."""
@@ -363,7 +614,7 @@ class LightMapper:
         if not bsps or any(not bsp for bsp in bsps):
             raise ValueError('No BSPs selected for Halo 2 lightmapping')
         self.tool_patches = []
-        for bsp in bsps:
+        for completed, bsp in enumerate(bsps, 1):
             print(f'--- Lightmapping BSP {bsp}')
             if self.thread_count == 1:
                 if not self.run_tool_or_abort(
@@ -373,7 +624,8 @@ class LightMapper:
                     return self
             elif not self._halo2_farm(bsp):
                 return self
-        self.lightmap_message = f'{utils.formalise_string(self.quality)} Quality lightmap complete'
+            foundry_output.operation_progress(completed, len(bsps))
+        self.lightmap_message= f'{utils.formalise_string(self.quality)} Quality lightmap complete'
         return self
 
     def _halo2_farm(self, bsp):
@@ -429,7 +681,13 @@ class LightMapper:
         )
 
     def lightmap_reach(self):
-        return self._lightmap_farm(reach=True)
+        tags = Path(utils.get_tags_path()).resolve()
+        scenario = tags / Path(self.scenario).with_suffix('.scenario')
+        with scenario_build_logs.record('Lightmaps', scenario, tags) as log:
+            result = self._lightmap_farm(reach=True)
+            if log is not None and result.lightmap_failed:
+                log.finish('Failed', result.lightmap_message)
+            return result
 
     def lightmap_halo3(self):
         """Run the H3/ODST local farm without Reach Tool memory patches."""
@@ -437,7 +695,6 @@ class LightMapper:
 
     def _lightmap_farm(self, *, reach):
         self.blob_dir_name = str(calc_job_id(self.scenario, self.bsp))
-        self.analytical_light = "true"
         self.blob_dir = os.path.join("faux", self.blob_dir_name)
         self.start_time = datetime.datetime.now()
         
@@ -447,110 +704,17 @@ class LightMapper:
             patcher = ToolPatcher(tool_path)
             self.tool_patches = patcher.reach_lightmap_color(return_patches=True)
 
-        print("\n\nFaux Data Sync")
-        print(
-            "-------------------------------------------------------------------------\n"
-        )
-        # self.print_exec_time()
-        if not self.run_tool_or_abort(["faux_data_sync", self.scenario, self.bsp], "faux_data_sync", force_tool_fast=True):
-            return self
-
-        print("\nFaux Farm")
-        print(
-            "-------------------------------------------------------------------------\n"
-        )
-        # self.print_exec_time()
-        begin_args = [
-            "faux_farm_begin",
-            self.scenario,
-            self.bsp,
-            self.light_group if reach else (self.light_group or "all"),
-            self.quality,
-            self.blob_dir_name,
-        ]
-        if reach:
-            begin_args.append(self.analytical_light)
-        if not self.run_tool_or_abort(
-            begin_args,
-            "faux_farm_begin",
-            force_tool_fast=True
-        ):
-            return self
-
-        print("\nDirect Illumination")
-        print(
-            "-------------------------------------------------------------------------\n"
-        )
-        if not self.farm("dillum"):
-            return self
-        print("\nCasting Photons")
-        print(
-            "-------------------------------------------------------------------------\n"
-        )
-        if not self.farm("pcast"):
-            return self
-        print("\nExtended Illumination")
-        print(
-            "-------------------------------------------------------------------------\n"
-        )
-        if reach:
-            if not self.farm("radest_extillum"):
+        steps = tuple(lightmap_farm.steps(self.scenario, self.bsp, self.quality, self.light_group,
+                                         self.blob_dir_name, reach=reach))
+        for completed, (label, task) in enumerate(steps, 1):
+            print(f'\n{label}\n' + '-' * 73 + '\n')
+            scenario_build_logs.note(label)
+            finished = (self.farm(task) if isinstance(task, str) else
+                        self.run_tool_or_abort(list(task), task[0], force_tool_fast=True))
+            if not finished:
                 return self
-        else:
-            if not self.farm("radest"):
-                return self
-            if not self.farm("extillum"):
-                return self
-        print("\nFinal Gather")
-        print(
-            "-------------------------------------------------------------------------\n"
-        )
-        if not self.farm("fgather"):
-            return self
-
-        print("\nFaux Farm Process Finalise")
-        print(
-            "-------------------------------------------------------------------------\n"
-        )
-        if not self.run_tool_or_abort(["faux_farm_finish", self.blob_dir], "faux_farm_finish", force_tool_fast=True):
-            return self
-
-        if not reach:
-            for command in (
-                "faux-build-linear-textures-with-intensity-from-quadratic",
-                "faux-compress-scenario-bitmaps-dxt5",
-                "faux-farm-compression-merge",
-            ):
-                if not self.run_tool_or_abort(
-                    [command, self.scenario, self.bsp], command, force_tool_fast=True
-                ):
-                    return self
-            self.lightmap_message = f"{utils.formalise_string(self.quality)} Quality lightmap complete"
-            return self
-
-        if not self.run_tool_or_abort(
-            [
-                "faux-reorganize-mesh-for-analytical-lights",
-                self.scenario,
-                self.bsp,
-            ],
-            "faux-reorganize-mesh-for-analytical-lights",
-            force_tool_fast=True
-        ):
-            return self
-        if not self.run_tool_or_abort(
-            [
-                "faux-build-vmf-textures-from-quadratic",
-                self.scenario,
-                self.bsp,
-                "true",
-                "true",
-            ],
-            "faux-build-vmf-textures-from-quadratic",
-            force_tool_fast=True
-        ):
-            return self
-        self.lightmap_message = f"{utils.formalise_string(self.quality)} Quality lightmap complete"
+            foundry_output.operation_progress(completed, len(steps))
+        self.lightmap_message= f"{utils.formalise_string(self.quality)} Quality lightmap complete"
         return self
 
     def lightmap_h4(self):
@@ -565,11 +729,16 @@ class LightMapper:
         print(
             "-------------------------------------------------------------------------\n"
         )
-        scene_nwo = utils.get_scene_props()
         if using_asset_settings:
-            asset_path = utils.get_asset_path_full(True)
-            asset_name = Path(asset_path).name
-            bsps = [r.name for r in scene_nwo.regions_table if r.name.lower() != 'shared']
+            if self.model_lightmap:
+                asset_path = utils.get_asset_path_full(True)
+                asset_name = Path(asset_path).name
+                bsps = [r.name for r in utils.get_scene_props().regions_table if r.name.lower() != 'shared']
+            else:
+                scenario_path = Path(self.scenario)
+                asset_path = Path(utils.get_tags_path(), scenario_path.parent)
+                asset_name = scenario_path.name
+                bsps = self.bsps if self.bsp == "all" else [self.bsp]
             lightmapper_globals_paths = [str(Path(asset_path, f'{asset_name}_{b}.lightmapper_globals')) for b in bsps]
             
             # Create defaults

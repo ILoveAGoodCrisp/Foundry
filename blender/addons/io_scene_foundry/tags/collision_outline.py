@@ -2,7 +2,69 @@
 from collections import Counter,defaultdict
 import math
 import bmesh
-from .. import face_attributes
+import numpy as np
+from mathutils import Vector
+from mathutils.kdtree import KDTree
+
+
+def _save_corner_normals(bm, mesh):
+    if not mesh.has_custom_normals:
+        return None
+    layer = bm.loops.layers.float_vector.new('.foundry_seam_corner_normal')
+    normals = mesh.corner_normals
+    for face, polygon in zip(bm.faces, mesh.polygons):
+        for loop, index in zip(face.loops, polygon.loop_indices):
+            loop[layer] = normals[index].vector
+    return layer.name
+
+
+def _write_corner_data(bm, mesh, normal_attribute):
+    from .. import utils
+    bm.to_mesh(mesh)
+    mesh.update()
+    if normal_attribute is not None:
+        attribute = mesh.attributes[normal_attribute]
+        normals = np.empty((len(mesh.loops), 3), dtype=np.float32)
+        attribute.data.foreach_get('vector', normals.ravel())
+        mesh.normals_split_custom_set(normals)
+        mesh.attributes.remove(attribute)
+    utils.calc_face_prop_counts(mesh)
+
+
+def _authored_face_layers(bm):
+    layers = []
+    for kind in ('bool', 'int', 'float', 'float_vector', 'color', 'float_color', 'string'):
+        group = getattr(bm.faces.layers, kind, None)
+        if group is not None:
+            layers.extend(layer for layer in group.values() if not layer.name.startswith(
+                ('.foundry_collision_', '.foundry_render_', '.foundry_shared_render', 'ln')))
+    return layers
+
+
+def _join_seam_faces(bm, primary, ear):
+    """Keep each outline corner's data from the face owning its boundary edge."""
+    common = set(primary.edges) & set(ear.edges)
+    boundary = [loop for face in (primary, ear) for loop in face.loops if loop.edge not in common]
+    outgoing = {loop.vert: loop for loop in boundary}
+    if len(outgoing) != len(boundary) or len(boundary) < 3:
+        return None
+    start = boundary[0].vert
+    vertices = []
+    current = start
+    while current in outgoing and current not in vertices:
+        vertices.append(current)
+        current = outgoing[current].link_loop_next.vert
+    if current != start or len(vertices) != len(boundary) or bm.faces.get(vertices) is not None:
+        return None
+    joined = bm.faces.new(vertices, primary)
+    for loop in joined.loops:
+        loop.copy_from(outgoing[loop.vert])
+    bm.faces.remove(primary)
+    bm.faces.remove(ear)
+    for edge in common:
+        if edge.is_valid and not edge.link_faces:
+            bm.edges.remove(edge)
+    return joined
 
 def _projection(vertices):
     points=[tuple(v.co) for v in vertices]
@@ -141,24 +203,46 @@ def reconstruct_collision_outline(mesh):
     return cleaned,triangulated
 
 
-def _merge_collapsed_seam_triangles(mesh):
+def compiled_seam_triangle_matcher(source, materials, scale, rotation):
+    """Recognize seam triangles retained from a compiled BSP."""
+    triangles = {tuple(sorted(polygon)) for surface, polygon in zip(source.surfaces, source.polygons)
+                 if len(polygon) == 3 and not (surface.invalid or surface.invisible or surface.two_sided)
+                 and 0 <= surface.material_index < len(materials) and materials[surface.material_index].is_seam}
+    if not triangles:
+        return None
+    vertices = {index for triangle in triangles for index in triangle}
+    tree = KDTree(len(vertices))
+    for index in vertices:
+        tree.insert(rotation @ (Vector(source.vertices[index]) * scale), index)
+    tree.balance()
+    tolerance = 0.0001 * scale
+
+    def matches(points):
+        corners = [tree.find_range(point, tolerance) for point in points]
+        return all(len(hits) == 1 for hits in corners) and tuple(
+            sorted(hits[0][1] for hits in corners)) in triangles
+
+    return matches
+
+
+def _merge_collapsed_seam_triangles(mesh, is_compiled_triangle=None):
     """Recover seam ears whose thickness is within coordinate rounding error.
 
     A compiler split can leave an almost collinear triangle on a different
     plane. Join it only to a contiguous neighbour with identical authored
     properties, and retain every boundary vertex.
     """
-    if not mesh.attributes.get('.foundry_collision_plane') or mesh.has_custom_normals:
+    if not mesh.attributes.get('.foundry_collision_plane'):
         return set(), 0
     bm = bmesh.new()
     repaired = set()
     changed = 0
     try:
         bm.from_mesh(mesh)
+        normal_attribute = _save_corner_normals(bm, mesh)
         bm.normal_update()
         plane = bm.faces.layers.int['.foundry_collision_plane']
-        layers = [face_attributes.bm_layer(bm, prop) for prop in mesh.nwo.face_props]
-        layers = [layer for layer in layers if layer is not None]
+        layers = _authored_face_layers(bm)
         for face in list(bm.faces):
             if not face.is_valid or len(face.verts) != 3 or face[plane] < 0:
                 continue
@@ -176,9 +260,13 @@ def _merge_collapsed_seam_triangles(mesh):
                     continue
                 neighbour = next(f for f in edge.link_faces if f != face)
                 if (neighbour[plane] < 0 or neighbour.material_index != face.material_index
+                        or neighbour.smooth != face.smooth
                         or any(neighbour[layer] != face[layer] for layer in layers)):
                     continue
                 if neighbour.calc_area() < longest * epsilon * 8:
+                    continue
+                if (is_compiled_triangle is not None and len(neighbour.verts) == 3
+                        and is_compiled_triangle(face) and is_compiled_triangle(neighbour)):
                     continue
                 point = neighbour.verts[0].co
                 if max(abs(neighbour.normal.dot(v.co - point)) for v in face.verts) > epsilon * 4:
@@ -188,22 +276,19 @@ def _merge_collapsed_seam_triangles(mesh):
                 continue
             _, neighbour = max(candidates, key=lambda item: item[0])
             original_plane = neighbour[plane]
-            joined = bmesh.utils.face_join([neighbour, face], True)
+            joined = _join_seam_faces(bm, neighbour, face)
             if joined is not None:
                 joined[plane] = original_plane
                 repaired.add(original_plane)
                 changed += 1
         if changed:
-            from .. import utils
-            bm.to_mesh(mesh)
-            mesh.update()
-            utils.calc_face_prop_counts(mesh)
+            _write_corner_data(bm, mesh, normal_attribute)
     finally:
         bm.free()
     return repaired, changed
 
 
-def stabilize_seam_boundaries(objects):
+def stabilize_seam_boundaries(objects, *, compiled_triangle=None):
     """Stabilize repaired native seam patches and their adjoining surfaces.
 
     Changing just the seam diagonals lets Tool move its boundary away from
@@ -216,15 +301,19 @@ def stabilize_seam_boundaries(objects):
     for ob in objects:
         if ob.type != 'MESH' or not ob.data.nwo.mesh_type.endswith('_seam'):
             continue
-        # Mapped render seams can carry corner normals, so the native-outline
-        # dissolve below cannot edit them. Repair their internal diagonals while
-        # retaining corner data and every perimeter vertex. Seam surfaces have
-        # no rendered shading boundary to constrain this geometric recovery.
+        # Seam surfaces have no rendered shading boundary to constrain this
+        # geometric recovery. Keep their surviving perimeter corner data and
+        # retain every visible adjoining face's own corner data below.
         from .bsp_import_geometry import retriangulate_render_slivers
         magnitude = max((abs(c) for v in ob.data.vertices for c in v.co), default=0)
         retriangulate_render_slivers(ob.data, magnitude * 2**-22 * 8,
                                     relative_tolerance=.0002, respect_shading=False)
-        repaired, count = _merge_collapsed_seam_triangles(ob.data)
+        matches = None
+        if compiled_triangle is not None:
+            matrix = ob.matrix_world
+            def matches(face):
+                return compiled_triangle(matrix @ vertex.co for vertex in face.verts)
+        repaired, count = _merge_collapsed_seam_triangles(ob.data, matches)
         merged += count
         if repaired:
             mesh = ob.data
@@ -233,17 +322,17 @@ def stabilize_seam_boundaries(objects):
                           if plane.data[f.index].value in repaired for i in f.vertices)
     if not points:
         return 0, 0
-    from .. import utils
     for ob in objects:
         if ob.type != 'MESH' or not ob.data.nwo.mesh_type.endswith(('_structure', '_seam')):
             continue
         mesh = ob.data
-        if not mesh.attributes.get('.foundry_collision_plane') or mesh.has_custom_normals:
+        if not mesh.attributes.get('.foundry_collision_plane'):
             continue
         bm = bmesh.new()
         changed = 0
         try:
             bm.from_mesh(mesh)
+            normal_attribute = _save_corner_normals(bm, mesh)
             plane = bm.faces.layers.int['.foundry_collision_plane']
             for face in list(bm.faces):
                 if (len(face.verts) < 4 or face[plane] < 0
@@ -252,14 +341,15 @@ def stabilize_seam_boundaries(objects):
                 triangles = _stable_triangles(list(face.verts))
                 if triangles is None:
                     continue
+                corners = {loop.vert: loop for loop in face.loops}
                 for triangle in triangles:
-                    bm.faces.new(triangle, face)
+                    new = bm.faces.new(triangle, face)
+                    for loop in new.loops:
+                        loop.copy_from(corners[loop.vert])
                 bm.faces.remove(face)
                 changed += 1
             if changed:
-                bm.to_mesh(mesh)
-                mesh.update()
-                utils.calc_face_prop_counts(mesh)
+                _write_corner_data(bm, mesh, normal_attribute)
                 triangulated += changed
         finally:
             bm.free()

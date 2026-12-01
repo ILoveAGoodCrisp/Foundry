@@ -1,4 +1,5 @@
 from ..animation_events import set_animation_enum
+from ..bitmap_color_space import DATA, set_bitmap_color_space
 
 
 from collections import defaultdict
@@ -22,9 +23,15 @@ import numpy as np
 
 from ..tags import connected_geometry
 from .. import import_transform
+from ..mcc_customization import (customization_signature, interface_settings, player_character,
+                                 read_settings)
+from ..tags.player_customization import resolve_player_customization
 
+from ..tags.cinematic import CinematicCameraDocument
+from ..tags.cinematic_scene import NativeCinematicSceneTag
 from ..tags.cinematic_root import NativeCinematicTag
-from ..tags.cinematic_import import cinematic_animation_shots
+from ..tags.cinematic_import import cinematic_animation_shots, apply_cinematic_actor_settings
+from ..tags.cinematic_lighting import place_cinematic_dynamic_lights
 from ..tags.animation_graph import AnimationGraphTag
 
 from ..tags.decorator_set import DecoratorSetTag
@@ -37,17 +44,18 @@ from ..tags.structure_lighting import ScenarioStructureLightingInfoTag
 from ..tags.structure_design_blender import StructureDesignTag
 
 from ..tags.globals import FPARMS, GlobalsTag
-from ..camera_fov import read_cinematic_film_aperture
+from ..game.camera_fov import read_cinematic_film_aperture
 
-from ..tags.backend import ImportInfoSource, TagDocument
+from ..tags.backend import ImportInfoSource, TagDocument, read_only_tags
 from ..tags.prefab import PrefabTag
 from ..tags.scenario import ScenarioMetadataTag
 from ..tags.sky_blender import SkyTag
 
 from .animation.generate_frames import FrameGenerator
 
+from ..legacy.biped_controller import ensure_controller
 from ..legacy.jma import JMA
-from ..legacy.import_info import bsp_game_object_paths, bsp_shader_paths
+from ..legacy.import_info import add_shader_path, bsp_game_object_paths, bsp_shader_paths
 from ..ui.panel.cinematic import bake_vis_to_keyframes
 
 from ..tags.object import ObjectDocument, circular_aiming_for_graph
@@ -64,15 +72,18 @@ from ..tags.model import ChildObject, ModelDocument, RenderModelOverrideType
 from ..tags.model_blender import ModelTag
 from ..tools.mesh_to_marker import convert_to_marker
 from ..tags.bitmap import bitmap_to_image, clear_path_cache
+from ..tags.detail_mip_fade import import_mips
 from ..tags.camera_track import CameraTrackTag
 from ..tags.collision_blender import CollisionTag
 from ..tools.clear_duplicate_materials import clear_duplicate_materials
-from ..tools.property_apply import apply_props_material, apply_prefix_bulk
-from ..tools.rigging import HaloRig, aim_pitch_name, aim_yaw_name, needs_reach_fp_ik_fix, pedestal_name
+from ..tools.first_person_weapon import first_person_weapon_paths, record_first_person_weapon
+from ..tools.property_apply import apply_props_material, apply_props_material_data, apply_prefix_bulk
+from ..tools.rigging import HaloRig, aim_pitch_name, aim_yaw_name, ensure_imported_control_shapes, pedestal_name
 from ..tools.rigging.create_rig import bake_imported_actions_to_control_rig
 from ..tools.shader_finder import find_shaders
 from ..tools.shader_reader import tag_to_nodes
 from ..constants import (
+    DECORATOR_PREVIEW_MATERIAL_KEY,
     FORCED_SHADER_PERMUTATION,
     IDENTITY_MATRIX,
     IMPORT_TEMPLATE_DEFAULT,
@@ -86,14 +97,20 @@ from ..constants import (
     face_prop_game_supported,
 )
 from ..tags.connected_material import GameFunctionType, game_functions
-from ..tags.function_driver import CHANGE_COLOR_PROPERTIES, bind_property_driver, refresh_driver_dependencies
+from ..tags.function_driver import (CHANGE_COLOR_PROPERTIES,
+                                    OBJECT_FUNCTIONS_PROPERTY, VARIANT_DEFAULT_PROPERTY,
+                                    bind_property_driver, evaluate_scalar_expression, object_function_expression,
+                                    passthrough_clamp, refresh_driver_dependencies)
 from .. import utils, foundry_output
 from ..coordinate_system import CoordinateSystem
 from .model_to_instance import ModelInstance
 from .import_mesh import make_mesh_editable
-from functools import partial
+from functools import partial, wraps
 
 IMPORT_DIALOG_WIDTH = 600
+BIPED_CONTROLLER_NAME = "Add Biped Controller"
+BIPED_CONTROLLER_DESCRIPTION = "Add a controller bone for editing root motion in Halo CE through Halo 3: ODST"
+UNIT_TAG_EXTENSIONS = ('.biped', '.vehicle', '.giant')
 
 def _hand_marker_names(marker_names, side):
     """Recognize spaced and underscored hand names, including species suffixes."""
@@ -168,7 +185,7 @@ def _armature_attachment_markers(armature):
     return _attachment_markers(objects)
 
 
-def _weapon_attachment_markers(game, parent_names, gun_names, hand='', gun='', stow='', secondary=False):
+def _weapon_attachment_markers(game, parent_names, gun_names, hand='', gun='', stow='', secondary=False, *, left_hand=False):
     """Resolve tag names first, then try the marker conventions of every game."""
     legacy = game in {'halo1', 'halo2', 'halo3', 'halo3odst'}
     if secondary and game != 'halo1':
@@ -178,9 +195,11 @@ def _weapon_attachment_markers(game, parent_names, gun_names, hand='', gun='', s
         defaults = ('right hand', 'right_hand', 'primary_weapon') if game == 'halo1' else (
             ('right_hand', 'primary_weapon', 'right hand') if legacy else
             ('primary_weapon', 'right_hand', 'right hand'))
-        hand_side = 'left' if (hand or '').lower().replace('_', ' ').split()[:2] == ['left', 'hand'] else 'right'
+        hand_side = 'left' if left_hand or (hand or '').lower().replace('_', ' ').split()[:2] == ['left', 'hand'] else 'right'
         if hand_side == 'left':
             defaults = ('left hand', 'left_hand') if game == 'halo1' else ('left_hand', 'left hand')
+            if game != 'halo1':
+                defaults = (*defaults, 'secondary_weapon') if legacy else ('secondary_weapon', *defaults)
         parent_candidates = (hand, *defaults, *_hand_marker_names(parent_names, hand_side))
         gun_side = 'left' if (gun or '').lower().replace('_', ' ').split()[:2] == ['left', 'hand'] else 'right'
         gun_candidates = () if game == 'halo1' else (
@@ -308,6 +327,8 @@ legacy_animation_formats = '.jmm', '.jma', '.jmt', '.jmz', '.jmv', '.jmw', '.jmo
 legacy_poop_prefixes = '%', '+', '-', '?', '!', '>', '*', '&', '^', '<', '|',
 legacy_frame_prefixes = "frame_", "frame ", "bip_", "bip ", "b_", "b "
 DECORATOR_INSTANCER_GROUP = "Instanced Decorators"
+DECORATOR_INSTANCER_VERSION = 3
+_REACH_DECORATOR_PREVIEW_VERSION = 1  # Resolve instance names in each render model.
 DECORATOR_ATTR_NORMAL = "normal"
 DECORATOR_ATTR_INFO = "decorator_info"
 DECORATOR_ATTR_SCALE = "decorator_scale"
@@ -437,7 +458,7 @@ def configure_dropped_object_marker(marker, scene_nwo, tag_path):
     """Choose the placement type using the destination game's export support."""
     if scene_nwo.asset_type != 'scenario':
         return
-    from ..legacy.references import ASS_GAMES, ASS_GAME_OBJECT_EXTENSIONS
+    from ..legacy.references import ASS_GAMES, ass_game_object_extensions
     from ..tags.scenario_objects import object_types, object_fields
 
     game = utils.get_game(scene_nwo.scene_project, use_external=False)
@@ -447,7 +468,7 @@ def configure_dropped_object_marker(marker, scene_nwo, tag_path):
     if block is None:
         return
     preference = getattr(utils.get_prefs(), 'default_dragged_object_type', 'game_object')
-    unsupported = game == 'halo1' or (game in ASS_GAMES and extension not in ASS_GAME_OBJECT_EXTENSIONS)
+    unsupported = game == 'halo1' or (game in ASS_GAMES and extension not in ass_game_object_extensions(game))
     if preference != 'scenario_object' and not unsupported:
         return
 
@@ -594,11 +615,25 @@ def draw_animation_graph_import_options(operator, layout, corinth):
     col.prop(operator, "graph_import_events")
     col.prop(operator, "graph_import_ik_chains")
 
+def draw_biped_controller_option(operator, layout):
+    project = utils.get_project()
+    if project is not None and project.game in LEGACY_GAMES:
+        layout.prop(operator, "add_biped_controller")
+
+
 def draw_graph_import_options(operator, layout, corinth):
-    animation_column, graph_column = import_options_columns(layout)
+    animation_column, graph_column = import_options_columns(
+        layout, two_columns=not operator.graph_import_as_camera)
     animation = import_options_box(animation_column, "Animations")
+    animation.prop(operator, "graph_import_as_camera")
     animation.prop(operator, "tag_animation_filter", text="Filter")
+    if operator.graph_import_as_camera:
+        return
+
     animation.prop(operator, "graph_import_animations")
+    controller = animation.row()
+    controller.enabled = operator.graph_import_animations
+    draw_biped_controller_option(operator, controller)
     draw_animation_conversions(operator, animation)
     row = animation.row()
     row.enabled = operator.graph_import_animations
@@ -616,21 +651,37 @@ def draw_graph_import_options(operator, layout, corinth):
     graph.prop(operator, "graph_import_events")
     graph.prop(operator, "graph_import_ik_chains")
 
+def mcc_customization_supported(operator):
+    project = render_lod_source_project(operator)
+    if project is None:
+        return False
+    paths = [getattr(operator, 'filepath', '')]
+    directory = getattr(operator, 'directory', '')
+    paths.extend(str(Path(directory) / file.name) for file in getattr(operator, 'files', ()))
+    return any(player_character(path, project.game) for path in paths if path)
+
+
 def draw_model_source_options(operator, layout, corinth, show_model_override, show_variant, show_state=True, show_permutation=False):
-    if not show_model_override and not show_variant and not show_permutation:
+    show_mcc = mcc_customization_supported(operator)
+    if not show_model_override and not show_variant and not show_permutation and not show_mcc:
         return
 
     box = import_options_box(layout, "Selection")
+    use_mcc = show_mcc and getattr(operator, 'use_mcc_customization', False)
+    if show_mcc:
+        box.prop(operator, 'use_mcc_customization')
+    selection = box.column()
+    selection.enabled = not use_mcc
     if show_model_override and corinth:
-        box.prop(operator, "tag_model_override_type")
+        selection.prop(operator, "tag_model_override_type")
     if show_permutation:
-        box.prop(operator, "tag_permutation")
+        selection.prop(operator, "tag_permutation")
     if show_variant:
-        box.prop(operator, "tag_variant")
+        selection.prop(operator, "tag_variant")
         if show_state and getattr(operator, "tag_variant", "") != "all_variants":
-            box.prop(operator, "tag_state")
+            selection.prop(operator, "tag_state")
             if getattr(operator, "tag_markers", False):
-                box.prop(operator, "import_variant_children")
+                selection.prop(operator, "import_variant_children")
 
 def render_lod_source_project(operator):
     # The tag dialog establishes a source-project override before drawing.
@@ -657,6 +708,10 @@ def draw_halo2_lod(operator, layout):
 
 
 def draw_material_project_option(operator, layout):
+    if hasattr(operator, "use_mips"):
+        row = layout.row()
+        row.enabled = operator.build_blender_materials
+        row.prop(operator, "use_mips")
     if not hasattr(operator, "build_materials_for_project"):
         return
     project = utils.get_project(use_external=False)
@@ -699,6 +754,7 @@ def draw_model_tag_import_sections(operator, layout, corinth, show_template=True
     rig_box = import_options_box(model_column, "Rigging")
     rig_box.prop(operator, "reuse_armature")
     rig_box.prop(operator, "build_control_rig")
+    draw_biped_controller_option(operator, rig_box)
 
     reimport_box = import_options_box(model_column, "Game Reimport")
     reimport_box.prop(operator, "setup_as_asset", text="Set Up Scene as Export Asset")
@@ -765,6 +821,7 @@ def draw_scenario_import_sections(operator, layout, corinth, show_template=True,
     if show_scenario_content:
         view_box.prop(operator, "tag_scenario_import_objects")
         view_box.prop(operator, "tag_scenario_import_markers")
+        view_box.prop(operator, "tag_scenario_import_ai_points")
         view_box.prop(operator, "tag_scenario_import_decals")
         view_box.prop(operator, "tag_scenario_import_decorators",
                       text="Import Detail Objects" if game == 'halo1' else "Import Decorators")
@@ -775,6 +832,26 @@ def draw_scenario_import_sections(operator, layout, corinth, show_template=True,
     view_box.prop(operator, "build_blender_materials")
     draw_material_project_option(operator, view_box)
     view_box.prop(operator, "always_extract_bitmaps")
+
+
+def reach_fp_arm_render_models(game, tags_directory):
+    if game != 'reach' or not tags_directory:
+        return set()
+
+    tags_root = Path(tags_directory).resolve()
+    paths = {tags_root / 'objects' / 'characters' / character / 'fp' / 'fp.render_model'
+             for character in ('spartans', 'elite')}
+    with GlobalsTag(path=tags_root / 'globals' / 'globals.globals',
+                    raise_on_error=False, hide_prints=True) as globals_tag:
+        if globals_tag.valid:
+            for index in (0, 1):
+                try:
+                    references = globals_tag.get_fp_arms_references(index)
+                except (TypeError, ValueError):
+                    continue
+                if references:
+                    paths.add(Path(references[0].Filename).resolve())
+    return paths
 
 
 def draw_render_model_import_sections(operator, layout):
@@ -791,6 +868,13 @@ def draw_render_model_import_sections(operator, layout):
     rig = import_options_box(core_column if operator.import_type == 'sky' else viewing_column, "Rigging")
     rig.prop(operator, "reuse_armature")
     rig.prop(operator, "build_control_rig")
+    draw_biped_controller_option(operator, rig)
+    if getattr(operator, 'has_reach_fp_arms', False):
+        row = rig.row()
+        row.enabled = not operator.reuse_armature
+        row.prop(operator, "align_reach_fp_arms")
+        if operator.align_reach_fp_arms and not operator.reuse_armature:
+            rig.label(text="Leave off for game reimport", icon='INFO')
     if operator.import_type == 'sky':
         animations = import_options_box(viewing_column, "Animations")
         animations.prop(operator, "tag_animation")
@@ -802,6 +886,9 @@ def draw_render_model_import_sections(operator, layout):
 def draw_cinematic_import_sections(operator, layout, corinth):
     selection = import_options_box(layout, "Selection")
     selection.prop(operator, "tag_cinematic_scene")
+    zone_set = selection.row()
+    zone_set.enabled = operator.tag_cinematic_import_scenario
+    zone_set.prop(operator, "tag_zone_set")
     core_column, viewing_column = import_options_columns(layout)
     core = import_options_box(core_column, "Core")
     core.prop(operator, "tag_cinematic_import_scenario")
@@ -817,9 +904,13 @@ def draw_cinematic_import_sections(operator, layout, corinth):
     reimport.prop(operator, "setup_as_asset", text="Set Up Scene as Export Asset")
     content = import_options_box(viewing_column, "Scene Content")
     content.prop(operator, "tag_import_lights")
+    sh_lighting = content.row()
+    sh_lighting.enabled = operator.tag_import_lights and operator.tag_cinematic_import_actors
+    sh_lighting.prop(operator, "tag_import_sh_lighting")
     content.prop(operator, "tag_sky")
     content.prop(operator, "tag_scenario_import_objects")
     content.prop(operator, "tag_scenario_import_markers")
+    content.prop(operator, "tag_scenario_import_ai_points")
     content.prop(operator, "tag_scenario_import_decals")
     content.prop(operator, "tag_scenario_import_decorators")
     view = import_options_box(viewing_column, "Blender Viewing")
@@ -945,31 +1036,6 @@ def _decorator_cloud_marker_data(cloud: bpy.types.Object):
     variant = cloud.nwo.marker_game_instance_tag_variant_name
     return tag_path, variant
 
-def _decorator_instance_source_empty(cloud: bpy.types.Object, game_object_collection: bpy.types.Collection=None):
-    name = f"{cloud.name}_instance_source"
-    source = bpy.data.objects.get(name)
-    if source is None:
-        source = bpy.data.objects.new(name, None)
-    
-    for collection in tuple(source.users_collection):
-        collection.objects.unlink(source)
-    
-    source.empty_display_type = 'PLAIN_AXES'
-    source.empty_display_size = 0.01
-    source.hide_select = False
-    source.hide_viewport = False
-    source.hide_render = False
-    source.instance_type = 'COLLECTION'
-    source.instance_collection = game_object_collection
-    source.matrix_world = Matrix.Identity(4)
-    tag_path, variant = _decorator_cloud_marker_data(cloud)
-    source.nwo.marker_type = '_connected_geometry_marker_type_decorator'
-    source.nwo.marker_game_instance_tag_name = tag_path
-    source.nwo.marker_game_instance_tag_variant_name = variant
-    source.nwo.marker_instance = True
-    source.nwo.export_this = True
-    return source
-
 def _modifier_input_identifier(node_group: bpy.types.NodeTree, socket_name: str):
     search_name = socket_name.casefold()
     if hasattr(node_group, "interface"):
@@ -1040,81 +1106,132 @@ def _set_modifier_attribute_input(mod: bpy.types.NodesModifier, node_group: bpy.
     mod.id_data.update_tag()
     return True
 
-def _add_decorator_cloud_instance_nodes(cloud: bpy.types.Object, source: bpy.types.Object):
-    modifier_name = DECORATOR_INSTANCER_GROUP
-    mod = cloud.modifiers.get(modifier_name) or cloud.modifiers.new(modifier_name, 'NODES')
-    group = utils.add_node_from_resources("geometry_nodes", DECORATOR_INSTANCER_GROUP)
-    if group is None:
-        return mod
-    
-    mod.node_group = group
-    _set_modifier_input(mod, group, "Instance On", "Points")
-    _set_modifier_input(mod, group, "Input Type", "Data-Block")
-    _set_modifier_input(mod, group, "Instance Type", "Object")
-    _set_modifier_input(mod, group, "Object", source)
-    # Native points render with a radius; only the decorator instances should
-    # appear in the preview. Keep the old mesh-cloud behavior for existing files.
-    _set_modifier_input(mod, group, "Keep Surface", cloud.type == 'MESH')
-    _set_modifier_input(mod, group, "Align Rotation", True)
-    _set_modifier_attribute_input(mod, group, "Scale", DECORATOR_ATTR_SCALE)
+def _decorator_instancer_group():
+    name = DECORATOR_INSTANCER_GROUP
+    group = utils.add_node_from_resources("geometry_nodes", name)
+    if group is None or group.get('nwo_decorator_version', 0) >= DECORATOR_INSTANCER_VERSION:
+        return group
+    for candidate in bpy.data.node_groups:
+        if ((candidate.name == name or candidate.name.startswith(f"{name}."))
+                and candidate.get('nwo_decorator_version', 0) >= DECORATOR_INSTANCER_VERSION):
+            return candidate
+
+    # Load beside an older group in saved files so its modifiers can be upgraded individually.
+    resource = Path(utils.MATERIAL_RESOURCES, "geometry_nodes.blend")
+    if resource.is_file():
+        link = group.library is None and utils.get_prefs().link_resource_nodes
+        with bpy.data.libraries.load(str(resource), link=link) as (source, destination):
+            if name in source.node_groups:
+                destination.node_groups = [name]
+        if destination.node_groups:
+            updated = destination.node_groups[0]
+            if updated is not None and updated.get('nwo_decorator_version', 0) >= DECORATOR_INSTANCER_VERSION:
+                return updated
+
+
+def add_decorator_cloud_instancer(cloud: bpy.types.Object, game_object_collection: bpy.types.Collection,
+                                  *, surface: bpy.types.Object | None = None):
+    mod = next((mod for mod in cloud.modifiers if mod.type == 'NODES' and mod.node_group is not None
+                and mod.node_group.get('nwo_decorator_version', 0) >= 2), None)
+    if mod is not None and mod.node_group.get('nwo_decorator_version', 0) >= DECORATOR_INSTANCER_VERSION:
+        group = mod.node_group
+    else:
+        group = _decorator_instancer_group()
+    identifier = _modifier_input_identifier(group, "Object") if group is not None else None
+    if identifier is None:
+        return None
+
+    new_modifier = mod is None
+    if new_modifier:
+        mod = cloud.modifiers.new(DECORATOR_INSTANCER_GROUP, 'NODES')
+        mod.node_group = group
+        _set_modifier_input(mod, group, "Instance On", "Points")
+        _set_modifier_input(mod, group, "Input Type", "Data-Block")
+        _set_modifier_input(mod, group, "Instance Type", "Object")
+        # Native points render with a radius. Keep the surface only for legacy mesh clouds.
+        _set_modifier_input(mod, group, "Keep Surface", cloud.type == 'MESH')
+        _set_modifier_input(mod, group, "Align Rotation", True)
+        _set_modifier_attribute_input(mod, group, "Scale", DECORATOR_ATTR_SCALE)
+    elif mod.node_group != group:
+        # Stable socket identifiers preserve the existing values and attribute bindings.
+        mod.node_group = group
+
+    if surface is not None:
+        _set_modifier_input(mod, group, "Surface", surface)
+        layers = surface.data.uv_layers
+        uv = next((layer for layer in layers if layer.active_render), layers.active)
+        if uv is not None:
+            _set_modifier_input(mod, group, "UV Map", uv.name)
+
+    object_input = _modifier_property_input(mod, identifier)
+    if object_input is None:
+        if new_modifier:
+            cloud.modifiers.remove(mod)
+        return None
+
+    source = object_input.value
+    # Duplicated clouds can share their source. Only edit a private source.
+    if (source is None or source.type != 'EMPTY' or source.instance_type != 'COLLECTION'
+            or source.users != 1 or source.users_collection or source.library is not None):
+        source = bpy.data.objects.new(f"{cloud.name}_instance_source", None)
+        source.empty_display_size = 0.01
+        source.instance_type = 'COLLECTION'
+        object_input.value = source
+
+    tag_path, variant = _decorator_cloud_marker_data(cloud)
+    source.instance_collection = game_object_collection
+    source.nwo.marker_type = '_connected_geometry_marker_type_decorator'
+    source.nwo.marker_game_instance_tag_name = tag_path
+    source.nwo.marker_game_instance_tag_variant_name = variant
+    source.nwo.detail_object_sprite_index = cloud.nwo.detail_object_sprite_index
+    source.nwo.marker_instance = True
+    source.nwo.export_this = True
+    cloud.update_tag()
     return mod
 
-def add_decorator_cloud_instancer(cloud: bpy.types.Object, game_object_collection: bpy.types.Collection):
-    source = _decorator_instance_source_empty(cloud, game_object_collection)
-    return _add_decorator_cloud_instance_nodes(cloud, source)
 
-def _armature_pose_bones_in_node_order(armature: bpy.types.Object, node_count: int) -> list[bpy.types.PoseBone]:
-    pose_bones = armature.pose.bones
-    return [
-        pose_bones[bone.name]
-        for bone in armature.data.bones[:node_count]
-        if bone.name in pose_bones
-    ]
-
-def _pose_bone_rest_local_matrix(bone: bpy.types.PoseBone) -> Matrix:
-    matrix = bone.bone.matrix_local.copy()
-    if bone.parent is not None:
-        return bone.parent.bone.matrix_local.inverted_safe() @ matrix
-
-    return matrix
-
-def _apply_scenario_node_orientations(armature: bpy.types.Object, node_mask: list[bool], orientations) -> int:
-    if armature is None or armature.type != 'ARMATURE' or not node_mask or not orientations:
+def _apply_scenario_node_orientations(armature: bpy.types.Object, pose, nodes, *, preserve_rotation_mode=False) -> int:
+    if armature is None or armature.type != 'ARMATURE' or pose is None:
         return 0
+    # The engine ignores saved poses whose skeleton no longer matches the model.
+    if pose.node_count != len(nodes):
+        utils.print_warning(f'{armature.name}: scenario pose has {pose.node_count} nodes, model has {len(nodes)}; ignoring pose')
+        return 0
+    missing = [node.name for node in nodes if node.name not in armature.pose.bones]
+    if missing:
+        raise ValueError(f'{armature.name}: scenario pose bones are missing: {", ".join(missing)}')
 
-    orientation_iter = iter(orientations)
-    pose_bones = _armature_pose_bones_in_node_order(armature, len(node_mask))
-    applied_count = 0
-
-    for idx, bone in enumerate(pose_bones):
-        if not node_mask[idx]:
-            continue
-
-        try:
-            orientation = next(orientation_iter)
-        except StopIteration:
-            break
-
-        orientation = orientation.copy() if isinstance(orientation, Quaternion) else Quaternion(orientation)
+    targets = {}
+    matrices = []
+    for index, node in enumerate(nodes):
+        rotation = pose.rotations[index] or node.rotation
+        translation = pose.translations[index] or node.translation
+        orientation = Quaternion((rotation[3], *rotation[:3]))
         if orientation.magnitude <= 1e-6:
             orientation = Quaternion((1.0, 0.0, 0.0, 0.0))
         else:
             orientation.normalize()
+        local = Matrix.LocRotScale(Vector(translation) * 100, orientation, Vector.Fill(3, 1))
+        local = import_transform.armature_bone_matrix(local, root=node.parent_index < 0)
+        if node.parent_index >= index:
+            raise ValueError(f'{armature.name}: scenario pose model nodes are not in parent-first order')
+        matrix = matrices[node.parent_index] @ local if node.parent_index >= 0 else local
+        matrices.append(matrix)
+        targets[node.name] = matrix
 
-        base_matrix = _pose_bone_rest_local_matrix(bone)
-
-        translation, _, scale = base_matrix.decompose()
-        if bone.parent is None:
-            orientation = import_transform.quaternion(orientation)
-
-        target_matrix = Matrix.LocRotScale(translation, orientation, scale)
-        pose_matrix = base_matrix.inverted_safe() @ target_matrix
-
-        bone.rotation_mode = 'QUATERNION'
-        bone.matrix_basis = pose_matrix
-        applied_count += 1
-
-    return applied_count
+    # Blender orders bones by hierarchy, not the tag's node indices. Resolve
+    # names and convert absolute targets through the actual Blender rest pose.
+    for node in nodes:
+        bone = armature.pose.bones[node.name]
+        parent_args = {}
+        if bone.parent is not None:
+            parent_args = dict(parent_matrix=targets.get(bone.parent.name, bone.parent.matrix),
+                               parent_matrix_local=bone.parent.bone.matrix_local)
+        if not preserve_rotation_mode:
+            bone.rotation_mode = 'QUATERNION'
+        bone.matrix_basis = bone.bone.convert_local_to_pose(
+            targets[node.name], bone.bone.matrix_local, invert=True, **parent_args)
+    return len(nodes)
 
 variant_items = []
 last_used_variant = ""
@@ -1364,6 +1481,14 @@ def set_asset(tag_ext: str, ob: bpy.types.Object=None, is_sky=False,
             return relative if (tag_directory / relative).exists() else ''
     
         scene_nwo.main_armature = ob
+        if is_sky and project is not None and project.game in {'halo1', 'halo2'}:
+            scene_nwo.template_sky = paths.get('.sky', '')
+        elif is_sky and project is not None and project.game in {'halo3', 'halo3odst', 'reach'}:
+            # Only the imported scenery tag is a template; a render/model tag
+            # may have an unrelated scenery sibling with the same basename.
+            scenery = paths.get('.scenery', '') if tag_ext == '.scenery' else ''
+            scene_nwo.template_scenery = (
+                scenery if scenery and (tag_directory / scenery).is_file() else '')
         if not is_sky and not is_model:
             def enable_output_tag(tag_type: str):
                 relative = existing_tag(tag_type) if tag_paths is None else paths.get(tag_type, '')
@@ -1384,7 +1509,8 @@ def set_asset(tag_ext: str, ob: bpy.types.Object=None, is_sky=False,
             animation_extension = ".model_animations"
             physics_extension = ".physics"
         else:
-            scene_nwo.template_model = paths.get('.model', str(path.with_suffix('.model')))
+            scene_nwo.template_model = (existing_tag('.model') if is_sky and project is not None and project.game == 'halo2' else
+                                        paths.get('.model', str(path.with_suffix('.model'))))
             scene_nwo.template_render_model = render_path
             collision_extension = ".collision_model"
             animation_extension = ".model_animation_graph"
@@ -1411,10 +1537,14 @@ def set_asset(tag_ext: str, ob: bpy.types.Object=None, is_sky=False,
                 scene_nwo.asset_type = 'prefab'
             case '.particle_model':
                 scene_nwo.asset_type = 'particle_model'
+                if project is not None and project.game == 'halo2' and tag_paths is not None:
+                    scene_nwo.template_particle_model = tag_paths.get('.particle_model', '')
             case '.polyart_asset':
                 scene_nwo.asset_type = 'polyart'
             case '.decorator_set':
                 scene_nwo.asset_type = 'decorator_set'
+                if project is not None and project.game in {'halo2', 'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'} and tag_paths is not None:
+                    scene_nwo.template_decorator_set = tag_paths.get('.decorator_set', '')
             case '.camera_track':
                 scene_nwo.asset_type = 'camera_track_set'
             case '.cinematic':
@@ -1441,7 +1571,15 @@ def set_shader_permutation_property(ob, value=None):
         description="Zero-based bitmap permutation; negative values preview the first bitmap")
 
 
+def function_property_default(source, name):
+    function = game_functions.get(name)
+    default = function.default_value if function is not None else 0.0
+    return source.get(VARIANT_DEFAULT_PROPERTY, default) if name == 'variant' else default
+
+
 def add_function(scene: bpy.types.Scene, name: str, rename: str, ob: bpy.types.Object, armature: bpy.types.Object=None) -> bool:
+    if name in {'', 'none', 'one', 'zero'}:
+        return False
     if name in CHANGE_COLOR_PROPERTIES:
         # H3/Reach shader metadata also lists change colors as dependencies.
         # They are color arrays, not the scalar game functions below. Preserve
@@ -1464,20 +1602,22 @@ def add_function(scene: bpy.types.Scene, name: str, rename: str, ob: bpy.types.O
         return False
 
     func = game_functions.get(name)
+    if func is not None and func.function_type == GameFunctionType.CONSTANT:
+        return False
+    owner = armature if armature is not None else ob
     ammo = name.startswith(ammo_names)
     tether = name.startswith(tether_name)
-    has_armature = armature is not None # because we handle these differently
-    needs_id_prop = False
-    id = None
-    value_comes_from_scene = False
-    value_is_bool = False
-    
     if ammo or tether:
-        owner = armature if has_armature else ob
-        owner[name] = 0.0
-        owner.id_properties_ui(name).update(min=0, max=1, subtype='FACTOR')
-        owner.update_tag(refresh={'DATA'})
-        digit_driver = owner.driver_add(f'["{bpy.utils.escape_identifier(name)}"]').driver
+        control = 'Tether Distance' if tether else 'Ammo'
+        if control not in owner:
+            owner[control] = 0
+            owner.id_properties_ui(control).update(min=0)
+        if ob.type == 'ARMATURE':
+            return False
+        ob[name] = 0.0
+        ob.id_properties_ui(name).update(min=0, max=1, subtype='FACTOR')
+        refresh_driver_dependencies(ob, owner)
+        digit_driver = ob.driver_add(f'["{bpy.utils.escape_identifier(name)}"]').driver
         digit_driver.type = 'SCRIPTED'
         while digit_driver.variables:
             digit_driver.variables.remove(digit_driver.variables[0])
@@ -1485,7 +1625,7 @@ def add_function(scene: bpy.types.Scene, name: str, rename: str, ob: bpy.types.O
         digit.name = 'var'
         digit.type = 'SINGLE_PROP'
         digit.targets[0].id = owner
-        digit.targets[0].data_path = '["Tether Distance"]' if tether else '["Ammo"]'
+        digit.targets[0].data_path = f'["{control}"]'
         place = {'ones': 1, 'tens': 10, 'hundreds': 100}.get(name.rpartition('_')[2])
         if place is not None:
             # The game exposes decimal digits in tenths, independent of how
@@ -1494,179 +1634,200 @@ def add_function(scene: bpy.types.Scene, name: str, rename: str, ob: bpy.types.O
         elif tether or name.startswith('airstrike_launch_count'):
             digit_driver.expression = 'max(var,0)'
         else:
+            if 'ammo_capacity' not in owner.nwo:
+                owner.nwo['ammo_capacity'] = 1
             capacity = digit_driver.variables.new()
             capacity.name = 'capacity'
             capacity.type = 'SINGLE_PROP'
             capacity.targets[0].id = owner
             capacity.targets[0].data_path = 'nwo["ammo_capacity"]'
             digit_driver.expression = 'min(max(var/max(capacity,1),0),1)'
-        if owner != ob:
-            ob[name] = 0.0
-            bind_property_driver(ob, owner, name)
         refresh_driver_dependencies(ob, owner)
-        return value_is_bool
+        return False
     
     if name == FORCED_SHADER_PERMUTATION:
-        if has_armature:
-            id = armature
-            set_shader_permutation_property(armature)
-        set_shader_permutation_property(ob, id[name] if id is not None else None)
-    elif func is None:
-        if has_armature:
-            id = armature
-            needs_id_prop = armature.get(rename) is None
-        if needs_id_prop:
-            id[rename if id == armature else name] = 0.0
-            id.id_properties_ui(rename if id == armature else name).update(min=0, max=1, subtype='FACTOR')
-        ob[name] = 0.0
-        ob.id_properties_ui(name).update(min=0, max=1, subtype='FACTOR')
+        set_shader_permutation_property(owner)
+        if owner != ob:
+            set_shader_permutation_property(ob, owner[name])
+            bind_property_driver(ob, owner, name)
+        return False
+
+    from_scene = func is not None and func.attribute_type == 'VIEW_LAYER'
+    source = scene if from_scene else owner
+    key = name if from_scene else rename
+    if key not in source:
+        default = function_property_default(source, name)
+        source[key] = default if isinstance(default, bool) else float(default)
+        if not isinstance(default, bool):
+            source.id_properties_ui(key).update(min=0, max=1, subtype='FACTOR')
+    if source != ob:
+        ob[name] = source[key]
+        bind_property_driver(ob, source, name, key)
     else:
-        if func.function_type == GameFunctionType.CONSTANT:
-            return value_is_bool
-        value_is_bool = isinstance(func.default_value, bool)
-        value_comes_from_scene = func.attribute_type == 'VIEW_LAYER'
-        if value_comes_from_scene:
-            id = scene
-            needs_id_prop = scene.get(name) is None
-        elif has_armature:
-            id = armature
-            needs_id_prop = armature.get(rename) is None
-        
-        if value_is_bool:
-            if needs_id_prop:
-                id[rename if id == armature else name] = func.default_value
-            ob[name] = func.default_value
-        else:
-            if needs_id_prop:
-                id[rename if id == armature else name] = float(func.default_value)
-                id.id_properties_ui(rename if id == armature else name).update(min=0, max=1, subtype='FACTOR')
-            ob[name] = float(func.default_value)
-            ob.id_properties_ui(name).update(min=0, max=1, subtype='FACTOR')
-    
-    if id is not None:
-        bind_property_driver(ob, id, name, name if value_comes_from_scene else rename)
+        refresh_driver_dependencies(ob)
+
+    return isinstance(source[key], bool)
+
+
+def store_variant_default(armature, objects, model, selection):
+    value = model.get_variant_value(selection)
+    if armature is not None:
+        armature[VARIANT_DEFAULT_PROPERTY] = value
     else:
-        ob.update_tag(refresh={'DATA'})
-        
-    return value_is_bool
+        for ob in objects:
+            if ob.type == 'MESH':
+                ob[VARIANT_DEFAULT_PROPERTY] = value
 
 
-def set_variant_property(armature, model, selection):
-    if armature is None:
-        return
-    armature['variant'] = model.get_variant_value(selection)
-    armature.id_properties_ui('variant').update(min=0, max=1, subtype='FACTOR')
-
-
-def add_object_functions(scene, ob, armature, functions, *, required=None):
-    """Evaluate imported mappings on the armature, then expose them on meshes."""
-    from ..tags.function_driver import set_scalar_driver_expression
-    decoded = getattr(functions, 'decoded', {})
-    if required is not None:
-        # Include exported-function dependencies, not just the final names read
-        # by materials. Do not add controls/drivers for unrelated tag functions.
-        pending = list(required)
-        selected = {}
-        while pending:
-            name = pending.pop()
-            if name in selected or name not in decoded:
-                continue
-            function = selected[name] = decoded[name]
-            pending.extend(getattr(function, field, '') for field in
-                           ('input', 'range', 'scale_by', 'turn_off_with', 'output_modifier'))
-        decoded = selected
-    owner = armature if armature is not None else ob
-    for name, function in decoded.items():
-        # Exported mappings are continuous scalars, even when their input is a
-        # boolean (turned_on, stowed, etc.). Old imports used the export name
-        # as an alias for the boolean input instead of evaluating the mapping.
-        if isinstance(owner.get(name), (bool, int)):
-            owner[name] = float(owner[name])
-        if name not in owner:
-            owner[name] = 0.0
-            owner.id_properties_ui(name).update(min=0, max=1, subtype='FACTOR')
-        curve = owner.driver_add(f'["{bpy.utils.escape_identifier(name)}"]')
-        driver = curve.driver
-        driver.type = 'SCRIPTED'
-        while driver.variables:
-            driver.variables.remove(driver.variables[0])
-        variables = {}
-
-        def variable(source):
-            if source in {'one', 'zero', 'none', ''}:
-                return '1.0' if source == 'one' else '0.0'
-            if source not in variables:
-                if source not in decoded:
-                    add_function(scene, source, source, ob, armature)
-                var = driver.variables.new()
-                var.name = f'v{len(variables)}'
-                var.type = 'SINGLE_PROP'
-                func = game_functions.get(source)
-                from_scene = func is not None and func.attribute_type == 'VIEW_LAYER'
-                var.targets[0].id_type = 'SCENE' if from_scene else 'OBJECT'
-                var.targets[0].id = scene if from_scene else owner
-                var.targets[0].data_path = f'["{bpy.utils.escape_identifier(source)}"]'
-                variables[source] = var.name
-            return variables[source]
-
-        fps = scene.render.fps / scene.render.fps_base
-        expression = function.driver_expression(variable, f'frame/{fps:.9g}')
-        set_scalar_driver_expression(owner, curve, expression)
-        if ob != owner:
-            add_function(scene, name, name, ob, armature)
-    owner.update_tag(refresh={'DATA'})
-
-
-def bind_object_shader_functions(scene, objects, validated_functions, game):
-    """Bind the same exported attributes that modern function proxies read."""
-    for ob, functions in objects.items():
-        if game in {'halo1', 'halo2'}:
-            continue  # These are bound during object import, before materials.
-        if game in {'reach', 'halo3', 'halo3odst'} and getattr(functions, 'decoded', None):
-            add_object_functions(scene, ob, ob.parent, functions, required=validated_functions)
+def builtin_function_aliases(scene, functions):
+    """Find exported functions that only forward a built-in control."""
+    fps = scene.render.fps / scene.render.fps_base
+    aliases = {}
+    for name, function in functions.items():
+        if name.startswith(ammo_names + (tether_name,)) or name in game_functions:
             continue
-        for export_name, inputs in functions.items():
-            if export_name in validated_functions:
-                for index, name in enumerate(inputs):
-                    add_function(scene, name, export_name if index == 0 else name, ob, ob.parent)
+        try:
+            expression, inputs, _ = object_function_expression(function, fps)
+        except (ValueError, NotImplementedError):
+            continue
+        if len(inputs) != 1:
+            continue
+        variable, source = next(iter(inputs.items()))
+        builtin = game_functions.get(source)
+        if builtin is None or builtin.function_type == GameFunctionType.CONSTANT or source in functions:
+            continue
+        clamp = passthrough_clamp(expression, variable)
+        if clamp is not None:
+            aliases[name] = (source, clamp)
+    return aliases
 
 
-def bind_sequence_drivers(scene, ob, slot_index):
+def function_driver_source(scene, ob, owner, name):
+    function = game_functions.get(name)
+    if function is not None and function.attribute_type == 'VIEW_LAYER':
+        return scene
+    return ob if name.startswith(ammo_names + (tether_name,)) else owner
+
+
+def add_object_functions(scene, ob, armature, functions, required, aliases=None):
+    """Initialize editable tag controls and bind their consumers."""
+    owner = armature if armature is not None else ob
+    aliases = aliases or {}
+    authored = required & functions.keys()
+    editable = {name for name in authored - aliases.keys() if not name.startswith(ammo_names + (tether_name,))}
+    initial_values = {}
+    resolving = set()
+
+    def initial_value(name):
+        function = game_functions.get(name)
+        source = scene if function is not None and function.attribute_type == 'VIEW_LAYER' else owner
+        if name in source:
+            return source[name]
+        if name in initial_values:
+            return initial_values[name]
+        fallback = function_property_default(source, name)
+        if name not in functions or name in resolving or name.startswith(ammo_names + (tether_name,)):
+            return fallback
+
+        resolving.add(name)
+        try:
+            fps = scene.render.fps / scene.render.fps_base
+            expression, dependencies, default = object_function_expression(functions[name], fps)
+            if default is None:
+                variables = {token: initial_value(channel) for token, channel in dependencies.items()}
+                default = evaluate_scalar_expression(expression, {'frame': 0, **variables})
+        except (ValueError, NotImplementedError) as exc:
+            utils.print_warning(f'{owner.name}: could not read the default for object function {name!r} ({exc})')
+            default = None
+        finally:
+            resolving.remove(name)
+        initial_values[name] = fallback if default is None else default
+        return initial_values[name]
+
+    # Sample the authored mapping once so preview controls start at the tag's
+    # default and can subsequently be edited or keyframed on the rig.
+    for name in sorted(editable):
+        if name not in owner:
+            owner[name] = float(initial_value(name))
+            owner.id_properties_ui(name).update(min=0, max=1, subtype='FACTOR')
+    for name in sorted(required):
+        alias = aliases.get(name)
+        if alias is None:
+            add_function(scene, name, name, ob, armature)
+            continue
+        source, clamp = alias
+        target = function_driver_source(scene, ob, owner, source)
+        if ob != owner or target != scene:
+            add_function(scene, source, source, ob, armature)
+        if ob != owner:
+            ob[name] = float(target[source])
+            ob.id_properties_ui(name).update(min=0, max=1, subtype='FACTOR')
+            bind_property_driver(ob, target, name, source, clamp=clamp)
+    for target in dict.fromkeys((owner, ob)):
+        tag_controls = editable if target == owner else editable | (authored & aliases.keys())
+        if tag_controls:
+            names = set(target.get(OBJECT_FUNCTIONS_PROPERTY, '').split(',')) - {''}
+            target[OBJECT_FUNCTIONS_PROPERTY] = ','.join(sorted(names | tag_controls))
+
+
+def bind_sequence_drivers(scene, ob, slot_index, armature, aliases):
     """Bind every sequence texture, including copied and reused materials."""
     import ast
+
+    def sequence_trees(material):
+        tree = material.node_tree
+        if tree is None:
+            return
+        yield None, tree
+        for node in tree.nodes:
+            if node.type == 'GROUP' and node.node_tree and node.node_tree.get('foundry_source_instance'):
+                yield node, node.node_tree
+
+    def sequence_curves(tree):
+        if tree.animation_data is None:
+            return []
+        return [curve for curve in tree.animation_data.drivers
+                if curve.data_path.endswith('.image_user.frame_offset')
+                or curve.data_path.startswith('["_foundry_driver_')]
+
     material = ob.material_slots[slot_index].material
-    tree = material.node_tree
-    if tree is None or tree.animation_data is None:
-        return material
-    curves = [curve for curve in tree.animation_data.drivers
-              if curve.data_path.endswith('.image_user.frame_offset')
-              or curve.data_path.startswith('["_foundry_driver_')]
-    owner = ob.parent if ob.parent is not None else ob
+    owner = armature if armature is not None else ob
     if any(var.targets[0].id_type != 'NODETREE' and var.targets[0].id is not None
            and var.targets[0].id not in {owner, ob, scene}
-           for curve in curves for var in curve.driver.variables):
+           for _, tree in sequence_trees(material) for curve in sequence_curves(tree)
+           for var in curve.driver.variables):
         material = material.copy()
         if ob.data.users > 1:
             ob.data = ob.data.copy()
         ob.material_slots[slot_index].material = material
-        curves = [curve for curve in material.node_tree.animation_data.drivers
-                  if curve.data_path.endswith('.image_user.frame_offset')
-                  or curve.data_path.startswith('["_foundry_driver_')]
-    for curve in curves:
-        for var in curve.driver.variables:
-            if var.targets[0].id_type == 'NODETREE':
-                var.targets[0].id = material.node_tree
-                continue
-            name = ast.literal_eval(var.targets[0].data_path[1:-1])
-            add_function(scene, name, name, ob, ob.parent)
-            func = game_functions.get(name)
-            from_scene = func is not None and func.attribute_type == 'VIEW_LAYER'
-            target = scene if from_scene else owner
-            refresh_driver_dependencies(target)
-            var.targets[0].id_type = 'SCENE' if from_scene else 'OBJECT'
-            var.targets[0].id = target
-    if curves:
-        refresh_driver_dependencies(material.node_tree)
+    for group, tree in sequence_trees(material):
+        curves = sequence_curves(tree)
+        if not curves:
+            continue
+        if group is not None and tree.users > 1:
+            # Source-built H4/H2A shaders keep samplers in an inner group.
+            tree = group.node_tree = tree.copy()
+            curves = sequence_curves(tree)
+        # Keep GPU image caches separate as well as the frame drivers.
+        for node in tree.nodes:
+            if (node.type in {'TEX_IMAGE', 'TEX_ENVIRONMENT'} and node.image is not None
+                    and node.image.source == 'SEQUENCE' and node.image.users > 1):
+                node.image = node.image.copy()
+        for curve in curves:
+            for var in curve.driver.variables:
+                if var.targets[0].id_type == 'NODETREE':
+                    var.targets[0].id = tree
+                    continue
+                name = ast.literal_eval(var.targets[0].data_path[1:-1])
+                if name in aliases:
+                    target = ob
+                else:
+                    add_function(scene, name, name, ob, armature)
+                    target = function_driver_source(scene, ob, owner, name)
+                refresh_driver_dependencies(target)
+                var.targets[0].id_type = 'SCENE' if target == scene else 'OBJECT'
+                var.targets[0].id = target
+        refresh_driver_dependencies(tree)
     return material
         
 
@@ -1727,12 +1888,9 @@ class NWO_OT_ConvertScene(bpy.types.Operator):
         name="Scene Type", default='auto',
         items=[('auto', "Auto", "Use the current asset type"),
                ('model', "Model", ""), ('scenario', "Scenario", "")])
-    bsp_name: bpy.props.StringProperty(
-        name="BSP Name",
-        description="Optional BSP name for scenario conversion; otherwise preserve BSP assignments or use source collection names")
     top_level_bsps: bpy.props.BoolProperty(
         name="Use Top-Level Collections as BSPs",
-        description="Use each direct child of Scene Collection as a BSP named after that collection, including hidden and empty collections; collection assignments apply even with Selected Only enabled",
+        description="Use each direct child of Scene Collection as a BSP named after that collection, including hidden and empty collections; collection assignments apply even with Selected Only enabled. When disabled, assign converted objects to the default Foundry BSP",
         default=False)
 
     @classmethod
@@ -1762,9 +1920,6 @@ class NWO_OT_ConvertScene(bpy.types.Operator):
         if self.jms_type == 'scenario' or (self.jms_type == 'auto' and
                 utils.get_scene_props().asset_type in {'scenario', 'prefab'}):
             self.layout.prop(self, 'top_level_bsps')
-            row = self.layout.row()
-            row.enabled = not self.top_level_bsps
-            row.prop(self, 'bsp_name')
 
     def execute(self, context):
         if not hasattr(bpy.types.Material, 'ass_jms') or not hasattr(bpy.types.Mesh, 'ass_jms'):
@@ -1793,7 +1948,7 @@ class NWO_OT_ConvertScene(bpy.types.Operator):
             context.scene.nwo.scale = 'max'
             context.scene.nwo.forward_direction = 'x'
         converter = HaloSceneConverter(NWOImporter(context, existing_scene=True), is_model,
-                                       bsp_name=self.bsp_name, top_level_bsps=self.top_level_bsps,
+                                       top_level_bsps=self.top_level_bsps,
                                        apply_special_materials=self.apply_special_materials)
         converted = converter.convert(objects, convert_scale=not self.keep_halo,
                                       convert_forward=not self.keep_halo)
@@ -1823,6 +1978,7 @@ class NWO_Import(bpy.types.Operator):
 
     hide_props_region: bpy.props.BoolProperty(default=True, options={'HIDDEN', 'SKIP_SAVE'})
     show_import_options: bpy.props.BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
+    cancel_on_failure: bpy.props.BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
 
     directory: bpy.props.StringProperty(subtype='DIR_PATH', options={'SKIP_SAVE', 'HIDDEN'})
     files: bpy.props.CollectionProperty(type=bpy.types.OperatorFileListElement, options={'SKIP_SAVE', 'HIDDEN'})
@@ -1855,6 +2011,12 @@ class NWO_Import(bpy.types.Operator):
     #     description="Searches the tags folder after import and tries to find shader/material tags which match the name of importer materials",
     #     default=True,
     # )
+    use_mips: bpy.props.BoolProperty(
+        name="Use MIPs",
+        description="Use authored bitmap MIP levels for material previews. Disable to use only the original texture samples",
+        default=True,
+    )
+
     build_blender_materials: bpy.props.BoolProperty(
         name="Generate Materials",
         description="Builds Blender material nodes for materials based off their shader/material tags (if found)",
@@ -1863,7 +2025,7 @@ class NWO_Import(bpy.types.Operator):
 
     build_materials_for_project: bpy.props.BoolProperty(
         name="Build Materials for Current Project",
-        description="Convert imported materials to the current project's game nodes and convert packed bitmap channels where possible. Unsupported effects are approximated. Halo 2 is supported as a source only",
+        description="Convert common surfaces between all supported games, including packed bitmap channels. Compatible specialised shaders retain their native family; unsupported materials are kept and reported. Use Convert Existing Nodes for explicit static approximations",
         default=False,
     )
     
@@ -1906,6 +2068,13 @@ class NWO_Import(bpy.types.Operator):
         description="Will reuse the main blend scene armature for this model instead of importing a new one",
         default=False,
     )
+    align_reach_fp_arms: bpy.props.BoolProperty(
+        name="Align FP Arms for Animation",
+        description="Aligns the Reach first-person arm skeleton and meshes for animation authoring. "
+                    "Leave off when preparing the arms for reimport into Reach to preserve the original rest pose",
+        default=False,
+        options={'SKIP_SAVE'},
+    )
     tag_render: bpy.props.BoolProperty(
         name="Import Render Geometry",
         default=True,
@@ -1940,6 +2109,11 @@ class NWO_Import(bpy.types.Operator):
         name="Variant",
         options={'SKIP_SAVE'},
         description="Optional field to declare a variant to import. If this field is left blank, all variants will be imported (except if this is for a cinematic, in which case the first variant will be used)"
+    )
+
+    use_mcc_customization: bpy.props.BoolProperty(
+        name="Use MCC Customisation", default=False, options={'SKIP_SAVE'},
+        description="Override the variant with this game's armour and colours from the most recently saved MCC profile",
     )
 
     tag_permutation: bpy.props.StringProperty(
@@ -2022,7 +2196,7 @@ class NWO_Import(bpy.types.Operator):
     tag_zone_set: bpy.props.StringProperty(
         name="Zone Set",
         options={'SKIP_SAVE'},
-        description="Optional field to declare a zone set to import. This will limit the scope of imported BSPs to those within the zone set. If this field is left blank, all BSPs will be imported"
+        description="Limits imported BSPs to this zone set. Leave blank to infer the zone set for a cinematic, or import all BSPs for a scenario"
     )
     
     tag_bsp: bpy.props.StringProperty(
@@ -2081,6 +2255,11 @@ class NWO_Import(bpy.types.Operator):
         description="Select a specific cinematic scene to import, or all (default)",
     )
     
+    tag_scenario_import_ai_points: bpy.props.BoolProperty(
+        name="Import AI Spawn References", default=False,
+        description="Import AI starting points and formation anchors into their native squad/group hierarchy; reference import only",
+    )
+
     tag_scenario_import_markers: bpy.props.BoolProperty(
         name="Import Metadata", default=False,
         description="Import scenario Player Starting points, Cutscene Camera Points, Cutscene Flags, and Airprobes",
@@ -2131,6 +2310,12 @@ class NWO_Import(bpy.types.Operator):
         description="Imports the all lights found in scenario_structure_lighting_info tags",
         default=True,
     )
+
+    tag_import_sh_lighting: bpy.props.BoolProperty(
+        name="Import SH Lighting",
+        description="Imports cinematic spherical harmonic and diffuse probe lighting. Does not affect dynamic or analytical lights",
+        default=True,
+    )
     
     tag_animation_filter: bpy.props.StringProperty(
         name="Animation Filter",
@@ -2138,6 +2323,11 @@ class NWO_Import(bpy.types.Operator):
         description="Filter for the animations to import. Animations that don't contain the specified strings (space or colon delimited) will be skipped"
     )
     
+    graph_import_as_camera: bpy.props.BoolProperty(
+        name="Import as Camera",
+        description="Animate a camera from the root bone of each imported animation",
+        options={'SKIP_SAVE'},
+    )
     graph_import_animations: bpy.props.BoolProperty(
         name="Import Animations",
         default=True,
@@ -2252,12 +2442,21 @@ class NWO_Import(bpy.types.Operator):
         default=True,
     )
     
+    add_biped_controller: bpy.props.BoolProperty(
+        name=BIPED_CONTROLLER_NAME,
+        description=BIPED_CONTROLLER_DESCRIPTION,
+        options={'SKIP_SAVE'},
+    )
+
     def execute(self, context):
         if self.show_import_options:
             if not self.filepath and not self.files:
                 self.report({'WARNING'}, 'No files to import')
                 return {'CANCELLED'}
             filepath = self.filepath or str(Path(self.directory, self.files[0].name))
+            controller_option = {}
+            if self.properties.is_property_set("add_biped_controller"):
+                controller_option["add_biped_controller"] = self.add_biped_controller
             result = bpy.ops.nwo.import_from_drop(
                 'INVOKE_DEFAULT',
                 filepath=filepath,
@@ -2268,9 +2467,19 @@ class NWO_Import(bpy.types.Operator):
                 source_data_directory=self.source_data_directory,
                 source_project_id=self.source_project_id,
                 from_file_browser=True,
+                **controller_option,
             )
             return {'CANCELLED'} if 'CANCELLED' in result else {'FINISHED'}
 
+        self._output_started = False
+        self._output_outcome = 'failed'
+        try:
+            return self._execute_import(context)
+        finally:
+            if self._output_started:
+                foundry_output.operation_event('end', state=self._output_outcome)
+
+    def _execute_import(self, context):
         global deferred_ops
         deferred_ops = []
         scene_nwo = utils.get_scene_props()
@@ -2285,7 +2494,6 @@ class NWO_Import(bpy.types.Operator):
             return {'CANCELLED'}
 
         self.place_at_mouse = (self.place_at_mouse and scene_nwo.asset_type == 'scenario'
-                               and utils.valid_nwo_asset(context)
                                and Path(filepaths[0]).suffix.lower() in OBJECT_TAG_EXTS | {'.prefab', '.decorator_set'})
         
         start = time.perf_counter()
@@ -2309,7 +2517,7 @@ class NWO_Import(bpy.types.Operator):
             self.tag_variant = ""
         if self.tag_permutation == "all_permutations":
             self.tag_permutation = ""
-        if self.tag_zone_set == "all_zone_sets":
+        if self.tag_zone_set in {"all_zone_sets", "automatic_zone_set"}:
             self.tag_zone_set = ""
         if self.decorator_type == "all_types":
             self.decorator_type = ""
@@ -2324,13 +2532,15 @@ class NWO_Import(bpy.types.Operator):
         set_animation_index = scene_nwo.asset_type in {'model', 'animation'}
         scene_collection_map = defaultdict(set)
         scene_datas = []
+        cinematic_dynamic_lights = defaultdict(list)
 
-        with TemporaryDirectory(prefix="foundry_import_info_") as import_info_directory, utils.ExportManager():
+        with import_mips(self.use_mips), TemporaryDirectory(prefix="foundry_import_info_") as import_info_directory, utils.ExportManager():
             utils.clear_output()
-            
+            foundry_output.operation_event('begin', operation='Import')
+            self._output_started = True
+
             if not self.place_at_mouse and scene_nwo_export.show_output:
                 utils.show_output()  # open Foundry Output so users can see progress
-                scene_nwo_export.show_output = False
             cancel_monitor = foundry_output.CancelMonitor()
             try:
                 cancel_monitor.start()
@@ -2350,6 +2560,10 @@ class NWO_Import(bpy.types.Operator):
                     scope_list = self.scope.split(',')
                     
                 importer = NWOImporter(context, filepaths, scope_list)
+                if self.properties.is_property_set("add_biped_controller"):
+                    importer.add_biped_controller = self.add_biped_controller
+                if self.use_mcc_customization:
+                    importer.configure_mcc_customization()
                 if importer.for_cinematic:
                     self.tag_bsp_render_only = True
                     self.tag_collision = False
@@ -2369,6 +2583,17 @@ class NWO_Import(bpy.types.Operator):
                 
                 imported_animations = []
                 current_animations = set(scene_nwo.animations[:])
+
+                deferred_types = {'bitmap', 'camera_track'}
+                imports_files = bool(importer.extensions - deferred_types) or self.place_at_mouse
+                imports_later = bool(importer.extensions & deferred_types)
+                files_end = 0.04
+                if imports_files:
+                    files_end = 0.62 if imports_later else 0.80
+                    if not self.build_blender_materials:
+                        files_end += 0.10
+                    foundry_output.operation_stage('Importing files', 0.04, files_end)
+                materials_end = (0.80 if imports_files else 0.08) if imports_later else 0.94
 
                 if 'sidecar' in importer.extensions:
                     objects, actions = importer.import_sidecar_files(
@@ -2394,6 +2619,9 @@ class NWO_Import(bpy.types.Operator):
                         marker.nwo.marker_game_instance_tag_variant_name = self.decorator_type
                     else:
                         marker.nwo.marker_game_instance_tag_variant_name = self.tag_variant
+                        if importer.mcc_interface is not None and player_character(tag_path, importer.game):
+                            marker.nwo.marker_game_instance_tag_variant_name = ''
+                            marker['foundry_mcc_customization'] = json.dumps(importer.mcc_interface, sort_keys=True)
                     configure_dropped_object_marker(marker, scene_nwo, tag_path)
                     
                     marker.matrix_world = mouse_matrix
@@ -2484,7 +2712,7 @@ class NWO_Import(bpy.types.Operator):
                                 
                         else:
                             key = marker.nwo.marker_game_instance_tag_name, marker.nwo.marker_game_instance_tag_variant_name
-                            game_object_collection = importer.get_cached_game_object_collection(*key)
+                            game_object_collection = importer.get_cached_game_object_collection(*key, customization=importer.mcc_signature)
                             imported_object_objects = []
                             if game_object_collection is None:
                                 game_object_collection = importer.import_object(marker, None)
@@ -2492,7 +2720,7 @@ class NWO_Import(bpy.types.Operator):
                                     merged_collection = merge_collection(game_object_collection)
                                     imported_object_objects = game_object_collection.all_objects
                                     context.scene.collection.children.unlink(game_object_collection)
-                                    game_object_collection = importer.cache_game_object_collection(merged_collection, *key)
+                                    game_object_collection = importer.cache_game_object_collection(merged_collection, *key, customization=importer.mcc_signature)
                             if game_object_collection is not None:
                                 marker.instance_type = 'COLLECTION'
                                 marker.instance_collection = game_object_collection
@@ -2562,10 +2790,16 @@ class NWO_Import(bpy.types.Operator):
                     if self.reuse_armature:
                         existing_armature = utils.get_rig_prioritize_active(context)
                     
+                    fp_arm_models = set()
+                    if self.align_reach_fp_arms and not self.reuse_armature:
+                        fp_arm_models = reach_fp_arm_render_models(importer.game, importer.tags_dir)
                     imported_render_objects = []
                     for file in render_model_files:
-                        print(f'Importing Render Model Tag: {Path(file).with_suffix("").name} ')
-                        render_model_objects, armature = importer.import_render_model(file, context.scene.collection, existing_armature, set(), skip_print=True)
+                        path = Path(file)
+                        print(f'Importing Render Model Tag: {path.stem} ')
+                        render_model_objects, armature = importer.import_render_model(
+                            file, context.scene.collection, existing_armature, set(), skip_print=True,
+                            align_reach_fp_arms=bool(fp_arm_models and path.resolve() in fp_arm_models))
                         imported_render_objects.extend(render_model_objects)
                         
                     imported_objects.extend(imported_render_objects)
@@ -2603,6 +2837,29 @@ class NWO_Import(bpy.types.Operator):
                     if sky_animations and set_animation_index:
                         scene_nwo.active_animation_index = len(scene_nwo.animations) - 1
                     
+                elif 'animation' in importer.extensions and self.graph_import_as_camera:
+                    cameras = []
+                    for file in importer.sorted_filepaths['animation']:
+                        with utils.TagImportMover(importer.tags_dir, file) as mover:
+                            with AnimationTag(path=mover.tag_path) as graph:
+                                camera = graph.to_camera(importer.scene_collection, self.tag_animation_filter)
+                        if camera is None:
+                            warning = f'{Path(file).name}: no matching root animation could be imported'
+                            utils.print_warning(warning)
+                            self.report({'WARNING'}, warning)
+                        else:
+                            cameras.append(camera)
+                    if cameras:
+                        imported_objects.extend(cameras)
+                        context.scene.camera = cameras[-1]
+                        context.scene.render.fps = 30
+                        context.scene.render.fps_base = 1
+                        utils.deselect_all_objects()
+                        context.scene.camera.select_set(True)
+                        utils.set_active_object(context.scene.camera)
+                        if set_animation_index:
+                            scene_nwo.active_animation_index = len(scene_nwo.animations) - 1
+
                 elif 'animation' in importer.extensions:
                     importer.tag_animation_filter = self.tag_animation_filter
                     importer.graph_import_animations = self.graph_import_animations
@@ -2613,41 +2870,43 @@ class NWO_Import(bpy.types.Operator):
                     importer.graph_import_ik_chains = self.graph_import_ik_chains
                     animation_files = importer.sorted_filepaths['animation']
                     imported_animations = []
-                    if context.object and context.object.type == 'ARMATURE':
-                        existing_armature = context.object
-                    else:
-                        existing_armature = utils.get_rig_prioritize_active(context)
-                    if existing_armature is None:
-                        utils.print_warning("No armature found, cannot import animations. Ensure you have the appropriate armature for this animation graph import and selected")
-                    else:
-                        arm_pose = existing_armature.data.pose_position
-                        existing_armature.data.pose_position = 'REST'
-                        context.view_layer.update()
-                        good_to_go = True
-                        render_model = existing_armature.nwo.node_order_source
-                        if not render_model.strip():
-                            # try own asset
-                            render_model = utils.get_asset_render_model()
-                            if render_model is None:
-                                utils.print_warning(f"Armature [{existing_armature.name}] has no render model set. Set this in Foundry object properties")
-                                good_to_go = False
-                                
-                        if good_to_go:
-                            full_render_path = Path(utils.get_tags_path(), utils.relative_path(render_model))
-                            # if not full_render_path.exists():
-                            #     utils.print_warning(f"Armature [{existing_armature.name}] has invalid render model set (it does not exist) [{full_render_path}]")
-                            #     good_to_go = False
-                        
-                        if good_to_go:
-                            for file in animation_files:
-                                print(f'Importing Animation Tag: {Path(file).with_suffix("").name} ')
-                                imported_animations.extend(importer.import_animation_graph(file, existing_armature, full_render_path))
-                            
-                        if imported_animations and set_animation_index:
-                            scene_nwo.active_animation_index = len(scene_nwo.animations) - 1
-                                    
-                        existing_armature.data.pose_position = arm_pose
-                    
+                    existing_armature = utils.get_rig_prioritize_active(context)
+                    for file in animation_files:
+                        graph_name = Path(file).name
+                        print(f'Importing Animation Tag: {graph_name}')
+                        graph_armature = existing_armature
+                        graph_skeleton = None
+                        full_render_path = None
+                        if graph_armature is None:
+                            graph_armature, graph_skeleton = importer.create_animation_graph_armature(file)
+                            if graph_armature is None:
+                                warning = f'{graph_name}: no skeleton nodes available to create an armature'
+                            else:
+                                imported_objects.append(graph_armature)
+                                warning = (f'{graph_name}: no armature found. Created an approximate armature '
+                                           'from the animation graph. Use the original model armature for an exact match.')
+                            utils.print_warning(warning)
+                            self.report({'WARNING'}, warning)
+                            if graph_armature is None:
+                                continue
+                        else:
+                            render_model = (graph_armature.nwo.node_order_source.strip()
+                                            or utils.get_asset_render_model())
+                            if render_model:
+                                full_render_path = Path(utils.get_tags_path(), utils.relative_path(render_model))
+
+                        arm_pose = graph_armature.data.pose_position
+                        graph_armature.data.pose_position = 'REST'
+                        try:
+                            context.view_layer.update()
+                            imported_animations.extend(importer.import_animation_graph(
+                                file, graph_armature, full_render_path, graph_skeleton=graph_skeleton))
+                        finally:
+                            graph_armature.data.pose_position = arm_pose
+
+                    if imported_animations and set_animation_index:
+                        scene_nwo.active_animation_index = len(scene_nwo.animations) - 1
+
                 if 'scenario' in importer.extensions:
                     importer.tag_zone_set = self.tag_zone_set
                     importer.tag_bsp = self.tag_bsp if self.tag_bsp != 'all_bsps' else ''
@@ -2659,6 +2918,7 @@ class NWO_Import(bpy.types.Operator):
                     importer.tag_import_design = self.tag_import_design
                     importer.tag_scenario_import_objects = self.tag_scenario_import_objects
                     importer.tag_scenario_import_markers = self.tag_scenario_import_markers
+                    importer.tag_scenario_import_ai_points = self.tag_scenario_import_ai_points
                     importer.tag_scenario_import_decals = self.tag_scenario_import_decals
                     importer.tag_scenario_import_decorators = self.tag_scenario_import_decorators
                     importer.decorator_lod = int(self.decorator_lod)
@@ -2751,6 +3011,7 @@ class NWO_Import(bpy.types.Operator):
                         imported_objects.extend(imported_prefab_objects)
                         
                 if 'polyart_asset' in importer.extensions:
+                    importer.setup_as_asset = self.setup_as_asset
                     polyart_files = importer.sorted_filepaths["polyart_asset"]
                     imported_polyart_objects = []
                     for file in polyart_files:
@@ -2762,15 +3023,21 @@ class NWO_Import(bpy.types.Operator):
                     importer.setup_as_asset = self.setup_as_asset
                     if self.place_at_mouse:
                         key = marker.nwo.marker_game_instance_tag_name, marker.nwo.marker_game_instance_tag_variant_name
-                        game_object_collection = importer.get_cached_game_object_collection(*key)
+                        lod = int(self.decorator_lod)
+                        materials = self.build_blender_materials if importer.game == 'reach' else None
+                        game_object_collection = importer.get_cached_game_object_collection(
+                            *key, decorator_lod=lod, decorator_materials=materials)
                         imported_object_objects = []
                         if game_object_collection is None:
-                            game_object_collection = importer.import_decorator_set(marker, self.build_blender_materials, self.always_extract_bitmaps, self.decorator_type.lower() if self.decorator_type.strip() else None, int(self.decorator_lod), True)
+                            game_object_collection = importer.import_decorator_set(marker, self.build_blender_materials, self.always_extract_bitmaps, self.decorator_type.lower() if self.decorator_type.strip() else None, lod, True)
                             merged_collection = merge_collection(game_object_collection, suffix="Decorator") 
                             imported_object_objects = game_object_collection.all_objects
                             context.scene.collection.children.unlink(game_object_collection)
-                            game_object_collection = importer.cache_game_object_collection(merged_collection, *key)
+                            game_object_collection = importer.cache_game_object_collection(
+                                merged_collection, *key, decorator_lod=lod, decorator_materials=materials)
                             # bpy.data.collections.link(game_object_collection)
+                        elif materials and self.always_extract_bitmaps:
+                            importer.refresh_decorator_preview_bitmap(key[0])
                             
                         marker.instance_type = 'COLLECTION'
                         marker.instance_collection = game_object_collection
@@ -2803,6 +3070,9 @@ class NWO_Import(bpy.types.Operator):
                 do_vis_bake = False
                 
                 if 'cinematic' in importer.extensions:
+                    # Only the cinematic root configures the asset. Actors,
+                    # attachments and the environment are nested imports.
+                    importer.setup_as_asset = False
                     scenario_collection = None
                     cinematic_files = importer.sorted_filepaths["cinematic"]
                     imported_cinematic_objects = []
@@ -2829,7 +3099,10 @@ class NWO_Import(bpy.types.Operator):
                     importer.graph_import_animations = True
                     
                     for file in cinematic_files:
-                        scene_datas, scenario, zone_set = importer.import_cinematic(file, film_aperture)
+                        file_scene_datas, scenario, zone_set = importer.import_cinematic(
+                            file, film_aperture, zone_set=self.tag_zone_set,
+                            setup_as_asset=self.setup_as_asset)
+                        scene_datas.extend(file_scene_datas)
                         
                         if scenario:
                             scene_nwo.cinematic_scenario = scenario
@@ -2844,6 +3117,7 @@ class NWO_Import(bpy.types.Operator):
                             importer.tag_import_lights = self.tag_import_lights
                             importer.tag_scenario_import_objects = self.tag_scenario_import_objects
                             importer.tag_scenario_import_markers = self.tag_scenario_import_markers
+                            importer.tag_scenario_import_ai_points = self.tag_scenario_import_ai_points
                             importer.tag_scenario_import_decals = self.tag_scenario_import_decals
                             importer.tag_scenario_import_decorators = self.tag_scenario_import_decorators
                             importer.tag_sky = self.tag_sky
@@ -2852,7 +3126,7 @@ class NWO_Import(bpy.types.Operator):
                             imported_cinematic_objects.extend(imported_cinematic_scenario_objects)
                             
                         first_scene = True
-                        for sdata in scene_datas:
+                        for sdata in file_scene_datas:
                             if first_scene:
                                 # if scenario_collection is not None:
                                 #     scene_collection_map[sdata.blender_scene].add(scenario_collection)
@@ -2888,15 +3162,26 @@ class NWO_Import(bpy.types.Operator):
 
                             def setup_light(light_ob, camera_shot, receiver_collection, lighting_shot=None):
                                 object_lighting_coll.objects.link(light_ob)
-                                camera_light_mask[camera_shot].add(light_ob)
+                                probe_camera = light_ob.get('foundry_cinematic_camera')
+                                if probe_camera is not None:
+                                    camera_light_mask[probe_camera].add(light_ob)
+                                elif lighting_shot is None:
+                                    camera_light_mask[camera_shot].add(light_ob)
+                                else:
+                                    from ..tags.cinematic_sh import assignment_shots
+                                    for index in assignment_shots(lighting_shot, cin_object.cinematic_lighting,
+                                                                  cin_object.cameras):
+                                        camera_light_mask[cin_object.cameras[index]].add(light_ob)
                                 light_objects_all.append(light_ob)
                                 imported_cinematic_objects.append(light_ob)
                                 scene_imported_objects.append(light_ob)
                                 if receiver_collection is not None:
-                                    light_ob.light_linking.receiver_collection = model_collection
+                                    light_ob.light_linking.receiver_collection = receiver_collection
                             
                             if self.tag_cinematic_import_actors:
                                 camera_actor_mask = {cam: set() for cam in sdata.camera_objects}
+                                camera_actor_shadows = {cam: {} for cam in sdata.camera_objects}
+                                camera_actor_high_res = {cam: {} for cam in sdata.camera_objects}
                                 do_vis_bake = True
                                 all_actors = set()
                                 actor_event_links = []
@@ -2925,14 +3210,16 @@ class NWO_Import(bpy.types.Operator):
                                     armature.nwo.cinematic_variant = cin_object.variant
                                     for prop, value in cin_object.settings.items():
                                         setattr(armature.nwo, prop, value)
-                                    armature.nwo.cinematic_lighting_templates.clear()
-                                    for assignment in cin_object.cinematic_lighting or ():
-                                        template = armature.nwo.cinematic_lighting_templates.add()
-                                        template.shot = assignment.shot_index + 1
-                                        template.lighting = assignment.template
-                                        template.marker = assignment.marker
-                                        template.persist = assignment.persist
-                                    armature.nwo.cinematic_lighting = 'TEMPLATE' if cin_object.cinematic_lighting else 'NONE'
+                                    if 'preload_textures' in cin_object.settings:
+                                        armature.nwo[CinematicCameraDocument.ACTOR_PRELOAD_BASELINE] = armature.nwo.preload_textures
+                                    if cin_object.high_res_shots is not None:
+                                        armature.nwo[CinematicCameraDocument.ACTOR_HIGH_RES_BASELINE] = {
+                                            str(shot): 'ON' if shot in cin_object.high_res_shots else 'OFF'
+                                            for shot in cin_object.cameras
+                                        }
+                                    from ..tags.cinematic_lighting_profile import store_imported_assignments
+                                    authored_lighting = store_imported_assignments(
+                                        armature, sdata.blender_scene, cin_object.cinematic_lighting or ())
 
                                     for event_index in cin_object.events:
                                         actor_event_links.append((event_index, armature))
@@ -2944,7 +3231,8 @@ class NWO_Import(bpy.types.Operator):
                                         previous_filter = importer.tag_animation_filter
                                         importer.tag_animation_filter = f'{cin_object.identifier}_'
                                         try:
-                                            cin_actions = importer.import_animation_graph(cin_object.graph_path, armature, render_path)
+                                            cin_actions = importer.import_animation_graph(cin_object.graph_path, armature, render_path,
+                                                                                          cinematic=True)
                                         finally:
                                             importer.tag_animation_filter = previous_filter
                                     # Shared graphs contain clips for several actors. Keep stable
@@ -2964,21 +3252,53 @@ class NWO_Import(bpy.types.Operator):
                                     scene_imported_objects.extend(attached_objects)
                                     all_actors.add(armature)
                                     all_actors.update(attachment_actors)
-                                    for cam in cin_object.cameras.values():
+                                    for shot_index, cam in cin_object.cameras.items():
                                         camera_actor_mask[cam].add(armature)
                                         camera_actor_mask[cam].update(attachment_actors)
+                                        if cin_object.shadow_shots is not None:
+                                            camera_actor_shadows[cam][armature] = shot_index in cin_object.shadow_shots
+                                        if cin_object.high_res_shots is not None:
+                                            camera_actor_high_res[cam][armature] = shot_index in cin_object.high_res_shots
                                         
                                     # Lighting
                                     if not self.tag_import_lights or cin_object.cinematic_lighting is None:
                                         continue
                                     
                                     utils.print_bullet(f"Adding cinematic lighting for {cin_object.name}")
+                                    if cin_object.object_path and any(a.dynamic_lights for a in cin_object.cinematic_lighting):
+                                        with ObjectTag(path=cin_object.object_path) as object_tag:
+                                            armature['foundry_cinematic_bounding_offset'] = tuple(
+                                                object_tag.value(object_tag.object_struct(), 'bounding offset').to_array())
                                     markers = {m.name: m for m in imported_cinematic_object_objects if m.type == 'EMPTY'}
                                     object_lighting_coll = bpy.data.collections.new(f"{armature.name}_lighting")
+                                    object_lighting_coll['foundry_authored_lighting'] = True
                                     object_lighting_collection.children.link(object_lighting_coll)
                                     
-                                    for lighting_shot in cin_object.cinematic_lighting:
+                                    for assignment_index, lighting_shot in enumerate(cin_object.cinematic_lighting):
                                         marker = markers.get(lighting_shot.marker)
+                                        if marker is None and lighting_shot.marker:
+                                            marker = next((m for m in markers.values()
+                                                           if m.nwo.marker_model_group == lighting_shot.marker), None)
+                                        camera = cin_object.cameras.get(lighting_shot.shot_index)
+                                        if camera is None:
+                                            continue
+                                        rig = None
+                                        try:
+                                            from ..tags.cinematic_sh import assignment_shots
+                                            active_cameras = tuple(cin_object.cameras[i] for i in assignment_shots(
+                                                lighting_shot, cin_object.cinematic_lighting, cin_object.cameras))
+                                            rig, preview_lights = lighting_shot.create_preview(
+                                                armature, marker, camera, object_lighting_coll, active_cameras,
+                                                import_sh=self.tag_import_sh_lighting)
+                                        except (ValueError, ArithmeticError) as error:
+                                            utils.print_warning(f'{lighting_shot.template}: cannot preview cinematic lighting: {error}')
+                                        else:
+                                            if rig is not None:
+                                                authored_lighting[assignment_index].preview_rig = rig
+                                                imported_cinematic_objects.append(rig)
+                                                scene_imported_objects.append(rig)
+                                            for light_ob in preview_lights:
+                                                setup_light(light_ob, camera, model_collection, lighting_shot)
                                         for idx, vmf_light in enumerate(lighting_shot.vmf_lights):
                                             c = cin_object.cameras.get(lighting_shot.shot_index)
                                             if c is None:
@@ -2991,20 +3311,17 @@ class NWO_Import(bpy.types.Operator):
                                             if c is None:
                                                 continue
                                             light_name = f"{armature.name}_dynamic_light_{lighting_shot.marker}_shot_{lighting_shot.shot_index + 1}" if (lighting_shot.marker and dynamic_light.use_marker) else f"{armature.name}_dynamic_light_shot_{lighting_shot.shot_index + 1}"
-                                            l_ob = dynamic_light.to_blender(armature, marker, light_name)
+                                            l_ob = dynamic_light.to_blender(armature, marker, light_name, c)
+                                            if rig is not None:
+                                                l_ob['foundry_cinematic_rig'] = rig
                                             setup_light(l_ob, c, None, lighting_shot)
+                                            shot_start = sdata.shot_frames[lighting_shot.shot_index]
+                                            cinematic_dynamic_lights[sdata.blender_scene, shot_start].append(
+                                                (dynamic_light, l_ob, armature, marker, c))
                                 
                                 for cam, actors in camera_actor_mask.items():
-                                    cam_actors = cam.nwo.actors
-                                    if len(actors) >= len(all_actors):
-                                        exclude_actors = all_actors.difference(actors)
-                                        cam.nwo.actors_type = 'exclude'
-                                        for a in exclude_actors:
-                                            cam_actors.add().actor = a
-                                    else:
-                                        cam.nwo.actors_type = 'include'
-                                        for a in actors:
-                                            cam_actors.add().actor = a
+                                    apply_cinematic_actor_settings(cam, actors, all_actors,
+                                                                   camera_actor_shadows[cam], camera_actor_high_res[cam])
                             
                             if self.tag_import_lights:
                                 do_vis_bake = True
@@ -3077,6 +3394,16 @@ class NWO_Import(bpy.types.Operator):
                                             e.marker = actor
                                         else:
                                             e.actor = actor
+                                if project.game == 'reach':
+                                    NativeCinematicSceneTag.bind_imported_timeline_actors(sdata.blender_scene.nwo)
+                                if project.game in {'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'}:
+                                    actors_by_name = {obj.name: obj.armature for obj in sdata.object_animations
+                                                      if obj.armature is not None}
+                                    for camera in sdata.camera_objects:
+                                        for plane in camera.nwo.clip_planes:
+                                            for subject in plane.subjects:
+                                                if (actor := actors_by_name.get(subject.actor_name)) is not None:
+                                                    subject.actor = actor
 
                             # scene_collection_map[sdata.blender_scene].add(anchor)
                             first_scene = False
@@ -3117,31 +3444,48 @@ class NWO_Import(bpy.types.Operator):
                     for sdata in scene_datas:
                         add_scene_data_to_nla(sdata, scene_nwo)
                 
+                foundry_output.operation_stage('Setting up materials', files_end, materials_end)
                 setup_materials(context, importer, starting_materials, imported_objects, self.build_blender_materials, self.always_extract_bitmaps, importer.emissive_meshes)
-                        
+
+                camera_start = materials_end
                 if 'bitmap' in importer.extensions:
                     bitmap_files = importer.sorted_filepaths["bitmap"]
                     if not bitmap_files:
                         self.nothing_imported = True
                     else:
+                        bitmap_end = 0.94
+                        if 'camera_track' in importer.extensions:
+                            bitmap_end = materials_end + 0.8 * (bitmap_end - materials_end)
+                        extract_end = bitmap_end
+                        if self.import_images_to_blender:
+                            extract_end = materials_end + 0.8 * (bitmap_end - materials_end)
+                        foundry_output.operation_stage('Extracting bitmaps', materials_end, extract_end)
                         extracted_bitmaps = importer.extract_bitmaps(bitmap_files, self.extracted_bitmap_format)
                         if self.import_images_to_blender:
+                            foundry_output.operation_stage('Loading bitmaps', extract_end, bitmap_end)
                             importer.load_bitmaps(extracted_bitmaps, self.images_fake_user)
+                        camera_start = bitmap_end
                                     
                         self.report({'INFO'}, f"Extracted {'and imported' if self.import_images_to_blender else ''} {len(bitmap_files)} bitmaps")
                         
                 if 'camera_track' in importer.extensions:
+                    foundry_output.operation_stage('Importing camera tracks', camera_start, 0.94)
                     camera_track_files = importer.sorted_filepaths["camera_track"]
                     cameras, actions = importer.import_camera_tracks(camera_track_files, self.camera_track_animation_scale)
                     
                     if scene_nwo.animations:
                         scene_nwo.active_animation_index = len(scene_nwo.animations) - 1
                         
+                foundry_output.operation_stage('Finalizing import', 0.94, 0.99)
                 if self.generate_frames and imported_animations and 'jma' in importer.extensions:
                     generator = FrameGenerator(a for a in scene_nwo.animations if a not in current_animations)
                     generator.generate()
 
                 importer.bake_imported_control_rig_actions()
+                if self.tag_cinematic_import_actors:
+                    for sdata in scene_datas:
+                        importer.import_cinematic_animation_events(sdata)
+                place_cinematic_dynamic_lights(context, cinematic_dynamic_lights)
                     
                 # if importer.deferred_parenting:
                 #     for ob, parent in importer.deferred_parenting.items():
@@ -3160,6 +3504,7 @@ class NWO_Import(bpy.types.Operator):
                 if do_vis_bake:
                     for sdata in scene_datas:
                         context.window.scene = sdata.blender_scene
+                        context.view_layer.update()
                         utils.print_step(f"Baking object visibility to keyframes for {sdata.blender_scene.name}")
                         bake_vis_to_keyframes(context)
 
@@ -3225,17 +3570,26 @@ class NWO_Import(bpy.types.Operator):
                 "\n-----------------------------------------------------------------------"
             )
             print(f"Import Completed in {utils.human_time(end - start)}")
+            if importer.mcc_warnings:
+                suffix = f' ({len(importer.mcc_warnings)} warnings; see Foundry Output)' if len(importer.mcc_warnings) > 1 else ''
+                self.report({'WARNING'}, 'MCC customisation: ' + importer.mcc_warnings[0] + suffix)
 
             print(
                 "-----------------------------------------------------------------------\n"
             )
         
-        if failed:
+        if failed and bpy.ops.ed.undo_push.poll():
             bpy.ops.ed.undo_push()
-            bpy.ops.ed.undo()
+            if bpy.ops.ed.undo.poll():
+                bpy.ops.ed.undo()
         
         clear_cache()
         utils.clear_external_project()
+        if self.user_cancelled:
+            self._output_outcome = 'cancelled'
+        elif not failed and not self.nothing_imported:
+            self._output_outcome = 'success'
+        if self.cancel_on_failure and (failed or self.nothing_imported):return {'CANCELLED'}
         return {'FINISHED'}
     
     def link_anchor(self, context, objects):
@@ -3580,6 +3934,18 @@ class PCAInfo:
         self.pca_groups = {}
         self.pca_path = None
 
+def _game_object_import(import_method):
+    @wraps(import_method)
+    def wrapped(self, *args, **kwargs):
+        source = args[0] if args else kwargs.get('paths', kwargs.get('file'))
+        if isinstance(source, bpy.types.Object):
+            # Includes nested child models and compiled, GR2, and JMS sources.
+            with utils.suspend_scene_set_registration():
+                return import_method(self, *args, **kwargs)
+        return import_method(self, *args, **kwargs)
+    return wrapped
+
+
 class NWOImporter:
     @property
     def tag_bsp_import_havok(self):
@@ -3622,9 +3988,14 @@ class NWOImporter:
         self.graph_import_events = False
         self.graph_import_ik_chains = False
         self.import_fp_arms = FPARMS.NONE
+        self.add_biped_controller = None
         # self.to_cursor_objects = set()
         self.tag_variant = ""
+        self.mcc_interface = None
+        self.mcc_signature = ''
+        self.mcc_warnings = []
         self.tag_permutation = ""
+        self.halo1_permutation_index = 0
         self.tag_state = -1
         self.tag_zone_set = ""
         self.tag_bsp = ""
@@ -3636,6 +4007,7 @@ class NWOImporter:
         self.tag_import_design = False
         self.tag_scenario_import_objects = False
         self.tag_scenario_import_markers = False
+        self.tag_scenario_import_ai_points = False
         self.tag_scenario_import_decals = False
         self.tag_scenario_import_decorators = False
         self.decorator_lod = 0
@@ -3646,6 +4018,7 @@ class NWOImporter:
         self.vehicle_seat = '0'
         self.weapon_parent_armature = None
         self.weapon_secondary = False
+        self.weapon_left_hand = False
         self.import_biped_weapon = False
         self.biped_weapon_source = BIPED_WEAPON_SOURCE_BIPED_TAG
         self.import_biped_weapon_non_export = True
@@ -3657,6 +4030,7 @@ class NWOImporter:
         self.fp_arms_imported = False
         self.deferred_parenting = {}
         self.game_object_collection_cache = None
+        self._refreshed_decorator_bitmaps: set[Path] = set()
         self.region_names = {entry.name for entry in self.scene_nwo.regions_table}
         self.permutation_names = {entry.name for entry in self.scene_nwo.permutations_table}
         if self.filepaths:
@@ -3990,30 +4364,79 @@ class NWOImporter:
             return self.game_object_collection_cache
 
         self.game_object_collection_cache = {
-            (collection.nwo.game_object_path, collection.nwo.game_object_variant): collection
+            (collection.nwo.game_object_path, collection.nwo.game_object_variant,
+             collection.get('foundry_object_permutations', ''),
+             collection.get('foundry_mcc_customization', ''),
+             collection.get('foundry_decorator_lod'),
+             collection.get('foundry_decorator_materials')): collection
             for collection in self._scene_game_object_collections()
             if collection.nwo.game_object_path
             and collection.get('foundry_source_tags_root') == str(self.tags_path.resolve())
             and collection.get('foundry_source_game') == self.game
+            and (self.game != 'reach' or collection.get('foundry_decorator_lod') is None
+                 or collection.get('foundry_decorator_preview_version') == _REACH_DECORATOR_PREVIEW_VERSION)
         }
         return self.game_object_collection_cache
 
-    def get_cached_game_object_collection(self, tag_path: str, variant: str=""):
-        return self._ensure_game_object_collection_cache().get((tag_path, variant))
+    def get_cached_game_object_collection(self, tag_path: str, variant: str="", *, permutations=(), customization='',
+                                          decorator_lod=None, decorator_materials=None):
+        selection = json.dumps(sorted(permutations)) if permutations else ''
+        key = tag_path, variant, selection, customization, decorator_lod, decorator_materials
+        return self._ensure_game_object_collection_cache().get(key)
 
-    def cache_game_object_collection(self, collection: bpy.types.Collection, tag_path: str, variant: str=""):
+    def cache_game_object_collection(self, collection: bpy.types.Collection, tag_path: str, variant: str="", *,
+                                     permutations=(), customization='', decorator_lod=None, decorator_materials=None):
         collection.nwo.game_object_path = tag_path
         collection.nwo.game_object_variant = variant
         # A relative tag path can exist in several kits. Never reuse a preview
         # from the destination kit (or an older collection of unknown origin).
         collection['foundry_source_tags_root'] = str(self.tags_path.resolve())
         collection['foundry_source_game'] = self.game
-        self._ensure_game_object_collection_cache()[(tag_path, variant)] = collection
+        selection = json.dumps(sorted(permutations)) if permutations else ''
+        collection['foundry_object_permutations'] = selection
+        collection['foundry_mcc_customization'] = customization
+        if decorator_lod is not None:
+            collection['foundry_decorator_lod'] = decorator_lod
+            if self.game == 'reach':
+                collection['foundry_decorator_preview_version'] = _REACH_DECORATOR_PREVIEW_VERSION
+        if decorator_materials is not None:
+            collection['foundry_decorator_materials'] = decorator_materials
+        key = tag_path, variant, selection, customization, decorator_lod, decorator_materials
+        self._ensure_game_object_collection_cache()[key] = collection
         return collection
+
+    def configure_mcc_customization(self):
+        source, settings = read_settings()
+        self.mcc_interface = interface_settings(settings, self.game)
+        self.mcc_signature = customization_signature(self.mcc_interface)
+        utils.print_tag(f'MCC customisation: {source}')
+
+    def should_add_biped_controller(self, file, *, first_person=False, source_object=None):
+        if self.game not in LEGACY_GAMES:
+            return False
+        if self.add_biped_controller is not None:
+            return self.add_biped_controller
+        return default_biped_controller_for_import(file, first_person=first_person, source_object=source_object)
 
     def register_control_rig_actions(self, armature: bpy.types.Object, actions):
         if armature is not None and actions:
             self.control_rig_action_batches.append((armature, list(actions)))
+            self._generate_legacy_screen_controls(armature, actions)
+
+    def _generate_legacy_screen_controls(self, armature, actions):
+        if self.target_game not in LEGACY_GAMES:
+            return 0
+        from .animation.generate_blend_screen_poses import (
+            ensure_legacy_aim_control, generate_imported_screen_controls)
+        if self.build_control_rig:
+            ensure_legacy_aim_control(armature, add_biped_controller=False)
+        if not armature.nwo.control_aim:
+            return 0
+        actions = set(actions)
+        animations = [animation for animation in self.scene_nwo.animations
+                      if any(track.object == armature and track.action in actions
+                             for track in animation.action_tracks)]
+        return generate_imported_screen_controls(armature, animations, self.scene_nwo)
 
     def _create_fp_game_camera(self, collection: bpy.types.Collection, armature: bpy.types.Object, camera_control_bone: bpy.types.PoseBone, fov: float = None):
         if fov is None:
@@ -4066,6 +4489,7 @@ class NWOImporter:
                 continue
 
             baked_count += bake_imported_actions_to_control_rig(self.context, armature, actions)
+            self._generate_legacy_screen_controls(armature, actions)
 
         if baked_count:
             utils.print_bullet(f"Baked {baked_count} imported animations to control rig FK bones")
@@ -4141,6 +4565,8 @@ class NWOImporter:
     def _ensure_region_entry(self, region: str, set_type: utils.SetType | None = None):
         if not region:
             return
+        if not utils.scene_set_registration_enabled():
+            return region
 
         entry = self.scene_nwo.regions_table.get(region, 0)
         if not entry:
@@ -4155,6 +4581,8 @@ class NWOImporter:
     def _ensure_permutation_entry(self, permutation: str, set_type: utils.SetType | None = None):
         if not permutation:
             return
+        if not utils.scene_set_registration_enabled():
+            return permutation
 
         entry = self.scene_nwo.permutations_table.get(permutation, 0)
         if not entry:
@@ -4341,17 +4769,21 @@ class NWOImporter:
     def import_camera_tracks(self, paths, animation_scale):
         cameras = []
         actions = []
+        # Keep the first camera explicitly: a newly linked object may not yet
+        # appear in the view layer while this synchronous batch is importing.
+        camera = utils.get_camera_track_camera(self.context)
         for file in paths:
-            camera, action = self.import_camera_track(file, animation_scale)
-            cameras.append(camera)
-            actions.append(action)
+            camera, action = self.import_camera_track(file, animation_scale, camera=camera)
+            if action is not None:
+                cameras.append(camera)
+                actions.append(action)
         
         return cameras, actions
             
-    def import_camera_track(self, file, animation_scale):
+    def import_camera_track(self, file, animation_scale, *, camera=None):
         with utils.TagImportMover(self.tags_dir, file) as mover:
             with CameraTrackTag(path=mover.tag_path, tag_must_exist=True) as camera_track:
-                camera, action = camera_track.to_blender_animation(self.context, animation_scale)
+                camera, action = camera_track.to_blender_animation(self.context, animation_scale, camera=camera)
             
         return camera, action
     
@@ -4393,11 +4825,18 @@ class NWOImporter:
 
                     if self.setup_as_asset:
                         set_asset(Path(render).suffix, armature, is_sky=True,
-                                  tag_paths=asset_tag_paths(source_tag_root, render, animation),
+                                  tag_paths=asset_tag_paths(source_tag_root, render, animation,
+                                                            str(Path(source_tag_root, sky.tag_path.RelativePathWithExtension))),
                                   tag_root=source_tag_root)
 
         return imported_objects, imported_animations
     
+    def _available_model_component(self, path):
+        if path and not Path(self.tags_dir, path).is_file():
+            utils.print_warning(f'Model component is missing: {path}')
+            return ''
+        return path
+
     def import_models(self, paths, existing_armature):
         imported_objects = []
         imported_animations = []
@@ -4425,17 +4864,24 @@ class NWOImporter:
                     else:
                         model_collection = bpy.data.collections.new(model.tag_path.ShortName)
                     self.scene_collection.children.link(model_collection)
-                    if render:
-                        render_objects, armature = self.import_render_model(render, model_collection, existing_armature, allowed_region_permutations)
-                        set_variant_property(armature, model, selection)
+                    armature = existing_armature
+                    add_controller = self.should_add_biped_controller(
+                        file, first_person=is_first_person_path(animation))
+                    if render := self._available_model_component(render):
+                        render_objects, armature = self.import_render_model(render, model_collection, existing_armature, allowed_region_permutations,
+                            allowed_instance_names=model.get_variant_instance_names(self.tag_variant, self.tag_state),
+                            unused_instance_names=model.get_unused_instance_names(render),
+                            add_biped_controller=add_controller)
+                        store_variant_default(armature, render_objects, model, selection)
                         imported_objects.extend(render_objects)
-                    if collision and self.tag_collision:
+                    if self.tag_collision and self._available_model_component(collision):
                         imported_objects.extend(self.import_collision_model(collision, armature, model_collection, allowed_region_permutations))
-                    if physics and self.tag_physics:
+                    if self.tag_physics and self._available_model_component(physics):
                         imported_objects.extend(self.import_physics_model(physics, armature, model_collection, allowed_region_permutations))
-                    if animation and self.tag_animation:
+                    if self.tag_animation and self._available_model_component(animation):
                         print("Importing Animations")
-                        imported_animations.extend(self.import_animation_graph(animation, armature, render))
+                        imported_animations.extend(self.import_animation_graph(
+                            animation, armature, render, add_biped_controller=add_controller))
                         
                     if self.tag_import_lights and self.corinth:
                         path = model.get_lighting_info()
@@ -4463,6 +4909,9 @@ class NWOImporter:
             return
 
         if any(bone.name.startswith(("FK_", "IK_", "PT_", "CTRL_")) for bone in armature.data.bones):
+            if self.target_game in LEGACY_GAMES:
+                from .animation.generate_blend_screen_poses import ensure_legacy_aim_control
+                ensure_legacy_aim_control(armature, add_biped_controller=False)
             return
 
         pedestal = None
@@ -4480,7 +4929,6 @@ class NWOImporter:
                 yaw = bone.name
 
         uses_aim_bones = pitch is not None or yaw is not None
-        reach_fp_fix = needs_reach_fp_ik_fix(armature.nwo.node_order_source)
 
         utils.deselect_all_objects()
         armature.select_set(True)
@@ -4500,12 +4948,53 @@ class NWOImporter:
         rig.rig_pose = armature.pose
         rig.build_bones(pedestal=pedestal, pitch=pitch, yaw=yaw)
         if uses_pedestal or uses_aim_bones:
-            rig.build_and_apply_control_shapes(reach_fp_fix=reach_fp_fix, reverse_control=False)
+            rig.build_and_apply_control_shapes(reverse_control=False)
         rig.apply_halo_bone_shape()
-        rig.build_fk_ik_rig(reverse_controls=False, reach_fp_ik_fix=reach_fp_fix)
+        rig.build_fk_ik_rig(reverse_controls=False)
         rig.generate_bone_collections()
-    
-    def _merge_fp_armatures(self, armature, fp_armature, fp_objects, graph_nodes):
+        if self.target_game in LEGACY_GAMES:
+            from .animation.generate_blend_screen_poses import ensure_legacy_aim_control
+            ensure_legacy_aim_control(armature, add_biped_controller=False)
+
+    def _align_reach_fp_arms(self, armature, objects):
+        # Reach's arms bind facing Halo +Y, while the weapon and its animation
+        # graph face +X. Keep the arm geometry and its skeleton in the same space.
+        base = utils.get_pose_bone(armature, 'base')
+        side = import_transform.direction((0, 1, 0), self.scene_nwo)
+        if base is None or base.bone.matrix_local.to_3x3().col[0].dot(side) < 0.999:
+            return
+
+        angle = radians(-90)
+        rotation = import_transform.axis_rotation(angle)
+        self.context.view_layer.update()
+        world_rotation = armature.matrix_world @ rotation @ armature.matrix_world.inverted_safe()
+        placements = {ob: world_rotation @ ob.matrix_world for ob in objects}
+
+        # Apply the rotation to the edit matrices so their rolls survive Blender's join.
+        # The pedestal and aim bones also need a quarter turn about their own forward axis.
+        basis = Matrix.Rotation(angle, 4, 'X')
+        if armature.data.users > 1:
+            armature.data = armature.data.copy()
+        utils.deselect_all_objects()
+        utils.set_active_object(armature)
+        armature.select_set(True)
+        bpy.ops.object.mode_set(mode='EDIT', toggle=False)
+        for bone in armature.data.edit_bones:
+            matrix = rotation @ bone.matrix
+            name = utils.remove_node_prefix(bone.name).lower()
+            if name in {pedestal_name, aim_pitch_name, aim_yaw_name} and bone.y_axis.z > 0.999:
+                matrix = matrix @ basis
+                bone[import_transform.SOURCE_BONE_X_ROTATION] = angle
+            bone.matrix = matrix
+        bpy.ops.object.mode_set(mode='OBJECT', toggle=False)
+        for bone in armature.pose.bones:
+            if import_transform.SOURCE_BONE_X_ROTATION in bone.bone:
+                bone.custom_shape = None
+        return placements
+
+    def _merge_fp_armatures(self, armature, fp_armature, fp_objects, graph_nodes, *, reach_arms=False):
+        fp_placements = self._align_reach_fp_arms(fp_armature, fp_objects) if reach_arms else None
+
         # Shared roots (for example pedestal) must remain a single bone so the
         # animation graph and mesh vertex groups agree after Blender's join.
         utils.deselect_all_objects()
@@ -4513,8 +5002,13 @@ class NWOImporter:
         utils.set_active_object(armature)
         bpy.ops.object.mode_set(mode='EDIT', toggle=False)
         shared_names = {utils.remove_node_prefix(bone.name) for bone in fp_armature.data.bones}
+        weapon_gun_bind = None
         for bone in list(armature.data.edit_bones):
             if utils.remove_node_prefix(bone.name) in shared_names:
+                if utils.remove_node_prefix(bone.name) == 'gun':
+                    # Custom arms can include a gun node with a different rest
+                    # pose. The weapon mesh is bound to the weapon's transform.
+                    weapon_gun_bind = bone.matrix.copy(), bone.length
                 armature.data.edit_bones.remove(bone)
         bpy.ops.object.mode_set(mode='OBJECT', toggle=False)
         fp_armature.select_set(True)
@@ -4522,6 +5016,8 @@ class NWOImporter:
 
         bpy.ops.object.mode_set(mode='EDIT', toggle=False)
         bones = {utils.remove_node_prefix(bone.name): bone for bone in armature.data.edit_bones}
+        if weapon_gun_bind is not None:
+            bones['gun'].matrix, bones['gun'].length = weapon_gun_bind
         # Tool adds camera_control to FP graphs without adding it to either
         # render model. Its default local transform is identity.
         for node in graph_nodes:
@@ -4546,8 +5042,10 @@ class NWOImporter:
                 bone.parent = None
         bpy.ops.object.mode_set(mode='OBJECT', toggle=False)
 
+        if fp_placements is not None:
+            self.context.view_layer.update()
         for ob in fp_objects:
-            world = ob.matrix_world.copy()
+            world = fp_placements[ob] if fp_placements is not None else ob.matrix_world.copy()
             ob.parent = armature
             ob.matrix_world = world
             if ob.type == 'MESH':
@@ -4555,7 +5053,8 @@ class NWOImporter:
                     if modifier.type == 'ARMATURE':
                         modifier.object = armature
 
-    def _import_fp_arms(self, armature, animation, scene_collection, source_tag_root):
+    def _import_fp_arms(self, armature, render, animation, scene_collection, source_tag_root,
+                        weapon_collection, *, add_biped_controller=False):
         globals_path = Path(source_tag_root) / "globals" / "globals.globals"
         if not globals_path.is_file():
             utils.print_warning(f"Couldn't find globals tag [{globals_path}], cannot import FP arms")
@@ -4581,6 +5080,7 @@ class NWOImporter:
                     fp_collection, True, self.tag_markers, scene_collection, None,
                     allowed_fp_region_permutations, no_io=True,
                     build_control_rig=False, selected_lod=self.render_lod)
+                reach_arms = render_model.game == 'reach'
         if fp_armature is None:
             utils.print_warning("FP arms tag has no skeleton")
             return fp_objects, None, None
@@ -4593,10 +5093,15 @@ class NWOImporter:
             with utils.TagImportMover(self.tags_dir, animation) as mover:
                 with AnimationGraphTag(path=mover.tag_path) as graph:
                     graph_nodes = graph.nodes()
-        self._merge_fp_armatures(armature, fp_armature, fp_objects, graph_nodes)
+        arm_names = fp_armature.data.bones.keys()
+        weapon_names = armature.data.bones.keys()
+        self._merge_fp_armatures(armature, fp_armature, fp_objects, graph_nodes, reach_arms=reach_arms)
+        record_first_person_weapon(armature, self.import_fp_arms, weapon_collection, render, arm_names, weapon_names)
         armature.name = fp_arm_name
         utils.unlink(armature)
         fp_collection.objects.link(armature)
+        if add_biped_controller:
+            ensure_controller(armature, add_shape=False)
         for name, value in fp_arm_props.items():
             setattr(armature.nwo, name, value)
         change_colors = None
@@ -4604,10 +5109,12 @@ class NWOImporter:
             with ObjectTag(path=tp_unit_path) as unit:
                 change_colors = unit.get_change_colors()
         self.build_imported_control_rig(armature)
+        ensure_imported_control_shapes(armature)
         self._create_fp_game_camera(fp_collection, armature, utils.get_pose_bone(armature, "camera_control"), fp_camera_fov)
         return fp_objects, fp_arms_path, change_colors
 
-    def import_object(self, paths, existing_armature, pose=None, make_non_export=False, for_instance_conversion=False, return_cin_stuff=False, blender_scene=None, parent_collection=None) -> tuple[list[bpy.types.Object], list] | bpy.types.Collection:
+    @_game_object_import
+    def import_object(self, paths, existing_armature, pose=None, make_non_export=False, for_instance_conversion=False, return_cin_stuff=False, blender_scene=None, parent_collection=None, *, region_permutations=(), defer_variant_child_parenting=True) -> tuple[list[bpy.types.Object], list] | bpy.types.Collection:
         imported_objects = []
         imported_animations = []
         armature = None
@@ -4637,6 +5144,7 @@ class NWOImporter:
         for file in paths:
             imported_file_objects = []
             fp_default_models = ()
+            mcc_appearance = None
             ai_import = None
             if is_game_object:
                 game_object = file
@@ -4671,6 +5179,8 @@ class NWOImporter:
             #     continue
             
             selection = self.tag_variant or self.tag_permutation
+            if self.mcc_interface is not None and player_character(file, self.game):
+                selection = 'MCC Customisation'
             if selection:
                 utils.print_section(f'Importing Object Tag: {Path(file).name} [{selection}]')
             else:
@@ -4702,7 +5212,9 @@ class NWOImporter:
                                      and not is_game_object and not for_instance_conversion and not return_cin_stuff else None)
                     vehicle_biped = (self.vehicle_biped_armature if obj.tag_path.Extension == 'vehicle'
                                      and not is_game_object and not for_instance_conversion and not return_cin_stuff else None)
-                    change_colors = obj.get_change_colors(self.tag_variant)
+                    mcc_character = (player_character(file, obj.game)
+                                     if self.mcc_interface is not None else None)
+                    change_colors = obj.get_change_colors('' if mcc_character else self.tag_variant)
                     if ai_import is not None:
                         change_colors = ai_import.override_change_colors(change_colors)
                     magazine_size = obj.get_magazine_size(find_weapon=True)
@@ -4710,9 +5222,7 @@ class NWOImporter:
                     if has_ammo:
                         print(f"--- Weapon has magazine size: {magazine_size}")
                     uses_tether = obj.get_uses_tether(find_weapon=True)
-                    functions = obj.functions_to_blender()
-                    # if functions:
-                    #     print(f"--- Created Blender node groups for {len(functions)} object functions")
+                    functions = obj.read_object_functions()
                     
                     prop_names = []
                     with utils.TagImportMover(self.tags_dir, model_path) as model_mover:
@@ -4726,9 +5236,22 @@ class NWOImporter:
                             if obj.game == 'halo1':
                                 render, collision, animation, physics = obj.get_halo1_model_paths(source_tag_root)
                             else:
-                                render, collision, animation, physics = model.get_model_paths(optional_tag_root=source_tag_root)
+                                render, collision, animation, physics = model.get_model_paths(
+                                    optional_tag_root=source_tag_root,
+                                    override_type=RenderModelOverrideType.multiplayer if mcc_character else self.tag_model_override_type)
+
+                            if mcc_character:
+                                mcc_appearance = resolve_player_customization(
+                                    source_tag_root, obj.game, mcc_character, self.mcc_interface, render,
+                                    base_colors=change_colors)
+                                change_colors = mcc_appearance.colors
+                                for warning in mcc_appearance.warnings:
+                                    utils.print_warning(warning)
+                                    if warning not in self.mcc_warnings:
+                                        self.mcc_warnings.append(warning)
                             
-                            temp_variant = self.tag_variant
+                            temp_variant = (obj.get_default_variant() or next(iter(model.get_model_variants()), '')
+                                            if mcc_appearance is not None else self.tag_variant)
                             if vehicle_biped is not None and self.import_variant_children:
                                 temp_variant = _vehicle_seat_variant(obj, model, temp_variant)
 
@@ -4737,7 +5260,7 @@ class NWOImporter:
                                     temp_variant = model.get_model_variants()[0]
 
                             cache_key = None
-                            if self._should_cache_object_import(existing_armature, pose, make_non_export, for_instance_conversion, return_cin_stuff):
+                            if mcc_appearance is None and not region_permutations and self._should_cache_object_import(existing_armature, pose, make_non_export, for_instance_conversion, return_cin_stuff):
                                 cache_key = self._get_object_import_cache_key(source_file, temp_variant)
                                 cached = self.get_cached_object_import(cache_key, scene_collection)
                                 if cached is not None:
@@ -4745,9 +5268,22 @@ class NWOImporter:
                                     imported_objects.extend(imported_file_objects)
                                     continue
                             
-                            allowed_region_permutations = (model.get_halo1_region_permutations(self.tag_permutation) if obj.game == 'halo1'
-                                                           else model.get_variant_regions_and_permutations(temp_variant, self.tag_state))
-                            selection = temp_variant or self.tag_permutation
+                            if obj.game == 'halo1':
+                                allowed_region_permutations = (
+                                    model.get_halo1_numbered_permutations(self.halo1_permutation_index)
+                                    if self.halo1_permutation_index else model.get_halo1_region_permutations(self.tag_permutation))
+                            else:
+                                allowed_region_permutations = model.get_variant_regions_and_permutations(temp_variant, self.tag_state)
+                            if mcc_appearance is not None and mcc_appearance.permutations:
+                                allowed_region_permutations = mcc_appearance.permutations
+                            elif region_permutations:
+                                overrides = dict(region_permutations)
+                                if not allowed_region_permutations:
+                                    allowed_region_permutations = {(region, permutation)
+                                        for region, choices in model.render_regions().items() for permutation in choices}
+                                allowed_region_permutations = {(r, p) for r, p in allowed_region_permutations if r not in overrides}
+                                allowed_region_permutations.update(overrides.items())
+                            selection = 'MCC Customisation' if mcc_appearance is not None else temp_variant or self.tag_permutation
                             if selection:
                                 model_collection = bpy.data.collections.new(f"{model.tag_path.ShortName} [{selection}]")
                             else:
@@ -4759,12 +5295,9 @@ class NWOImporter:
                                 
                             uses_fp_arms = not (is_game_object or for_instance_conversion) and self.import_fp_arms.value and obj.tag_path.Extension == "weapon"
                             if uses_fp_arms:
-                                fp_index = self.import_fp_arms.value - 1
-                                fp_model = obj.get_fp_model(fp_index)
-                                fp_graph = obj.get_fp_animation(fp_index)
-                                if fp_model is not None and Path(fp_model.Filename).is_file():
-                                    render = fp_model.Filename
-                                    animation = fp_graph.Filename if fp_graph is not None and Path(fp_graph.Filename).is_file() else ''
+                                fp_model, fp_graph = first_person_weapon_paths(obj, self.import_fp_arms)
+                                if fp_model:
+                                    render, animation = fp_model, fp_graph
                                     allowed_region_permutations = set()
                                     # Third-person collision and physics use another skeleton.
                                     collision = physics = ''
@@ -4774,10 +5307,21 @@ class NWOImporter:
                                     utils.print_warning("Weapon has no first-person model for the selected character")
                                     uses_fp_arms = False
                                 
-                            # possible compass driver = abs(var/pi / (2*pi))
-                            if render:
-                                render_objects, armature = self.import_render_model(render, model_collection, None if weapon_parent is not None or vehicle_biped is not None else existing_armature, allowed_region_permutations, allow_control_rig=(not uses_fp_arms))
-                                set_variant_property(armature, model, selection)
+                            add_controller = self.should_add_biped_controller(file, first_person=uses_fp_arms)
+                            if render := self._available_model_component(render):
+                                render_objects, armature = self.import_render_model(render, model_collection, None if weapon_parent is not None or vehicle_biped is not None else existing_armature, allowed_region_permutations, allow_control_rig=(not uses_fp_arms and not pose),
+                                    allowed_instance_names=(mcc_appearance.instance_names if mcc_appearance is not None else
+                                        None if uses_fp_arms else model.get_variant_instance_names(temp_variant, self.tag_state)),
+                                    unused_instance_names=None if uses_fp_arms else model.get_unused_instance_names(render),
+                                    add_biped_controller=add_controller and not uses_fp_arms)
+                                store_variant_default(armature, render_objects, model,
+                                                      temp_variant if mcc_appearance is not None else selection)
+                                if mcc_appearance is not None and mcc_appearance.material_overrides:
+                                    from .mcc_materials import apply_material_overrides
+                                    apply_material_overrides(render_objects, mcc_appearance.material_overrides)
+                                if armature is not None and mcc_appearance is not None:
+                                    armature['foundry_mcc_customization'] = json.dumps(self.mcc_interface, sort_keys=True)
+                                    armature['foundry_object_permutations'] = json.dumps(sorted(mcc_appearance.permutations))
                                 if obj.game == 'halo1':
                                     set_shader_permutation_property(
                                         armature, ai_import.forced_shader_permutation if ai_import is not None else 0)
@@ -4785,18 +5329,22 @@ class NWOImporter:
                                 if pose:
                                     print(f"--- Posing {obj.tag_path.ShortName}")
                                     self.context.view_layer.update()
-                                    node_mask, orientations = pose
-                                    _apply_scenario_node_orientations(armature, node_mask, orientations)
+                                    with utils.TagImportMover(self.tags_dir, render) as pose_mover:
+                                        with RenderModelTag(path=pose_mover.tag_path) as pose_model:
+                                            _apply_scenario_node_orientations(armature, pose, pose_model.nodes())
                                     self.context.view_layer.update()
                                 
                                 if self.tag_import_attachments:
                                     attachments = obj.attachments_to_blender(armature, [m for m in render_objects if m.type == 'EMPTY'], model_collection)
+                                    for attachment in attachments:
+                                        attachment.object_functions = functions
                                     self.attachments.extend(attachments)
                                     imported_file_objects.extend([ao for a in attachments for ao in a.objects])
                                 
                                 if uses_fp_arms and armature is not None:
                                     fp_objects, fp_arms_path, fp_change_colors = self._import_fp_arms(
-                                        armature, animation, scene_collection, source_tag_root)
+                                        armature, render, animation, scene_collection, source_tag_root, model_collection,
+                                        add_biped_controller=add_controller)
                                     render_objects.extend(fp_objects)
                                     if fp_change_colors is not None:
                                         change_colors = fp_change_colors
@@ -4804,6 +5352,8 @@ class NWOImporter:
                                         fp_default_models = (fp_arms_path,)
                                         self.fp_arms_imported = True
                                     else:
+                                        if add_controller:
+                                            ensure_controller(armature)
                                         self.build_imported_control_rig(armature)
 
                                 imported_file_objects.extend(render_objects)
@@ -4818,18 +5368,22 @@ class NWOImporter:
                                         if has_change_colors:
                                             self._apply_change_color_properties(ob, change_colors)
 
-                                        if ob.type == 'MESH':
+                                        if ob.type in {'ARMATURE', 'MESH'}:
                                             self.obs_for_props[ob] = functions
-                                            if obj.game in {'halo1', 'halo2'}:
-                                                add_object_functions(self.context.scene, ob, armature, functions)
                                     
                                     if not is_game_object:    
                                         if ob.type == 'ARMATURE':
                                             # self.to_cursor_objects.add(ob)
                                             ob.nwo.cinematic_object = obj.tag_path.RelativePathWithExtension
-                                            if obj.tag_path.Extension in {"biped", "vehicle"}:
-                                                ob["foundry_source_object_tag"] = str(Path(file).resolve())
-                                            if temp_variant == self.tag_variant:
+                                            ob["foundry_source_object_tag"] = str(Path(file).resolve())
+                                            if obj.game == 'halo1':
+                                                if self.halo1_permutation_index:
+                                                    ob.nwo.cinematic_permutation_index = self.halo1_permutation_index
+                                                    ob.nwo.property_unset('cinematic_permutation')
+                                                else:
+                                                    ob.nwo.cinematic_permutation = (
+                                                        '' if self.tag_permutation == 'all_permutations' else self.tag_permutation)
+                                            elif temp_variant == self.tag_variant:
                                                 ob.nwo.cinematic_variant = temp_variant
                                                 
                                             if has_ammo:
@@ -4844,15 +5398,15 @@ class NWOImporter:
                                             for prop in prop_names:
                                                 self._add_id_prop_driver(ob, armature, prop)
                                                                                 
-                            if not is_game_object and collision and self.tag_collision:
+                            if not is_game_object and self.tag_collision and self._available_model_component(collision):
                                 imported_file_objects.extend(self.import_collision_model(collision, armature, model_collection, allowed_region_permutations))
-                            if not is_game_object and physics and self.tag_physics:
+                            if not is_game_object and self.tag_physics and self._available_model_component(physics):
                                 imported_file_objects.extend(self.import_physics_model(physics, armature, model_collection, allowed_region_permutations))
-                            if not is_game_object and animation and self.tag_animation:
+                            if not is_game_object and self.tag_animation and self._available_model_component(animation):
                                 print("Importing Animation Graph")
                                 imported_animations.extend(self.import_animation_graph(
                                     animation, armature, render, additional_render_models=fp_default_models,
-                                    source_object=file))
+                                    source_object=file, add_biped_controller=add_controller))
                                 
                             if self.tag_import_lights and self.corinth:
                                 path = model.get_lighting_info()
@@ -4868,7 +5422,7 @@ class NWOImporter:
                                                     ob.parent = armature
                                 
                             vehicle_child_objects = {}
-                            if self.import_variant_children and temp_variant:
+                            if self.import_variant_children and temp_variant and mcc_appearance is None:
                                 child_collection = bpy.data.collections.new(name=f"{model.tag_path.ShortName}_child_objects")
                                 model_collection.children.link(child_collection)
                                 child_objects = model.get_variant_children(temp_variant)
@@ -4880,11 +5434,27 @@ class NWOImporter:
                                         utils.print_step(f"--- {child.child_object.ShortNameWithExtension}")
                                         imported_child = self.import_child_object(
                                             child, armature, {ob: ob.nwo.marker_model_group for ob in render_objects if ob.type == 'EMPTY'},
-                                            child_collection, is_game_object, defer_parenting=vehicle_biped is None)
+                                            child_collection, is_game_object,
+                                            defer_parenting=defer_variant_child_parenting and vehicle_biped is None)
                                         imported_file_objects.extend(imported_child)
                                         if vehicle_biped is not None:
                                             vehicle_child_objects[child_index] = (_vehicle_child_seats(obj, child), imported_child)
                                     self.context.view_layer.update()
+
+                            if mcc_appearance is not None and obj.game == 'halo3':
+                                gear_selection = {r: p for r, p in mcc_appearance.extra_permutations if r == 'chest_flair'}
+                                if gear_selection and gear_selection.get('chest_flair') not in {'', 'empty'}:
+                                    gear = next((child for child in model.get_variant_children('default')
+                                                 if child.parent_marker == 'backpack'), None)
+                                    if gear is not None:
+                                        child_collection = bpy.data.collections.new(name=f'{model.tag_path.ShortName}_mcc_gear')
+                                        model_collection.children.link(child_collection)
+                                        imported_file_objects.extend(self.import_child_object(
+                                            gear, armature, {ob: ob.nwo.marker_model_group for ob in render_objects if ob.type == 'EMPTY'},
+                                            child_collection, is_game_object, region_permutations=gear_selection.items(),
+                                            change_color_override=change_colors))
+                                    else:
+                                        utils.print_warning('MCC backpack geometry is unavailable in this model tag')
                                     
                             if self.import_biped_weapon and obj.tag_path.Extension == "biped":
                                 weapon_paths = []
@@ -5032,7 +5602,7 @@ class NWOImporter:
                 continue
             try:
                 with ObjectDocument(path, tags_root=root, game=project.game, must_exist=True) as biped:
-                    hand, gun = biped.get_weapon_markers()
+                    hand, gun = biped.get_weapon_markers(left_hand=self.weapon_left_hand)
                     return biped.game, hand, gun
             except (ValueError, TypeError, RuntimeError, OSError):
                 continue
@@ -5049,7 +5619,7 @@ class NWOImporter:
         gun_markers = _attachment_markers(render_objects)
         parent_name, gun_name = _weapon_attachment_markers(
             game, parent_markers, gun_markers, hand, gun,
-            weapon.get_weapon_stow_anchor() if secondary else '', secondary)
+            weapon.get_weapon_stow_anchor() if secondary else '', secondary, left_hand=self.weapon_left_hand)
         self.context.view_layer.update()
         attach = bpy.data.objects.new(f"{armature.name}_attach", None)
         collection.objects.link(attach)
@@ -5096,7 +5666,7 @@ class NWOImporter:
             imported.extend(objects)
         return imported
 
-    def import_child_object(self, child_object: ChildObject, parent_armature: bpy.types.Object, markers: dict[bpy.types.Object: str], child_collection, is_game_object, make_armature_non_export=True, export_attach_point=False, fallback_child_marker=None, defer_parenting=True):
+    def import_child_object(self, child_object: ChildObject, parent_armature: bpy.types.Object, markers: dict[bpy.types.Object: str], child_collection, is_game_object, make_armature_non_export=True, export_attach_point=False, fallback_child_marker=None, defer_parenting=True, *, region_permutations=(), change_color_override=None):
         imported_objects = []
         armature = None
         if child_object.child_object is None:
@@ -5124,20 +5694,20 @@ class NWOImporter:
         #     imported_objects.extend(imported_file_objects)
         #     return imported_objects
         
-        with ObjectTag(path=child_object.child_object, raise_on_error=False) as obj:
+        with ObjectTag(path=child_object.child_object, tag_must_exist=True, raise_on_error=False) as obj:
+            if not obj.valid:
+                return imported_objects
             model_path = obj.get_model_tag_path_full()
             if not model_path or not Path(model_path).exists():
                 return imported_objects
-            change_colors = obj.get_change_colors(self.tag_variant)
+            change_colors = change_color_override if change_color_override is not None else obj.get_change_colors(self.tag_variant)
             has_change_colors = change_colors is not None
             magazine_size = obj.get_magazine_size(find_weapon=True)
             has_ammo = magazine_size > 0
             if has_ammo:
                 print(f"--- Weapon has magazine size: {magazine_size}")
             uses_tether = obj.get_uses_tether(find_weapon=True)
-            functions = obj.functions_to_blender()
-            if functions:
-                print(f"--- Created Blender node groups for {len(functions)} object functions")
+            functions = obj.read_object_functions()
             
             default_variant = obj.get_default_variant()
             prop_names = []
@@ -5158,6 +5728,9 @@ class NWOImporter:
 
                 allowed_region_permutations = (model.get_halo1_region_permutations(temp_variant) if obj.game == 'halo1'
                                                else model.get_variant_regions_and_permutations(temp_variant, self.tag_state))
+                if region_permutations:
+                    overrides = dict(region_permutations)
+                    allowed_region_permutations = {(region, overrides.get(region, '')) for region in model.render_regions()}
                 if temp_variant:
                     model_collection = bpy.data.collections.new(f"{model.tag_path.ShortName} [{temp_variant}]")
                 else:
@@ -5168,18 +5741,18 @@ class NWOImporter:
                     prop_names.extend(("Primary Color", "Secondary Color", "Tertiary Color", "Quaternary Color"))
                 
                 if render:
-                    render_objects, armature = self.import_render_model(render, model_collection, None, allowed_region_permutations)
-                    set_variant_property(armature, model, temp_variant)
+                    render_objects, armature = self.import_render_model(render, model_collection, None, allowed_region_permutations,
+                        allowed_instance_names=model.get_variant_instance_names(temp_variant, self.tag_state),
+                        unused_instance_names=model.get_unused_instance_names(render))
+                    store_variant_default(armature, render_objects, model, temp_variant)
                     imported_objects.extend(render_objects)
                     for ob in render_objects:
                         if ob.type != 'EMPTY':
                             if has_change_colors:
                                 self._apply_change_color_properties(ob, change_colors)
 
-                            if ob.type == 'MESH':
+                            if ob.type in {'ARMATURE', 'MESH'}:
                                 self.obs_for_props[ob] = functions
-                                if obj.game in {'halo1', 'halo2'}:
-                                    add_object_functions(self.context.scene, ob, armature, functions)
                                 
                         if ob.type == 'ARMATURE':
                             if make_armature_non_export:
@@ -5270,10 +5843,43 @@ class NWOImporter:
  
         return imported_objects
             
-    def import_render_model(self, file, model_collection, existing_armature, allowed_region_permutations, skip_print=False, allow_control_rig=True):
+    def import_render_model(self, file, model_collection, existing_armature, allowed_region_permutations,
+                            skip_print=False, allow_control_rig=True, *, allowed_instance_names=None,
+                            unused_instance_names=None, align_reach_fp_arms=False, add_biped_controller=None):
+        if add_biped_controller is None:
+            add_biped_controller = self.should_add_biped_controller(file)
+        align_reach_fp_arms = align_reach_fp_arms and self.game == 'reach' and existing_armature is None
+        before = set(bpy.data.objects)
+        objects, armature = self._import_render_model(
+            file, model_collection, existing_armature, allowed_region_permutations,
+            skip_print, allow_control_rig and not align_reach_fp_arms, allowed_instance_names=allowed_instance_names,
+            add_biped_controller=add_biped_controller)
+        if align_reach_fp_arms and armature is not None:
+            imported_parts = set(objects) - before - {armature}
+            placements = self._align_reach_fp_arms(
+                armature, (ob for ob in imported_parts if ob.parent not in imported_parts))
+            if placements:
+                self.context.view_layer.update()
+                for ob, matrix in placements.items():
+                    ob.matrix_world = matrix
+            if allow_control_rig:
+                self.build_imported_control_rig(armature)
+            ensure_imported_control_shapes(armature)
+        if self.game == 'reach' and unused_instance_names:
+            from ..tags.instance_activity import disable_unused_instances
+            count = disable_unused_instances(
+                (ob for ob in objects if ob not in before), unused_instance_names, allowed_instance_names)
+            if count:
+                utils.print_bullet(f'Kept {count} unused instance(s) editable with Export disabled')
+        return objects, armature
+
+    def _import_render_model(self, file, model_collection, existing_armature, allowed_region_permutations,
+                             skip_print=False, allow_control_rig=True, *, allowed_instance_names=None,
+                             add_biped_controller=False):
         # Attachments and biped weapons need model markers even when
         # standalone marker import is disabled.
-        import_markers = self.tag_markers or self.tag_import_attachments or self.import_biped_weapon or self.weapon_parent_armature is not None or self.vehicle_biped_armature is not None
+        mcc_gear = self.game == 'halo3' and self.mcc_interface is not None and self.mcc_interface.get('BackpackIndex', 'CustomizationItem_None') != 'CustomizationItem_None'
+        import_markers = self.tag_markers or self.tag_import_attachments or self.import_biped_weapon or self.weapon_parent_armature is not None or self.vehicle_biped_armature is not None or mcc_gear
         if not skip_print:
             utils.print_tag("Importing Render Model")
         if self.gr2_sources_for_tag(file) and self.tag_render:
@@ -5284,12 +5890,12 @@ class NWOImporter:
                     tag_objects, armature = render_model.to_blend_objects(
                         collection, False, import_markers, model_collection,
                         existing_armature, allowed_region_permutations,
-                        build_control_rig=self.build_control_rig and allow_control_rig)
+                        build_control_rig=self.build_control_rig and allow_control_rig,
+                        add_biped_controller=add_biped_controller)
                     shader_paths = {}
                     for record in render_model.render_materials():
                         reference = record.render_method
-                        name, path = reference.ShortName.lower(), reference.RelativePathWithExtension
-                        shader_paths[name] = path if shader_paths.get(name, path) == path else ''
+                        add_shader_path(shader_paths, reference, self.game, include_aliases=True)
                     source_objects = self.try_import_gr2_sources(
                         file, tag_armature=armature, parent_collection=collection,
                         geometry_only=True,
@@ -5300,7 +5906,8 @@ class NWOImporter:
                         render_model._native_render_materials = render_model.render_materials()
                         render_model._native_render_meshes = render_model.render_meshes()
                         source_objects = render_model._create_render_geometry(
-                            allowed_region_permutations, self.from_vert_normals, selected_lod=self.render_lod)
+                            allowed_region_permutations, self.from_vert_normals, selected_lod=self.render_lod,
+                            allowed_instance_names=allowed_instance_names)
                     tag_objects.extend(render_model.skylights_to_blender(collection))
                     if self.build_control_rig and allow_control_rig:
                         render_model._apply_control_rig_deform_shapes_after_geometry()
@@ -5322,24 +5929,25 @@ class NWOImporter:
                     tag_objects, armature = render_model.to_blend_objects(
                         collection, False, import_markers, model_collection,
                         existing_armature, allowed_region_permutations,
-                        build_control_rig=self.build_control_rig and allow_control_rig)
+                        build_control_rig=self.build_control_rig and allow_control_rig,
+                        add_biped_controller=add_biped_controller)
                     tag_objects.extend(render_model.skylights_to_blender(collection))
                     shader_paths = {}
                     for record in render_model.render_materials():
                         reference = record.render_method
-                        name = reference.ShortName.lower()
-                        path = reference.RelativePathWithExtension
-                        # A basename shared inside this tag is ambiguous; leave
-                        # it unresolved rather than assigning an arbitrary shader.
-                        shader_paths[name] = path if shader_paths.get(name, path) == path else ''
+                        add_shader_path(shader_paths, reference, self.game, include_aliases=True)
                     from ..legacy.jms_importer import TagBoneMappingError
+                    from ..legacy.import_info import model_instance_scopes
+                    instance_scopes = model_instance_scopes(
+                        render_model._native_instance_placements, render_model._native_regions)
                     try:
                         source_objects = self.import_jms_files(
                             source_files, 'model', tag_armature=armature,
                             parent_collection=collection, geometry_only=True,
                             allowed_region_permutations=render_model._resolve_region_permutations(
                                 allowed_region_permutations), shader_paths=shader_paths,
-                            validate_tag_bones=True)
+                            validate_tag_bones=True, model_instance_scopes=instance_scopes,
+                            allowed_instance_names=allowed_instance_names)
                     except TagBoneMappingError as error:
                         # All source skeletons are checked before creating any
                         # source geometry, so this fallback cannot leave partial
@@ -5350,7 +5958,7 @@ class NWOImporter:
                         render_model._native_render_meshes = render_model.render_meshes()
                         source_objects = render_model._create_render_geometry(
                             allowed_region_permutations, self.from_vert_normals,
-                            selected_lod=self.render_lod)
+                            selected_lod=self.render_lod, allowed_instance_names=allowed_instance_names)
                     if self.build_control_rig and allow_control_rig:
                         render_model._apply_control_rig_deform_shapes_after_geometry()
                     sky_data = render_model.sky_data()
@@ -5359,7 +5967,8 @@ class NWOImporter:
                             ob.visible_shadow = False
             return tag_objects + source_objects, armature
         if source_files:
-            objects = self.import_jms_files(source_files, 'model', parent_collection=model_collection)
+            objects = self.import_jms_files(source_files, 'model', parent_collection=model_collection,
+                                            add_biped_controller=add_biped_controller)
             armature = next((ob for ob in objects if ob.type == 'ARMATURE'), existing_armature)
             if armature is not None and self.game != 'halo1':
                 armature.nwo.node_order_source = utils.relative_path(file)
@@ -5376,7 +5985,8 @@ class NWOImporter:
         model_collection.children.link(collection)
         with utils.TagImportMover(self.tags_dir, file) as mover:
             with RenderModelTag(path=mover.tag_path) as render_model:
-                render_model_objects, armature = render_model.to_blend_objects(collection, self.tag_render, import_markers, model_collection, existing_armature, allowed_region_permutations, self.from_vert_normals, build_control_rig=self.build_control_rig and allow_control_rig, selected_lod=self.render_lod)
+                render_model_objects, armature = render_model.to_blend_objects(collection, self.tag_render, import_markers, model_collection, existing_armature, allowed_region_permutations, self.from_vert_normals, build_control_rig=self.build_control_rig and allow_control_rig, selected_lod=self.render_lod,
+                    allowed_instance_names=allowed_instance_names, add_biped_controller=add_biped_controller)
                 render_model_objects.extend(render_model.skylights_to_blender(collection))
                 sky_data = render_model.sky_data()
                 if sky_data.is_sky or sky_data.lights:
@@ -5407,7 +6017,8 @@ class NWOImporter:
                         with RenderModelTag(path=mover.tag_path) as render_model:
                             skeleton_objects, armature = render_model.to_blend_objects(
                                 model_collection, False, False, model_collection,
-                                build_control_rig=False)
+                                build_control_rig=False,
+                                add_biped_controller=self.should_add_biped_controller(render_path))
                             objects.extend(skeleton_objects)
                     self._standalone_model_armatures[render_path] = armature
         import_geometry = self.import_collision_model if kind == 'collision_model' else self.import_physics_model
@@ -5478,8 +6089,40 @@ class NWOImporter:
             
         return physics_model_objects
     
+    def import_cinematic_animation_events(self, scene_data):
+        if self.game not in REACH_PLUS_GAMES or self.target_game not in REACH_PLUS_GAMES:
+            return
+        for actor in scene_data.object_animations:
+            if actor.armature is None or not actor.graph_path or not actor.cameras:
+                continue
+            with utils.TagImportMover(self.tags_dir, actor.graph_path) as mover:
+                with AnimationTag(path=mover.tag_path) as graph:
+                    graph.cinematic_events_to_blender(actor.armature, actor.identifier, actor.cameras,
+                                                      scene_data.shot_frames, scene_data.blender_scene.frame_end)
+
+    def create_animation_graph_armature(self, file):
+        with utils.TagImportMover(self.tags_dir, file) as mover:
+            with AnimationTag(path=mover.tag_path) as graph:
+                metadata = graph.import_metadata()
+                if not metadata.nodes:
+                    return None, None
+                name = Path(file).stem
+                armature = bpy.data.objects.new(name, bpy.data.armatures.new(name))
+                self.scene_collection.objects.link(armature)
+                utils.deselect_all_objects()
+                armature.select_set(True)
+                utils.set_active_object(armature)
+                return armature, graph.build_graph_skeleton(armature, metadata)
+
     def import_animation_graph(self, file, armature, render, return_animations=False, additional_render_models=(),
-                               source_object=None):
+                               source_object=None, *, cinematic=False, graph_skeleton=None, add_biped_controller=None):
+        if armature is None:
+            utils.print_warning(f'Skipping animation graph {file}: a render-model armature is required')
+            return ([], []) if return_animations else []
+        if add_biped_controller is None:
+            first_person, owner = animation_controller_context(self.scene_nwo, armature)
+            add_biped_controller = self.should_add_biped_controller(
+                file, first_person=first_person, source_object=source_object or owner)
         source_files = [
             path for path in self.import_info_sources_for_tag(file)
             if Path(path).suffix.lower() in legacy_animation_formats
@@ -5502,7 +6145,7 @@ class NWOImporter:
                         graph.compression_to_blender()
                         compression_choices = graph.animation_compressions()
             imported_animation_start = len(self.scene_nwo.animations)
-            actions = self.import_jma_files(source_files, armature)
+            actions = self.import_jma_files(source_files, armature, add_biped_controller=add_biped_controller)
             animations = list(self.scene_nwo.animations[imported_animation_start:])
             choices_by_name = {
                 name.replace(':', ' ').casefold(): screen
@@ -5515,6 +6158,7 @@ class NWOImporter:
                 if animation.animation_type == 'overlay':
                     animation.blend_screen = choices_by_name.get(
                         animation.name.replace(':', ' ').casefold(), '')
+            self._generate_legacy_screen_controls(armature, actions)
             return (actions, animations) if return_animations else actions
         actions = []
         animations = []
@@ -5572,6 +6216,9 @@ class NWOImporter:
                             blend_screen_choices=blend_screen_choices,
                             convert_animation_names=self.convert_animations,
                             target_game=self.target_game,
+                            cinematic=cinematic,
+                            graph_skeleton=graph_skeleton,
+                            add_biped_controller=add_biped_controller,
                         )
                         if result is not None:
                             actions, animations, pca_animations, pca_groups, pca_path = result
@@ -5598,6 +6245,9 @@ class NWOImporter:
                             blend_screen_choices=blend_screen_choices,
                             convert_animation_names=self.convert_animations,
                             target_game=self.target_game,
+                            cinematic=cinematic,
+                            graph_skeleton=graph_skeleton,
+                            add_biped_controller=add_biped_controller,
                         )
                         if result is not None:
                             actions, animations = result
@@ -5689,42 +6339,24 @@ class NWOImporter:
     
     def _scenario_objects_to_blender(self, scenario, parent_collection=None, bvh=None, bsp_indices=None):
         from .scenario.objects import read_scenario_objects, apply_object_properties, object_import_matrix
+        from .scenario.object_collections import ObjectCollections
         from ..tags.scenario_objects import object_types
         records = read_scenario_objects(scenario)
         authored = {(point.block, point.name): point for point, _, _ in records}
         named = {index: (point, parent) for point, parent, index in records if point.unique_name}
-        object_name_count, folder_records, placements = scenario.object_placements()
+        object_name_count, _, placements = scenario.object_placements()
         objects = []
         child_objects = {}
         skeleton_poses = []
 
-        objects_collection = bpy.data.collections.new(name=f"{scenario.tag_path.ShortName}_objects")
-        if parent_collection is None:
-            bpy.context.scene.collection.children.link(objects_collection)
-        else:
-            parent_collection.children.link(objects_collection)
-
-        folders = []
-        for record in folder_records:
-            folder = bpy.data.collections.new(record.name)
-            folders.append(folder)
-        for folder, record in zip(folders, folder_records):
-            if 0 <= record.parent_index < len(folders):
-                folders[record.parent_index].children.link(folder)
-            else:
-                objects_collection.children.link(folder)
-
+        hierarchy = None
         named_objects = [None] * object_name_count
-        used_folders = set()
         for block_name, *_ in object_types(scenario.game):
             block_placements = [placement for placement in placements
                                 if placement.block_name == block_name]
             if not block_placements:
                 continue
             print(f"Creating Scenario {block_name.capitalize()} Objects")
-            collection = bpy.data.collections.new(name=block_name)
-            objects_collection.children.link(collection)
-            used_collection = False
             for placement in block_placements:
                 if placement.definition is None:
                     continue
@@ -5746,21 +6378,15 @@ class NWOImporter:
                     named_objects[placement.name_index] = ob
                 if placement.parent_index >= 0:
                     child_objects[ob] = placement.parent_index
-                if 0 <= placement.folder_index < len(folders):
-                    folder = folders[placement.folder_index]
-                    folder.objects.link(ob)
-                    used_folders.add(folder)
-                else:
-                    collection.objects.link(ob)
-                    used_collection = True
+                if hierarchy is None:
+                    hierarchy = ObjectCollections(bpy.context.scene, parent=parent_collection, source=scenario.path,
+                                                  blocks=(point.block for point, _, _ in records))
+                hierarchy.place(ob, block_name, point.editor_folder)
                 if placement.not_automatically:
                     ob.hide_set(True)
                     ob.hide_render = True
                 objects.append(ob)
-                skeleton_poses.append(None)
-
-            if not used_collection:
-                bpy.data.collections.remove(collection)
+                skeleton_poses.append(placement.node_orientations)
 
         for ob, parent_index in child_objects.items():
             if 0 <= parent_index < len(named_objects):
@@ -5769,12 +6395,6 @@ class NWOImporter:
                     world = ob.matrix_world.copy()
                     ob.parent = parent
                     ob.matrix_world = world
-
-        for folder in folders:
-            if folder in used_folders:
-                continue
-            if not any(child in used_folders for child in folder.children_recursive):
-                bpy.data.collections.remove(folder)
 
         return objects, skeleton_poses
 
@@ -5953,6 +6573,7 @@ class NWOImporter:
         return objects
     
     def import_scenarios(self, paths, build_blender_materials, always_extract_bitmaps, return_collection=False, merge_sky_to_scenario_collection=False, bsp_mask=None):
+        self._refreshed_decorator_bitmaps.clear()
         imported_objects = []
         scene_nwo = utils.get_scene_props()
         scene_skies = scene_nwo.scenario_skies
@@ -5969,18 +6590,15 @@ class NWOImporter:
                     scene_nwo.skies_authored_from_blender = True
                     for sky_path in scenario.get_sky_references():
                         scene_skies.add().path = sky_path
-                    bsps = scenario.get_bsp_paths(self.tag_zone_set, bsp_mask=bsp_mask)
+                    bsps = scenario.bsp_paths_by_index(self.tag_zone_set, bsp_mask=bsp_mask)
                     if scenario.game in {'halo1', 'halo2'} and self.tag_bsp:
-                        bsps = [bsp for bsp in bsps if Path(bsp).stem.casefold() == self.tag_bsp.casefold()]
+                        bsps = {index: path for index, path in bsps.items()
+                                if Path(path).stem.casefold() == self.tag_bsp.casefold()}
                         if not bsps:
                             raise ValueError(f"BSP '{self.tag_bsp}' was not found in {file}")
-                    all_bsps = scenario.get_bsp_paths()
+                    all_bsps = scenario.bsp_paths_by_index(include_missing=scenario.game == 'reach')
                     bsp_sky_indices = scenario.get_sky_indices()
-                    index_map = {b: i for i, b in enumerate(all_bsps)}
-                    sky_index_map = {i: b for i, b in enumerate(bsp_sky_indices)}
-                    bsp_indices_list = [index_map[b] for b in bsps]
-                    bsp_indices = set(bsp_indices_list)
-                    sky_indices = [sky_index_map[b] for b in bsp_indices_list]
+                    bsp_indices = set(bsps)
                     
                     match scenario.read_scenario_type():
                         case 0:
@@ -6000,8 +6618,10 @@ class NWOImporter:
                         scenario_collection = bpy.data.collections.new(scenario_name)
                         self.scene_collection.children.link(scenario_collection)
                     decal_projection_objects = []
-                    for bsp, sky_index in zip(bsps, sky_indices):
-                        bsp_objects, bvh = self.import_bsp(bsp, scenario_collection, None if self.corinth else scenario.get_info(all_bsps.index(bsp)), do_raycasting, sky_index)
+                    for index, bsp in bsps.items():
+                        info = None if self.corinth else scenario.get_info(index)
+                        bsp_objects, bvh = self.import_bsp(bsp, scenario_collection, info, do_raycasting,
+                                                           bsp_sky_indices[index])
                         imported_objects.extend(bsp_objects)
                         decal_projection_objects.extend(bsp_objects)
                         if bvh:
@@ -6049,6 +6669,11 @@ class NWOImporter:
                                             
                     def import_scenario_data(child_scenario, child_collection):
                         first_object = len(imported_objects)
+                        if self.tag_scenario_import_ai_points and child_scenario is scenario:
+                            from ..tags.scenario_ai import read as read_ai
+                            from .scenario.ai import import_catalog
+                            catalog = read_ai(self.tags_dir, scenario.path, scenario.game)
+                            imported_objects.extend(import_catalog(self.context, catalog, child_collection))
                         if self.tag_scenario_import_objects:
                             game_objects, skeleton_poses = self._scenario_objects_to_blender(
                                 child_scenario, child_collection, structure_collision, bsp_indices)
@@ -6075,7 +6700,7 @@ class NWOImporter:
                                         if game_object_collection is None:
                                             continue
                                         
-                                        merged_collection = merge_collection(game_object_collection, has_skeleton_pose) 
+                                        merged_collection = merge_collection(game_object_collection, keep_pose=has_skeleton_pose)
                                         imported_objects.extend(game_object_collection.all_objects)
                                         self.scene_collection.children.unlink(game_object_collection)
                                         # bpy.data.collections.link(game_object_collection)
@@ -6092,6 +6717,8 @@ class NWOImporter:
                             imported_objects.extend(markers_to_blender(child_scenario, child_collection, structure_collision, bsp_indices))
                             imported_objects.extend(camera_points_to_blender(child_scenario, child_collection))
                             imported_objects.extend(airprobes_to_blender(child_scenario, child_collection))
+                            from .scenario.cubemaps import to_blender as import_cubemap_points
+                            imported_objects.extend(import_cubemap_points(child_scenario, self.context.scene, child_collection))
 
                         if self.tag_scenario_import_decals:
                             imported_objects.extend(self._scenario_decals_to_blender(
@@ -6116,16 +6743,21 @@ class NWOImporter:
                                     
                                     sprite_index = ob.nwo.detail_object_sprite_index if child_scenario.game == 'halo1' else None
                                     key = tag_path, variant if sprite_index is None else f'{variant}:sprite:{sprite_index}'
-                                    game_object_collection = self.get_cached_game_object_collection(*key)
+                                    lod = self.decorator_lod if sprite_index is None else None
+                                    materials = build_blender_materials if child_scenario.game == 'reach' else None
+                                    game_object_collection = self.get_cached_game_object_collection(
+                                        *key, decorator_lod=lod, decorator_materials=materials)
                                     
                                     if game_object_collection is None:
-                                        decorator_source = _decorator_instance_source_empty(ob) if is_decorator_cloud else ob
-                                        game_object_collection = self.import_decorator_set(decorator_source, build_blender_materials, always_extract_bitmaps, single_type=variant, lod=self.decorator_lod, only_single_type=True, sprite_index=sprite_index)
+                                        game_object_collection = self.import_decorator_set(ob, build_blender_materials, always_extract_bitmaps, single_type=variant, lod=self.decorator_lod, only_single_type=True, sprite_index=sprite_index)
                                         merged_collection = merge_collection(game_object_collection, suffix="Decorator")
                                         imported_objects.extend(game_object_collection.all_objects)
                                         self.scene_collection.children.unlink(game_object_collection)
                                         # bpy.data.collections.link(game_object_collection)
-                                        game_object_collection = self.cache_game_object_collection(merged_collection, *key)
+                                        game_object_collection = self.cache_game_object_collection(
+                                            merged_collection, *key, decorator_lod=lod, decorator_materials=materials)
+                                    elif materials and always_extract_bitmaps:
+                                        self.refresh_decorator_preview_bitmap(tag_path)
                                     
                                     if is_decorator_cloud:
                                         add_decorator_cloud_instancer(ob, game_object_collection)
@@ -6142,11 +6774,29 @@ class NWOImporter:
                     import_content = (
                         self.tag_scenario_import_objects
                         or self.tag_scenario_import_markers
+                        or self.tag_scenario_import_ai_points
                         or self.tag_scenario_import_decals
                         or self.tag_scenario_import_decorators
                     )
                     if import_content:
                         import_scenario_data(scenario, scenario_collection)
+                        if scenario.game == 'reach':
+                            from ..scenario_authoring_scope import record_reach_authoring_import
+                            from ..tags.scenario_objects import authoring_property, object_types
+
+                            omitted = [Path(path).stem for index, path in all_bsps.items() if index not in bsps]
+                            coverage = {}
+                            if self.tag_scenario_import_objects:
+                                coverage.update((authoring_property(block), omitted)
+                                                for block, *_ in object_types(scenario.game))
+                            if self.tag_scenario_import_markers:
+                                coverage.update(dict(player_starts_from_blender=omitted, cutscene_flags_from_blender=omitted))
+                            if self.tag_scenario_import_decals:
+                                coverage['decals_from_blender'] = omitted
+                            if self.tag_scenario_import_decorators:
+                                # Decorators are filtered only when a collision BVH was used.
+                                coverage['decorators_from_blender'] = omitted if structure_collision else []
+                            record_reach_authoring_import(scene_nwo, Path(file).resolve(), coverage)
                     
                     if self.corinth:
                         for child_path in scenario.child_scenario_paths():
@@ -6162,6 +6812,15 @@ class NWOImporter:
 
                     if self.setup_as_asset:
                         set_asset(Path(file).suffix)
+                        if scenario.game in {'halo1', 'halo2', 'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'}:
+                            scene_nwo.template_scenario = scenario.tag_path.RelativePathWithExtension
+                            scene_nwo.scenario_type = ('solo', 'multiplayer', 'main menu')[scenario.read_scenario_type()]
+                        if scenario.game in {'halo1', 'halo2'}:
+                            setattr(scene_nwo, f'{scenario.game}_scenario_sources', json.dumps([
+                                dict(index=index, path=str(Path(path).relative_to(Path(self.tags_dir))),
+                                     region=Path(path).stem, imported=index in bsps)
+                                for index, path in all_bsps.items()]))
+                            scene_nwo.player_starts_from_blender = self.tag_scenario_import_markers
                         self.scene_nwo_export.create_debug_zone_set = False
                         # scenario.zone_sets_to_blender(self.tag_zone_set)
         
@@ -6212,7 +6871,7 @@ class NWOImporter:
             if self.game in {'halo2', 'halo3', 'halo3odst'}:
                 with utils.TagImportMover(self.tags_dir, file) as mover:
                     with ScenarioStructureBspTag(path=mover.tag_path) as bsp:
-                        shader_paths = bsp_shader_paths(bsp)
+                        shader_paths = bsp_shader_paths(bsp, include_aliases=True)
                         game_object_paths = bsp_game_object_paths(bsp)
             bsp_objects = self.import_jms_files(source_files, 'bsp', parent_collection=scenario_collection,
                                                shader_paths=shader_paths, render_only=self.tag_bsp_render_only,
@@ -6225,19 +6884,21 @@ class NWOImporter:
                     with ScenarioStructureBspTag(path=mover.tag_path) as bsp:
                         bvh = bsp.scenario_import_bvh(sky_index)
             return bsp_objects, bvh
-        bsp_objects = []
-        collection = bpy.data.collections.get(bsp_name)
-        if collection is not None and collection.nwo.type != 'region':
-            collection = None
-        if collection is None:
-            collection = bpy.data.collections.new(bsp_name)
-            if scenario_collection is None:
-                self.scene_collection.children.link(collection)
-            else:
-                scenario_collection.children.link(collection)
         with utils.TagImportMover(self.tags_dir, file) as mover:
-            with ScenarioStructureBspTag(path=mover.tag_path) as bsp:
-                bsp_objects, game_objects, bvh = bsp.to_blend_objects(collection, self.tag_bsp_render_only, info_path, self.tag_bsp_import_geometry, self.tag_import_lights, always_get_structure_collision, sky_index, self.tag_bsp_import_havok, self.tag_bsp_skip_structure_merge, merge_render_collision=self.tag_bsp_merge_render_collision)
+            with ScenarioStructureBspTag(path=mover.tag_path, raise_on_error=False, hide_prints=True) as bsp:
+                if not bsp.valid:
+                    utils.print_warning(f'Could not import BSP {file}: {bsp.error}')
+                    return [], None
+                collection = bpy.data.collections.get(bsp_name)
+                if collection is None or collection.nwo.type != 'region':
+                    collection = bpy.data.collections.new(bsp_name)
+                    parent = self.scene_collection if scenario_collection is None else scenario_collection
+                    parent.children.link(collection)
+                bsp_objects, game_objects, bvh = bsp.to_blend_objects(
+                    collection, self.tag_bsp_render_only, info_path, self.tag_bsp_import_geometry,
+                    self.tag_import_lights, always_get_structure_collision, sky_index,
+                    self.tag_bsp_import_havok, self.tag_bsp_skip_structure_merge,
+                    merge_render_collision=self.tag_bsp_merge_render_collision)
                 
                 meshes = {ob.data for ob in bsp_objects if ob.type == 'MESH'}
                 self.emissive_meshes.update({me for me in meshes if any(p.type == 'emissive' for p in me.nwo.face_props)})
@@ -6349,6 +7010,7 @@ class NWOImporter:
         
         return assign_region(design_objects)
     
+    @_game_object_import
     def import_prefab(self, file, bsp_collection=None):
         imported_objects = []
         is_game_object = isinstance(file, bpy.types.Object)
@@ -6397,7 +7059,10 @@ class NWOImporter:
             return objects
             
         with ScenarioStructureBspTag(path=bsp_ref) as bsp:
-            bsp_objects, _, _ = bsp.to_blend_objects(collection, self.tag_bsp_render_only, import_geometry=self.tag_bsp_import_geometry, import_lights=self.tag_import_lights, import_havok=self.tag_bsp_import_havok, skip_structure_merge=self.tag_bsp_skip_structure_merge)
+            bsp_objects, _, _ = bsp.to_blend_objects(
+                collection, self.tag_bsp_render_only, import_geometry=self.tag_bsp_import_geometry,
+                import_lights=self.tag_import_lights, import_havok=self.tag_bsp_import_havok,
+                skip_structure_merge=self.tag_bsp_skip_structure_merge, for_prefab=True)
             imported_objects.extend(bsp_objects)
             meshes = {ob.data for ob in bsp_objects if ob.type == 'MESH'}
             self.emissive_meshes.update({me for me in meshes if any(p.type == 'emissive' for p in me.nwo.face_props)})
@@ -6419,78 +7084,102 @@ class NWOImporter:
             
         collection = bpy.data.collections.new(f"{filename}_polyart")
         collection.nwo.type = "region"
+        regions = utils.get_scene_props().regions_table
+        new_region = regions.get(filename) is None
         collection.nwo.region = utils.add_region(filename)
         main_collection.children.link(collection)
         
         with utils.TagImportMover(self.tags_dir, file) as mover:
             with PolyArtTag(path=mover.tag_path) as polyart:
-                return polyart.to_blender(collection)
+                objects = polyart.to_blender(collection)
+            if self.setup_as_asset:
+                set_asset('.polyart_asset')
+                region = regions.get(collection.nwo.region)
+                if new_region and region is not None:
+                    region.template_polyart_asset = mover.tag_path
+            return objects
     
     def import_particle_model(self, file):
         filename = Path(file).with_suffix("").name
         print(f"Importing Particle Model: {filename}")
-        gr2_objects = self.try_import_gr2_sources(file)
-        if gr2_objects is not None:
-            if self.setup_as_asset:
-                set_asset(Path(file).suffix)
-            return gr2_objects
-        source_files = [
-            path for path in self.import_info_sources_for_tag(file)
-            if Path(path).suffix.lower() in legacy_model_formats
-        ]
-        if source_files:
-            return self.import_jms_files(source_files, 'model')
-        particle_model_objects = []
-        collection = bpy.data.collections.new(f"{filename}_particle")
-        self.scene_collection.children.link(collection)
         with utils.TagImportMover(self.tags_dir, file) as mover:
-            with ParticleModelTag(path=mover.tag_path) as particle_model:
-                particle_model_objects = particle_model.to_blend_objects(collection, filename)
-                
-        if self.setup_as_asset:
-            set_asset(Path(file).suffix)
-            
+            particle_model_objects = self.try_import_gr2_sources(file)
+            if particle_model_objects is None:
+                source_files = [
+                    path for path in self.import_info_sources_for_tag(file)
+                    if Path(path).suffix.lower() in legacy_model_formats
+                ]
+                if source_files:
+                    particle_model_objects = self.import_jms_files(source_files, 'model')
+                else:
+                    collection = bpy.data.collections.new(f"{filename}_particle")
+                    self.scene_collection.children.link(collection)
+                    with ParticleModelTag(path=mover.tag_path) as particle_model:
+                        particle_model_objects = particle_model.to_blend_objects(collection, filename)
+            if self.game in {'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'}:
+                from ..particle_variants import register_variants
+                register_variants(utils.get_scene_props(), particle_model_objects)
+            if self.setup_as_asset:
+                set_asset('.particle_model', tag_paths={'.particle_model': mover.tag_path})
+
         return particle_model_objects
     
+    def refresh_decorator_preview_bitmap(self, path):
+        with read_only_tags(), DecoratorSetTag(path=path) as decorator:
+            decorator.refresh_preview_bitmap(self._refreshed_decorator_bitmaps)
+
+    @_game_object_import
     def import_decorator_set(self, file, build_materials, extract_bitmaps, single_type=None, lod=0, only_single_type=False, sprite_index=None):
         print("Importing Decorator Set")
         
         is_game_object = isinstance(file, bpy.types.Object)
+        is_cloud = is_game_object and utils.is_decorator_cloud(file)
         decorator_objects = []
         
         if is_game_object:
             game_object = file
-            file = str(Path(utils.get_tags_path(), game_object.nwo.marker_game_instance_tag_name))
+            tag_path = game_object.nwo.marker_game_instance_tag_name
+            file = str(Path(utils.get_tags_path(), tag_path))
             if only_single_type is not None:
                 global last_used_decorator_type
                 last_used_decorator_type = single_type
 
-        gr2_objects = self.try_import_gr2_sources(file) if not only_single_type and not single_type and lod == 0 else None
-        if gr2_objects is not None:
-            return gr2_objects[0].users_collection[0] if is_game_object else gr2_objects
-
-        source_files = [
-            path for path in self.import_info_sources_for_tag(file)
-            if Path(path).suffix.lower() in legacy_model_formats
-        ]
-        if source_files:
-            objects = self.import_jms_files(source_files, 'model')
+        halo2_asset = self.game == 'halo2' and self.setup_as_asset and not is_game_object
+        legacy_asset = self.game in {'halo2', 'halo3', 'halo3odst'} and self.setup_as_asset and not is_game_object
+        source_objects = self.try_import_gr2_sources(file) if not legacy_asset and not only_single_type and not single_type and lod == 0 else None
+        if source_objects is None and not legacy_asset and not is_cloud:
+            source_files = [path for path in self.import_info_sources_for_tag(file)
+                            if Path(path).suffix.lower() in legacy_model_formats]
+            if source_files:
+                source_objects = self.import_jms_files(source_files, 'model')
+        if source_objects is not None:
             if is_game_object:
-                return objects[0].users_collection[0] if objects else None
-            return objects
+                return source_objects[0].users_collection[0] if source_objects else None
+            if self.game in {'halo4', 'halo2a'} and self.setup_as_asset:
+                with utils.TagImportMover(self.tags_dir, file) as mover:
+                    set_asset('.decorator_set', tag_paths={'.decorator_set': mover.tag_path})
+            return source_objects
             
         collection = bpy.data.collections.new(str(Path(file).with_suffix("").name))
         self.scene_collection.children.link(collection)
         with utils.TagImportMover(self.tags_dir, file) as mover:
             with DecoratorSetTag(path=mover.tag_path) as decorator:
-                decorator_objects = decorator.to_blender(collection, build_materials, extract_bitmaps, single_type, lod, only_single_type, sprite_index=sprite_index)
+                if is_cloud and single_type:
+                    type_name = single_type.strip().casefold()
+                    matching_type = next((item for item in decorator.get_decorator_types()
+                                          if item.decorator_type_name.casefold() == type_name), None)
+                    if matching_type is None:
+                        raise ValueError(f'Decorator type "{single_type}" is not in {tag_path}')
+                    single_type = matching_type.decorator_type_name
+                if self.game == 'reach' and build_materials and extract_bitmaps:
+                    decorator.refresh_preview_bitmap(self._refreshed_decorator_bitmaps)
+                    extract_bitmaps = False
+                decorator_objects = decorator.to_blender(collection, build_materials, extract_bitmaps, single_type, lod, only_single_type, sprite_index=sprite_index, as_asset=halo2_asset)
+            if self.setup_as_asset and not is_game_object:
+                set_asset('.decorator_set', tag_paths={'.decorator_set': mover.tag_path})
 
         if is_game_object:
             return collection
-        else:
-            if self.setup_as_asset:
-                set_asset(Path(file).suffix)
-            
         return decorator_objects
     
     def import_cinematic_graph_skeleton(self, graph_path, armature):
@@ -6499,6 +7188,7 @@ class NWOImporter:
         with AnimationGraphTag(path=graph_path) as graph:
             nodes = graph.nodes()
             defaults = {record.name: record for record in graph.additional_nodes()}
+            world_defaults = graph.game == 'halo2a'
         utils.set_active_object(armature)
         bpy.ops.object.mode_set(mode='EDIT')
         try:
@@ -6510,16 +7200,19 @@ class NWOImporter:
                 local = Matrix.Identity(4) if value is None else Matrix.LocRotScale(
                     Vector(value.translation) * 100,
                     Quaternion((value.rotation[3], *value.rotation[:3])), Vector.Fill(3, value.scale))
-                local = import_transform.armature_bone_matrix(local, root=record.parent_index < 0)
+                matrix = import_transform.armature_bone_matrix(local, root=world_defaults or record.parent_index < 0)
                 if record.parent_index >= 0:
                     bone.parent = bones[record.parent_index]
-                    local = bone.parent.matrix @ local
-                bone.matrix = local
+                    if not world_defaults or value is None:
+                        matrix = bone.parent.matrix @ matrix
+                bone.matrix = matrix
                 bones.append(bone)
         finally:
             bpy.ops.object.mode_set(mode='OBJECT')
 
-    def import_cinematic(self, file, film_aperture: float):
+    def import_cinematic(self, file, film_aperture: float, *, zone_set='', setup_as_asset=None):
+        if setup_as_asset is None:
+            setup_as_asset = self.setup_as_asset
         self.for_cinematic = True
         self.tag_bsp_render_only = True
         self.tag_collision = False
@@ -6528,10 +7221,13 @@ class NWOImporter:
         utils.print_section(f"Importing Cinematic: {filename}")
         with utils.TagImportMover(self.tags_dir, file) as mover:
             with NativeCinematicTag(path=mover.tag_path) as cinematic:
-                scene_datas, scenario_path, zone_set = cinematic.to_blender(film_aperture, self.tag_cinematic_import_scenario, specific_scene=self.tag_cinematic_scene)
+                scene_datas, scenario_path, zone_set = cinematic.to_blender(film_aperture, self.tag_cinematic_import_scenario, specific_scene=self.tag_cinematic_scene, zone_set=zone_set)
                 self.cinematic_bsp_mask = cinematic.scenario_bsp_mask
                 
-        if self.setup_as_asset:
+        if setup_as_asset:
+            from ..cinematic_setup import remove_unused_cinematic_placeholder
+            remove_unused_cinematic_placeholder(
+                utils.get_scene_props(), {data.blender_scene for data in scene_datas})
             set_asset(Path(file).suffix)
         
         return scene_datas, scenario_path, zone_set
@@ -6574,7 +7270,7 @@ class NWOImporter:
                 image.use_fake_user = fake_user
                 image.nwo.filepath = utils.relative_path(path)
                 if is_non_color:
-                    image.colorspace_settings.name = 'Non-Color'
+                    set_bitmap_color_space(image, DATA)
                 else:
                     image.alpha_mode = 'CHANNEL_PACKED'
             else:
@@ -6598,7 +7294,8 @@ class NWOImporter:
 
     def import_jms_files(self, jms_files, legacy_type, *, tag_armature=None,
                          parent_collection=None, geometry_only=False, allowed_region_permutations=(), shader_paths=None,
-                         render_only=False, validate_tag_bones=False, game_object_paths=()):
+                         render_only=False, validate_tag_bones=False, game_object_paths=(),
+                         model_instance_scopes=None, allowed_instance_names=None, add_biped_controller=None):
         """Import JMS and ASS natively, with conversion inside each adapter."""
         from ..legacy.jms_importer import JMSImporter, import_jms
         from ..legacy.ass_importer import ASSImporter, import_ass
@@ -6606,7 +7303,9 @@ class NWOImporter:
         prepared = []
         for path in reversed(jms_files):
             reader = import_ass if Path(path).suffix.lower() == '.ass' else import_jms
-            reference_options = {'game_object_paths': game_object_paths} if reader is import_ass else {}
+            reference_options = dict(game_object_paths=game_object_paths,
+                                     model_instance_scopes=model_instance_scopes,
+                                     allowed_instance_names=allowed_instance_names) if reader is import_ass else {}
             import_info_kind = self.import_info_source_kinds.get(os.path.normcase(os.path.abspath(path)), '')
             if validate_tag_bones and tag_armature is not None:
                 adapter = ASSImporter if Path(path).suffix.lower() == '.ass' else JMSImporter
@@ -6625,9 +7324,12 @@ class NWOImporter:
                                       allowed_region_permutations=allowed_region_permutations, shader_paths=shader_paths,
                                       import_info_kind=import_info_kind, render_only=render_only or self.for_cinematic, **reference_options))
             else:
+                add_controller = (self.should_add_biped_controller(path) if add_biped_controller is None
+                                  else add_biped_controller)
                 objects.extend(reader(self, path, legacy_type, parent_collection=parent_collection,
                                       allowed_region_permutations=allowed_region_permutations, shader_paths=shader_paths,
-                                      import_info_kind=import_info_kind, render_only=render_only or self.for_cinematic, **reference_options))
+                                      import_info_kind=import_info_kind, render_only=render_only or self.for_cinematic,
+                                      add_biped_controller=add_controller, **reference_options))
         for source in prepared:
             objects.extend(source.build())
         self.emissive_meshes.update(ob.data for ob in objects if ob.type == 'MESH'
@@ -6635,13 +7337,16 @@ class NWOImporter:
         return objects
 
 
-    def set_poop_policies(self, ob):
+    def set_poop_policies(self, ob, *, fade_name=None):
         # ASS geometry copies share a template object. Instance policy must
         # come from this name, rather than inherited flags on the first copy.
         for name in ('poop_lighting', 'poop_pathfinding', 'poop_render_only', 'poop_chops_portals',
                      'poop_does_not_block_aoe', 'poop_excluded_from_lightprobe', 'poop_decal_spacing'):
             ob.nwo.property_unset(name)
         if self.game in {'halo3', 'halo3odst'}:
+            from ..legacy.instance_fade import instance_pixel_fade
+            ob.nwo.poop_fade_pixels_start, ob.nwo.poop_fade_pixels_end = instance_pixel_fade(
+                ob.name if fade_name is None else fade_name)
             # Unmarked instances let Tool choose, which can vary by geometry.
             # Keep that editable choice instead of forcing a lighting policy.
             ob.nwo.poop_lighting = 'automatic'
@@ -6738,7 +7443,7 @@ class NWOImporter:
 
 # Legacy Animation importer
 ######################################################################
-    def import_jma_files(self, jma_files, arm):
+    def import_jma_files(self, jma_files, arm, *, add_biped_controller=None):
         """Imports all legacy animation files supplied"""
         if not jma_files:
             return []
@@ -6754,8 +7459,11 @@ class NWOImporter:
                 for bone in arm.pose.bones:
                     bone.matrix_basis = IDENTITY_MATRIX
                 self.context.view_layer.update()
+                first_person, owner = animation_controller_context(self.scene_nwo, arm)
                 for path in jma_files:
-                    self.import_legacy_animation(path, arm)
+                    add_controller = (self.should_add_biped_controller(path, first_person=first_person, source_object=owner)
+                                      if add_biped_controller is None else add_biped_controller)
+                    self.import_legacy_animation(path, arm, add_biped_controller=add_controller)
             finally:
                 utils.unmute_armature_mods(muted_armature_deforms)
                 
@@ -6765,7 +7473,7 @@ class NWOImporter:
             self.register_control_rig_actions(arm, self.actions)
             return self.actions
             
-    def import_legacy_animation(self, path, arm):
+    def import_legacy_animation(self, path, arm, *, add_biped_controller):
         path = Path(path)
         # existing_animations = bpy.data.actions[:]
         extension = path.suffix.strip('.')
@@ -6776,7 +7484,8 @@ class NWOImporter:
         print(f"--- {anim_name}")
         jma = JMA()
         jma.from_file(path)
-        action = jma.to_armature_action(arm)
+        action = jma.to_armature_action(
+            arm, add_biped_controller=add_biped_controller if self.game in LEGACY_GAMES else None)
         if action is not None:
             action.name = anim_name
             self.actions.append(action)
@@ -6818,6 +7527,44 @@ class NWOImporter:
                     set_animation_enum(animation, 'animation_type', 'replacement')
                     set_animation_enum(animation, 'animation_space', 'local')
                         
+def is_first_person_path(path):
+    if not path:
+        return False
+    path = Path(path)
+    for part in (*path.parent.parts, path.stem):
+        name = re.sub(r'[- :]', '_', part.casefold())
+        if (name in {'fp', 'first_person'} or name.startswith(('fp_', 'first_person_'))
+                or name.endswith(('_fp', '_first_person'))):
+            return True
+    return False
+
+
+def default_biped_controller_for_import(file, *, first_person=False, source_object=None):
+    path = Path(file)
+    owner = Path(source_object or path)
+    if first_person or owner.suffix.lower() in UNIT_TAG_EXTENSIONS:
+        return True
+    if path.suffix.lower() in OBJECT_TAG_EXTS:
+        return False
+    if is_first_person_path(path) or any(owner.with_suffix(ext).is_file() for ext in UNIT_TAG_EXTENSIONS):
+        return True
+    if path.suffix.lower() in {'.model_animations', '.model_animation_graph'}:
+        with read_only_tags(), AnimationGraphTag(path=path, raise_on_error=False, hide_prints=True) as graph:
+            if graph.valid:
+                names = graph.animation_names()
+                return bool(names) and all(is_first_person_path(name) for name in names)
+    return False
+
+
+def animation_controller_context(scene_nwo, armature):
+    first_person = scene_nwo.asset_type == 'animation' and scene_nwo.asset_animation_type == 'first_person'
+    if armature is None:
+        return first_person, None
+    render = armature.nwo.node_order_source
+    owner = armature.get('foundry_source_object_tag') or (Path(utils.get_tags_path(), render) if render else None)
+    return first_person or is_first_person_path(render), owner
+
+
 class NWO_OT_ImportFromDrop(bpy.types.Operator):
     bl_idname = "nwo.import_from_drop"
     bl_label = "Foundry Importer"
@@ -6857,6 +7604,12 @@ class NWO_OT_ImportFromDrop(bpy.types.Operator):
     #     description="Searches the tags folder after import and tries to find shader/material tags which match the name of importer materials",
     #     default=True,
     # )
+    use_mips: bpy.props.BoolProperty(
+        name="Use MIPs",
+        description="Use authored bitmap MIP levels for material previews. Disable to use only the original texture samples",
+        default=True,
+    )
+
     build_blender_materials: bpy.props.BoolProperty(
         name="Generate Materials",
         description="Builds Blender material nodes for materials based off their shader/material tags (if found)",
@@ -6865,7 +7618,7 @@ class NWO_OT_ImportFromDrop(bpy.types.Operator):
 
     build_materials_for_project: bpy.props.BoolProperty(
         name="Build Materials for Current Project",
-        description="Convert imported materials to the current project's game nodes and convert packed bitmap channels where possible. Unsupported effects are approximated. Halo 2 is supported as a source only",
+        description="Convert common surfaces between all supported games, including packed bitmap channels. Compatible specialised shaders retain their native family; unsupported materials are kept and reported. Use Convert Existing Nodes for explicit static approximations",
         default=False,
     )
     
@@ -6900,6 +7653,13 @@ class NWO_OT_ImportFromDrop(bpy.types.Operator):
         name="Reuse Scene Armature",
         description="Will reuse the main blend scene armature for this model instead of importing a new one",
         default=False,
+    )
+    align_reach_fp_arms: bpy.props.BoolProperty(
+        name="Align FP Arms for Animation",
+        description="Aligns the Reach first-person arm skeleton and meshes for animation authoring. "
+                    "Leave off when preparing the arms for reimport into Reach to preserve the original rest pose",
+        default=False,
+        options={'SKIP_SAVE'},
     )
     tag_render: bpy.props.BoolProperty(
         name="Import Render Geometry",
@@ -6998,6 +7758,11 @@ class NWO_OT_ImportFromDrop(bpy.types.Operator):
         items=items_tag_variant,
     )
 
+    use_mcc_customization: bpy.props.BoolProperty(
+        name="Use MCC Customisation", default=False, options={'SKIP_SAVE'},
+        description="Override the variant with this game's armour and colours from the most recently saved MCC profile",
+    )
+
     tag_permutation: bpy.props.EnumProperty(
         name="Permutation",
         options={'SKIP_SAVE'},
@@ -7024,7 +7789,10 @@ class NWO_OT_ImportFromDrop(bpy.types.Operator):
     )
 
     def items_tag_zone_set(self, context):
-        items = [("all_zone_sets", "All Zone Sets", "All scenario bsps will be imported")]
+        if Path(self.filepath).suffix.lower() == '.cinematic':
+            items = [("automatic_zone_set", "Automatic", "Use the zone set inferred for each cinematic")]
+        else:
+            items = [("all_zone_sets", "All Zone Sets", "All scenario bsps will be imported")]
         for zs, bsps in zone_set_items.items():
             bsps_str = "\n".join(bsps)
             items.append((zs, zs, f"Includes BSPs:\n{bsps_str}"))
@@ -7090,6 +7858,11 @@ class NWO_OT_ImportFromDrop(bpy.types.Operator):
         items=items_cinematic_scene,
     )
     
+    tag_scenario_import_ai_points: bpy.props.BoolProperty(
+        name="Import AI Spawn References", default=False,
+        description="Import AI starting points and formation anchors into their native squad/group hierarchy; reference import only",
+    )
+
     tag_scenario_import_markers: bpy.props.BoolProperty(
         name="Import Metadata", default=False,
         description="Import scenario Player Starting points, Cutscene Camera Points, Cutscene Flags, and Airprobes",
@@ -7141,6 +7914,12 @@ class NWO_OT_ImportFromDrop(bpy.types.Operator):
         description="Imports the all lights found in scenario_structure_lighting_info tags",
         default=True,
     )
+
+    tag_import_sh_lighting: bpy.props.BoolProperty(
+        name="Import SH Lighting",
+        description="Imports cinematic spherical harmonic and diffuse probe lighting. Does not affect dynamic or analytical lights",
+        default=True,
+    )
     
     tag_animation_filter: bpy.props.StringProperty(
         name="Animation Filter",
@@ -7171,6 +7950,11 @@ class NWO_OT_ImportFromDrop(bpy.types.Operator):
         description="Import object tag attachments. Currently supports lights and cheap lights"
     )
     
+    graph_import_as_camera: bpy.props.BoolProperty(
+        name="Import as Camera",
+        description="Animate a camera from the root bone of each imported animation",
+        options={'SKIP_SAVE'},
+    )
     graph_import_animations: bpy.props.BoolProperty(
         name="Import Animations",
         default=True,
@@ -7330,11 +8114,28 @@ class NWO_OT_ImportFromDrop(bpy.types.Operator):
         default=True,
     )
 
+    def _get_add_biped_controller(self, value, is_set):
+        if is_set:
+            return value
+        return (self.biped_controller_default
+                or (self.filepath.lower().endswith('.weapon') and self.import_fp_arms not in {'', 'NONE'}))
+
+    biped_controller_default: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    add_biped_controller: bpy.props.BoolProperty(
+        name=BIPED_CONTROLLER_NAME,
+        description=BIPED_CONTROLLER_DESCRIPTION,
+        get_transform=_get_add_biped_controller,
+        options={'SKIP_SAVE'},
+    )
+
     @classmethod
     def poll(cls, context):
         return NWO_Import.poll(context)
     
     def execute(self, context):
+        controller_option = {}
+        if self.properties.is_property_set("add_biped_controller"):
+            controller_option["add_biped_controller"] = self.add_biped_controller
         if getattr(self, 'import_type', '') == 'source_folders':
             if not self.source_tags_directory:
                 self.report({'WARNING'}, 'Choose the Source Tags Folder for these files')
@@ -7348,11 +8149,15 @@ class NWO_OT_ImportFromDrop(bpy.types.Operator):
                 source_tags_directory=self.source_tags_directory,
                 source_data_directory=self.source_data_directory,
                 from_file_browser=self.from_file_browser,
+                **controller_option,
             )
             return {'CANCELLED'} if 'CANCELLED' in result else {'FINISHED'}
 
         keywords = self.as_keywords()
         keywords.pop("import_template", None)
+        keywords.pop("biped_controller_default", None)
+        keywords.pop("add_biped_controller", None)
+        keywords.update(controller_option)
         keywords.pop("from_file_browser", None)
         if keywords.pop("from_asset_wizard", False):
             keywords["place_at_mouse"] = False
@@ -7399,17 +8204,34 @@ class NWO_OT_ImportFromDrop(bpy.types.Operator):
             self.report({'WARNING'}, 'Only asset sidecar.xml files can be imported')
             utils.clear_external_project()
             return {'CANCELLED'}
+        # Scenario drops are placements, even with an armature selected or before saving the asset.
         self.place_at_mouse = (not self.from_file_browser and not self.from_asset_wizard
-                               and scene_nwo.asset_type == 'scenario' and utils.valid_nwo_asset(context)
+                               and scene_nwo.asset_type == 'scenario'
                                and (suffix == '.prefab' or suffix == '.decorator_set' or suffix in OBJECT_TAG_EXTS))
-        if suffix == '.weapon' and self.attach_weapon_to_selected_armature and _selected_weapon_parent(context) is not None:
-            self.place_at_mouse = False
-        if suffix == '.vehicle' and self.attach_selected_biped_to_vehicle and _selected_weapon_parent(context) is not None:
-            self.place_at_mouse = False
         self.has_variants = False
         self.has_permutations = False
         self.has_zone_sets = False
+        self.has_reach_fp_arms = False
         self.import_type = 'sidecar' if Path(self.filepath).name.lower() == 'sidecar.xml' or Path(self.filepath).name.lower().endswith('.sidecar.xml') else Path(self.filepath).suffix[1:].lower()
+        self.biped_controller_default = False
+        controller_import = (
+            suffix in OBJECT_TAG_EXTS or suffix in AI_TAG_EXTENSIONS or suffix in legacy_model_formats
+            or suffix in legacy_animation_formats or self.import_type in {
+                'model', 'render_model', 'gbxmodel', 'sky', 'model_animation_graph', 'model_animations',
+                'collision_model', 'model_collision_geometry', 'physics_model', 'physics'})
+        project = utils.get_project() if controller_import else None
+        if project is not None and project.game in LEGACY_GAMES:
+            first_person, owner = False, None
+            if suffix in legacy_animation_formats or self.import_type in {'model_animation_graph', 'model_animations'}:
+                first_person, owner = animation_controller_context(scene_nwo, utils.get_rig_prioritize_active(context))
+            self.biped_controller_default = default_biped_controller_for_import(
+                self.filepath, first_person=first_person, source_object=owner)
+        if self.import_type == 'render_model':
+            if project is not None:
+                fp_arm_models = reach_fp_arm_render_models(project.game, project.tags_directory)
+                if fp_arm_models:
+                    paths = [Path(self.filepath), *(Path(self.directory, file.name) for file in self.files)]
+                    self.has_reach_fp_arms = any(path.resolve() in fp_arm_models for path in paths)
         if not self.from_asset_wizard:
             set_default_import_template(self)
         if self.force_no_setup_as_asset:
@@ -7428,7 +8250,7 @@ class NWO_OT_ImportFromDrop(bpy.types.Operator):
             self.mouse_x = event.mouse_region_x
             self.mouse_y = event.mouse_region_y
 
-        if self.import_type in {'sidecar', 'gr2'}:
+        if self.import_type in {'sidecar', 'gr2', 'polyart_asset'}:
             return context.window_manager.invoke_props_dialog(self, width=IMPORT_DIALOG_WIDTH)
             
         if self.import_type in {"jms", "ass", "jmm", "jma", "jmt", "jmz", "jmv", "jmw", "jmo", "jmr", "jmrx"}:
@@ -7452,21 +8274,23 @@ class NWO_OT_ImportFromDrop(bpy.types.Operator):
                             
             elif self.import_type == 'cinematic':
                 global cinematic_scene_items
+                zone_set_items = {}
+                sky_items = []
                 with NativeCinematicTag(path=self.filepath) as cinematic:
                     cinematic_scene_items = []
-                    scenario_path, _ = cinematic.scenario_reference()
+                    environment = cinematic.resolve_environment()
                     for cin_scene_path, _ in cinematic.scene_references():
                         if cinematic.path_exists(cin_scene_path):
                             cinematic_scene_items.append(cin_scene_path.RelativePathWithExtension)
                     
-                    if cinematic.path_exists(scenario_path):
-                        with TagDocument(scenario_path.Filename, tags_root=cinematic.tags_root,
-                                         game=cinematic.game, must_exist=True) as scenario:
-                            sky_items = []
-                            for element in scenario.block(scenario.tag.root(), 'skies'):
-                                sky = scenario.reference(element, 'sky')
-                                if sky and Path(sky.Filename).exists():
-                                    sky_items.append(sky.RelativePathWithExtension)
+                    if environment.scenario:
+                        with ScenarioMetadataTag(path=environment.scenario) as scenario:
+                            zone_set_items = scenario.get_zone_sets_dict()
+                            self.has_zone_sets = bool(zone_set_items)
+                            sky_items = scenario.get_sky_paths()
+                    cinematic_count = sum(Path(file.name).suffix.lower() == '.cinematic' for file in self.files)
+                    self.tag_zone_set = (environment.zone_set
+                        if cinematic_count <= 1 and environment.zone_set in zone_set_items else 'automatic_zone_set')
                         
             elif self.import_type == 'decorator_set':
                 global decorator_type_items
@@ -7492,6 +8316,8 @@ class NWO_OT_ImportFromDrop(bpy.types.Operator):
                         project = utils.get_project(scene_nwo.scene_project)
                         try:
                             object_path = resolve_ai_import(object_path, project.tags_directory, project.game).unit.Filename
+                            if project.game in LEGACY_GAMES:
+                                self.biped_controller_default = default_biped_controller_for_import(object_path)
                         except (ValueError, FileNotFoundError) as error:
                             self.report({'WARNING'}, str(error))
                             utils.clear_external_project()
@@ -7556,7 +8382,7 @@ class NWO_OT_ImportFromDrop(bpy.types.Operator):
             case "model" | "actor" | "actor_variant" | "character" | "biped" | "crate" | "creature" | "device_control" | "device_dispenser" | "effect_scenery" | "equipment" | "giant" | "device_machine" | "projectile" | "scenery" | "spawner" | "sound_scenery" | "device_terminal" | "vehicle" | "weapon":
                 if self.place_at_mouse:
                     draw_import_mesh_options(self, layout)
-                    if self.has_variants or self.has_permutations:
+                    if self.has_variants or self.has_permutations or mcc_customization_supported(self):
                         draw_model_source_options(
                             self, layout, corinth, self.has_variants, self.has_variants,
                             show_permutation=self.has_permutations)
@@ -7567,7 +8393,7 @@ class NWO_OT_ImportFromDrop(bpy.types.Operator):
                         layout,
                         corinth,
                         show_template=True,
-                        show_source=self.has_variants or self.has_permutations,
+                        show_source=self.has_variants or self.has_permutations or mcc_customization_supported(self),
                         has_variants=self.has_variants,
                         has_permutations=self.has_permutations,
                         show_fp_arms=self.import_type == "weapon",
@@ -7599,6 +8425,7 @@ class NWO_OT_ImportFromDrop(bpy.types.Operator):
                 core_column, viewing_column = import_options_columns(layout)
                 core = import_options_box(core_column, 'Core')
                 draw_import_mesh_options(self, core)
+                draw_biped_controller_option(self, core)
                 draw_material_import_options(self, viewing_column)
             case "scenario":
                 draw_scenario_import_sections(
@@ -7638,16 +8465,20 @@ class NWO_OT_ImportFromDrop(bpy.types.Operator):
                 core = import_options_box(core_column, 'Core')
                 draw_import_mesh_options(self, core)
                 core.row(align=True).prop(self, "legacy_type", expand=True)
+                draw_biped_controller_option(self, core)
                 draw_material_import_options(self, viewing_column)
             case 'particle_model' | 'polyart_asset' | 'structure_design' | 'scenario_structure_lighting_info':
                 core_column, viewing_column = import_options_columns(layout)
                 core = import_options_box(core_column, 'Core')
                 draw_import_mesh_options(self, core)
+                if self.import_type == 'polyart_asset':
+                    core.prop(self, 'setup_as_asset', text='Set Up Scene as Export Asset')
                 draw_material_import_options(self, viewing_column)
             case "jmm" | "jma" | "jmt" | "jmz" | "jmv" | "jmw" | "jmo" | "jmr" | "jmrx":
                 animation = import_options_box(layout, 'Animations')
                 animation.prop(self, "generate_frames")
                 draw_animation_conversions(self, animation, enabled=True)
+                draw_biped_controller_option(self, animation)
             case _:
                 draw_import_mesh_options(self, import_options_box(layout, 'Core'))
 
@@ -7808,6 +8639,12 @@ class NWO_OT_ImportShader(bpy.types.Operator):
         options={"HIDDEN"},
     )
 
+    use_mips: bpy.props.BoolProperty(
+        name="Use MIPs",
+        description="Use authored bitmap MIP levels for material previews. Disable to use only the original texture samples",
+        default=True,
+    )
+
     build_materials_for_project: bpy.props.BoolProperty(
         name="Build Materials for Current Project",
         description="Use the current project's game nodes and convert packed bitmap channels where possible",
@@ -7830,11 +8667,12 @@ class NWO_OT_ImportShader(bpy.types.Operator):
             return {'CANCELLED'}
         mat = bpy.data.materials.new(str(Path(self.filepath).with_suffix("").name))
         try:
-            shader_path = utils.relative_path(self.filepath)
-            mat.name = utils.imported_material_name(mat.name)
-            mat.nwo['shader_path'] = shader_path
-            tag_to_nodes(utils.is_corinth(context), mat, shader_path,
-                         target_game=project.game if self.build_materials_for_project and project else None)
+            with import_mips(self.use_mips):
+                shader_path = utils.relative_path(self.filepath)
+                mat.name = utils.imported_material_name(mat.name)
+                mat.nwo['shader_path'] = shader_path
+                tag_to_nodes(utils.is_corinth(context), mat, shader_path,
+                             target_game=project.game if self.build_materials_for_project and project else None)
         finally:
             utils.clear_external_project()
         
@@ -7886,6 +8724,7 @@ class NWO_OT_ImportShader(bpy.types.Operator):
         project = utils.get_project(use_external=False)
         row.enabled = project is not None and project.game != 'halo2'
         row.prop(self, 'build_materials_for_project')
+        layout.prop(self, "use_mips")
     
 class NWO_FH_ImportShaderAsMaterial(bpy.types.FileHandler):
     bl_idname = "NWO_FH_ImportShaderAsMaterial"
@@ -7897,13 +8736,16 @@ class NWO_FH_ImportShaderAsMaterial(bpy.types.FileHandler):
     def poll_drop(cls, context):
         return (context.area and context.area.type in {'NODE_EDITOR', 'VIEW_3D', 'PROPERTIES'})
     
-def merge_collection(collection: bpy.types.Collection, suffix="Marker"):
-    """Reduces a collection down to just the meshes. Clearing markers and armatures"""
+def merge_collection(collection: bpy.types.Collection, suffix="Marker", *, keep_pose=False):
+    """Collect preview meshes/lights, retaining rig dependencies for saved poses."""
     # utils.deselect_all_objects()
     # any_parents = False
     # to_remove_objects = []
     # to_remove_data = []
     allowed_types = {'MESH', 'LIGHT'}
+    if keep_pose:
+        # Keep pose and attachment dependencies evaluated after unlinking the source.
+        allowed_types.update({'ARMATURE', 'EMPTY'})
     merged_collection = bpy.data.collections.new(f"{collection.name} {suffix}")
     # if keep_armature:
     #     allowed_types.add('ARMATURE')
@@ -7937,8 +8779,17 @@ def merge_collection(collection: bpy.types.Collection, suffix="Marker"):
         bpy.data.collections.remove(child)
         
 def setup_materials(context: bpy.types.Context, importer: NWOImporter, starting_materials, imported_objects: list[bpy.types.Object], build_materials: bool, always_extract_bitmaps=False, emissive_meshes=None):
+    # Helper regions always need their display material, including source
+    # imports with empty slots and imports with shader generation disabled.
+    region_meshes = {ob.data for ob in imported_objects if ob.type == 'MESH'
+                     and ob.data.nwo.mesh_type == '_connected_geometry_mesh_type_lightmap_region'}
+    for mesh in region_meshes:
+        apply_props_material_data(mesh, 'LightmapRegion')
+        mesh.polygons.foreach_set('material_index', [0] * len(mesh.polygons))
     starting_materials = starting_materials if isinstance(starting_materials, set) else set(starting_materials)
-    new_materials = [mat for mat in bpy.data.materials if mat not in starting_materials]
+    # Decorator previews own their bitmap-based materials outside shader tag lookup.
+    new_materials = [mat for mat in bpy.data.materials
+                     if mat not in starting_materials and DECORATOR_PREVIEW_MATERIAL_KEY not in mat]
     source_project = utils.get_project(importer.scene_nwo.scene_project)
     for mat in new_materials:
         mat.name = utils.imported_material_name(mat.name, source_project)
@@ -7961,22 +8812,17 @@ def setup_materials(context: bpy.types.Context, importer: NWOImporter, starting_
             find_shaders(new_materials)
                 
     if build_materials:
-        validated_funcs = set()
-        if utils.is_corinth(context):
-            print('Building Blender materials from material tags')
-        else:
-            print('Building Blender materials from shader tags')
-
         processed_shader_paths = {}
-        
-        for mat in new_materials:
+        material_count = len(new_materials)
+        for index, mat in enumerate(new_materials):
+            foundry_output.operation_progress(index, material_count)
             if not mat.users:
                 bpy.data.materials.remove(mat)
                 continue
             shader_path = mat.nwo.shader_path
             if shader_path:
                 shader_key = (shader_path, mat.get('halo1_decal_bitmap_index'),
-                              mat.get('halo1_shader_permutation'))
+                              mat.get('halo1_shader_permutation'), mat.get('foundry_mcc_material_override'))
                 existing_mat = processed_shader_paths.get(shader_key)
                 if existing_mat is None:
                     result = tag_to_nodes(
@@ -8012,37 +8858,73 @@ def setup_materials(context: bpy.types.Context, importer: NWOImporter, starting_
                     mat.nwo.material_shader = ''
                     for node in mat.node_tree.nodes:
                         if node.type == 'GROUP' and node.node_tree is not None:
-                            family = node.node_tree.name.partition('.')[2]
+                            family = node.node_tree.name.partition('.')[2].partition('.')[0]
                             if family in {'shader', 'shader_custom', 'shader_decal', 'shader_foliage',
                                           'shader_glass', 'shader_halogram', 'shader_terrain'}:
                                 mat.nwo.set_shader_type('.' + family, importer.target_game)
                                 break
         
+        if material_count:
+            foundry_output.operation_progress(material_count, material_count)
+
         # Geometry and cached shader copies now exist. Resolve water UV names
         # before binding object drivers, including reused water materials.
         from ..tags.water_coordinates import bind_water_materials
         bind_water_materials({ob.data for ob in imported_objects if ob.type == 'MESH'})
 
-        for ob in imported_objects:
-            for slot_index, slot in enumerate(ob.material_slots):
-                if slot.material:
-                    bind_sequence_drivers(context.scene, ob, slot_index)
-                    functions = slot.material.nwo.game_functions.split(",") if slot.material.nwo.game_functions.strip(" ,") else []
-                    if slot.material.nwo.object_functions.strip(" ,"):
-                        validated_funcs.update(slot.material.nwo.object_functions.split(","))
-                    if functions:
-                        for func in functions:
-                            if not func.startswith(ammo_names) and not func.startswith(tether_name):
-                                add_function(context.scene, func, func, ob, ob.parent)
-        
-        bind_object_shader_functions(context.scene, importer.obs_for_props,
-                                     validated_funcs, importer.game)
-                            
-        for attachment in importer.attachments:
-            attach_arm = attachment.armature
-            for func in attachment.function_names:
-                for ao in attachment.objects:
-                    add_function(context.scene, func, func, ao, attach_arm)
+    material_consumers = {}
+    rig_functions = defaultdict(set)
+    aliases_by_functions = {}
+
+    def aliases_for(functions, owner):
+        if not functions or owner is None or owner.type != 'ARMATURE':
+            return {}
+        key = id(functions)
+        if key not in aliases_by_functions:
+            aliases_by_functions[key] = builtin_function_aliases(context.scene, functions)
+        return aliases_by_functions[key]
+
+    for ob in imported_objects:
+        functions = importer.obs_for_props.get(ob, {})
+        if ob.type == 'ARMATURE':
+            if functions:
+                add_object_functions(context.scene, ob, None, functions, functions.keys(),
+                                     aliases_for(functions, ob))
+            continue
+        slots = [(index, slot.material) for index, slot in enumerate(ob.material_slots)
+                 if slot.material is not None and slot.material.node_tree is not None]
+        required = {name.strip() for _, material in slots
+                    for names in (material.nwo.game_functions, material.nwo.object_functions)
+                    for name in names.split(',') if name.strip()}
+        render_mesh = ob.type == 'MESH' and (
+            ob in importer.obs_for_props or ob.data.nwo.mesh_type == '_connected_geometry_mesh_type_default')
+        rig = utils.ultimate_armature_parent(ob) if render_mesh else None
+        if rig is not None:
+            rig_functions[rig].update(required)
+        material_consumers[ob] = slots, required, functions, rig
+
+    for ob, (slots, required, functions, rig) in material_consumers.items():
+        owner = rig if rig is not None else ob.parent
+        if rig is not None:
+            # Every render mesh shares the rig controls, including meshes
+            # whose current shaders do not use a particular function.
+            required.update(rig_functions[rig])
+            rig_definitions = importer.obs_for_props.get(rig, {})
+            required.update(rig_definitions)
+            functions = functions or rig_definitions
+        required.update(functions)
+        aliases = aliases_for(functions, owner)
+        if required:
+            add_object_functions(context.scene, ob, owner, functions, required, aliases)
+        for index, _ in slots:
+            bind_sequence_drivers(context.scene, ob, index, owner, aliases)
+
+    for attachment in importer.attachments:
+        if attachment.function_names:
+            for ob in attachment.objects:
+                add_object_functions(context.scene, ob, attachment.armature,
+                                     attachment.object_functions, attachment.function_names,
+                                     aliases_for(attachment.object_functions, attachment.armature))
                         
     if build_materials:
         # Shader building only updates materials. Resolve mesh face properties
@@ -8075,10 +8957,98 @@ def setup_materials(context: bpy.types.Context, importer: NWOImporter, starting_
                     layout_nodes(mat.node_tree)
 
 
+def import_game_instance_geometry(context, ob, *, use_mips=True, build_blender_materials=True,
+                                  always_extract_bitmaps=False, decorator_lod=1, permutations=(),
+                                  decorator_surface=None):
+    """Attach a cached render preview to a game instance marker or decorator cloud."""
+    is_cloud = utils.is_decorator_cloud(ob)
+    tag_path_rel = utils.relative_path(ob.nwo.marker_game_instance_tag_name)
+    tag_path_full = Path(utils.get_tags_path(), tag_path_rel)
+    variant = ob.nwo.marker_game_instance_tag_variant_name.lower()
+    if not tag_path_full.is_file():
+        raise ValueError(f'Tag does not exist: {tag_path_full}')
+
+    importer = NWOImporter(context)
+    if ob.get('foundry_mcc_customization') and player_character(tag_path_full, importer.game) and not permutations:
+        importer.mcc_interface = json.loads(ob['foundry_mcc_customization'])
+        importer.mcc_signature = customization_signature(importer.mcc_interface)
+    tag_suffix = tag_path_full.suffix.lower()
+    preview_variant = f'{variant}:sprite:{ob.nwo.detail_object_sprite_index}' if tag_suffix == '.detail_object_collection' else variant
+    preview_lod = decorator_lod if tag_suffix == '.decorator_set' else None
+    preview_materials = build_blender_materials if preview_lod is not None and importer.game == 'reach' else None
+    collection = importer.get_cached_game_object_collection(tag_path_rel, preview_variant, permutations=permutations,
+                                                            customization=importer.mcc_signature, decorator_lod=preview_lod,
+                                                            decorator_materials=preview_materials)
+    if is_cloud and collection is not None and not collection.all_objects:
+        collection = None
+
+    with read_only_tags(), import_mips(use_mips):
+        if collection is not None:
+            if preview_materials and always_extract_bitmaps:
+                importer.refresh_decorator_preview_bitmap(tag_path_rel)
+        else:
+            starting_objects, starting_collections = set(bpy.data.objects), set(bpy.data.collections)
+            starting_materials, starting_meshes = set(bpy.data.materials), set(bpy.data.meshes)
+            if is_cloud:
+                selected_objects = set(context.selected_objects)
+                active_object = context.view_layer.objects.active
+            try:
+                suffix = 'Marker'
+                if tag_suffix == '.prefab':
+                    suffix = 'Prefab'
+                    collection = importer.import_prefab(ob)
+                elif tag_suffix in {'.decorator_set', '.detail_object_collection'}:
+                    suffix = 'Decorator'
+                    collection = importer.import_decorator_set(ob, build_blender_materials, always_extract_bitmaps,
+                        single_type=ob.nwo.marker_game_instance_tag_variant_name, lod=decorator_lod, only_single_type=True,
+                        sprite_index=ob.nwo.detail_object_sprite_index if tag_suffix == '.detail_object_collection' else None)
+                else:
+                    collection = importer.import_object(ob, None, region_permutations=permutations)
+                if collection is None:
+                    raise ValueError(f'No model tag for game object: {tag_path_rel}')
+
+                merged = merge_collection(collection, suffix=suffix)
+                if is_cloud and not merged.all_objects:
+                    raise ValueError('The selected decorator type has no preview geometry')
+                context.scene.collection.children.unlink(collection)
+                setup_materials(context, importer, starting_materials, merged.all_objects,
+                                build_blender_materials, always_extract_bitmaps)
+                set_imported_face_prop_colors(starting_meshes)
+                collection = importer.cache_game_object_collection(merged, tag_path_rel, preview_variant, permutations=permutations,
+                                                                    customization=importer.mcc_signature, decorator_lod=preview_lod,
+                                                                    decorator_materials=preview_materials)
+            except Exception:
+                # An unsuccessful preview must not leave loose imported geometry
+                # in the scene or disturb another marker's cached collection.
+                bpy.data.batch_remove((set(bpy.data.objects) - starting_objects)
+                                      | (set(bpy.data.collections) - starting_collections))
+                raise
+            finally:
+                if is_cloud:
+                    current_selection = set(context.selected_objects)
+                    for selected in current_selection - selected_objects:
+                        selected.select_set(False)
+                    for selected in selected_objects - current_selection:
+                        selected.select_set(True)
+                    context.view_layer.objects.active = active_object
+
+    if is_cloud:
+        if add_decorator_cloud_instancer(ob, collection, surface=decorator_surface) is None:
+            raise ValueError('The Instanced Decorators node group is unavailable')
+        return collection
+
+    ob.instance_type = 'COLLECTION'
+    ob.instance_collection = collection
+    ob.nwo.marker_instance = True
+    ob.select_set(True)
+    context.view_layer.objects.active = ob
+    return collection
+
+
 class NWO_ImportGameInstanceTag(bpy.types.Operator):
     bl_idname = "nwo.import_game_instance_tag"
     bl_label = "Import Game Tag"
-    bl_description = "Imports the tag referenced by this game instance marker and sets as the visual representation for the marker"
+    bl_description = "Import the referenced model for this game instance marker or decorator cloud"
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
@@ -8086,22 +9056,22 @@ class NWO_ImportGameInstanceTag(bpy.types.Operator):
         if not utils.poll_project(cls):
             return False
         ob = context.object
-        if ob is None or ob.type != 'EMPTY':
-            return False
-        
-        if not ob.nwo.marker_game_instance_tag_name.strip():
-            return False
-        
-        suffix = Path(ob.nwo.marker_game_instance_tag_name).suffix.lower()
-        
-        return suffix == ".prefab" or suffix or '.decorator_set' in suffix in OBJECT_TAG_EXTS
-    
+        if utils.is_decorator_cloud(ob):
+            return context.mode == 'OBJECT' and ob.is_editable
+        return ob is not None and ob.type == 'EMPTY' and bool(Path(ob.nwo.marker_game_instance_tag_name).suffix)
+
     always_extract_bitmaps: bpy.props.BoolProperty(
         name="Always Extract Bitmaps",
         description="By default existing tiff files will be used for shaders. Checking this option means the bitmaps will always be re-extracted regardless if they exist or not",
         options=set(),
     )
     
+    use_mips: bpy.props.BoolProperty(
+        name="Use MIPs",
+        description="Use authored bitmap MIP levels for material previews. Disable to use only the original texture samples",
+        default=True,
+    )
+
     build_blender_materials: bpy.props.BoolProperty(
         name="Generate Materials",
         description="Builds Blender material nodes for materials based off their shader/material tags (if found)",
@@ -8122,51 +9092,13 @@ class NWO_ImportGameInstanceTag(bpy.types.Operator):
     def execute(self, context):
         if not utils.require_project(self):
             return {'CANCELLED'}
-        ob = context.object
-        scene_nwo = utils.get_scene_props()
-        tag_path = ob.nwo.marker_game_instance_tag_name
-        variant = ob.nwo.marker_game_instance_tag_variant_name.lower()
-        
-        tag_path_rel = utils.relative_path(tag_path)
-        tag_path_full = Path(utils.get_tags_path(), tag_path_rel)
-        
-        if not tag_path_full.exists():
-            self.report({'WARNING'}, f"Tag does not exist: {tag_path_full}")
+        try:
+            import_game_instance_geometry(context, context.object, use_mips=self.use_mips,
+                build_blender_materials=self.build_blender_materials,
+                always_extract_bitmaps=self.always_extract_bitmaps, decorator_lod=int(self.decorator_lod))
+        except ValueError as exc:
+            self.report({'WARNING'}, str(exc))
             return {'CANCELLED'}
-        
-        importer = NWOImporter(context)
-        collection = importer.get_cached_game_object_collection(tag_path_rel, variant)
-        if collection is None:
-            starting_materials = set(bpy.data.materials)
-            starting_meshes = set(bpy.data.meshes)
-            
-            suffix = "Marker"
-            if tag_path_full.suffix.lower() == ".prefab":
-                suffix = "Prefab"
-                collection = importer.import_prefab(ob)
-            elif tag_path_full.suffix.lower() == ".decorator_set":
-                suffix = "Decorator"
-                collection = importer.import_decorator_set(ob, self.build_blender_materials, self.always_extract_bitmaps, single_type=variant, lod=int(self.decorator_lod), only_single_type=True)
-            else:
-                collection = importer.import_object(ob, None)
-            if collection is None:
-                self.report({'WARNING'}, f"No model tag for game object: {tag_path_rel}")
-                return {'CANCELLED'}
-            
-            merged_collection = merge_collection(collection, suffix=suffix)
-            context.scene.collection.children.unlink(collection)
-            collection = importer.cache_game_object_collection(merged_collection, tag_path_rel, variant)
-            
-            setup_materials(context, importer, starting_materials, collection.all_objects, self.build_blender_materials, self.always_extract_bitmaps)
-            set_imported_face_prop_colors(starting_meshes)
-            
-        ob.instance_type = 'COLLECTION'
-        ob.instance_collection = collection
-        ob.nwo.marker_instance = True
-        
-        ob.select_set(True)
-        context.view_layer.objects.active = ob
-        
         return {"FINISHED"}
     
     def draw(self, context):
@@ -8174,6 +9106,9 @@ class NWO_ImportGameInstanceTag(bpy.types.Operator):
         layout.use_property_split = False
         layout.use_property_decorate = False
         layout.prop(self, "build_blender_materials")
+        row = layout.row()
+        row.enabled = self.build_blender_materials
+        row.prop(self, "use_mips")
         layout.prop(self, "always_extract_bitmaps")
         if context.object.nwo.marker_game_instance_tag_name.lower().endswith(".decorator_set"):
             layout.prop(self, "decorator_lod")

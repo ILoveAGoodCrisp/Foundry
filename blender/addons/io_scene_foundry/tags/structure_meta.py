@@ -1,5 +1,6 @@
 
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 import bpy
@@ -10,8 +11,100 @@ from .blender import BlenderTag
 from ..tags.metadata import rgba
 from .. import utils
 from .. import import_transform
+from ..game_instance import game_instance_tag_id
 
-class StructureMetaTag(BlenderTag, TagDocument):
+@dataclass(frozen=True)
+class StructureMarker:
+    name: str
+    position: tuple[float, float, float]
+    rotation: tuple[float, float, float, float]
+    reference: str
+
+
+@dataclass(frozen=True)
+class EffectMarker(StructureMarker):
+    pass
+
+
+@dataclass(frozen=True)
+class LightConeMarker(StructureMarker):
+    length: float
+    width: float
+    intensity: float
+    color: tuple[float, float, float, float]
+    curve: str
+
+
+@dataclass(frozen=True)
+class GameInstanceMarker(StructureMarker):
+    scale: float
+    variant: str
+    scripts: bool
+
+
+def _string_id(name):
+    # Tool folds ASCII case and replaces spaces and hyphens.
+    return name.translate(str.maketrans('ABCDEFGHIJKLMNOPQRSTUVWXYZ -', 'abcdefghijklmnopqrstuvwxyz__'))
+
+
+class StructureMetaDocument(TagDocument):
+    tag_ext = 'structure_meta'
+
+    def replace_markers(self, markers):
+        root = self.tag.root()
+        blocks = [self.block(root, name) for name in ('Effects markers', 'Light Cones', 'Object Palette', 'Objects')]
+        effects, cones, palette, objects = blocks
+        changed = bool(markers) or any(len(block) for block in blocks)
+        if not changed:
+            return 0
+        for block in blocks:
+            block.clear()
+        palette_indices = {}
+        for marker in markers:
+            name = marker.name.encode('utf-8')[:31].decode('utf-8', errors='ignore')
+            if isinstance(marker, GameInstanceMarker):
+                path = Path(marker.reference)
+                if path not in palette_indices:
+                    index = palette_indices[path] = palette.add()
+                    entry = palette[index]
+                    self.set_reference(entry, 'definition', path)
+                    self.set_reference(entry, 'model', path.with_suffix('.render_model'))
+                index = palette_indices[path]
+                row = objects[objects.add()]
+                self._write_transform(row, marker, 'translation')
+                self.required_field(row, 'name').set(name)
+                self.required_field(row, 'palette_index').set(index)
+                self.required_field(row, 'scale').set(marker.scale)
+                self.required_field(row, 'flags').set_flag('scripts always run', marker.scripts)
+                self.required_field(row, 'unique id').set(game_instance_tag_id(marker.name))
+                self.required_field(row, 'exported object type').set(self.value(palette[index], 'definition')[0])
+                self.required_field(row, 'scenario object name').set(_string_id(marker.name))
+                self.required_field(row, 'variant name').set(_string_id(marker.variant))
+            else:
+                block = cones if isinstance(marker, LightConeMarker) else effects
+                row = block[block.add()]
+                self._write_transform(row, marker, 'position')
+                self.required_field(row, 'marker name').set(name)
+                if isinstance(marker, LightConeMarker):
+                    for field in ('length', 'width', 'intensity'):
+                        self.required_field(row, field).set(getattr(marker, field))
+                    color = self.required_field(row, 'light color')
+                    color.set(type(color.value)(*marker.color))
+                    self.set_reference(row, 'light cone tag', marker.reference or None)
+                    self.set_reference(row, 'intensity curve', marker.curve or None)
+                else:
+                    self.set_reference(row, 'optional attached effect', marker.reference or None)
+        self.tag_has_changes = True
+        return len(markers)
+
+    def _write_transform(self, row, marker, position_name):
+        position = self.required_field(row, position_name)
+        position.set(type(position.value)(*marker.position))
+        rotation = self.required_field(row, 'rotation')
+        rotation.set(type(rotation.value)(*marker.rotation))
+
+
+class StructureMetaTag(BlenderTag, StructureMetaDocument):
     tag_ext = 'structure_meta'
     
     def __init__(self, path='', **kwargs):

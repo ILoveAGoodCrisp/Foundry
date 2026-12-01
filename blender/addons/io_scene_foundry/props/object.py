@@ -6,8 +6,12 @@ import bpy
 from functools import lru_cache
 
 from ..constants import face_prop_descriptions
+from ..animation_events import (CINEMATIC_ANIMATION_EVENT_TYPES, EVENT_TYPE_OBJECT_FUNCTION,
+                                OBJECT_FUNCTION_ITEMS, WRINKLE_FACE_REGIONS)
+from ..game_capabilities import ANIMATION_EVENT_ITEMS
 
 from .. import utils
+from ..tags.scenario_cubemaps import RESOLUTIONS as CUBEMAP_RESOLUTIONS
 from ..tags.scenario_markers import enum_options
 
 
@@ -143,7 +147,22 @@ class NWO_CinematicLightingTemplate(bpy.types.PropertyGroup):
     lighting: bpy.props.StringProperty(name="Lighting Template", update=clean_lighting_path)
     marker: bpy.props.StringProperty(name="Marker")
     persist: bpy.props.BoolProperty(name="Persist Across Shots")
+    source_data: bpy.props.StringProperty(
+        name="Original Cinematic Lighting", options={'HIDDEN'},
+        description="Versioned source lighting parameters retained for future export",
+    )
+    preview_rig: bpy.props.PointerProperty(name="Lighting Preview Rig", type=bpy.types.Object)
     
+class NWO_AuthoredCinematicLighting(bpy.types.PropertyGroup):
+    scene: bpy.props.PointerProperty(name="Scene", type=bpy.types.Scene)
+    shot: bpy.props.IntProperty(name="Shot", default=1, min=1, max=64)
+    persist: bpy.props.BoolProperty(name="Persist Across Shots", default=True)
+    marker: bpy.props.StringProperty(name="Lighting Marker")
+    settings: bpy.props.StringProperty(options={'HIDDEN'})
+    source_data: bpy.props.StringProperty(name="Native Lighting Settings", options={'HIDDEN'})
+    preview_rig: bpy.props.PointerProperty(type=bpy.types.Object)
+
+
 cin_shot_options = [
     ('DEFAULT', "Default", "Enables this setting for the current shot only"),
     ('CLEAR', "Clear", "Clear settings that have persisted across shots"),
@@ -152,7 +171,130 @@ cin_shot_options = [
 
 # OBJECT PROPERTIES
 # ----------------------------------------------------------
+class NWO_CinematicAnimationEvent(bpy.types.PropertyGroup):
+    shot: bpy.props.IntProperty(
+        name="Shot", min=1, max=64, default=1, options=set(),
+        description="Shot whose actor animation graph clip receives this event",
+    )
+    event_type: bpy.props.EnumProperty(
+        name="Type", options=set(), default=EVENT_TYPE_OBJECT_FUNCTION,
+        items=[item for item in ANIMATION_EVENT_ITEMS if item[0] in CINEMATIC_ANIMATION_EVENT_TYPES],
+    )
+    object_function_name: bpy.props.EnumProperty(
+        name="Object Function", options=set(), items=OBJECT_FUNCTION_ITEMS,
+    )
+    object_function_custom_name: bpy.props.StringProperty(name="Function Name", options=set())
+    wrinkle_map_face_region: bpy.props.EnumProperty(
+        name="Face Region", options=set(), items=[(name, name, '') for name in WRINKLE_FACE_REGIONS],
+    )
+    use_frame_range: bpy.props.BoolProperty(name="Limit to Frame Range", options=set())
+    frame_start: bpy.props.IntProperty(name="Start Offset", min=0, options=set(),
+                                        description="First frame of the event, relative to the start of the shot")
+    frame_end: bpy.props.IntProperty(name="End Offset", min=0, options=set(),
+                                      description="Last frame of the event, relative to the start of the shot")
+
+
+class NWO_CinematicScreenEffect(bpy.types.PropertyGroup):
+    def clean_tag_path(self, context):
+        self["screen_effect"] = utils.clean_tag_path(self["screen_effect"]).strip('"')
+
+    screen_effect: bpy.props.StringProperty(
+        name="Screen Effect", options=set(), update=clean_tag_path,
+        description="Area screen effect tag to play during this shot",
+    )
+    delay: bpy.props.IntProperty(
+        name="Delay", min=0, options=set(),
+        description="Frames from the start of the shot to the start of the effect",
+    )
+    duration: bpy.props.IntProperty(
+        name="Duration", min=0, options=set(),
+        description="Frames from the start to the end of the effect",
+    )
+    persist: bpy.props.BoolProperty(name="Persist Entire Shot", default=True, options=set())
+
+
+class NWO_CinematicInputConstraint(bpy.types.PropertyGroup):
+    user_input_bounds_t: bpy.props.FloatProperty(name="Look Up Limit", subtype='ANGLE', options=set())
+    user_input_bounds_l: bpy.props.FloatProperty(name="Look Left Limit", subtype='ANGLE', options=set())
+    user_input_bounds_b: bpy.props.FloatProperty(name="Look Down Limit", subtype='ANGLE', options=set())
+    user_input_bounds_r: bpy.props.FloatProperty(name="Look Right Limit", subtype='ANGLE', options=set())
+    user_input_bounds_delay: bpy.props.IntProperty(
+        name="Delay", options=set(), description="Frames from shot start to the constraint",
+    )
+    user_input_bounds_time: bpy.props.IntProperty(
+        name="Duration", options=set(), description="Duration of this constraint in frames",
+    )
+    frictional_force: bpy.props.FloatProperty(
+        name="User Input Friction", options=set(),
+        description="Amount of friction applied when the user attempts to move the camera",
+    )
+
+
+class NWO_CinematicTextureMovie(bpy.types.PropertyGroup):
+    def clean_tag_path(self, context):
+        self["bink_movie"] = utils.clean_tag_path(self["bink_movie"], '.bink').strip('"')
+
+    bink_movie: bpy.props.StringProperty(
+        name="Bink Movie", options=set(), update=clean_tag_path,
+        description="Bink movie tag for this shot cue",
+    )
+    frame_offset: bpy.props.IntProperty(
+        name="Frame Offset", options=set(), description="Frame of this cue relative to the start of the shot",
+    )
+    action: bpy.props.EnumProperty(name="Action", options=set(), items=(
+        ('START', "Start", "Start the texture movie"),
+        ('STOP', "Stop", "Stop the texture movie"),
+    ))
+
+
+class NWO_Halo1ScreenTreatment(bpy.types.PropertyGroup):
+    filter: bpy.props.BoolProperty(name="Screen Filter")
+    tint: bpy.props.BoolProperty(name="Desaturation Tint")
+    convolution: bpy.props.BoolProperty(name="Convolution")
+    video: bpy.props.BoolProperty(name="Video Noise and Overbright")
+    script_value: bpy.props.BoolProperty(name="Screen Effect Script Value")
+    script_screen_light: bpy.props.FloatVectorProperty(size=2, min=0)
+    script_screen_desaturation: bpy.props.FloatVectorProperty(size=2, default=(0, 1), min=0, max=1)
+    script_bool: bpy.props.BoolProperty(name="Additive")
+    filter_time: bpy.props.FloatProperty(name="Filter Duration", min=0, subtype='TIME_ABSOLUTE')
+    script_color: bpy.props.FloatVectorProperty(name="Tint", size=3, default=(1, 1, 1), min=0, max=1, subtype='COLOR')
+    script_screen_modes: bpy.props.IntVectorProperty(size=2, default=(1, 2), min=0, max=3)
+    script_screen_amount: bpy.props.FloatVectorProperty(size=2, default=(0, 10), min=0)
+    convolution_time: bpy.props.FloatProperty(name="Convolution Duration", min=0, subtype='TIME_ABSOLUTE')
+    script_screen_noise: bpy.props.IntProperty(name="Noise Mode", default=1, min=0, max=2)
+    script_screen_overbright: bpy.props.FloatProperty(
+        name="Overbright", description="0 leaves brightness unchanged, 1 doubles it, and 2 quadruples it",
+        min=0, max=2,
+    )
+    value_index: bpy.props.IntProperty(name="Value Index", min=0, max=32767)
+    value: bpy.props.FloatProperty(name="Value")
+
+
+class NWO_CinematicClipSubject(bpy.types.PropertyGroup):
+    def update_actor(self, context):
+        self.actor_name = self.actor.name if self.actor is not None else ""
+
+    actor_name: bpy.props.StringProperty(options={'HIDDEN'})
+    actor: bpy.props.PointerProperty(name="Actor", type=bpy.types.Object, poll=poll_actor, update=update_actor)
+
+
+class NWO_CinematicClipPlane(bpy.types.PropertyGroup):
+    center: bpy.props.FloatVectorProperty(
+        name="Center", size=3, options=set(), description="Plane center in Halo world coordinates",
+    )
+    direction: bpy.props.FloatVectorProperty(
+        name="Direction", size=3, default=(0.0, 0.0, 1.0), options=set(), description="Plane direction in Halo axes",
+    )
+    frame_start: bpy.props.IntProperty(name="Start Offset", options=set())
+    frame_end: bpy.props.IntProperty(name="End Offset", options=set())
+    subjects: bpy.props.CollectionProperty(type=NWO_CinematicClipSubject, options=set())
+
+
 class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
+    biped_controller_bone: bpy.props.StringProperty(
+        name="Biped Controller Bone",
+        description="Bone containing character movement. Legacy exports write it as controller motion and omit it from the model skeleton",
+        options=set())
     scale_model: bpy.props.BoolProperty(options={'HIDDEN'})
     
     export_name: bpy.props.StringProperty(options={'HIDDEN'})
@@ -217,6 +359,16 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
         options=set(),
         description="Ends the screen effect x frames after starting. 0 means this screen effect lasts for the entire shot duration"
     )
+
+    screen_effects: bpy.props.CollectionProperty(type=NWO_CinematicScreenEffect, options=set())
+    active_screen_effect_index: bpy.props.IntProperty(min=0, options={'HIDDEN'})
+    screen_effects_initialized: bpy.props.BoolProperty(options={'HIDDEN'})
+
+    def add_screen_effect(self):
+        self.screen_effects_initialized = True
+        item = self.screen_effects.add()
+        item.name = uuid.uuid4().hex
+        return item
     
     user_input_bounds_t: bpy.props.FloatProperty(
         name="Look Up Limit",
@@ -268,6 +420,39 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
         options=set(),
         description="Amount of friction applied when the user attempts to move the camera"
     )
+
+    input_constraints: bpy.props.CollectionProperty(type=NWO_CinematicInputConstraint, options=set())
+    active_input_constraint_index: bpy.props.IntProperty(min=0, options={'HIDDEN'})
+    input_constraints_initialized: bpy.props.BoolProperty(options={'HIDDEN'})
+
+    def add_input_constraint(self):
+        self.input_constraints_initialized = True
+        item = self.input_constraints.add()
+        item.name = uuid.uuid4().hex
+        return item
+
+    texture_movies: bpy.props.CollectionProperty(type=NWO_CinematicTextureMovie, options=set())
+    active_texture_movie_index: bpy.props.IntProperty(min=0, options={'HIDDEN'})
+
+    def add_texture_movie(self):
+        item = self.texture_movies.add()
+        item.name = uuid.uuid4().hex
+        return item
+
+    cinematic_auto_clip: bpy.props.BoolProperty(
+        name="Use Camera Clipping",
+        description="Use Clip Start and Clip End to generate clipping planes for actors entering those planes",
+        default=True, options=set(),
+    )
+    halo1_screen_treatment: bpy.props.PointerProperty(type=NWO_Halo1ScreenTreatment)
+
+    clip_planes: bpy.props.CollectionProperty(type=NWO_CinematicClipPlane, options=set())
+    active_clip_plane_index: bpy.props.IntProperty(min=0, options={'HIDDEN'})
+
+    def add_clip_plane(self):
+        item = self.clip_planes.add()
+        item.name = uuid.uuid4().hex
+        return item
     
     # CIN ACTOR
     
@@ -288,6 +473,26 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
         options=set()
     )
     
+    cinematic_permutation: bpy.props.StringProperty(
+        name="Cinematic Permutation",
+        description="Halo 1 model permutation to apply when the actor is created",
+        options=set(),
+        override={'LIBRARY_OVERRIDABLE'},
+    )
+
+    # Retain the numbered selection in Blender files authored with older builds.
+    cinematic_permutation_index: bpy.props.IntProperty(
+        min=0, max=32767, default=0,
+        options={'HIDDEN'},
+        override={'LIBRARY_OVERRIDABLE'},
+    )
+
+    @property
+    def cinematic_permutation_selection(self) -> str | int:
+        if self.is_property_set('cinematic_permutation'):
+            return self.cinematic_permutation.strip()
+        return self.cinematic_permutation_index or ''
+
     cinematic_animation_compression: bpy.props.EnumProperty(
         name="Animation compression",
         description="Compression applied to every animation in this actor's exported cinematic graph",
@@ -301,19 +506,31 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
         default='uncompressed',
     )
 
+    cinematic_animation_events: bpy.props.CollectionProperty(type=NWO_CinematicAnimationEvent)
+    active_cinematic_animation_event_index: bpy.props.IntProperty(default=-1, options=set())
+
     cinematic_objectless: bpy.props.BoolProperty(
         name="No Object Tag", description="Retain an imported cinematic actor with no object tag reference",
         options={'HIDDEN'},
     )
 
+    def update_cinematic_lighting(self, context):
+        if (any(row.preview_rig is not None for row in self.cinematic_lighting_templates)
+                or any(row.scene == context.scene and row.preview_rig is not None
+                       for row in self.cinematic_authored_lighting)):
+            from ..ui.panel.cinematic_lighting import refresh_actor_lighting
+            refresh_actor_lighting(context, self.id_data)
+
     cinematic_lighting: bpy.props.EnumProperty(
         name="Cinematic Lighting",
         options=set(),
+        update=update_cinematic_lighting,
         items=[
             ('NONE', "None", "No special cinematic lighting tag is created for this actor"),
             ('PERSIST', "Persist", "One cinematic lighting tag is created for this actor and it persists in each shot the actor is active"),
             ('PER_SHOT', "Per Shot", "A cinematic lighting tag is created per shot for this actor"),
             ('TEMPLATE', "Imported Assignments", "Preserve imported lighting assignments, copying their templates only when destination tags are missing"),
+            ('AUTHORED', "Authored in Blender", "Use the actor's Foundry lighting setups"),
         ]
     )
 
@@ -325,6 +542,7 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
         description="Optional new_cinematic_lighting tag to copy, with its light tags, when creating lighting for this actor",
     )
     cinematic_lighting_templates: bpy.props.CollectionProperty(type=NWO_CinematicLightingTemplate)
+    cinematic_authored_lighting: bpy.props.CollectionProperty(type=NWO_AuthoredCinematicLighting)
     
     cinematic_lighting_marker: bpy.props.StringProperty(
         name="Lighting Marker",
@@ -334,15 +552,33 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
     
     # cinematic flags
     
+    _actor_source_items = (
+        ('CREATE', "Create", "Creates the object from the specified object tag and variant"),
+        ('CREATE_ANEW', "Create from Scenario", "Recreates a named scenario placement for this cinematic"),
+        ('USE', "From Scenario", "Uses a named object already present in the scenario"),
+    )
+
     object_source: bpy.props.EnumProperty( # ignored if actor name is player0, player1, player2, or player3
         name="Actor Source",
         options=set(),
+        description="How the cinematic gets or creates this actor. Scenario sources use the actor name as the scenario object name",
+        items=_actor_source_items,
+    )
+
+    classic_actor_source: bpy.props.EnumProperty(
+        name="Actor Source",
         description="How the cinematic gets or creates this actor",
-        items=[
-            ('CREATE', "Create", "Creates the object from the specified object tag and variant"),
-            ('CREATE_ANEW', "Create from Scenario", "Destroys and creates anew the object from the scenario. This requires that the object exists in the scenario object names block and that the name of the actor matches the scenario object name"),
-            ('USE', "From Scenario", "Uses an existing placed object in the scenario. This requires that the object exists in the scenario object names block and that the name of the actor matches the scenario object name"),
-        ]
+        items=(_actor_source_items[0],
+               ('PLAYER_1', "Player 1", "Use the first player's live biped. Choose a biped tag matching the player's rig"),
+               ('PLAYER_2', "Player 2", "Use the second player's live biped when present"),
+               *_actor_source_items[1:]),
+        options=set(),
+    )
+
+    classic_actor_scenario_name: bpy.props.StringProperty(
+        name="Scenario Object",
+        description="Name in the linked scenario's Object Names block. Leave blank to use the armature name",
+        options=set(),
     )
     
     # placed_manually_in_sapien: bpy.props.BoolProperty(
@@ -607,6 +843,34 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
     )
     
     # ACTOR ATTACHMENTS
+    cinematic_clone_player_weapon: bpy.props.BoolProperty(
+        name="Clone Player Weapon",
+        description="Attach a copy of player one's weapon when this cinematic actor spawns",
+        options=set(),
+        override={'LIBRARY_OVERRIDABLE'},
+    )
+
+    def _search_cinematic_player_weapon_markers(self, _context, text):
+        from ..ui.panel.object import _actor_attachment_marker_items_from_tag_path
+        return [name for name, _, _ in _actor_attachment_marker_items_from_tag_path(self.cinematic_object)
+                if name and text.casefold() in name.casefold()]
+
+    cinematic_player_weapon_marker: bpy.props.StringProperty(
+        name="Actor Marker",
+        description="Marker on the actor to attach the cloned weapon to",
+        default="right_hand",
+        search=_search_cinematic_player_weapon_markers,
+        options=set(),
+        override={'LIBRARY_OVERRIDABLE'},
+    )
+
+    cinematic_player_weapon_child_marker: bpy.props.StringProperty(
+        name="Weapon Marker",
+        description="Marker on the cloned weapon to align to the actor marker. Leave empty to use the weapon origin",
+        options=set(),
+        override={'LIBRARY_OVERRIDABLE'},
+    )
+
     attachments: bpy.props.CollectionProperty(
         type=NWO_ActorAttachmentItems,
         override={'LIBRARY_OVERRIDABLE'},
@@ -746,12 +1010,15 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
         description="BSP tag name for this airprobe; leave empty to use its BSP set assignment",
         override={'LIBRARY_OVERRIDABLE'})
 
-    from .scenario_objects import scenario_object_types
-    scenario_object_type: bpy.props.EnumProperty(name="Object Type", items=scenario_object_types, options=set())
+    from .scenario_objects import scenario_object_types, placement_changed
+    scenario_object_type: bpy.props.EnumProperty(name="Object Type", items=scenario_object_types, options=set(), update=placement_changed)
     scenario_child_scenario: bpy.props.StringProperty(name="Child Scenario", options=set(),
         description="Scenario file name in the asset scenario folder; leave empty to author in the asset scenario")
-    scenario_object_unique_name: bpy.props.BoolProperty(name="Unique Name", default=True, options=set(),
+    scenario_object_unique_name: bpy.props.BoolProperty(name="Unique Name", default=True, options=set(), update=placement_changed,
         description="Use the Blender object name in the scenario object names block, for scripting and attachments")
+    scenario_object_identifier: bpy.props.StringProperty(name="Scenario Object ID", options={'HIDDEN'},
+        description="Preserved scenario placement identity used for unnamed live object sync")
+    scenario_object_source_scenario: bpy.props.StringProperty(name="Source Scenario", options={'HIDDEN'})
     def get_scenario_object_tag(self):
         return self.marker_game_instance_tag_name
     def set_scenario_object_tag(self, value):
@@ -983,10 +1250,29 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
         override={'LIBRARY_OVERRIDABLE'},
     )
     
+    physics_material_name: bpy.props.StringProperty(
+        name="Physics Material",
+        description="Local physics material name. Distinct names can use the same global material and different phantom profiles",
+        options=set(),
+        override={'LIBRARY_OVERRIDABLE'},
+    )
+
+    physics_material_override_global: bpy.props.BoolProperty(
+        name="Override Global Material",
+        description="Use Blender's global material assignment instead of an existing tag or template setting. Editing the global material enables this",
+        options=set(),
+        override={'LIBRARY_OVERRIDABLE'},
+    )
+
+    def global_material_changed(self, context):
+        if self.physics_material_name:
+            self.physics_material_override_global = True
+
     global_material: bpy.props.StringProperty(
         name="Global Material",
         options=set(),
         description="Applies the given global material to this object. This affects the sounds and effects that play when objects interact with this mesh",
+        update=global_material_changed,
         override={'LIBRARY_OVERRIDABLE'},
     )
 
@@ -1008,11 +1294,40 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
         ),
     ]
     poop_lighting_legacy_items = [*poop_lighting_items,
-        ('automatic', 'Automatic', 'Let Tool select the lighting policy for this instance')]
+        ('automatic', 'Automatic', 'Halo 3 MCC Tool selects Per Vertex for Automatic lighting, regardless of instance size')]
+    poop_lighting_halo2_items = [*poop_lighting_items[:2],
+        ('single_probe', 'Single Probe (uses Automatic)',
+         'Halo 2 does not support Single Probe instance lighting. Uses Automatic instead'),
+        ('automatic', 'Automatic', "Halo 2 Tool uses the geometry definition's bounding-sphere radius "
+         '(half the bounding-box diagonal): Per Vertex at or below 0.5 world units (1.524 metres), '
+         'otherwise Per Pixel. Placement scale does not affect the choice')]
+    poop_lighting_halo3odst_items = [*poop_lighting_items,
+        ('automatic', 'Automatic', "Halo 3: ODST Tool uses the geometry definition's mesh radius about its origin: "
+         'Single Probe below 8 world units (24.384 metres), otherwise Per Pixel. '
+         'Placement scale does not affect the choice')]
+    poop_lighting_auto_items = [*poop_lighting_items,
+        ('automatic', 'Automatic', "Foundry chooses at export from the evaluated mesh's radius about its origin, "
+         'including instance placement scale: '
+         'Single Probe below 8 world units (24.384 metres), otherwise Per Pixel')]
 
     def poop_lighting_options(self, context):
-        return (self.poop_lighting_legacy_items if utils.get_game() in {'halo3', 'halo3odst'}
-                else self.poop_lighting_items)
+        game = utils.get_game()
+        if game == 'halo2':
+            return self.poop_lighting_halo2_items
+        if game == 'halo3':
+            return self.poop_lighting_legacy_items
+        if game == 'halo3odst':
+            return self.poop_lighting_halo3odst_items
+        if game in {'reach', 'halo4', 'halo2a'}:
+            return self.poop_lighting_auto_items
+        return self.poop_lighting_items
+
+    def get_poop_lighting(self, value, is_set):
+        # Keep normal RNA storage/reset behavior and saved enum numbers.
+        # Games without Automatic retain their Per Pixel default.
+        if not is_set and utils.get_game() not in {'halo2', 'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'}:
+            return 0
+        return value
 
     # POOP PROPERTIES
     
@@ -1049,8 +1364,9 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
         name="Lighting Policy",
         options=set(),
         description="Determines how this instance is lightmapped",
-        default=0,
+        default=3,
         items=poop_lighting_options,
+        get_transform=get_poop_lighting,
         override={'LIBRARY_OVERRIDABLE'},
     )
     
@@ -1088,6 +1404,26 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
         options=set(),
         description="How this instanced is assessed when the game builds a pathfinding representation of the map",
         items=poop_pathfinding_items,
+        override={'LIBRARY_OVERRIDABLE'},
+    )
+
+    poop_fade_pixels_start: bpy.props.IntProperty(
+        name="Fade Pixels Start",
+        options=set(),
+        description="Screen size in pixels of the instance bounding sphere at which fading starts. Set both fade sizes to 0 to use the BSP defaults",
+        default=0,
+        min=0,
+        max=32767,
+        override={'LIBRARY_OVERRIDABLE'},
+    )
+
+    poop_fade_pixels_end: bpy.props.IntProperty(
+        name="Fade Pixels End",
+        options=set(),
+        description="Screen size in pixels of the instance bounding sphere at which it disappears. Set both fade sizes to 0 to use the BSP defaults",
+        default=0,
+        min=0,
+        max=32767,
         override={'LIBRARY_OVERRIDABLE'},
     )
 
@@ -1459,6 +1795,8 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
         self["marker_game_instance_tag_name"] = utils.clean_tag_path(
             self["marker_game_instance_tag_name"]
         ).strip('"')
+        from .scenario_objects import placement_changed
+        placement_changed(self, context)
 
     marker_game_instance_tag_name: bpy.props.StringProperty(
         name="Marker Game Instance Tag",
@@ -1494,6 +1832,38 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
         description="Decorator set, or Halo 1 detail object collection",
         override={'LIBRARY_OVERRIDABLE'},
     )
+    cinematic_halo1_camera_mode: bpy.props.EnumProperty(
+        name="Camera Mode", description="How Halo 1 plays this shot",
+        items=[('GRAPH', "Exact", "Play the Blender camera animation in game with perfect accuracy, at the cost of being stuck at Halo 1's fixed cinematic focal length"),
+               ('POINTS', "Approximate", "Generate camera points which approximate the Blender camera with the specified accuracy. Allows variable focal length")],
+        default='POINTS', options=set(),
+    )
+    cinematic_camera_point_reduction: bpy.props.FloatProperty(
+        name="Point Reduction",
+        description="Higher values allow more framing and path error to use fewer points. All values favour smooth motion",
+        default=.5, min=0, max=1, subtype='FACTOR', options=set(),
+    )
+
+    cinematic_override_near_clip: bpy.props.BoolProperty(
+        name="Use Camera Near Clip", description="Use the Blender camera's Clip Start for this shot in game",
+        options=set(),
+    )
+    cinematic_override_far_clip: bpy.props.BoolProperty(
+        name="Use Camera Far Clip", description="Use the Blender camera's Clip End for this shot in game",
+        options=set(),
+    )
+
+    cinematic_crossfade_duration: bpy.props.FloatProperty(
+        name="Crossfade to Next Shot",
+        description="Blend this shot into the next camera shot over this many seconds. Set to zero for a cut",
+        default=0, min=0, precision=3, options=set(),
+    )
+    cinematic_crossfade_exponent: bpy.props.FloatProperty(
+        name="Crossfade Exponent",
+        description="Shape of the crossfade. 1 gives a linear blend",
+        default=1, min=0.001, soft_max=4, precision=3, options=set(),
+    )
+
     cinematic_dof_source: bpy.props.EnumProperty(
         name="Depth of Field",
         description="Use Blender's lens model or preserve Halo's authored blur ramps",
@@ -1520,12 +1890,31 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
     )
     decal_force_planar: bpy.props.BoolProperty(name="Force Planar", options=set())
     decal_cull_angle: bpy.props.FloatProperty(name="Cull Angle", min=0, subtype='ANGLE', options=set())
-    decorator_type_index: bpy.props.IntProperty(name="Imported Decorator Type", default=-1, min=-1,
-        options={'HIDDEN'}, description="Disambiguates imported decorator types with identical names")
+    decorator_type_index: bpy.props.IntProperty(name="Decorator Type Index", default=-1, min=-1,
+        options={'HIDDEN'}, description="Identifies the selected or imported decorator type when names are shared")
     cutscene_flag_source_bsp: bpy.props.IntProperty(name="Source BSP", default=-1, min=-1, max=32767, options=set())
+    cutscene_flag_name: bpy.props.StringProperty(name="Flag Name", options=set(),
+        description="Native cutscene flag name; imported entries may share a name. Leave empty to use the object name")
+    cutscene_flag_occurrence: bpy.props.IntProperty(name="Imported Flag Occurrence", default=-1, min=-1,
+        options={'HIDDEN'}, description="Distinguishes imported cutscene flags with the same native name")
+    def update_cubemap_point(self, context):
+        from ..tools.game_view_sapien_cubemaps import changed
+        changed(context.scene)
+
+    cubemap_point_name: bpy.props.StringProperty(name="Cubemap Name", options=set(), update=update_cubemap_point)
+    cubemap_point_resolution: bpy.props.EnumProperty(
+        name="Resolution", items=[(size, size, f'{size} Ã— {size} pixels per face') for size in CUBEMAP_RESOLUTIONS],
+        default='32', options=set(), update=update_cubemap_point)
+    cubemap_point_bsps: bpy.props.StringProperty(
+        name="Manual BSPs", options=set(),
+        description="Comma-separated scenario BSP names or tag paths. Leave empty for automatic selection",
+        update=update_cubemap_point)
+    cubemap_point_index: bpy.props.IntProperty(default=-1, min=-1, options={'HIDDEN'})
+    cubemap_point_references: bpy.props.StringProperty(default='[]', options={'HIDDEN'})
     scenario_editor_folder: bpy.props.StringProperty(name="Editor Folder", options=set(),
         description="Scenario editor folder name or parent/name path; leave empty for no folder")
     player_start_team: bpy.props.IntProperty(name="Team Index", min=0, max=32767, options=set())
+    player_start_bsp: bpy.props.IntProperty(name="BSP Index", default=-1, min=-1, max=32767, options=set())
     player_start_team_designator: bpy.props.EnumProperty(name="Team", items=player_start_enum('team designator'))
     player_start_type_0: bpy.props.EnumProperty(name="Game Type 0", items=player_start_enum('type 0'))
     player_start_type_1: bpy.props.EnumProperty(name="Game Type 1", items=player_start_enum('type 1'))
@@ -1536,9 +1925,14 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
     player_start_spawn_type_2: bpy.props.EnumProperty(name="Spawn Type 2", items=player_start_enum('spawn type 2'))
     player_start_spawn_type_3: bpy.props.EnumProperty(name="Spawn Type 3", items=player_start_enum('spawn type 3'))
     player_start_campaign_player: bpy.props.EnumProperty(name="Campaign Player", items=player_start_enum('campaign player type'))
-    player_start_insertion_point: bpy.props.IntProperty(name="Insertion Point Index", min=-1, max=32767, options=set())
-    player_start_survival: bpy.props.BoolProperty(name="Survival Mode", options=set())
-    player_start_survival_elite: bpy.props.BoolProperty(name="Survival Mode Elite", options=set())
+    def player_start_changed(self, context):
+        if self.id_data.get('foundry_player_start') is not None:
+            from ..tools.scenario.players import changed
+            changed(self, context)
+
+    player_start_insertion_point: bpy.props.IntProperty(name="Insertion Point Index", min=-1, max=32767, options=set(), update=player_start_changed)
+    player_start_survival: bpy.props.BoolProperty(name="Survival Mode", options=set(), update=player_start_changed)
+    player_start_survival_elite: bpy.props.BoolProperty(name="Survival Mode Elite", options=set(), update=player_start_changed)
     camera_point_name: bpy.props.StringProperty(name="Point Name", description="Script name of this camera point; empty uses the camera object name")
     camera_point_type: bpy.props.EnumProperty(name="Camera Point Type", items=camera_point_types)
     # camera_point_edit_as_relative: bpy.props.BoolProperty(name="Edit as Relative", options=set())
@@ -1811,6 +2205,15 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
     
     #####
     
+    marker_scale: bpy.props.FloatProperty(
+        name="Marker Scale",
+        description="Scale stored in Halo 3 render-model markers, multiplied by object scale; independent of display size",
+        default=1.0,
+        min=0.0,
+        options=set(),
+        override={'LIBRARY_OVERRIDABLE'},
+    )
+
     marker_velocity: bpy.props.FloatVectorProperty(
         name="Marker Velocity",
         options=set(),
@@ -1871,6 +2274,14 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
         override={'LIBRARY_OVERRIDABLE'},
     )
 
+    physics_constraint_child_frame: bpy.props.PointerProperty(
+        name="Child Frame",
+        description="Optional independent child-side joint frame. Move or rotate this object to edit the child anchor; leave empty to use the constraint marker for both endpoints",
+        type=bpy.types.Object,
+        poll=lambda self, ob: ob.type == 'EMPTY',
+        override={'LIBRARY_OVERRIDABLE'},
+    )
+
     physics_constraint_type: bpy.props.EnumProperty(
         name="Constraint Type",
         options=set(),
@@ -1915,6 +2326,17 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
         description="Maximum angle of a physics hinge",
         subtype='ANGLE',
         default=radians(180),
+        min=radians(-180),
+        max=radians(180),
+        override={'LIBRARY_OVERRIDABLE'},
+    )
+
+    cone_angle_minimum: bpy.props.FloatProperty(
+        name="Cone Minimum",
+        options=set(),
+        subtype='ANGLE',
+        description="Minimum cone angle for JMS physics constraints",
+        default=0,
         min=radians(-180),
         max=radians(180),
         override={'LIBRARY_OVERRIDABLE'},
@@ -2387,8 +2809,27 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
         update=light_lens_flare_clean_tag_path,
     )
     
+    def get_light_preview_dynamic(self):
+        if self.is_cinematic_light:
+            return 1.0
+        if not self.is_property_set('light_mode'):
+            data = getattr(self.id_data, 'data', None)
+            if isinstance(data, bpy.types.Light) and data.nwo.light_tag_runtime:
+                return 1.0
+        return float(self.light_mode == '_connected_geometry_light_mode_dynamic')
+
+    # Read per instance by the shader so linked data can be used for both a
+    # baked light and a dynamic light without modifying the other instance.
+    light_preview_dynamic: bpy.props.FloatProperty(
+        get=get_light_preview_dynamic, options={'HIDDEN'})
+
+    def update_h4_light_mode(self, context):
+        from ..rendering.corinth_lighting import update_instance
+        update_instance(self.id_data)
+
     light_mode: bpy.props.EnumProperty(
         name="Light Mode",
+        update=update_h4_light_mode,
         options=set(),
         description="Type of light to export. Static and Analytic must be lightmapped to be visible, dynamic is always visible",
         default="_connected_geometry_light_mode_static",
@@ -2409,6 +2850,7 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
     
     is_cinematic_light: bpy.props.BoolProperty(
         name="Cinematic Light",
+        update=update_h4_light_mode,
         description="This light will be exported as cinematic light",
         options=set()
     )

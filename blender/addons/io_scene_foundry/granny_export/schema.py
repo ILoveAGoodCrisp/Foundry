@@ -214,13 +214,16 @@ class SchemaRegistry:
                 child = self.metadata(member.value, (*_active, id(value)))
                 members.append(SchemaMember(member.name, MemberKind.REFERENCE, reference=child.name))
             elif member.kind in (ValueKind.RECORD_ARRAY, ValueKind.VARIANT_ARRAY):
-                # Both use a runtime element type and count. Variant arrays
-                # contain Variant records; record arrays contain homogeneous
-                # dynamic objects. That payload distinction belongs to step 5.
+                # Match GrannyAddDynamicArrayMember: the element type belongs
+                # to the schema, followed by a packed count/pointer payload.
+                # Variant arrays contain Variant records, not a type pointer
+                # in the array header (as VertexData's runtime arrays do).
                 children = tuple(self.metadata(v, (*_active, id(value))) for v in member.value)
                 if member.kind is ValueKind.RECORD_ARRAY and len(set(children)) > 1:
                     raise BinaryWriteError('Record arrays require a homogeneous element schema')
-                members.append(SchemaMember(member.name, MemberKind.REFERENCE_TO_VARIANT_ARRAY))
+                reference = ('Variant' if member.kind is ValueKind.VARIANT_ARRAY
+                             else children[0].name if children else 'Empty')
+                members.append(SchemaMember(member.name, MemberKind.REFERENCE_TO_ARRAY, reference=reference))
             else:
                 raise BinaryWriteError('Unsupported typed metadata member')
         return self.intern(members, label='metadata')

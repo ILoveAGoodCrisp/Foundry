@@ -1,11 +1,136 @@
 """Native decorator source placement writers for Halo 2 and later engines."""
-from collections import defaultdict
-from math import atan2, floor, isfinite, sqrt, tau
+from collections import Counter, defaultdict
+from itertools import product
+from math import atan2, dist, floor, isfinite, sqrt, tau
 from pathlib import Path
 
 from .backend import TagDocument
 from .halo1_detail_objects import signed
 from .scenario_markers import scenario_schema
+
+_REACH_DECORATOR_TYPE_COUNT = 254  # BYTE_MAX-1 in the Reach decorator-set schema.
+
+
+def _decorator_path(path):
+    return path.replace('\\', '/').casefold()
+
+
+def _reach_placement_matches(scenario, group, sets):
+    """Match only unique placements that still have the same position and rotation."""
+    tolerance = 0.0001  # Allow roundoff from the Blender scene transform and quaternion conversion.
+    offsets = tuple(product((-1, 0, 1), repeat=3))
+    previous, nearby = [], defaultdict(list)
+    for source_index, source in enumerate(scenario.block(group, 'sets')):
+        reference = scenario.reference(source, 'decorator set')
+        if reference is None:
+            continue
+        path = _decorator_path(reference.RelativePathWithExtension)
+        for row in scenario.block(source, 'placements'):
+            type_index = int(scenario.value(row, 'type index')) & 0xFF
+            if type_index >= _REACH_DECORATOR_TYPE_COUNT:
+                continue
+            position = tuple(scenario.value(row, 'position').to_array())
+            rotation = tuple(scenario.value(row, 'rotation').to_array())
+            if not all(isfinite(component) for component in (*position, *rotation)):
+                continue
+            cell = tuple(floor(component / tolerance) for component in position)
+            nearby[path, *cell].append((len(previous), type_index, position, rotation))
+            point, normal = row.field('original point'), row.field('original normal')
+            anchor = ((tuple(point.value.to_array()), tuple(normal.value.to_array()))
+                      if point is not None and normal is not None else None)
+            previous.append((source_index, anchor, type_index))
+
+    if not previous:
+        return {}, {}
+
+    def unique_matches(existing, *, same_type):
+        matches, claims = {}, Counter()
+        claimed = set(existing.values())
+        for set_index, record in enumerate(sets):
+            path = _decorator_path(record.definition)
+            for index, placement in enumerate(record.placements):
+                key = set_index, index
+                if key in existing:
+                    continue
+                x, y, z = (floor(component / tolerance) for component in placement.position)
+                opposite = tuple(-component for component in placement.rotation)
+                candidates = []
+                for dx, dy, dz in offsets:
+                    cell = path, x + dx, y + dy, z + dz
+                    for anchor, type_index, position, rotation in nearby.get(cell, ()):
+                        if anchor in claimed or (same_type and type_index != placement.type_index):
+                            continue
+                        if (dist(position, placement.position) <= tolerance
+                                and min(dist(rotation, placement.rotation), dist(rotation, opposite)) <= tolerance):
+                            candidates.append(anchor)
+                claims.update(candidates)
+                if len(candidates) == 1:
+                    matches[key] = candidates[0]
+        return {key: anchor for key, anchor in matches.items() if claims[anchor] == 1}
+
+    exact = unique_matches({}, same_type=True)
+    switched = unique_matches(exact, same_type=False)
+    # A type switch provides an anchor match, while brush remapping uses exact matches.
+    exact_matches = {key: previous[anchor][:2] for key, anchor in exact.items()}
+    switched_anchors = {}
+    for (set_index, index), anchor in switched.items():
+        _, surface, old_type = previous[anchor]
+        if surface is not None and old_type != sets[set_index].placements[index].type_index:
+            switched_anchors[set_index, index] = surface
+    return exact_matches, switched_anchors
+
+
+def _reach_brush_plan(scenario, group, sets, placement_matches):
+    """Resolve brush indices before replacing the set table."""
+    from .scenario import ScenarioDecoratorSet
+
+    rows = scenario.block(group, 'sets')
+    references = [scenario.reference(row, 'decorator set') for row in rows]
+    old_paths = [_decorator_path(ref.RelativePathWithExtension) if ref else '' for ref in references]
+    old_counts = Counter(old_paths)
+    new_slots = defaultdict(list)
+    for index, record in enumerate(sets):
+        new_slots[_decorator_path(record.definition)].append(index)
+
+    brush = group.field('brush')
+    current = brush.as_struct().field('current set') if brush is not None else None
+    palette = group.field('palette')
+    fields = tuple(f'decorator set {slot}' for slot in range(8))
+    palettes = [tuple(scenario.value(row, name) for name in fields)
+                for row in palette.as_block()] if palette is not None else []
+    referenced = {index for row in palettes for index in row}
+    if current is not None:
+        referenced.add(current.value)
+
+    old_to_new, new_to_old = defaultdict(set), defaultdict(set)
+    for (new_index, _), (old_index, _) in placement_matches.items():
+        old_to_new[old_index].add(new_index)
+        new_to_old[new_index].add(old_index)
+
+    remap, retained = {}, []
+    for index in sorted(referenced):
+        if not 0 <= index < len(references) or references[index] is None:
+            continue
+        path = old_paths[index]
+        candidates = new_slots[path]
+        if old_counts[path] == 1 and len(candidates) == 1:
+            remap[index] = candidates[0]
+        elif len(old_to_new[index]) == 1 and len(new_to_old[slot := next(iter(old_to_new[index]))]) == 1:
+            remap[index] = slot
+        else:
+            # The brush still owns this set even when its placements are gone
+            # or its partition cannot be identified in the rebuilt table.
+            ref = references[index]
+            remap[index] = len(sets) + len(retained)
+            retained.append(ScenarioDecoratorSet(ref.RelativePathWithExtension, ref.ShortName, ()))
+
+    return retained, remap.get(current.value, -1) if current is not None else None, [
+        dict(zip(fields, (remap.get(index, -1) for index in row), strict=True)) for row in palettes]
+
+
+def _unit_up(rotation):
+    x, y, z, w = rotation
+    return 2 * (x*z + w*y), 2 * (y*z - w*x), 1 - 2 * (x*x + y*y)
 
 
 def _validate(scenario, sets):
@@ -20,6 +145,8 @@ def _validate(scenario, sets):
                 raise ValueError('Invalid decorator transform or tint')
             if sum(v * v for v in p.rotation) < 1e-12:
                 raise ValueError('Invalid decorator quaternion')
+            if not all(isfinite(v) for value in (p.surface_point, p.surface_normal) if value is not None for v in value):
+                raise ValueError('Invalid decorator surface point or normal')
             if scenario.game in {'halo3', 'halo3odst'} and p.bsp_index != -1 and not 0 <= p.bsp_index < len(scenario.block(scenario.tag.root(), 'structure bsps')):
                 raise ValueError('Invalid decorator editor BSP index')
 
@@ -32,6 +159,7 @@ def replace_decorators(scenario, sets):
         return _replace_halo2(scenario, sets)
     if scenario.game == 'halo1':
         raise ValueError('Halo 1 detail objects belong to the structure BSP')
+    reach = scenario.game == 'reach'
     limits = scenario_schema(scenario.game)['blocks']
     if (len(sets) > limits['decorator_scenario_set_block']['max_count'] or
             any(len(record.placements) > limits['global_decorator_placement_block']['max_count'] for record in sets)):
@@ -39,27 +167,55 @@ def replace_decorators(scenario, sets):
     for record in sets:
         with TagDocument(record.definition, tags_root=scenario.tags_root, game=scenario.game, must_exist=True) as definition:
             count = len(definition.block(definition.tag.root(), 'decorator types'))
+            if reach:
+                count = min(count, _REACH_DECORATOR_TYPE_COUNT)
             if any(not 0 <= p.type_index < count for p in record.placements):
                 raise ValueError(f'{record.definition}: invalid decorator type index')
     root = scenario.tag.root()
     decorators = scenario.block(root, 'decorators')
+    # Fresh exports seed an explicit template before this write. Reading the
+    # destination here also gives existing edits and clears precedence.
+    placement_matches, switched_anchors, current, palettes = {}, {}, None, []
+    if reach and len(decorators):
+        placement_matches, switched_anchors = _reach_placement_matches(scenario, decorators[0], sets)
+        retained, current, palettes = _reach_brush_plan(scenario, decorators[0], sets, placement_matches)
+        sets.extend(retained)
+        if len(sets) > limits['decorator_scenario_set_block']['max_count']:
+            raise ValueError('Too many decorator sets to retain the referenced brush sets')
     if not len(decorators):
         decorators.add()
     def sets_block():
         return scenario.block(scenario.block(root, 'decorators')[0], 'sets')
     sets_block().clear()
-    for record in sets:
+    for record_index, record in enumerate(sets):
         set_index = sets_block().add()
         scenario.set_reference(sets_block()[set_index], 'decorator set', record.definition)
         def placements():
             return scenario.block(sets_block()[set_index], 'placements')
-        for p in record.placements:
+        for point_index, p in enumerate(record.placements):
             index = placements().add()
             row = placements()[index]
             for name, values in (('position', p.position), ('rotation', p.rotation), ('tint color', p.tint)):
                 field = scenario.required_field(row, name)
                 field.set(type(field.value)(*values))
-            for name, value in (('scale', p.scale), ('type index', p.type_index),
+            if reach:
+                key = record_index, point_index
+                _, surface = placement_matches.get(key, (None, None))
+                if (switched_surface := switched_anchors.get(key)) is not None:
+                    point, normal = switched_surface
+                    surface = switched_surface if p.surface_hit_is_fallback else (
+                        p.surface_point if p.surface_point is not None else point,
+                        p.surface_normal if p.surface_normal is not None else normal)
+                if surface is None:
+                    length = sqrt(sum(value * value for value in p.rotation))
+                    surface = (p.surface_point if p.surface_point is not None else p.position,
+                               p.surface_normal if p.surface_normal is not None else
+                               _unit_up(tuple(value / length for value in p.rotation)))
+                for name, values in zip(('original point', 'original normal'), surface, strict=True):
+                    field = row.field(name)
+                    if field is not None:
+                        field.set(type(field.value)(*values))
+            for name, value in (('scale', p.scale), ('type index', signed(p.type_index, 8) if reach else p.type_index),
                                 ('motion scale', p.motion_scale if scenario.game in {'halo4', 'halo2a'} else signed(p.motion_scale, 8)),
                                 ('ground tint', p.ground_tint if scenario.game in {'halo4', 'halo2a'} else signed(p.ground_tint, 8)),
                                 ('cluster index', -1), ('cluster decorator set index', -1),
@@ -67,6 +223,13 @@ def replace_decorators(scenario, sets):
                 field = row.field(name)
                 if field is not None:
                     field.set(value)
+    group = scenario.block(root, 'decorators')[0]
+    if current is not None:
+        scenario.required_field(group.field('brush').as_struct(), 'current set').set(current)
+    if palettes:
+        for row, values in zip(scenario.block(group, 'palette'), palettes, strict=True):
+            for name, value in values.items():
+                scenario.required_field(row, name).set(value)
     scenario.tag_has_changes = True
 
 
@@ -74,7 +237,7 @@ def _packed_rotation(p, bounds):
     x, y, z, w = p.rotation
     length = sqrt(x*x + y*y + z*z + w*w)
     x, y, z, w = (v / length for v in (x, y, z, w))
-    normal = (2*(x*z + w*y), 2*(y*z - w*x), 1 - 2*(x*x + y*y))
+    normal = _unit_up((x, y, z, w))
     nx, ny, nz = normal
     if nz <= -0.999999:
         ax, ay, az, aw = 1., 0., 0., 0.

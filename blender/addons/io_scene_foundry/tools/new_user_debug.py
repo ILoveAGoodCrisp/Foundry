@@ -1,4 +1,4 @@
-"""Session-only first-project testing, exposed through operator search."""
+"""Session-only new-user testing, exposed through operator search."""
 from pathlib import Path
 import tempfile
 
@@ -44,6 +44,7 @@ def restore_new_user_debug():
         if scene is not None:
             window.scene = scene
     utils.set_project_list_index(prefs, session['index'])
+    prefs.welcome_complete = session['welcome_complete']
     startup.load_handler_complete = session['loaded']
     utils.clear_external_project()
     debug_scene = scenes.get(session['debug_scene'])
@@ -74,11 +75,13 @@ def start_new_user_debug(context):
         'window_scenes': {window.as_pointer(): window.scene.session_uid
                           for window in context.window_manager.windows},
         'loaded': startup.load_handler_complete,
+        'welcome_complete': prefs.welcome_complete,
         'debug_scene': None,
     }
     try:
         utils._projects_settings_override = Path(temporary.name, 'projects.json')
         prefs.projects.clear()
+        prefs.welcome_complete = False
         utils.set_project_list_index(prefs, 0)
         utils.clear_external_project()
         scene = bpy.data.scenes.new('Foundry New User Debug')
@@ -108,7 +111,7 @@ class NWO_OT_DebugNewUserExperience(bpy.types.Operator):
         try:
             if _session is None:
                 start_new_user_debug(context)
-                message = 'New-user debug started. Use Load Foundry Panel or add a project; run this operator again to restore'
+                message = 'New-user debug started. Review setup and use Continue to Foundry; run this operator again to restore'
             else:
                 restore_new_user_debug()
                 message = 'Original Foundry projects and scene restored; any debug scene containing objects was kept'

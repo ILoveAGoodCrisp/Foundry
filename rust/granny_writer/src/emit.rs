@@ -181,21 +181,16 @@ impl<'a> Writer<'a> {
                     let values = value.list()?;
                     let variants = g.text(m, "kind")? == "variant_array";
                     let element = if variants {
-                        Some(self.r.named("Variant")?)
+                        self.r.named("Variant")?
                     } else if let Some(first) = values.first() {
-                        Some(self.r.metadata(g, first.reference()?)?)
+                        self.r.metadata(g, first.reference()?)?
                     } else {
-                        None
+                        self.r.named("Empty")?
                     };
-                    let ty = if let Some(s) = element {
-                        Some(self.ty(s)?)
-                    } else {
-                        None
-                    };
-                    self.b.reference(p, ty)?;
-                    self.b.i32(p.at(8), values.len() as i64)?;
+                    self.b.i32(p, values.len() as i64)?;
                     let mut array = None;
-                    if let Some(s) = element {
+                    {
+                        let s = element;
                         let stride = self.r.layout(s)?.size;
                         if !values.is_empty() {
                             let start = if stride == 0 {
@@ -220,7 +215,7 @@ impl<'a> Writer<'a> {
                             }
                         }
                     }
-                    self.b.reference(p.at(12), array)?;
+                    self.b.reference(p.at(4), array)?;
                 }
                 _ => return Err("Unsupported metadata kind".into()),
             }

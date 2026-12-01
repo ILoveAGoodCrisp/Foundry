@@ -1,0 +1,4 @@
+MinHook v1.3.4 (unmodified sources)
+https://github.com/TsudaKageyu/minhook
+Commit c3fcafdc10146beb5919319d0683e44e3c30d537
+See LICENSE.txt for the BSD license and bundled HDE notices.

@@ -19,7 +19,7 @@ from gpu_extras.batch import batch_for_shader
 from .. import icons, utils
 from ..project import GAME_INFO
 from .asset_creation import MODEL_OUTPUTS, asset_folders, folder_tree
-from .asset_types import OBJECT_TYPE_DESCRIPTIONS, asset_types, SUPPORTED_ASSETS
+from .asset_types import ANIMATION_GRAPH_TYPES, OBJECT_TYPE_DESCRIPTIONS, asset_types, SUPPORTED_ASSETS
 
 _active = set()
 _fonts = {}
@@ -76,8 +76,27 @@ def font(mono=False):
     return _fonts[mono]
 
 
-def color(hex_value, alpha=1):
-    return tuple(int(hex_value[i:i + 2], 16) / 255 for i in (0, 2, 4)) + (alpha,)
+def rgba(value):
+    channels = tuple(value)
+    return channels if len(channels) == 4 else channels + (1.0,)
+
+
+def mix_color(base, overlay, factor=1.0):
+    base, overlay = rgba(base), rgba(overlay)
+    weight = factor * overlay[3]
+    return tuple(a + (b - a) * weight for a, b in zip(base[:3], overlay[:3])) + (base[3],)
+
+
+def widget_colors(widget, active, hovered, enabled):
+    if active:
+        fill, label, outline = widget.inner_sel, widget.text_sel, widget.outline_sel
+    else:
+        fill, label, outline = widget.inner, widget.text, widget.outline
+    if hovered:
+        fill = mix_color(fill, label, .12)
+    if not enabled:
+        label = mix_color(label, fill, .55)
+    return fill, label, outline
 
 
 @dataclass
@@ -110,6 +129,16 @@ class Painter:
         return (w.region.x - region.x + w.left + x * w.scale,
                 w.region.y + w.region.height - region.y - w.top - y * w.scale)
 
+    def display_color(self, fill):
+        region = self.wizard.draw_region or self.wizard.region
+        if region.type != 'WINDOW':
+            return fill
+        # Viewport overlays are decoded from sRGB but composited with gamma 2.2.
+        # Compensate so the wizard matches the directly drawn sidebar/headers.
+        linear = (channel ** 2.2 for channel in fill[:3])
+        return tuple(12.92 * channel if channel < .0031308 else
+                     1.055 * channel ** (1 / 2.4) - .055 for channel in linear) + (fill[3],)
+
     def rectangle(self, rect, fill, radius=0):
         x, y, width, height = rect
         radius = min(radius, width / 2, height / 2)
@@ -127,7 +156,7 @@ class Painter:
         triangles = [(0, i, i + 1) for i in range(1, len(points) - 1)]
         batch = batch_for_shader(self.shader, 'TRIS', {'pos': points}, indices=triangles)
         self.shader.bind()
-        self.shader.uniform_float('color', fill)
+        self.shader.uniform_float('color', self.display_color(fill))
         gpu.state.blend_set('ALPHA')
         batch.draw(self.shader)
 
@@ -136,17 +165,18 @@ class Painter:
         blf.size(ident, size * self.wizard.scale)
         px, py = self.point(x, y + size)
         blf.position(ident, px, py, 0)
-        blf.color(ident, *fill)
+        blf.color(ident, *self.display_color(fill))
         blf.draw(ident, str(text))
 
-    def icon(self, name, x, y, size):
+    def icon(self, name, x, y, size, fill):
         if not name or name.isupper():
             return
         try:
             if name not in self.textures:
                 # Copy source RGBA pixels to an independent GPU texture and
                 # remove the temporary image so UI assets never enter a Blend.
-                image = bpy.data.images.load(str(icons._builtin_icon_path(name)), check_existing=False)
+                # The white source glyphs take the same theme tint as their labels.
+                image = bpy.data.images.load(str(icons.icons_dir / f'{name}.png'), check_existing=False)
                 try:
                     width, height = image.size
                     pixels = gpu.types.Buffer('FLOAT', width * height * 4, image.pixels[:])
@@ -154,7 +184,7 @@ class Painter:
                 finally:
                     bpy.data.images.remove(image)
             if self.image_shader is None:
-                self.image_shader = gpu.shader.from_builtin('IMAGE')
+                self.image_shader = gpu.shader.from_builtin('IMAGE_COLOR')
             batch = batch_for_shader(self.image_shader, 'TRI_FAN', {
                 'pos': [self.point(x, y + size), self.point(x + size, y + size),
                         self.point(x + size, y), self.point(x, y)],
@@ -162,6 +192,7 @@ class Painter:
             })
             self.image_shader.bind()
             self.image_shader.uniform_sampler('image', self.textures[name])
+            self.image_shader.uniform_float('color', self.display_color(fill))
             # BLF resets blending after text draws. Restore it for each icon,
             # rather than relying on the state at the start of the frame.
             gpu.state.blend_set('ALPHA')
@@ -247,18 +278,22 @@ class AssetWizard:
         self._feedback = None
         self._error = ''
         self._warning = ''
-        brightness = sum(context.preferences.themes[0].user_interface.wcol_regular.inner[:3]) / 3
-        light = brightness >= .5
-        choices = {
-            'bg': ('f6f6f6', '303030'), 'surface': ('ffffff', '383838'),
-            'header': ('e8e8e8', '272727'), 'input': ('ffffff', '232323'),
-            'text': ('292929', 'eeeeee'), 'muted': ('626262', 'c2c2c2'),
-            'line': ('cecece', '555555'), 'accent': ('126985', '8ad4ed'),
-            'selected': ('dcedf3', '24424d'), 'button': ('197c9f', '247c9f'),
-            'warning': ('805b13', 'ebc97c'), 'warning_bg': ('fff6df', '413b2c'),
-            'error': ('ab3434', 'ffadad'),
+
+    def read_theme(self):
+        ui = self.theme = self.context.preferences.themes[0].user_interface
+        bg, text = ui.panel_back, ui.panel_text
+        self.colors = {
+            'bg': bg, 'header': ui.panel_header, 'title': ui.panel_title, 'text': text,
+            'surface': mix_color(bg, ui.panel_sub_back),
+            'muted': mix_color(text, bg, .25),
+            'header_muted': mix_color(ui.panel_title, ui.panel_header, .25),
+            'line': ui.panel_outline,
+            'folder': mix_color(text, ui.link, .5),
+            'warning_bg': mix_color(bg, ui.wcol_state.warning, .22),
+            'error_bg': mix_color(bg, ui.wcol_state.error, .22),
+            'error': mix_color(text, ui.wcol_state.error, .35),
+            'shadow': (0.0, 0.0, 0.0, ui.menu_shadow_fac),
         }
-        self.colors = {key: color(pair[0 if light else 1]) for key, pair in choices.items()}
 
     def start(self, context):
         if self.area is None or self.region is None:
@@ -315,16 +350,22 @@ class AssetWizard:
             value = value[:-1]
         return value + '…'
 
-    def rect(self, rect, fill, radius=0, border=False):
-        if border:
-            self.commands.append(('rect', (rect, self.colors['line'], radius)))
+    def paint_color(self, fill):
+        return rgba(self.colors[fill] if isinstance(fill, str) else fill)
+
+    def rect(self, rect, fill, radius=0, border=None):
+        if border is not None:
+            self.commands.append(('rect', (rect, self.paint_color(border), radius)))
             x, y, w, h = rect
             rect = (x + 1, y + 1, w - 2, h - 2)
-        self.commands.append(('rect', (rect, self.colors[fill] if isinstance(fill, str) else fill, radius)))
+        self.commands.append(('rect', (rect, self.paint_color(fill), radius)))
 
     def text(self, value, x, y, size=13, fill='text', mono=False):
-        self.commands.append(('text', (str(value), x, y, size,
-                                      self.colors[fill] if isinstance(fill, str) else fill, mono)))
+        self.commands.append(('text', (str(value), x, y, size, self.paint_color(fill), mono)))
+
+    def icon(self, name, x, y, size, fill):
+        tint = self.paint_color(fill)[:3] + (self.theme.icon_alpha,)
+        self.commands.append(('icon', (name, x, y, size, tint)))
 
     def wrap_lines(self, value, width, size=12, mono=False):
         # Character wrapping also breaks long paths that have no spaces.
@@ -367,26 +408,36 @@ class AssetWizard:
 
     def paint_control(self, control):
         key, kind, (x, y, w, h) = control.key, control.kind, control.rect
-        selected = (kind in {'tile', 'step', 'radio'} and control.value
+        selected = (kind in {'tile', 'step'} and control.value
                     or kind == 'choice' and control.value == self.operator.object_type)
         focused = self.focus == key
         hovered = self.hover == key and control.enabled
-        muted = 'text' if control.enabled else 'muted'
+        ui = self.theme
         if kind == 'step':
-            self.rect((x, y + h - 2, w, 2), 'accent' if selected else 'line')
-            self.rect((x + 4, y + 7, 24, 24), 'selected' if selected else 'header', 12)
+            progress = ui.wcol_progress
+            self.rect((x, y + h - 2, w, 2), progress.item if selected else progress.inner)
+            self.rect((x + 4, y + 7, 24, 24), ui.wcol_tool.inner_sel if selected else 'surface', 12)
             self.text(str(self.STEPS.index(key.split(':')[1]) + 1), x + 12, y + 11, 12,
-                      'accent' if selected else 'muted')
+                      ui.wcol_tool.text_sel if selected else 'muted')
             self.text(self.fit(control.label, w - 40, 12), x + 36, y + 12, 12, 'text' if selected else 'muted')
             return
         if kind in {'button', 'primary', 'tile', 'choice', 'input', 'select'}:
-            fill = 'button' if kind == 'primary' and control.enabled else 'input' if kind in {'input', 'select'} else 'selected' if selected or hovered else 'surface'
-            self.rect(control.rect, fill, 4, True)
-            if focused or selected:
-                self.rect((x, y, w, 1), 'accent')
-                self.rect((x, y + h - 1, w, 1), 'accent')
+            menu_item = kind == 'button' and key.startswith('option:')
+            if kind == 'input':
+                widget, active = ui.wcol_text, focused
+            elif kind == 'select':
+                widget, active = ui.wcol_menu, self.dropdown == key
+            elif kind in {'tile', 'choice'}:
+                widget, active = ui.wcol_toggle, selected
+            elif menu_item:
+                widget, active = ui.wcol_menu_item, hovered
+            else:
+                widget, active = ui.wcol_tool, kind == 'primary'
+            fill, label, outline = widget_colors(widget, active and control.enabled,
+                                                 hovered and not menu_item, control.enabled)
+            self.rect(control.rect, fill, 4, ui.widget_text_cursor if focused else outline)
             if key == 'close':
-                self.text('×', x + (w - self.measure('×', 18)) / 2, y + 3, 18, muted)
+                self.text('×', x + (w - self.measure('×', 18)) / 2, y + 3, 18, label)
                 return
             if kind == 'input':
                 value = self.edit_value if focused else str(self.field_value(key))
@@ -402,19 +453,20 @@ class AssetWizard:
                     if hi > lo:
                         offset = self.measure(value[start:lo], 13, mono)
                         length = min(w - 20 - offset, self.measure(value[lo:hi], 13, mono))
-                        self.rect((x + 10 + offset, y + 8, length, h - 16), 'selected')
+                        self.rect((x + 10 + offset, y + 8, length, h - 16), widget.item)
                     caret = self.measure(value[start:self.cursor], 13, mono)
-                    self.rect((x + 10 + caret, y + 8, 1, h - 16), 'accent')
-                self.text(shown, x + 10, y + (h - 16) / 2, 13, muted, mono)
+                    self.rect((x + 10 + caret, y + 8, 1, h - 16), ui.widget_text_cursor)
+                self.text(shown, x + 10, y + (h - 16) / 2, 13, label, mono)
                 return
             if kind == 'select':
-                label = next((label for value, label in control.options if value == getattr(self.operator, key)), control.label)
+                value = getattr(self.operator, key)
+                caption = next((caption for option, caption in control.options if option == value), control.label)
                 tx = x + 10
                 if control.icon:
-                    self.commands.append(('icon', (control.icon, tx, y + (h - 22) / 2, 22)))
+                    self.icon(control.icon, tx, y + (h - 22) / 2, 22, label)
                     tx += 30
-                self.text(self.fit(label, w - (tx - x) - 28), tx, y + (h - 16) / 2, 13, muted)
-                self.text('⌄', x + w - 22, y + 7, 16, 'muted')
+                self.text(self.fit(caption, w - (tx - x) - 28), tx, y + (h - 16) / 2, 13, label)
+                self.text('⌄', x + w - 22, y + 7, 16, label)
                 return
             if kind == 'choice':
                 padding = 10 if w >= 140 else 6
@@ -428,30 +480,31 @@ class AssetWizard:
                     size -= 1
                 lines = [control.label] if self.measure(control.label, size) <= text_width else words
                 text_height = len(lines) * (size + 3) - 3
-                self.commands.append(('icon', (control.icon, x + padding, y + (h - icon_size) / 2, icon_size)))
+                self.icon(control.icon, x + padding, y + (h - icon_size) / 2, icon_size, label)
                 for index, line in enumerate(lines):
-                    self.text(line, tx, y + (h - text_height) / 2 + index * (size + 3), size,
-                              'accent' if selected else muted)
+                    self.text(line, tx, y + (h - text_height) / 2 + index * (size + 3), size, label)
                 return
             tx = x + 12
             if kind == 'tile':
                 asset = next(asset for asset in asset_types if asset.internal_name == key.split(':')[1])
-                self.commands.append(('icon', (asset.icon_name, x + 11, y + (h - 23) / 2, 23)))
+                self.icon(asset.icon_name, x + 11, y + (h - 23) / 2, 23, label)
                 tx += 31
             else:
                 tx = x + max(10, (w - self.measure(control.label)) / 2)
-            fill = color('ffffff') if kind == 'primary' and control.enabled else 'accent' if selected else muted
-            self.text(self.fit(control.label, w - (tx - x) - 10), tx, y + (h - 16) / 2, 13, fill)
+            self.text(self.fit(control.label, w - (tx - x) - 10), tx, y + (h - 16) / 2, 13, label)
             return
         if kind in {'check', 'radio'}:
-            checked = bool(getattr(self.operator, key)) if kind == 'check' else bool(control.value)
-            self.rect((x, y + 4, 16, 16), 'button' if checked else 'input', 8 if kind == 'radio' else 3, True)
+            radio = kind == 'radio'
+            checked = bool(control.value if radio else getattr(self.operator, key))
+            widget = ui.wcol_radio if radio else ui.wcol_option
+            fill, label, outline = widget_colors(widget, checked, hovered, control.enabled)
+            self.rect((x, y + 4, 16, 16), fill, 8 if radio else 3, outline)
             if checked:
-                if kind == 'radio':
-                    self.rect((x + 6, y + 10, 4, 4), color('ffffff'), 2)
+                if radio:
+                    self.rect((x + 6, y + 10, 4, 4), label, 2)
                 else:
-                    self.text('✓', x + 3, y + 2, 13, color('ffffff'))
-            self.text(control.label, x + 26, y + 2, 13, muted)
+                    self.text('✓', x + 3, y + 2, 13, widget.item)
+            self.text(control.label, x + 26, y + 2, 13, 'text' if control.enabled else 'muted')
             return
         if kind == 'disclosure':
             self.text(('▾' if self.operator.show_advanced_options else '▸') + '  ' + control.label, x, y + 4, 13, 'muted')
@@ -466,7 +519,7 @@ class AssetWizard:
     def feedback(self):
         op = self.operator
         key = (op.project, op.asset_type, op.filename, op.directory,
-               op.save_new_blend_file, op.reuse_existing_folder, op.source_mode, op.wizard_step,
+               op.save_new_blend_file, op.source_mode, op.wizard_step,
                op.template_project, op.template_tag, op.object_type,
                tuple(getattr(op, 'output_' + name) for name in MODEL_OUTPUTS),
                len(self.context.selected_objects))
@@ -513,8 +566,8 @@ class AssetWizard:
         y = self.wrapped('One name for the asset folder and its files. No extension.', 22, y - 12, self.width - 44) + 16
         self.text('Create in · parent folder', 22, y)
         y += 23
-        self.rect((22, y, 54, 36), 'header', 4, True)
-        self.text('data\\', 32, y + 10, 12, 'muted', True)
+        self.rect((22, y, 54, 36), 'header', 4, 'line')
+        self.text('data\\', 32, y + 10, 12, 'header_muted', True)
         self.control('directory', 'input', (84, y, self.width - 22 - 84 - 86, 36))
         self.control('browse', 'button', (self.width - 100, y, 78, 36), 'Browse…')
         y = self.wrapped('Choose the parent folder. Foundry creates the asset folder inside it.',
@@ -559,11 +612,14 @@ class AssetWizard:
         if op.asset_type == 'scenario':
             y = self.field('Scenario type', 'scenario_type', y,
                            [('solo', 'Singleplayer'), ('multiplayer', 'Multiplayer'), ('main menu', 'Main Menu')])
-            self.control('scenario_auto_bsp_by_origin', 'check', (22, y, self.width - 44, 28), 'Create BSPs by origin')
+            self.control('scenario_auto_bsp_by_origin', 'check', (22, y, self.width - 44, 28),
+                         'Assign BSPs by object origin',
+                         description='On export, assigns objects that do not define BSP structure to the BSP containing their origin. '
+                                     'Objects outside all BSPs use the default BSP only when automatic structure is generated.')
             y += 40
         elif op.asset_type == 'animation':
             y = self.field('Animation graph type', 'animation_type', y,
-                           [('standalone', 'Standalone'), ('first_person', 'First person')])
+                           [(key, label) for key, label, _ in ANIMATION_GRAPH_TYPES])
         elif op.asset_type == 'particle_model':
             self.control('particle_uses_custom_points', 'check', (22, y, self.width - 44, 28), 'Use a custom emitter shape')
             y += 40
@@ -571,13 +627,26 @@ class AssetWizard:
         y += 38
         if op.show_advanced_options:
             if op.asset_type == 'model' and op.source_mode != 'TAG':
-                self.control('generate_halo_skeleton', 'check', (22, y, self.width - 44, 28), 'Generate Halo armature')
+                self.control('generate_halo_skeleton', 'check', (22, y, self.width - 44, 28), 'Generate Halo armature',
+                             description='Creates a basic armature ready for Halo. Biped, vehicle, and giant outputs '
+                                         'also include aim deform and control bones.')
                 y += 34
-            for key, label in [('append_special_materials', 'Add special materials'), ('append_grid_materials', 'Add grid materials')]:
-                self.control(key, 'check', (22, y, self.width - 44, 28), label)
+            for key, label, description in [
+                ('append_special_materials', 'Add special materials',
+                 "Adds the special '+' materials supported by the selected game and asset type, ready to assign to geometry."),
+                ('append_grid_materials', 'Add grid materials',
+                 'Adds ready-made grid materials and their Halo shader and bitmap tags for blockouts and scale reference.'),
+            ]:
+                self.control(key, 'check', (22, y, self.width - 44, 28), label, description=description)
                 y += 34
-            y = self.field('Scene scale', 'scale', y, [('blender', 'Blender · 1 unit = 1 meter'), ('max', 'Halo · 1 unit = 0.03048 meters')])
-            y = self.field('Forward axis', 'forward_direction', y, [('x', '+X'), ('x-', '−X'), ('y', '+Y'), ('y-', '−Y')])
+            y = self.field('Scene scale', 'scale', y,
+                           [('blender', 'Blender · 1 unit = 1 meter'), ('max', 'Halo · 1 unit = 0.03048 meters')],
+                           description='Sets how scene coordinates are interpreted for export. Blender scale treats one unit as '
+                                       'one meter; Halo scale treats one unit as 0.03048 meters.')
+            y = self.field('Forward axis', 'forward_direction', y,
+                           [('x', '+X'), ('x-', '−X'), ('y', '+Y'), ('y-', '−Y')],
+                           description='Choose the Blender axis that points forward for this asset. Foundry converts it to '
+                                       "Halo's +X forward axis on export.")
             if op.asset_type == 'model':
                 self.text('Output tags', 22, y)
                 y += 25
@@ -586,7 +655,8 @@ class AssetWizard:
                 width = (self.width - 44) / columns
                 for index, (value, label) in enumerate(available):
                     self.control('output_' + value, 'check',
-                                 (22 + index % columns * width, y + index // columns * 30, width, 28), label)
+                                 (22 + index % columns * width, y + index // columns * 30, width, 28), label,
+                                 description=f'Export a .{value} tag for this model. {OBJECT_TYPE_DESCRIPTIONS[value]}.')
                 y += ((len(available) + columns - 1) // columns) * 30 + 16
         project = self.project
         if project:
@@ -602,19 +672,18 @@ class AssetWizard:
         if error:
             top = y
             commands_at = len(self.commands)
-            y = self.wrapped(error, 34, y + 10, self.width - 68, fill='warning') + 10
+            y = self.wrapped(error, 34, y + 10, self.width - 68, fill='text') + 10
             if action:
-                labels = {'NAME': 'Use ' + value, 'REUSE': 'Use ' + Path(value).name + ' as asset folder',
-                          'SIBLING': 'Create alongside the existing asset'}
+                labels = {'NAME': 'Use ' + value}
                 self.control('repair:' + action, 'button', (34, y, self.width - 68, 34), labels[action], value)
                 y += 42
-            self.commands.insert(commands_at, ('rect', ((22, top, self.width - 44, y - top + 2), self.colors['warning_bg'], 4)))
+            self.commands.insert(commands_at, ('rect', ((22, top, self.width - 44, y - top + 2), self.paint_color('error_bg'), 4)))
             return y + 12
         if self._warning:
             top = y
             commands_at = len(self.commands)
-            y = self.wrapped(self._warning, 34, y + 10, self.width - 68, fill='warning') + 10
-            self.commands.insert(commands_at, ('rect', ((22, top, self.width - 44, y - top + 2), self.colors['warning_bg'], 4)))
+            y = self.wrapped(self._warning, 34, y + 10, self.width - 68, fill='text') + 10
+            self.commands.insert(commands_at, ('rect', ((22, top, self.width - 44, y - top + 2), self.paint_color('warning_bg'), 4)))
             y += 12
         name, destination = op.asset_location(project)
         start = y
@@ -633,7 +702,7 @@ class AssetWizard:
         for depth, label in folder_tree(asset_folders(project.game, op.asset_type)):
             if depth:
                 continue
-            self.text(label + '\\', 52, y, 12, 'accent', True)
+            self.text(label + '\\', 52, y, 12, 'folder', True)
             y += 22
         if not op.save_new_blend_file:
             y += 10
@@ -642,8 +711,8 @@ class AssetWizard:
             self.text('The Blend file is not saved or relocated.', 36, y + 2, 12, 'muted')
             y += 28
         y += 10
-        self.commands.insert(commands_at, ('rect', ((22, start, self.width - 44, y - start), self.colors['line'], 4)))
-        self.commands.insert(commands_at + 1, ('rect', ((23, start + 1, self.width - 46, y - start - 2), self.colors['surface'], 3)))
+        self.commands.insert(commands_at, ('rect', ((22, start, self.width - 44, y - start), self.paint_color('line'), 4)))
+        self.commands.insert(commands_at + 1, ('rect', ((23, start + 1, self.width - 46, y - start - 2), self.paint_color('surface'), 3)))
         if project.game == 'halo2' and op.asset_type in {'particle_model', 'decorator_set'}:
             y = self.wrapped('Per-model render folders are created on export when the model names are known.',
                              22, y + 10, self.width - 44)
@@ -662,11 +731,11 @@ class AssetWizard:
         self.dropdown_columns = 1
         self.tooltip_rect = None
         op = self.operator
-        self.rect((4, 7, self.width, self.height), color('000000', .24), 8)
-        self.rect((0, 0, self.width, self.height), 'bg', 7, True)
+        self.read_theme()
+        self.rect((0, 0, self.width, self.height), 'bg', 7, 'line')
         self.rect((1, 1, self.width - 2, 44), 'header', 6)
-        self.commands.append(('icon', ('halo_asset', 18, 13, 20)))
-        self.text('Foundry · New Asset', 48, 14, 13)
+        self.icon('halo_asset', 18, 13, 20, 'title')
+        self.text('Foundry · New Asset', 48, 14, 13, 'title')
         self.control('close', 'button', (self.width - 42, 9, 28, 28), '×')
         index = self.STEPS.index(op.wizard_step)
         title = self.TITLES[index]
@@ -695,15 +764,16 @@ class AssetWizard:
             maximum = max(0, self.content_height - self.body[3])
             self.scroll = min(self.scroll, maximum)
             ratio = self.body[3] / self.content_height
-            self.rect((self.width - 7, self.body[1], 3, self.body[3]), 'header', 2)
-            self.rect((self.width - 7, self.body[1] + self.scroll * ratio, 3, self.body[3] * ratio), 'line', 2)
+            scrollbar = self.theme.wcol_scroll
+            self.rect((self.width - 7, self.body[1], 3, self.body[3]), scrollbar.inner, 2)
+            self.rect((self.width - 7, self.body[1] + self.scroll * ratio, 3, self.body[3] * ratio), scrollbar.item, 2)
         else:
             self.scroll = 0
         footer_y = self.height - 64
         self.rect((1, footer_y, self.width - 2, 63), 'header')
         self.rect((1, footer_y, self.width - 2, 1), 'line')
         if self.width >= 600:
-            self.text('Asset Creation Wizard', 22, footer_y + 24, 12, 'muted')
+            self.text('Asset Creation Wizard', 22, footer_y + 24, 12, 'header_muted')
         main_width = 110 if index == 2 else 83
         main_x = self.width - 22 - main_width
         self.control('cancel', 'button', (main_x - 160, footer_y + 14, 72, 36), 'Cancel')
@@ -735,13 +805,14 @@ class AssetWizard:
             top = max(10, y - popup_height - 4)
         self.dropdown_rect = (x, top, width, popup_height)
         self.dropdown_scroll = min(self.dropdown_scroll, max(0, len(control.options) - count))
-        self.rect((x + 3, top + 4, width, popup_height), color('000000', .3), 4)
-        self.rect((x, top, width, popup_height), 'surface', 4, True)
+        self.rect((x + 3, top + 4, width, popup_height), 'shadow', 4)
+        menu = self.theme.wcol_menu_back
+        self.rect(self.dropdown_rect, menu.inner, 4, menu.outline)
         for index, (value, label) in enumerate(control.options[self.dropdown_scroll:self.dropdown_scroll + count]):
             rect = (x + 4, top + 4 + index * row_height, width - 8, row_height)
             self.control('option:' + control.key + ':' + str(value), 'button', rect, label, value)
         if len(control.options) > count:
-            self.text('↕', x + width - 20, top + popup_height - 23, 12, 'muted')
+            self.text('↕', x + width - 20, top + popup_height - 23, 12, menu.text)
 
     def object_type_choices(self, control):
         x, y, width, height = control.rect
@@ -759,8 +830,9 @@ class AssetWizard:
         top = y + height + 4 if below >= popup_height else max(10, y - popup_height - 4)
         self.dropdown_rect = (x, top, width, popup_height)
         self.dropdown_columns = columns
-        self.rect((x + 3, top + 4, width, popup_height), color('000000', .3), 4)
-        self.rect(self.dropdown_rect, 'surface', 4, True)
+        self.rect((x + 3, top + 4, width, popup_height), 'shadow', 4)
+        menu = self.theme.wcol_menu_back
+        self.rect(self.dropdown_rect, menu.inner, 4, menu.outline)
         button_width = (width - 2 * padding - (columns - 1) * gap) / columns
         for index, (value, label) in enumerate(control.options):
             rect = (x + padding + index % columns * (button_width + gap),
@@ -811,11 +883,12 @@ class AssetWizard:
         self.tooltip_rect = (x, y, width, height)
         # Tooltips are painted last, outside the body clip and above choosers.
         # They add no hit target, so hovering never changes button behavior.
-        self.rect((x + 3, y + 4, width, height), color('000000', .3), 4)
-        self.rect(self.tooltip_rect, 'header', 4, True)
-        self.text(self.fit(title, width - 24), x + 12, y + 10, 13, 'accent')
+        self.rect((x + 3, y + 4, width, height), 'shadow', 4)
+        tooltip = self.theme.wcol_tooltip
+        self.rect(self.tooltip_rect, tooltip.inner, 4, tooltip.outline)
+        self.text(self.fit(title, width - 24), x + 12, y + 10, 13, tooltip.text_sel)
         for index, line in enumerate(lines):
-            self.text(line, x + 12, y + 34 + index * (size + 6), size)
+            self.text(line, x + 12, y + 34 + index * (size + 6), size, tooltip.text)
 
     def popup_contains(self, x, y):
         if not self.dropdown or self.dropdown_rect is None:
@@ -891,9 +964,6 @@ class AssetWizard:
         if self.painter is None:
             self.painter = Painter(self)
         self.build(width, height)
-        self.commands.insert(0, ('rect', ((-self.left / self.scale, -self.top / self.scale,
-            self.region.width / self.scale, self.region.height / self.scale),
-            color('000000', .2), 0)))
         self.draw_region = region
         try:
             self.painter.draw(self.commands)
@@ -996,12 +1066,6 @@ class AssetWizard:
             action = key.split(':')[1]
             if action == 'NAME':
                 op.filename = control.value
-            elif action == 'REUSE':
-                op.directory = str(Path(control.value).parent)
-                op.reuse_existing_folder = True
-            else:
-                op.directory = control.value
-                op.reuse_existing_folder = False
             self._feedback_key = None
         elif key in {'browse', 'template_browse', 'template_search'}:
             from .asset_creator import _wizard_settings

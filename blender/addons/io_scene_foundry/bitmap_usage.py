@@ -44,6 +44,12 @@ def bitmap_type_items(game):
     return items
 
 
+def set_image_bitmap_type(image, usage):
+    """Store an explicit tag usage even when another game's menu is active."""
+    identifier = 'usage:default' if usage == 'default' else usage
+    image.nwo['bitmap_type'] = _usage_numbers()[identifier]
+
+
 def image_bitmap_type(image):
     """Read stored selections even after switching to a different game menu."""
     stored = image.nwo.get('bitmap_type', 0)

@@ -2,7 +2,11 @@
 from dataclasses import dataclass
 from types import SimpleNamespace
 from math import isfinite
+from collections import defaultdict
 from .backend import TagDocument
+from .halo2_physics import compound_children as halo2_compound_children
+from .halo2_physics import polyhedron_vertices as halo2_polyhedron_vertices
+from .halo3_physics import authoring_vertices as halo3_authoring_vertices
 
 
 CONSTRAINT_FIELDS = {
@@ -39,19 +43,31 @@ class PhysicsDocument(TagDocument):
             result.append(PhysicsMaterial(
                 name=str(self.value(element, 'name')),
                 global_material=str(self.value(element, 'global material name')),
-                phantom=phantom is not None and int(phantom.value) > -1,
+                phantom=phantom is not None and phantom.value is not None and int(phantom.value) > -1,
             ))
         return result
 
+    def _shape_materials(self):
+        materials = []
+        for index, element in enumerate(self.block(self.tag.root(), 'materials')):
+            override = element.field('global material name')
+            materials.append(SimpleNamespace(index=index, name=self.value(element, 'name'),
+                global_material=override.value if override is not None else ''))
+        return materials
+
+    def uses_mass_points(self):
+        return self.tag.root().field('mass points') is not None
+
     def primitive_bodies(self, *, include_serialized=False):
-        if self.game == 'halo1':
+        if self.uses_mass_points():
             return self._halo1_mass_points()
         if self.game == 'halo2':
             return self._halo2_primitive_bodies()
         root = self.tag.root()
         bodies = self.block(root, 'rigid bodies')
         nodes = [self.value(e, 'name') for e in self.block(root, 'nodes')]
-        materials = [SimpleNamespace(index=i, name=self.value(e, 'name')) for i, e in enumerate(self.block(root, 'materials'))]
+        materials = self._shape_materials()
+        restore_hull_radius = self.game in {'halo3', 'reach', 'halo4', 'halo2a'}
         result = []
         for region in self.block(root, 'regions'):
             for permutation in self.block(region, 'permutations'):
@@ -121,6 +137,11 @@ class PhysicsDocument(TagDocument):
                                 axes = [tuple(self.value(vectors[i], f'four vectors {axis}').to_array())
                                         + (self.value(vectors[i], f'havok w four vectors {axis}'),) for axis in ('x', 'y', 'z')]
                                 points.extend(zip(*axes))
+                            if restore_hull_radius:
+                                vertex_count = self.value(sphere, 'num vertices')
+                                if not 4 <= vertex_count <= len(points):
+                                    raise ValueError('Invalid native physics polyhedron vertex count')
+                                points = points[:vertex_count]
                             if len(set(points)) < 4 or any(not isfinite(v) for point in points for v in point):
                                 raise ValueError('Invalid physics polyhedron vertices')
                             translation = (0., 0., 0.)
@@ -143,6 +164,34 @@ class PhysicsDocument(TagDocument):
                         radius = self.value(convex, 'radius')
                         if radius < 0 or not all(isfinite(v) for v in (radius, *translation)):
                             raise ValueError('Invalid physics primitive dimensions')
+                        if kind == 'polyhedron' and restore_hull_radius:
+                            minimum_span = radius * (2 if self.game == 'halo3' else 2.5)
+                            narrow = any(max(p[i] for p in points)-min(p[i] for p in points) <= minimum_span
+                                         for i in range(3))
+                            planes = []
+                            inertia = None
+                            # Halo 4 can fall back based on a vertex's radius
+                            # as well as the hull's smallest axis span.
+                            use_inertia = self.game == 'halo4' or (self.game == 'reach' and narrow)
+                            if radius > 0 and use_inertia:
+                                mass_index = int(self.value(base, 'mass distribution index'))
+                                distributions = self.block(root, 'mass distributions')
+                                if not 0 <= mass_index < len(distributions):
+                                    raise ValueError('Invalid convex physics mass distribution index')
+                                inertia = [self.value(distributions[mass_index], f'inertia tensor {axis}').to_array()
+                                           for axis in 'ijk']
+                            elif narrow and radius > 0:
+                                sizes = [self.value(e, 'plane equations size') for e in shapes]
+                                offset, count = sum(sizes[:shape_index]), sizes[shape_index]
+                                rows = self.block(root, 'polyhedron plane equations')
+                                if any(size < 0 for size in sizes) or offset+count > len(rows) or count < 4:
+                                    raise ValueError('Invalid native physics polyhedron plane range')
+                                planes = [(self.value(rows[i], 'plane equations').to_array(),
+                                           self.value(rows[i], 'havok w plane equations'))
+                                          for i in range(offset, offset+count)]
+                            geometry['vertices'] = halo3_authoring_vertices(
+                                points, radius, self.value(sphere, 'aabb center').to_array(),
+                                volume=self.value(base, 'volume') if planes else None, planes=planes, inertia=inertia)
                         material = self.value(base, 'material')
                         if kind == 'box':
                             extents = tuple(self.value(sphere, 'half extents').to_array())
@@ -187,34 +236,100 @@ class PhysicsDocument(TagDocument):
 
     def _halo2_primitive_bodies(self):
         """Use blam-tags' flat H2 physics decoder instead of the H3 nested-shape layout."""
+        # Validate ranges before the flat decoder walks them, and recover W
+        # lanes omitted from its polyhedron vertices. Other shape decoding is
+        # unchanged; these points already use the shared builder's tag units.
+        polyhedra = halo2_polyhedron_vertices(self)
+        compounds = halo2_compound_children(self)
+        root = self.tag.root()
+        bodies = list(self.block(root, 'rigid bodies'))
+        regions = list(self.block(root, 'regions'))
+        nodes = [self.value(node, 'name') for node in self.block(root, 'nodes')]
+        owners, by_node = defaultdict(list), defaultdict(list)
+        identities = []
+        for index, body in enumerate(bodies):
+            node = int(self.value(body, 'node'))
+            if not -1 <= node < len(nodes):
+                raise ValueError('Halo 2 physics body node is out of range')
+            region_index = int(self.value(body, 'region'))
+            permutation_index = int(self.value(body, 'permutattion'))
+            region, permutation = 'default', 'default'
+            if region_index != -1:
+                if not 0 <= region_index < len(regions):
+                    raise ValueError('Halo 2 physics body region is out of range')
+                permutations = self.block(regions[region_index], 'permutations')
+                if not 0 <= permutation_index < len(permutations):
+                    raise ValueError('Halo 2 physics body permutation is out of range')
+                region = self.value(regions[region_index], 'name')
+                permutation = self.value(permutations[permutation_index], 'name')
+            identities.append((node, region, permutation))
+            by_node[node].append(index)
+            # H2's flat schema labels the shape reference as an unnamed pointer.
+            # Native raw bytes are little endian; only this verified layout has
+            # the two shorts at +56/+58 (immediately before mass at +60).
+            raw = body.raw_bytes
+            mass = body.field('mass')
+            if len(raw) >= 60 and mass is not None and mass.offset == 60:
+                kind = int.from_bytes(raw[56:58], 'little', signed=True)
+                shape = int.from_bytes(raw[58:60], 'little', signed=True)
+                pending = [(kind, shape)] if shape >= 0 else []
+                visited = set()
+                while pending:
+                    reference = pending.pop()
+                    if reference in visited:
+                        continue
+                    visited.add(reference)
+                    if reference[0] in {14, 15}:
+                        if reference not in compounds:
+                            raise ValueError('Halo 2 compound physics shape reference is out of range')
+                        pending.extend(compounds[reference])
+                    else:
+                        owners[reference].append(index)
+        kinds = {'sphere': (0, 'spheres'), 'pill': (1, 'pills'),
+                 'box': (2, 'boxes'), 'polyhedron': (4, 'polyhedra')}
+        indices = defaultdict(int)
         result = []
         for value in self.tag.physics_shapes_h2():
+            kind, block_name = kinds[value['kind']]
+            shape_index = indices[kind]
+            indices[kind] += 1
+            shapes = self.block(root, block_name)
+            if (shape_index >= len(shapes) or
+                    self.value(shapes[shape_index], 'name') != value['name']):
+                raise PhysicsShapesUnsupported('Halo 2 decoded physics shape order is not recognized')
+            candidates = owners.get((kind, shape_index))
+            if not candidates:
+                # Older body layouts may not expose the shape reference.
+                # Use the decoded node only when it identifies one body.
+                candidates = by_node.get(int(value['node_index']), [])
+                if len(candidates) != 1:
+                    raise PhysicsShapesUnsupported(
+                        f'Cannot uniquely identify the Halo 2 body for {value["name"]!r}')
             material_index = int(value['material_index'])
             material_name = value['material']
             material = (None if material_name is None else
                         SimpleNamespace(index=material_index, name=str(material_name)))
-            record = SimpleNamespace(**value)
+            record = dict(value)
             # The H2 flat-shape decoder returns dimensions in centimeters. The
             # shared Shape.from_native builders expect meters and convert them
             # to Foundry's centimeter coordinates themselves.
-            record.radius *= 0.01
-            record.translation = tuple(component * 0.01 for component in record.translation)
-            if record.kind == 'box':
-                record.half_extents = tuple(component * 0.01 for component in record.half_extents)
-            elif record.kind == 'pill':
-                record.bottom = tuple(component * 0.01 for component in record.bottom)
-                record.top = tuple(component * 0.01 for component in record.top)
-            elif record.kind == 'polyhedron':
-                record.vertices = [tuple(component * 0.01 for component in vertex)
-                                   for vertex in record.vertices]
-            record.material_index = material_index
-            record.material = material
-            record.region = 'default'
-            record.permutation = 'default'
-            record.friction = 0.0
-            record.restitution = 0.0
-            record.havok = None
-            result.append(record)
+            record['radius'] *= 0.01
+            record['translation'] = tuple(component * 0.01 for component in record['translation'])
+            if value['kind'] == 'box':
+                record['half_extents'] = tuple(component * 0.01 for component in value['half_extents'])
+            elif value['kind'] == 'pill':
+                record['bottom'] = tuple(component * 0.01 for component in value['bottom'])
+                record['top'] = tuple(component * 0.01 for component in value['top'])
+            elif value['kind'] == 'polyhedron':
+                record['offset'], record['vertices'] = polyhedra[shape_index]
+            # Each rigid body contributes its own node and permutation, even
+            # when several bodies share a reference to the same shape.
+            record.update(material_index=material_index, material=material,
+                          friction=0.0, restitution=0.0, havok=None)
+            for node, region, permutation in dict.fromkeys(identities[i] for i in candidates):
+                record.update(node_index=node, bone=nodes[node] if node >= 0 else None,
+                              region=region, permutation=permutation)
+                result.append(SimpleNamespace(**record))
         return result
 
     def _havok_properties(self, body):
@@ -249,8 +364,7 @@ class PhysicsDocument(TagDocument):
         groups = self.block(self.tag.root(), 'RigidBody Serialized Shapes')
         if not 0 <= index < len(groups):
             raise ValueError('Serialized physics shape index is out of range')
-        materials = [SimpleNamespace(index=i, name=self.value(e, 'name'))
-                     for i, e in enumerate(self.block(self.tag.root(), 'materials'))]
+        materials = self._shape_materials()
         result = []
         for element in self.block(groups[index], 'Mopp Serialized Havok Data'):
             base = self.required_field(element, 'base').as_struct()
@@ -327,11 +441,16 @@ class PhysicsDocument(TagDocument):
                 for i in range(offset, offset + count)]
 
     def constraints(self):
-        if self.game == 'halo1':
+        if self.uses_mass_points():
             return []
         nodes = [self.value(e, 'name') for e in self.block(self.tag.root(), 'nodes')]
         result = []
         for kind, fields in CONSTRAINT_FIELDS.items():
+            field = self.tag.root().field(kind)
+            # Some classic tags declare optional constraint blocks without a
+            # stored block value. They contain no constraints to import.
+            if field is None or field.type_name == 'block' and field.as_block() is None:
+                continue
             for index, element in enumerate(self.block(self.tag.root(), kind)):
                 body = self.required_field(element, 'constraint bodies').as_struct()
                 a, b = self.value(body, 'node a'), self.value(body, 'node b')
@@ -340,6 +459,9 @@ class PhysicsDocument(TagDocument):
                 axes = {name: tuple(self.value(body, name).to_array())
                         for side in ('a', 'b') for name in (f'{side} forward', f'{side} left', f'{side} up', f'{side} position')}
                 values = {attribute: self.value(element, name) for attribute, name in fields.items()}
+                if kind == 'ragdoll constraints':
+                    minimum = element.field('min cone')
+                    values['min_cone'] = minimum.value if minimum is not None else 0.0
                 result.append(SimpleNamespace(kind=kind, index=index, name=self.value(body, 'name'),
                                               node_a_index=a, node_b_index=b, bone_parent=nodes[a],
                                               bone_child=nodes[b], axes=axes, values=values))

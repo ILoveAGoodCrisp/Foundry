@@ -1,5 +1,6 @@
 """UI for the asset editor sub-panel"""
 
+from functools import lru_cache
 import os
 from pathlib import Path
 import bpy
@@ -77,6 +78,35 @@ class NWO_OT_CopyScenario(bpy.types.Operator):
             self.report({'WARNING'}, f"Failed to copy [{scenario_rel}] to: {new_scenario_rel}")
             return {'CANCELLED'}
     
+
+@lru_cache(maxsize=32)
+def _cinematic_bsp_items(entries):
+    return (('CURRENT', 'Keep Current BSP', 'Start the preview on the loaded BSP', 0),
+            *((path, f'{Path(path).stem} ({index})', path, index + 1) for index, path in entries))
+
+
+class NWO_OT_SelectCinematicBSP(bpy.types.Operator):
+    bl_idname = 'nwo.select_cinematic_bsp'
+    bl_label = 'Select Cinematic BSP'
+    bl_description = 'Choose a BSP from the linked scenario for debug playback'
+    bl_options = {'INTERNAL', 'UNDO'}
+
+    def bsp_items(self, context):
+        settings = utils.get_scene_props()
+        try:
+            with ScenarioMetadataTag(path=settings.cinematic_scenario) as scenario:
+                entries = tuple((index, reference.RelativePathWithExtension.replace('\\', '/'))
+                                for index, reference in scenario.structure_bsp_references().items())
+        except (OSError, RuntimeError, ValueError):
+            entries = ()
+        return _cinematic_bsp_items(entries)
+
+    bsp: bpy.props.EnumProperty(name='BSP', items=bsp_items)
+
+    def execute(self, context):
+        utils.get_scene_props().cinematic_bsp = '' if self.bsp == 'CURRENT' else self.bsp
+        return {'FINISHED'}
+
 
 class NWO_OT_ImportCinematicScenario(bpy.types.Operator):
     bl_idname = "nwo.import_cinematic_scenario"
@@ -307,6 +337,24 @@ class NWO_OT_OpenParentAsset(bpy.types.Operator):
         bpy.ops.wm.open_mainfile(filepath=str(full_blend_path))
         return {'FINISHED'}
     
+class NWO_OT_RelinkSceneRig(bpy.types.Operator):
+    bl_idname = "nwo.relink_scene_rig"
+    bl_label = "Relink Scene Rig"
+    bl_description = "Link the saved armature to the current scene so it can be exported"
+    bl_options = {'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        rig = utils.get_scene_props().main_armature
+        return rig is not None and not rig.is_missing and context.scene not in rig.users_scene
+
+    def execute(self, context):
+        rig = utils.get_scene_props().main_armature
+        context.scene.collection.objects.link(rig)
+        self.report({'INFO'}, f'Linked [{rig.name}] to the current scene')
+        return {'FINISHED'}
+
+
 class NWO_UL_IKChain(bpy.types.UIList):
     # Called for each drawn item.
     def draw_item(self, context, layout: bpy.types.UILayout, data, item, icon, active_data, active_propname, index, flt_flag):

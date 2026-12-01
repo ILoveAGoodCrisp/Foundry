@@ -1,5 +1,8 @@
 """Adapt evaluated Point Cloud geometry to the shared mesh export pipeline."""
+from itertools import product
 from types import SimpleNamespace
+
+import numpy as np
 
 from .. import utils
 
@@ -28,11 +31,10 @@ def prepare_pointcloud_proxy(proxy, evaluated, meshes, temporary_meshes):
     if evaluated.type != 'MESH':
         return False
     key = (proxy.ob, evaluated.data)
-    mesh = meshes.get(key)
-    if mesh is None:
+    snapshot = meshes.get(key)
+    if snapshot is None:
         mesh = evaluated.data.copy()
         temporary_meshes.add(mesh)
-        meshes[key] = mesh
         # Geometry Nodes can introduce materials and attributes that are absent
         # from the source Point Cloud. Keep those and apply its Halo settings.
         source = proxy.ob.data
@@ -43,8 +45,19 @@ def prepare_pointcloud_proxy(proxy, evaluated, meshes, temporary_meshes):
                 mesh.nwo[name] = value
         for prop in source.nwo.face_props:
             utils.face_attributes.copy(source, prop, mesh)
+
+        bounds = None
+        if mesh.vertices:
+            vertices = np.empty((len(mesh.vertices), 3), dtype=np.float32)
+            mesh.vertices.foreach_get('co', vertices.ravel())
+            limits = zip(vertices.min(axis=0).tolist(), vertices.max(axis=0).tolist())
+            bounds = tuple(product(*limits))
+        snapshot = meshes[key] = (mesh, bounds)
+
+    mesh, bounds = snapshot
     proxy.type = 'MESH'
     proxy.data = mesh
+    proxy.mesh_bounds = bounds
     proxy.material_slots = tuple(SimpleNamespace(material=mat) for mat in mesh.materials)
     proxy.eval_ob = None
     proxy.modifiers = ()

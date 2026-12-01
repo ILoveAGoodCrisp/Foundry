@@ -6,7 +6,7 @@ to address those native option blocks.
 """
 import json
 from .. import utils
-from .connected_material import AnimatedParameterType
+from .connected_material import AnimatedParameterType, Function, FunctionEditorMasterType
 from .halo3_shader_io import render_method_family, selections
 from .shader_preview_limits import engine_only_limit
 
@@ -56,11 +56,48 @@ def populate(shader,tree,node):
             kind=AnimatedParameterType.COLOR if parameter.type in {1,5} else AnimatedParameterType.VALUE
             # RGB defaults are RGBA tuples; ARGB defaults are (RGBA, alpha)
             # pairs. Only the separate alpha socket should use for_alpha.
-            shader._setup_input_with_function(
-                ports[0],shader._value_from_parameter(parameter,kind),
-                color_no_alpha=parameter.type==1)
-            if parameter.type==5 and len(ports)>1:
-                shader._setup_input_with_function(ports[1],shader._value_from_parameter(parameter,AnimatedParameterType.ALPHA),for_alpha=True)
+            # Some option branches expose separate inputs with the same UI
+            # name (notably blend_alpha). Every consumer needs the value;
+            # inputs.get() alone only populates the first branch.
+            value=shader._value_from_parameter(parameter,kind)
+            for port in node.inputs:
+                if port.name==ports[0].name:
+                    shader._setup_input_with_function(port,value,color_no_alpha=parameter.type==1)
+            if parameter.type==5 and len(ports)>1 and ports[1] is not None:
+                alpha=shader._value_from_parameter(parameter,AnimatedParameterType.ALPHA)
+                for port in node.inputs:
+                    if port.name==ports[1].name:
+                        shader._setup_input_with_function(port,alpha,for_alpha=True)
+    populate_specular_curve(shader, node)
+
+
+def populate_specular_curve(shader, node):
+    """Expand Reach's authored Cook-Torrance curve into its shader constants.
+
+    The tag UI stores the two tints and exponent in specular_color_by_angle.
+    The renderer uses the hidden specular_tint, fresnel_color and
+    fresnel_curve_steepness parameters instead. Reading their option defaults
+    loses the authored curve, including curves inherited from a parent shader.
+    Change-colour albedo overrides the tints, but still needs this exponent.
+    """
+    model = node.inputs.get('material_model')
+    if model is None or model.default_value not in {'cook_torrance', 'organism'}:
+        return
+    parameter = shader.shader_parameters.get('specular_color_by_angle')
+    if parameter is None:
+        return
+    curve = shader._value_from_parameter(parameter, AnimatedParameterType.COLOR)
+    if not isinstance(curve, Function) or curve.master_type != FunctionEditorMasterType.Exponent:
+        return
+    if curve.color_count != 2 or not curve.exponents:
+        return
+    for name, value in (
+            ('specular_tint', (*curve.colors[0][:3], 1.0)),
+            ('fresnel_color', (*curve.colors[1][:3], 1.0)),
+            ('fresnel_curve_steepness', curve.exponents[0])):
+        socket = node.inputs.get(name)
+        if socket is not None:
+            socket.default_value = value
 
 def to_nodes(shader,material):
     selected=selections(shader)
@@ -69,13 +106,19 @@ def to_nodes(shader,material):
     for category,option in selected.items():shader.shader_parameters.update(shader.category_parameters[category][option])
     shader.true_parameters={p.ui_name:p for p in shader.shader_parameters.values()}
     shader.true_parameters.update(shader.shader_parameters)
-    family=render_method_family(shader)
-    material.use_nodes=True;tree=material.node_tree;tree.nodes.clear()
-    root=shader._add_group_node(tree,tree.nodes,'foundry_reach.'+family)
-    if root.node_tree is None:raise RuntimeError('Missing Reach shader group: '+family)
-    if not root.node_tree.get('reach_source_revision'):
-        raise RuntimeError('The loaded Reach group predates the source audit. Reload reach_nodes.blend before importing.')
-    choices=json.loads(root.node_tree['reach_option_choices'])
+    family = render_method_family(shader)
+    group_name = 'foundry_reach.' + family
+    group = utils.add_node_from_resources('reach_nodes', group_name)
+    if group is None:
+        raise RuntimeError(f'Missing compatible Reach shader group {group_name} in reach_nodes.blend')
+    material.use_nodes = True
+    tree = material.node_tree
+    tree.nodes.clear()
+    root = tree.nodes.new('ShaderNodeGroup')
+    root.node_tree = group
+    if root.node_tree is None:
+        raise RuntimeError(f'Blender could not assign Reach shader group {group_name} to {material.name}')
+    choices = json.loads(group['reach_option_choices'])
     unsupported=json.loads(root.node_tree.get('reach_unsupported_options','{}'));preview={}
     for category,option in selected.items():
         port=root.inputs.get(category)

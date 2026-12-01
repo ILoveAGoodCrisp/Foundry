@@ -1,4 +1,6 @@
 """Scene convention conversion and independent selected-object transforms."""
+from math import degrees, isfinite
+
 import bpy
 
 from .. import utils
@@ -15,17 +17,31 @@ class NWO_ScaleScene(bpy.types.Operator):
     scale: bpy.props.EnumProperty(
         name="Destination Scale", options={'SKIP_SAVE'}, default='blender',
         items=[('blender', 'Blender Scale', 'One scene unit represents one meter'),
-               ('max', 'Halo Scale', 'One scene unit represents 0.03048 meters')],
+               ('max', 'Halo Scale', 'One scene unit represents 0.03048 meters'),
+               ('custom', 'Custom', 'Resize the scene with per-axis factors')],
+    )
+    scale_factor: bpy.props.FloatVectorProperty(
+        name="Scale Factor", options={'SKIP_SAVE'}, subtype='XYZ',
+        default=(1., 1., 1.), min=0.000001,
+        description="Apply X, Y and Z scale factors before changing the forward axis",
     )
     forward: bpy.props.EnumProperty(
         name="Destination Forward", options={'SKIP_SAVE'}, default='y-', items=FORWARD_ITEMS,
     )
 
     def execute(self, context):
+        custom = self.scale == 'custom'
+        scale_factors = tuple(self.scale_factor) if custom else None
+        if custom and any(not isfinite(factor) or factor <= 0. for factor in scale_factors):
+            self.report({'ERROR'}, "Scale factors must be finite and positive")
+            return {'CANCELLED'}
+        scene_nwo = context.scene.nwo
+        forward = scene_nwo.forward_direction if custom and not self.properties.is_property_set('forward') else self.forward
+        destination = CoordinateSystem(scene_nwo.scale if custom else self.scale, forward)
         old_mode = context.mode
         utils.set_object_mode(context)
         try:
-            changed = convert_scene(context, CoordinateSystem(self.scale, self.forward))
+            changed = convert_scene(context, destination, scale_factors=scale_factors)
         finally:
             if context.object and old_mode in {'EDIT_MESH', 'EDIT_ARMATURE', 'POSE'}:
                 bpy.ops.object.mode_set(mode='POSE' if old_mode == 'POSE' else 'EDIT')
@@ -33,8 +49,10 @@ class NWO_ScaleScene(bpy.types.Operator):
         return {'FINISHED'}
 
     def invoke(self, context, event):
-        self.scale = context.scene.nwo.scale
-        self.forward = context.scene.nwo.forward_direction
+        if not self.properties.is_property_set('scale'):
+            self.scale = context.scene.nwo.scale
+        if not self.properties.is_property_set('forward'):
+            self.forward = context.scene.nwo.forward_direction
         return context.window_manager.invoke_props_dialog(self, width=420)
 
     def draw(self, context):
@@ -45,11 +63,21 @@ class NWO_ScaleScene(bpy.types.Operator):
         forward = dict((item[0], item[1]) for item in FORWARD_ITEMS)[current.forward]
         layout.label(text=f"Current: {label}, {forward} forward, Z up")
         layout.prop(self, 'scale')
+        custom = self.scale == 'custom'
+        if custom:
+            layout.prop(self, 'scale_factor')
         layout.prop(self, 'forward')
-        factor, angle = current.conversion_to(CoordinateSystem(self.scale, self.forward))
-        layout.label(text=f"Scale factor: {factor:.6g}   Rotation: {angle * 180 / 3.141592653589793:.0f}°")
+        destination = CoordinateSystem(current.scale if custom else self.scale, self.forward)
+        factor, angle = current.conversion_to(destination)
+        if custom:
+            layout.label(text=f"Rotation: {degrees(angle):.0f}°")
+        else:
+            layout.label(text=f"Scale factor: {factor:.6g}   Rotation: {degrees(angle):.0f}°")
         layout.label(text="Converts this scene, referenced collections and animations.")
-        layout.label(text="Preserves in-game placement and keeps other scenes unchanged.")
+        if custom:
+            layout.label(text="Resizes the scene in game using the current unit convention.")
+        else:
+            layout.label(text="Preserves in-game placement and keeps other scenes unchanged.")
 
 
 class NWO_TransformSelected(bpy.types.Operator):

@@ -7,6 +7,7 @@ from mathutils import Matrix, Vector
 
 from .. import import_transform, utils
 from .camera_track import camera_correction_matrix
+from .cinematic import CinematicCameraDocument
 
 
 def read_texture_camera_settings(scene, header):
@@ -29,7 +30,7 @@ def _valid_frame(frame):
             and frame.lens > 0 and Vector(frame.forward).cross(Vector(frame.up)).length > 1e-8)
 
 
-def import_extra_camera_tracks(scene, tracks, film_aperture, shot_starts, scene_nwo=None):
+def import_extra_camera_tracks(scene, tracks, film_aperture, shot_starts, scene_nwo=None, *, corinth=False, game=None):
     """Return unlinked cameras/actions, as the main cinematic importer does."""
     cameras, actions = [], []
     scene.nwo.cinematic_extra_cameras.clear()
@@ -49,6 +50,11 @@ def import_extra_camera_tracks(scene, tracks, film_aperture, shot_starts, scene_
         camera.rotation_mode = 'QUATERNION'
         item = scene.nwo.cinematic_extra_cameras.add()
         item.name, item.camera, item.camera_type = track.name, camera, track.camera_type
+        if game == 'reach':
+            item[CinematicCameraDocument.EXTRA_DOF_BASELINE] = {
+                str(index): CinematicCameraDocument.extra_dof_samples(frames)
+                for index, frames in enumerate(track.shots)
+            }
         cameras.append(camera)
         for owner, id_type, properties in (
                 (camera, 'OBJECT', [('location', 3), ('rotation_quaternion', 4), ('nwo.cinematic_extra_camera_enabled', 1)]),
@@ -65,6 +71,15 @@ def import_extra_camera_tracks(scene, tracks, film_aperture, shot_starts, scene_
                     curves.new(data_path=path, index=index)
         object_curves = utils.get_fcurves(camera.animation_data.action, camera.animation_data.action_slot)
         lens_curve = utils.get_fcurves(data.animation_data.action, data.animation_data.action_slot).find('lens')
+        dof_curves = {}
+        if corinth or game == 'reach':
+            camera.nwo.cinematic_dof_source = 'HALO'
+            dof_fields = ('depth_of_field', 'near_focal_plane_distance', 'far_focal_plane_distance')
+            dof_fields += (('near_focal_depth', 'far_focal_depth', 'near_blur_amount', 'far_blur_amount')
+                           if corinth else ('focal_depth', 'blur_amount'))
+            for name in dof_fields:
+                prop = 'enabled' if name == 'depth_of_field' else name
+                dof_curves[name] = object_curves.new(data_path='nwo.cinematic_dof_' + prop)
         previous_rotation = None
         for frame_number, raw in samples:
             frame = raw
@@ -94,6 +109,9 @@ def import_extra_camera_tracks(scene, tracks, film_aperture, shot_starts, scene_
                     key = object_curves.find(path, index=index).keyframe_points.insert(frame_number, value, options={'FAST'})
                     key.interpolation = 'CONSTANT' if path.endswith('enabled') else 'LINEAR'
             lens_curve.keyframe_points.insert(frame_number, data.lens, options={'FAST'}).interpolation = 'LINEAR'
+            for name, curve in dof_curves.items():
+                key = curve.keyframe_points.insert(frame_number, getattr(raw, name), options={'FAST'})
+                key.interpolation = 'CONSTANT' if name == 'depth_of_field' else 'LINEAR'
         for owner in (camera, data):
             for curve in utils.get_fcurves(owner.animation_data.action, owner.animation_data.action_slot):
                 curve.update()

@@ -15,8 +15,9 @@ import bpy
 import numpy as np
 from mathutils import Matrix
 
-from .. import face_attributes, utils
+from .. import face_attributes, marker_axis, utils
 from ..constants import face_prop_game_supported
+from ..coordinate_system import axis_rotation
 from ..seam_materials import seam_material_name
 from .jms_importer import is_frame_name
 from .references import ass_reference_name, ass_reference_type, embedded_game_object_tag
@@ -34,12 +35,11 @@ def region_definition(name):
     return (words[-1] if words else 'default', words[-2] if len(words) > 1 else 'default', lod)
 
 class HaloSceneConverter:
-    def __init__(self, importer, is_model, *, bsp_name="", top_level_bsps=False,
+    def __init__(self, importer, is_model, *, top_level_bsps=False,
                  apply_special_materials=False):
         self.owner = importer
         self.is_model = is_model
         self.top_level_bsps = top_level_bsps and not is_model
-        self.bsp_name = '' if self.top_level_bsps else re.sub(r"\.(?:jms|ass)$", "", bsp_name.strip(), flags=re.I)
         # Conversion is always for the current project, never an import-source override.
         self.game = importer.target_game
         self.owner.game = self.game
@@ -102,9 +102,6 @@ class HaloSceneConverter:
         visit(scene.collection)
         result = {}
         for ob in objects:
-            if self.bsp_name:
-                result[ob] = self.bsp_name, None
-                continue
             sources = sorted((c for c in ob.users_collection if c in inherited),
                              key=lambda c: (c != self.owner.context.collection, c.name))
             bsp = next((inherited[c] for c in sources if inherited[c] is not None), None)
@@ -113,7 +110,7 @@ class HaloSceneConverter:
                 continue
             source = next((c for c in sources if c != scene.collection), None)
             # Toolset imports do not retain their source filepath. Named source
-            # collections are the best available identity; callers can override it.
+            # collections are the best available identity.
             name = source.name if source else Path(bpy.data.filepath).stem or 'default'
             name = re.sub(r'\.(?:jms|ass)$', '', name, flags=re.I)
             result[ob] = name, source
@@ -138,6 +135,12 @@ class HaloSceneConverter:
 
     def assign_bsps(self, converted, sources):
         scene = self.owner.context.scene
+        if not self.top_level_bsps:
+            regions = self.owner.scene_nwo.regions_table
+            default_bsp = regions[0].name if regions else 'default'
+            for ob in converted:
+                ob.nwo.region_name = default_bsp
+            return
         destinations = {}
         converted_set = set(converted)
         for ob in converted:
@@ -175,7 +178,7 @@ class HaloSceneConverter:
             self.prepare_top_level_bsps()
         if objects:
             self.transform_geometry(objects, convert_scale, convert_forward)
-        source_bsps = self.bsp_sources(objects) if not self.is_model else {}
+        source_bsps = self.bsp_sources(objects) if self.top_level_bsps else {}
         converted_bsps = {}
         parents = {ob.parent for ob in objects if ob.parent is not None}
         converted = []
@@ -227,6 +230,8 @@ class HaloSceneConverter:
         # local coordinates, just as the ASS import path does.
         if not self.is_model:
             converted = self.link_collision_proxies(converted)
+        if convert_forward:
+            self.transform_marker_axes(converted)
         self.converted_objects.update(converted)
         # Type prefixes belong to the source names; name overrides affect export
         # names only, and must not turn a #marker into an ordinary render mesh.
@@ -240,7 +245,7 @@ class HaloSceneConverter:
         source = ob.data.ass_jms if ob.type == 'MESH' else None
         reference_type = ass_reference_type(ob.name) if not self.is_model else None
         tag = (embedded_game_object_tag(source.XREF_path, source.XREF_name,
-                                       utils.get_tags_path(), utils.get_data_path())
+                                       utils.get_tags_path(), utils.get_data_path(), game=self.owner.game)
                if source and source.XREF_path and not self.is_model else '')
         empty_xref = source and source.XREF_path and not ob.data.vertices
         if not (reference_type or tag or empty_xref):
@@ -336,6 +341,21 @@ class HaloSceneConverter:
             for ob in selection:
                 ob.select_set(True)
             context.view_layer.objects.active = active
+
+    def transform_marker_axes(self, objects):
+        rotation = utils.rotation_diff_from_forward('x', self.owner.scene_nwo.forward_direction)
+        if not rotation:
+            return
+        # Geometry has already changed world basis. Now that helpers, joints
+        # and mesh markers have their final types, change marker-local axes.
+        # Compensating child parent inverses preserves placements and local
+        # animation channels, including children outside the conversion scope.
+        correction = axis_rotation(rotation)
+        for ob in objects:
+            if marker_axis.uses_scene_axes(ob, self.game):
+                ob.matrix_basis = marker_axis.local_axes(ob.matrix_basis, rotation)
+                for child in ob.children:
+                    child.matrix_parent_inverse = correction @ child.matrix_parent_inverse
 
     def marker(self, ob):
         name = (ob.ass_jms.name_override.strip() or ob.name).lstrip('#')
@@ -494,7 +514,8 @@ class HaloSceneConverter:
                 result.nwo.region_name, result.nwo.permutation_name = region, permutation
                 result.nwo.mesh_lod = lod
             if result.name.startswith('%'):
-                self.owner.set_poop_policies(result)
+                self.owner.set_poop_policies(
+                    result, fade_name=result.ass_jms.name_override.strip() or result.name)
             if kind == 'io':
                 result.nwo.marker_uses_regions = True
                 result.nwo.marker_permutation_type = 'include'
@@ -653,25 +674,34 @@ class HaloSceneConverter:
         return material
 
     def light(self, ob):
+        from .ass_format import Light
+        from .light_import import configure_ass_light
         if ob.data.users > 1:
             ob.data = ob.data.copy()
         data = ob.data
         source = data.halo_light
+        kind = {'POINT': 'OMNI_LGT', 'SPOT': 'SPOT_LGT',
+                'AREA': 'DIRECT_LGT', 'SUN': 'AMBIENT_LGT'}[data.type]
+        falloff = degrees(source.spot_size) if data.type in {'SPOT', 'AREA'} else 0.0
+        light = Light(kind, tuple(data.color), data.energy,
+                      falloff * (1 - source.spot_blend), falloff,
+                      source.use_near_atten, source.near_atten_start, source.near_atten_end,
+                      source.use_far_atten, source.far_atten_start, source.far_atten_end,
+                      int(source.light_cone_shape), source.aspect_ratio)
+        area_size = data.size if data.type == 'AREA' else None
         data.nwo.light_intensity = data.energy
         data.nwo.light_shape = '_connected_geometry_light_shape_' + ('rectangle' if source.light_cone_shape == '0' else 'circle')
         data.nwo.light_aspect = source.aspect_ratio
-        if data.type == 'SPOT':
-            data.spot_size, data.spot_blend = source.spot_size, source.spot_blend
-        elif data.type == 'AREA':
+        configure_ass_light(data, light, self.game, self.owner.scale_factor)
+        data = ob.data  # The shared setup can change the light's RNA subtype.
+        if data.type == 'AREA':
+            data.size = area_size
             data.shape = 'RECTANGLE' if source.light_cone_shape == '0' else 'DISK'
             if data.shape == 'RECTANGLE':
                 data.size_y = data.size / source.aspect_ratio
-        # ASS distances are Max units; Foundry stores distances in scene units.
-        if source.use_near_atten:
+        if self.game not in {'halo3', 'halo3odst'} and source.use_near_atten:
             data.shadow_soft_size = source.near_atten_end * self.owner.scale_factor
-            self.warnings.add(f'{ob.name}: near attenuation is represented by light radius; Foundry has no near-attenuation export fields')
-        data.nwo.light_far_attenuation_start = source.far_atten_start * self.owner.scale_factor if source.use_far_atten else 0
-        data.nwo.light_far_attenuation_end = source.far_atten_end * self.owner.scale_factor if source.use_far_atten else 0
+            self.warnings.add(f'{ob.name}: near attenuation is represented by light radius for {self.game}')
 
     def constraint(self, ob):
         source = ob.rigid_body_constraint

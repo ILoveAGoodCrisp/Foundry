@@ -6,7 +6,7 @@ import time
 
 import bpy
 
-from .. import utils
+from .. import foundry_output, utils
 from ..constants import MATERIAL_SHADERS_DIR
 from ..tags.material import MaterialTag
 from ..tags.material_shader import MaterialShaderTag
@@ -356,11 +356,14 @@ class ShaderToMaterialConverter:
 
     def convert_paths(self, shader_paths: list[str], update_blend_references: bool = False) -> ShaderToMaterialReport:
         successful_shader_paths: list[str] = []
-        for shader_path in shader_paths:
+        total = len(shader_paths)
+        for index, shader_path in enumerate(shader_paths):
+            foundry_output.operation_progress(index, total)
             material_path = self.convert_shader(shader_path)
             if material_path:
                 self._record_converted_path(shader_path, material_path)
                 successful_shader_paths.append(shader_path)
+        foundry_output.operation_progress(total, total)
 
         if update_blend_references and self.report.converted_paths:
             for mat in bpy.data.materials:
@@ -1099,14 +1102,12 @@ class ShaderToMaterialConverter:
         return 1.0 if abs(exponent) < 0.0001 else exponent
 
     def _convert_specular_power(self, power: float) -> float:
-        if abs(power) < 0.000001:
-            return 0.0
-        return 1.0 / power
+        from .material_conversion.model import reciprocal_specular_power
+        return reciprocal_specular_power(power)
 
     def _convert_roughness_to_specular_power(self, roughness: float) -> float:
-        roughness = max(float(roughness), 0.000001)
-        direct_power = max((2.0 / (roughness * roughness)) - 2.0, 0.000001)
-        return self._convert_specular_power(direct_power)
+        from .material_conversion.model import roughness_to_specular_power
+        return roughness_to_specular_power(roughness)
 
 
 class NWO_OT_ShaderToMaterial(bpy.types.Operator):
@@ -1145,7 +1146,12 @@ class NWO_OT_ShaderToMaterial(bpy.types.Operator):
         if scene_nwo_export.show_output:
             utils.show_output()
 
+        output = foundry_output.OutputOperation("Shader Conversion")
+        return output.run(self._convert, output)
+
+    def _convert(self, output):
         print("Converting Shaders to Materials\n")
+        foundry_output.operation_stage("Finding shaders", 0.0, 0.08)
         start = time.perf_counter()
 
         converter = ShaderToMaterialConverter(delete_shaders=self.delete_shaders)
@@ -1157,6 +1163,7 @@ class NWO_OT_ShaderToMaterial(bpy.types.Operator):
             self.report({"WARNING"}, "No shader paths in scope")
             return {"FINISHED"}
 
+        foundry_output.operation_stage("Converting shaders to materials", 0.08, 0.94)
         with utils.ExportManager():
             report = converter.convert_paths(shader_paths, update_blend_references=self.scope == "BLEND")
 
@@ -1178,6 +1185,7 @@ class NWO_OT_ShaderToMaterial(bpy.types.Operator):
 
         if report.failed:
             self.report({"WARNING"}, f"Converted with {report.failed} failure(s). See Foundry Output for details")
+            output.finish("failed", f"Shader Conversion finished with {report.failed} failure(s)")
         else:
             message = f"Converted {report.converted + report.updated} shader tag(s) to material tags"
             if report.deleted:

@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+from ctypes import c_float
+from itertools import accumulate
+import json
+from math import isfinite
 from pathlib import Path
+import re
 from typing import TYPE_CHECKING, cast
 from types import SimpleNamespace
 import bpy
@@ -9,13 +14,21 @@ from mathutils import Matrix
 if TYPE_CHECKING:
     import blam_tags
 
-from .bitmap import bitmap_to_image
+from .bitmap import BitmapTag, bitmap_to_image
 from .. import import_transform, utils
+from ..constants import DECORATOR_PREVIEW_MATERIAL_KEY
 
 from .render_model_blender import RenderModelTag
 
 from .backend import TagDocument, ReferenceField
 from .blender import BlenderTag
+
+_DECORATOR_LOD_SUFFIX = re.compile(r'_lod[0-4]$')
+_BLENDED_DECORATOR_SHADERS = (
+    0, 1,
+    'wind + dynamic lights', 'still + dynamic lights',
+    'billboard + wind + dynamic lights', 'billboard + dynamic lights',
+)
 
 class DecoratorType:
     def __init__(self):
@@ -51,6 +64,37 @@ class DecoratorSetTag(BlenderTag, TagDocument):
         self.required_field(element, 'mesh').set(0)
         self.tag_has_changes = True
         return True
+
+    def all_zero_placement_weight_count(self) -> int:
+        rows = self.block(self.tag.root(), 'decorator types')
+        weights = [row.field('placement weight') for row in rows]
+        return len(weights) if all(field is not None and field.value == 0 for field in weights) else 0
+
+    def refresh_placement_thresholds(self, zero_weight_count: int = 0) -> None:
+        rows = self.block(self.tag.root(), 'decorator types')
+        fields = [(row.field('placement weight'), row.field('postprocessed weight')) for row in rows]
+        if not fields or any(weight is None or cache is None for weight, cache in fields):
+            return
+
+        weights = [weight.value for weight, _ in fields]
+        if any(not isfinite(value) or value < 0 for value in weights):
+            return
+
+        # Reach Tool substitutes ones on a fresh import of an all-zero list.
+        # Keep the authored zeros and use the same even distribution below.
+        if zero_weight_count == len(weights) and all(value == 1 for value in weights):
+            for weight, _ in fields:
+                weight.set(0.)
+            weights = [0.] * len(weights)
+            self.tag_has_changes = True
+
+        distribution = weights if any(weights) else [1.] * len(weights)
+        total = sum(distribution)
+        for (_, cache), cumulative in zip(fields, accumulate(distribution), strict=True):
+            threshold = c_float(cumulative / total).value
+            if cache.value != threshold:
+                cache.set(threshold)
+                self.tag_has_changes = True
 
     def set_render_shader(self, value: int) -> None:
         self.required_field(self.tag.root(), 'render shader').set(value)
@@ -92,6 +136,84 @@ class DecoratorSetTag(BlenderTag, TagDocument):
                     decorator_types.append(dec_type)
                     
         return decorator_types
+
+    def _preview_instance_index(self, render_model: RenderModelTag, decorator_type: DecoratorType | None) -> int | None:
+        if decorator_type is None:
+            return None
+        fallback = decorator_type.render_model_instance_index
+        if self.game != 'reach':
+            return fallback
+
+        # The set can omit names from the shared render models' instance tables.
+        name = decorator_type.decorator_type_name.casefold()
+        instances = [(row.index, row.name.casefold()) for row in render_model.instance_placements()]
+        exact = [index for index, instance_name in instances if instance_name == name]
+        if exact:
+            return exact[0] if len(exact) == 1 else fallback
+        stem = _DECORATOR_LOD_SUFFIX.sub('', name)
+        matches = [index for index, instance_name in instances if _DECORATOR_LOD_SUFFIX.sub('', instance_name) == stem]
+        return matches[0] if len(matches) == 1 else fallback
+
+    def _preview_material(self, texture: str, get_material: bool, always_extract_bitmaps: bool) -> bpy.types.Material:
+        name = Path(texture).stem
+        # Older serialized H3 decorators predate shader selection.
+        shader_field = self.tag.root().field('render shader')
+        shader = shader_field.value if shader_field is not None else 0
+        if self.game == 'reach':
+            recipe = json.dumps((Path(texture).as_posix().casefold(), shader, get_material))
+            mat = next((mat for mat in bpy.data.materials if mat.get(DECORATOR_PREVIEW_MATERIAL_KEY) == recipe), None)
+        else:
+            mat = bpy.data.materials.get(name)
+        if mat is not None:
+            return mat
+
+        mat = bpy.data.materials.new(name)
+        if get_material:
+            tree = cast(bpy.types.NodeTree, mat.node_tree)
+            tree.nodes.clear()
+            node_image = tree.nodes.new(type='ShaderNodeTexImage')
+            info = bitmap_to_image(texture, always_extract_bitmaps)
+            if info.image:
+                node_image.image = info.image
+            node_group = tree.nodes.new(type='ShaderNodeGroup')
+            node_group.node_tree = utils.add_node_from_resources('shared_nodes', 'Decorator')
+            tree.links.new(node_image.outputs[0], node_group.inputs[0])
+            tree.links.new(node_image.outputs[1], node_group.inputs[1])
+            node_output = tree.nodes.new(type='ShaderNodeOutputMaterial')
+            tree.links.new(node_group.outputs[0], node_output.inputs[0])
+            if shader in _BLENDED_DECORATOR_SHADERS:
+                mat.surface_render_method = 'BLENDED'
+        if self.game == 'reach':
+            mat[DECORATOR_PREVIEW_MATERIAL_KEY] = recipe
+        return mat
+
+    def refresh_preview_bitmap(self, refreshed: set[Path]) -> None:
+        reference = self.reference_texture.Path
+        if not self.path_exists(reference):
+            return
+        source = Path(reference.Filename).resolve()
+        if source in refreshed:
+            return
+
+        with BitmapTag(path=source) as bitmap:
+            output = bitmap.save_to_tiff(bitmap.used_as_normal_map(), use_cache=False) if bitmap.has_bitmap_data() else None
+        refreshed.add(source)
+        if not output:
+            return
+
+        # Refresh only the imported, file-backed images, leaving material assignments intact.
+        path = Path(output).resolve()
+        source_name = source.relative_to(self.tags_root)
+        for image in bpy.data.images:
+            imported = image.get('foundry_source_bitmap_path')
+            if (not imported or Path(imported) != source_name or not image.filepath or image.library or image.packed_file
+                    or image.is_dirty or image.source not in {'FILE', 'SEQUENCE'}):
+                continue
+            existing = Path(bpy.path.abspath(image.filepath)).resolve()
+            if existing.with_suffix('.tiff') == path.with_suffix('.tiff') and existing.suffix.lower() in {'.tif', '.tiff'}:
+                if existing != path:
+                    image.filepath = str(path)
+                image.reload()
     
     def get_first_valid_render_model(self):
         base = self.get_path_str(self.reference_base.Path, True)
@@ -178,6 +300,7 @@ class DecoratorSetTag(BlenderTag, TagDocument):
             mesh.materials.append(material)
         ob = bpy.data.objects.new(name, mesh)
         ob.nwo.decorator_lod = 'high'
+        ob['foundry_h2_decorator_model'] = str(self.value(model, 'model name'))
         return ob
 
     def _halo2_quad_object(
@@ -208,6 +331,7 @@ class DecoratorSetTag(BlenderTag, TagDocument):
         self, collection: bpy.types.Collection, build_materials: bool,
         always_extract_bitmaps: bool, single_type: str | None,
         only_single_type: bool,
+        as_asset: bool = False,
     ) -> list[bpy.types.Object]:
         """Import Halo 2's embedded decorator models and generated quad classes."""
         root = self.tag.root()
@@ -218,6 +342,7 @@ class DecoratorSetTag(BlenderTag, TagDocument):
                    for element in self.block(root, 'indices')]
         materials = self._halo2_materials(build_materials, always_extract_bitmaps)
         result = []
+        built_models = set()
         wanted = '' if single_type is None else single_type.casefold()
         for class_element in classes:
             class_name = str(self.value(class_element, 'name')).strip()
@@ -236,10 +361,18 @@ class DecoratorSetTag(BlenderTag, TagDocument):
                 permutation_index = int(self.value(permutation, 'index'))
                 ob = None
                 if kind == 'model' and 0 <= permutation_index < len(models):
+                    if as_asset and permutation_index in built_models:
+                        continue
                     ob = self._halo2_model_object(
                         models[permutation_index], vertices, indices, material, name)
+                    if ob is not None:
+                        built_models.add(permutation_index)
                 elif kind != 'model':
                     ob = self._halo2_quad_object(name, kind, class_scale, material)
+                    if as_asset:
+                        # These are previews of engine-generated quads, not
+                        # embedded models for import-decorator-set to compile.
+                        ob.nwo.export_this = False
                 if ob is None:
                     continue
                 collection.objects.link(ob)
@@ -248,9 +381,16 @@ class DecoratorSetTag(BlenderTag, TagDocument):
                     break
             if wanted or (only_single_type and result):
                 break
+        if as_asset and not wanted and not only_single_type:
+            for index, model in enumerate(models):
+                if index not in built_models:
+                    ob = self._halo2_model_object(model, vertices, indices, None, str(self.value(model, 'model name')))
+                    if ob is not None:
+                        collection.objects.link(ob)
+                        result.append(ob)
         return result
         
-    def to_blender(self, collection, get_material=False, always_extract_bitmaps=False, single_type=None, lod=0, only_single_type=False, sprite_index=None):
+    def to_blender(self, collection, get_material=False, always_extract_bitmaps=False, single_type=None, lod=0, only_single_type=False, sprite_index=None, as_asset=False):
         if self.game == 'halo1':
             from .halo1_detail_objects_blender import detail_objects_to_blender
             return detail_objects_to_blender(self, collection, get_material, always_extract_bitmaps,
@@ -258,7 +398,7 @@ class DecoratorSetTag(BlenderTag, TagDocument):
         if self.game == 'halo2':
             return self._to_blender_halo2(
                 collection, get_material, always_extract_bitmaps,
-                single_type, only_single_type)
+                single_type, only_single_type, as_asset)
         base = self.get_path_str(self.reference_base.Path, True)
         lod2 = self.get_path_str(self.reference_lod2.Path, True)
         lod3 = self.get_path_str(self.reference_lod3.Path, True)
@@ -266,18 +406,18 @@ class DecoratorSetTag(BlenderTag, TagDocument):
         texture = self.get_path_str(self.reference_texture.Path, True)
         
         all_obs = []
-        single_type_instance_index = None
+        selected_type = None
         
         types = self.get_decorator_types()
 
         if single_type is not None:
             for t in types:
                 if t.decorator_type_name == single_type:
-                    single_type_instance_index = t.render_model_instance_index
+                    selected_type = t
                     break
                 
-        if single_type_instance_index is None and only_single_type and types:
-            single_type_instance_index = types[0].decorator_type_index
+        if selected_type is None and only_single_type and types:
+            selected_type = types[0]
             
         ignore_lods = lod < 1
         continue_getting_lods = True
@@ -299,7 +439,8 @@ class DecoratorSetTag(BlenderTag, TagDocument):
             base_collection = bpy.data.collections.new(f"{self.tag_path.ShortName}_high")
             collection.children.link(base_collection)
             with RenderModelTag(path=base) as base_render:
-                base_obs = base_render.to_blend_objects(collection, True, False, base_collection, no_armature=True, specific_io_index=single_type_instance_index)
+                index = self._preview_instance_index(base_render, selected_type)
+                base_obs = base_render.to_blend_objects(collection, True, False, base_collection, no_armature=True, specific_io_index=index)
                 for ob in base_obs:
                     ob.nwo.decorator_lod = 'high'
                     utils.unlink(ob)
@@ -312,7 +453,8 @@ class DecoratorSetTag(BlenderTag, TagDocument):
             lod2_collection = bpy.data.collections.new(f"{self.tag_path.ShortName}_medium")
             collection.children.link(lod2_collection)
             with RenderModelTag(path=lod2) as lod2_render:
-                lod2_obs = lod2_render.to_blend_objects(collection, True, False, lod2_collection, no_armature=True, specific_io_index=single_type_instance_index)
+                index = self._preview_instance_index(lod2_render, selected_type)
+                lod2_obs = lod2_render.to_blend_objects(collection, True, False, lod2_collection, no_armature=True, specific_io_index=index)
                 for ob in lod2_obs:
                     ob.nwo.decorator_lod = 'medium'
                     utils.unlink(ob)
@@ -325,7 +467,8 @@ class DecoratorSetTag(BlenderTag, TagDocument):
             lod3_collection = bpy.data.collections.new(f"{self.tag_path.ShortName}_low")
             collection.children.link(lod3_collection)
             with RenderModelTag(path=lod3) as lod3_render:
-                lod3_obs = lod3_render.to_blend_objects(collection, True, False, lod3_collection, no_armature=True, specific_io_index=single_type_instance_index)
+                index = self._preview_instance_index(lod3_render, selected_type)
+                lod3_obs = lod3_render.to_blend_objects(collection, True, False, lod3_collection, no_armature=True, specific_io_index=index)
                 for ob in lod3_obs:
                     ob.nwo.decorator_lod = 'low'
                     utils.unlink(ob)
@@ -338,7 +481,8 @@ class DecoratorSetTag(BlenderTag, TagDocument):
             lod4_collection = bpy.data.collections.new(f"{self.tag_path.ShortName}_very_low")
             collection.children.link(lod4_collection)
             with RenderModelTag(path=lod4) as lod4_render:
-                lod4_obs = lod4_render.to_blend_objects(collection, True, False, lod4_collection, no_armature=True, specific_io_index=single_type_instance_index)
+                index = self._preview_instance_index(lod4_render, selected_type)
+                lod4_obs = lod4_render.to_blend_objects(collection, True, False, lod4_collection, no_armature=True, specific_io_index=index)
                 for ob in lod4_obs:
                     ob.nwo.decorator_lod = 'very_low'
                     utils.unlink(ob)
@@ -346,34 +490,8 @@ class DecoratorSetTag(BlenderTag, TagDocument):
                     
                 all_obs.extend(lod4_obs)
         
-        if texture and Path(texture).exists():
-            
-            name = Path(texture).with_suffix("").name
-            mat = bpy.data.materials.get(name)
-            if mat is None:
-                mat = bpy.data.materials.new(name)
-                if get_material:
-                    tree = cast(bpy.types.NodeTree, mat.node_tree)
-                    tree.nodes.clear()
-                    node_image = tree.nodes.new(type="ShaderNodeTexImage")
-                    
-                    info = bitmap_to_image(texture, always_extract_bitmaps)
-                    
-                    if info.image:
-                        node_image.image = info.image
-                    node_group = tree.nodes.new(type='ShaderNodeGroup')
-                    node_group.node_tree = utils.add_node_from_resources("shared_nodes", "Decorator")
-                    tree.links.new(input=node_group.inputs[0], output=node_image.outputs[0])
-                    tree.links.new(input=node_group.inputs[1], output=node_image.outputs[1])
-                    node_output = tree.nodes.new(type='ShaderNodeOutputMaterial')
-                    tree.links.new(input=node_output.inputs[0], output=node_group.outputs[0])
-                    # Older serialized H3 decorators predate shader selection;
-                    # the field can be absent even though today's schema has it.
-                    shader_field = self.tag.root().field('render shader')
-                    render_shader = shader_field.value if shader_field is not None else 0
-                    if render_shader in (0, 1, 'wind + dynamic lights', 'still + dynamic lights'):
-                        mat.surface_render_method = 'BLENDED'
-            
+        if all_obs and texture and Path(texture).exists():
+            mat = self._preview_material(texture, get_material, always_extract_bitmaps)
             for ob in all_obs:
                 ob.data.materials.clear()
                 ob.data.materials.append(mat)

@@ -1,15 +1,20 @@
 
 
+from contextlib import nullcontext
 import os
 import ctypes
 import json
 from pathlib import Path
 import bpy
 from .. import utils
+from ..game import sapien_launch
+from ..game.remote_quick import DIFFICULTIES, difficulty_command
+from ..game.reach_remote_patch import resolve_tool as get_reach_exe
 import xml.etree.ElementTree as ET
 from .halo1_guerilla import prepare_guerilla_config
 from ..ui.bar import draw_game_launcher_pruning, draw_game_launcher_settings, game_launcher_has_pruning
-from .game_launcher_options import LEGACY_SETTINGS, legacy_init_commands
+from .game_launcher_options import EVENT_FILTER_GAMES, LEGACY_SETTINGS, coop_players_command, legacy_init_commands
+from .tagtest_profiles import profile_items, selected_get, selected_set
 from ..tags.scenario import ScenarioMetadataTag
 from ..utils import (
     save_project_settings,
@@ -567,14 +572,26 @@ def launch_tag_editor(settings, context, report):
 launch_foundation = launch_tag_editor
 
 
-def launch_game(is_sapien, settings, filepath, scene_nwo, ignore_play=False, report=None):
+def last_scenario_path(tags_root, last_scenario):
+    """Resolve the project's stored scenario name, including extensionless names."""
+    if not last_scenario:
+        return None
+    path = Path(tags_root, last_scenario)
+    if not path.name:
+        return None
+    return path if path.suffix.lower() == '.scenario' else path.with_name(path.name + '.scenario')
+
+
+def launch_game(is_sapien, settings, filepath, scene_nwo, ignore_play=False, report=None, *, start_hidden=False, return_session=False, close_with_parent=False):
     asset_path = scene_nwo.asset_directory
     asset_name = scene_nwo.asset_name
     project = get_project()
     game = project_game_for_mcc(bpy.context, project)
     legacy_game = bool(project and project.game in LEGACY_SAPIEN_GAMES)
     legacy_sapien = is_sapien and legacy_game
+    main_menu = not is_sapien and settings.game_default == "main_menu"
     use_play = settings.use_play and (not legacy_game or "use_play" in LEGACY_SETTINGS[game])
+    enable_haloscript = bool(project and (project.game == 'halo1' and not is_sapien or project.game in {'halo2', 'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'}) and settings.enable_haloscript)
     
     prefs = get_prefs()
     
@@ -592,38 +609,80 @@ def launch_game(is_sapien, settings, filepath, scene_nwo, ignore_play=False, rep
             if cin_scen_path.exists() and cin_scen_path.is_file() and cin_scen_path.is_absolute():
                 filepath = str(cin_scen_path)
 
-    if not legacy_sapien:
+    if main_menu:
+        filepath = ""
+    elif legacy_sapien:
+        if settings.game_default == "last":
+            last = last_scenario_path(get_tags_path(), project.last_scenario)
+            filepath = str(last) if last is not None else ""
+        if filepath and (not Path(filepath).is_file() or Path(filepath).suffix.lower() != '.scenario'):
+            if report:
+                report({'WARNING'}, 'Scenario not found; opening Sapien\'s file browser')
+            filepath = ""
+        if filepath and not Path(filepath).resolve().is_relative_to(Path(get_tags_path()).resolve()):
+            if report:
+                report({'WARNING'}, 'Scenario is outside this project\'s tags folder; opening Sapien\'s file browser')
+            filepath = ""
+    else:
         if not filepath or not Path(filepath).exists() or Path(filepath).suffix.lower() != ".scenario" or settings.game_default == "last":
-            filepath = project.last_scenario
-            if not filepath:
+            last = last_scenario_path(get_tags_path(), project.last_scenario)
+            if last is None:
                 if report:
                     report({'WARNING'}, "No scenario selected")
                 return
 
-            last_scenario_fp = Path(get_tags_path(), filepath).with_suffix(".scenario")
-            if not last_scenario_fp.exists():
+            if not last.is_file():
                 if report:
-                    report({'WARNING'}, f"Tried to load last scenario but it does not exist: {last_scenario_fp}")
+                    report({'WARNING'}, f"Tried to load last scenario but it does not exist: {last}")
 
                 return
 
-            filepath = str(last_scenario_fp)
+            filepath = str(last)
     
-    if is_sapien:
-        if not ignore_play and use_play:
-            args = [get_exe("sapien_play")]
-        else:
-            args = [get_exe("sapien")]
-        # Reach and later Sapien builds accept a scenario path on launch;
-        # legacy Sapien must be launched without one.
-        if not legacy_sapien:
+    play = not ignore_play and use_play
+    tool_name = ('sapien_play' if play else 'sapien') if is_sapien else ('tag_play' if play else 'tag_test')
+    try:
+        executable = get_reach_exe(get_project_path(), tool_name, project.game) if enable_haloscript else get_exe(tool_name)
+    except (OSError, ValueError) as error:
+        if report:
+            report({'ERROR'}, f'{error}. Disable HaloScript Connection to use the normal launcher')
+            return False
+        raise
+    args = [executable]
+    profile_patches = []
+    if not is_sapien:
+        from ..game.mcc_launch_profile import launch_patches
+        try:
+            launch_prefs = get_prefs()
+            profile_patches = launch_patches(executable, project.game, tool_name, get_tags_path(),
+                use_mcc=launch_prefs.mcc_profile_on_launch, report=report)
+        except (OSError, ValueError, RuntimeError) as error:
+            if report:
+                report({'ERROR'}, str(error))
+                return False
+            raise
+    if project and project.game == 'halo1' and not is_sapien:
+        args.append('-windowed')
+    sapien_plan = None
+    if legacy_sapien and filepath:
+        try:
+            sapien_plan = sapien_launch.prepare(executable, project.game, tool_name, filepath, get_tags_path())
+            if sapien_plan is None and report:
+                report({'WARNING'}, 'Automatic scenario opening is unavailable for this Sapien build; using its file browser')
+        except ValueError as error:
+            if report:
+                report({'WARNING'}, f'{error}; using Sapien\'s file browser')
+        except OSError as error:
+            if report:
+                report({'ERROR'}, f'Could not prepare Sapien launch: {error}')
+                return False
+            raise
+        if sapien_plan is not None:
+            filepath = sapien_plan.scenario_path
             args.append(filepath)
-        
-    else:
-        if not ignore_play and use_play:
-            args = [get_exe("tag_play")]
-        else:
-            args = [get_exe("tag_test")]
+    # Reach and later handle their scenario argument natively.
+    if is_sapien and not legacy_sapien:
+        args.append(filepath)
 
     os.chdir(get_project_path())
     # Write the init file
@@ -645,9 +704,16 @@ def launch_game(is_sapien, settings, filepath, scene_nwo, ignore_play=False, rep
     if init != "":
         h4_plus = is_corinth()
         with open(init, "w") as file:
+            multiplayer = False
+            if not is_sapien and filepath:
+                if not legacy_game or settings.coop_players > 1 or (game == "Halo3" and settings.forge):
+                    multiplayer = scenario_is_multiplayer(filepath)
+                if settings.coop_players > 1 and not multiplayer:
+                    file.write(coop_players_command(project.game, settings.coop_players) + "\n")
+
             if legacy_game:
                 zone_set_index = None
-                if "initial_zone_set" in LEGACY_SETTINGS[game] and settings.initial_zone_set.strip():
+                if not main_menu and "initial_zone_set" in LEGACY_SETTINGS[game] and settings.initial_zone_set.strip():
                     zone_set = settings.initial_zone_set.strip()
                     try:
                         zone_set_index = int(zone_set)
@@ -658,13 +724,7 @@ def launch_game(is_sapien, settings, filepath, scene_nwo, ignore_play=False, rep
                             zone_set_index = names.index(zone_set)
                         elif report:
                             report({'WARNING'}, f"Zone set not found: {zone_set}")
-                multiplayer = False
-                firefight = False
-                if not is_sapien:
-                    if game == "Halo3" and settings.forge:
-                        multiplayer = scenario_is_multiplayer(filepath)
-                    elif game == "Halo3ODST":
-                        firefight = scenario_is_firefight(filepath)
+                firefight = bool(not is_sapien and filepath and game == "Halo3ODST" and scenario_is_firefight(filepath))
                 for command in legacy_init_commands(
                         game, settings, is_sapien=is_sapien, zone_set_index=zone_set_index,
                         multiplayer=multiplayer, firefight=firefight):
@@ -786,14 +846,14 @@ def launch_game(is_sapien, settings, filepath, scene_nwo, ignore_play=False, rep
                     
             
                 if not is_sapien:
-                    if scenario_is_multiplayer(filepath):
+                    if multiplayer:
                         if settings.forge:
                             file.write('game_multiplayer sandbox\n')
                         else:
                             file.write('game_multiplayer megalo\n')
                         if settings.megalo_variant:
                             file.write(f'game_set_variant {settings.megalo_variant}\n')
-                    elif scenario_is_firefight(filepath):
+                    elif filepath and scenario_is_firefight(filepath):
                         file.write('game_multiplayer survival\n')
                         if settings.megalo_variant:
                             file.write(f'game_set_variant {settings.megalo_variant}\n')
@@ -802,6 +862,16 @@ def launch_game(is_sapien, settings, filepath, scene_nwo, ignore_play=False, rep
                         f'run_game_scripts {"1" if settings.run_game_scripts else "0"}\n'
                     )
                 
+                if game in EVENT_FILTER_GAMES and settings.filter_debug_events:
+                    # Missing firing-point evaluators are logged as AI errors.
+                    file.write('events_category_display "ai" critical\n')
+                    file.write('events_category_force_display "ai" critical\n')
+
+                    if game == "HaloReach" and not is_sapien:
+                        # Reach repeats stance warnings during play. Keep them visible in Sapien.
+                        file.write('events_category_display "animation:stances" error\n')
+                        file.write('events_category_force_display "animation:stances" error\n')
+
                 if not settings.show_debugging:
                     file.write('error_geometry_hide_all\n')
                     file.write('events_enabled 0\n')
@@ -832,6 +902,10 @@ def launch_game(is_sapien, settings, filepath, scene_nwo, ignore_play=False, rep
                 if settings.never_object_imposter:
                     file.write(f"render_debug_object_imposter_never 1\n")
 
+            if not is_sapien:
+                file.write(difficulty_command(project.game, settings.difficulty) + "\n")
+
+
             if settings.custom_functions != "":
                 try:
                     for line in bpy.data.texts[settings.custom_functions].lines:
@@ -849,7 +923,7 @@ def launch_game(is_sapien, settings, filepath, scene_nwo, ignore_play=False, rep
                         file.write(f"{settings.custom_functions}\n")
                         
                         
-            if not is_sapien:
+            if not is_sapien and filepath:
                 start_command = "map_name" if project and project.game == "halo1" else "game_start"
                 file.write(
                     f'{start_command} "{str(Path(relative_path(filepath)).with_suffix(""))}"\n'
@@ -864,14 +938,66 @@ def launch_game(is_sapien, settings, filepath, scene_nwo, ignore_play=False, rep
             if report:
                 report({'WARNING'}, f'Could not save last scenario: {error}')
 
-    run_ek_cmd(args, True)
-    if legacy_sapien and prefs.copy_scenario_path_on_sapien_launch and filepath:
+    try:
+        launch_options = {'background_tool': tool_name} if settings.run_in_background else {}
+        if is_sapien and project.game == 'halo1':
+            launch_options['h1_tag_reload'] = getattr(settings, 'h1_tag_reload', True)
+        if sapien_plan is not None:
+            launch_options['sapien_plan'] = sapien_plan
+        launch_options['version_tool'] = tool_name
+        if profile_patches:
+            launch_options['tagtest_profile_patches'] = profile_patches
+        if project.game in {'reach', 'halo4'} and tool_name in {'tag_test', 'sapien'}:
+            launch_options['snapshot_tool'] = tool_name
+        if not is_sapien:
+            launch_options.update(mouse_tool=tool_name,
+                                  start_mouse_unlocked=settings.start_mouse_unlocked)
+            if project.game == 'reach' and getattr(settings, 'reach_font_scale', 1.0) != 1.0:
+                launch_options['reach_font_scale'] = getattr(settings, 'reach_font_scale', 1.0)
+        if enable_haloscript:
+            if start_hidden:launch_options['start_hidden']=True
+            if close_with_parent:launch_options['close_with_parent']=True
+            launch_options['reach_remote'] = True
+        checkpoint = nullcontext()
+        if project.game == 'halo1' and tool_name == 'tag_test' and getattr(settings, 'h1_fresh_save', False):
+            from .halo1_tagtest_save import fresh_save
+            checkpoint = fresh_save()
+        with checkpoint as backup:
+            session = run_ek_cmd(args, True, **launch_options)
+        if backup is not None:
+            print(f'--- Backed up the Halo 1 Tag Test save to {backup}')
+        if enable_haloscript:
+            bpy.context.window_manager.nwo_haloscript.session = str(session.pid)
+            if report:
+                source = Path(session.executable)
+                if source.parent == Path(get_project_path()).resolve():
+                    source = source.name
+                report({'INFO'}, f'Launched {source}; HaloScript bridge will connect when loading finishes')
+    except (OSError, ValueError, RuntimeError) as error:
+        if report:
+            options = []
+            if enable_haloscript:
+                options.append('HaloScript Connection')
+            if settings.run_in_background:
+                options.append('Run in Background')
+            if is_sapien and project.game == 'halo1' and getattr(settings, 'h1_tag_reload', True):
+                options.append('Reload H1 Tags in Sapien')
+            if not is_sapien and settings.start_mouse_unlocked:
+                options.append('Start with Mouse Unlocked')
+            hint = f". Try turning off {' and '.join(options)} for an unsupported tool build" if options else ''
+            if not is_sapien and project.game == 'reach' and getattr(settings, 'reach_font_scale', 1.0) != 1.0:
+                hint += '. Debug Font Scale can be reset to 1.0'
+            report({'ERROR'}, f'Could not launch tool: {error}{hint}')
+            return False
+        raise
+    if legacy_sapien and sapien_plan is None and prefs.copy_scenario_path_on_sapien_launch and filepath:
         scenario_path = Path(filepath)
         if scenario_path.is_file() and scenario_path.suffix.lower() == ".scenario":
             full_path = str(scenario_path.resolve())
             bpy.context.window_manager.clipboard = full_path
             if report:
                 report({'INFO'}, f"Copied scenario tag path to clipboard: {full_path}")
+    return session if return_session and enable_haloscript else True
 
 def open_file_explorer_default(is_tags, tags_dir, data_dir):
     if is_tags:
@@ -934,7 +1060,7 @@ class NWO_MaterialGirl(bpy.types.Operator):
 
 def scenario_is_multiplayer(scenario_path):
     with ScenarioMetadataTag(path=scenario_path) as scenario:
-        scenario_type = scenario.read_scenario_type()
+        scenario_type = scenario.scenario_type()
         
     return scenario_type == 1
 
@@ -1038,6 +1164,33 @@ class NWO_HaloLauncher_Granny(bpy.types.Operator):
         context.window_manager.fileselect_add(self)
         return {"RUNNING_MODAL"}
 
+def _live_view_launch(operator,context,sapien,*,invoke=False):
+    """The existing tool buttons share one opt-in Blender launch mode."""
+    from .. import features
+    settings = get_launcher_props()
+    if (not features.LIVE_VIEW or not settings.live_view
+            or (sapien and not features.REACH_SAPIEN_LIVE_VIEW)
+            or (not sapien and settings.game_default == 'main_menu')):
+        return None
+    from . import game_view
+    from .scenario.workspaces import main_view
+    project=get_project()
+    if project is None or project.game not in game_view.SUPPORTED_GAMES or sapien and project.game!='reach':
+        operator.report({'ERROR'},'Sapien Live View currently supports Reach only' if sapien else 'Live View is not available for this game')
+        return {'CANCELLED'}
+    area=context.area if context.area and context.area.type=='VIEW_3D' else main_view(context.screen)
+    if area is None:
+        operator.report({'ERROR'},'Open a 3D viewport to launch Live View');return {'CANCELLED'}
+    region=next(r for r in area.regions if r.type=='WINDOW')
+    options=dict(from_bar=True,host='SAPIEN' if sapien else 'TAGTEST')
+    if not invoke:options['filepath']=operator.filepath
+    try:
+        with context.temp_override(area=area,region=region):
+            return bpy.ops.nwo.game_view_launch('INVOKE_DEFAULT' if invoke else 'EXEC_DEFAULT',**options)
+    except RuntimeError as exc:
+        operator.report({'ERROR'},str(exc));return {'CANCELLED'}
+
+
 class NWO_HaloLauncher_Sapien(bpy.types.Operator):
     """Opens Sapien"""
 
@@ -1061,20 +1214,31 @@ class NWO_HaloLauncher_Sapien(bpy.types.Operator):
     def poll(cls, context):
         return current_project_valid()
 
+    @classmethod
+    def description(cls,context,properties):
+        from .. import features
+        if (features.LIVE_VIEW and features.REACH_SAPIEN_LIVE_VIEW and utils.get_game() == 'reach'
+                and getattr(get_launcher_props(), 'live_view', False)):
+            return 'Open the scenario in Blender editor mode using Sapien'
+        return 'Open the scenario in Sapien'
+
     def execute(self, context):
+        live=_live_view_launch(self,context,True)
+        if live is not None:return live
         scene_nwo_halo_launcher = get_launcher_props()
-        launch_game(True, scene_nwo_halo_launcher, self.filepath.lower(), get_scene_props(), self.ignore_play, self.report)
-        return {'FINISHED'}
+        launched = launch_game(True, scene_nwo_halo_launcher, self.filepath.lower(), get_scene_props(), self.ignore_play, self.report)
+        return {'FINISHED'} if launched else {'CANCELLED'}
 
     def invoke(self, context, event):
+        live=_live_view_launch(self,context,True,invoke=True)
+        if live is not None:return live
         scene_nwo_halo_launcher = get_launcher_props()
         scene_nwo = get_scene_props()
-        project = get_project()
-        if project and project.game in LEGACY_SAPIEN_GAMES:
+        if scene_nwo_halo_launcher.game_default == "last":
             self.filepath = ""
             return self.execute(context)
         if (
-            scene_nwo_halo_launcher.game_default == "default"
+            scene_nwo_halo_launcher.game_default in {"default", "main_menu"}
             or not scene_nwo.is_valid_asset
             or scene_nwo.asset_type not in {'cinematic', 'scenario'}
         ):
@@ -1088,7 +1252,7 @@ class NWO_HaloLauncher_Sapien(bpy.types.Operator):
     def draw(self, context):
         layout = self.layout
         scene_nwo_launcher = get_launcher_props()
-        draw_game_launcher_settings(scene_nwo_launcher, layout)
+        draw_game_launcher_settings(scene_nwo_launcher, layout, is_sapien=True)
         if game_launcher_has_pruning(context):
             box = layout.box()
             box.label(text="Pruning")
@@ -1118,15 +1282,32 @@ class NWO_HaloLauncher_TagTest(bpy.types.Operator):
     def poll(cls, context):
         return current_project_valid()
 
+    @classmethod
+    def description(cls,context,properties):
+        from .. import features
+        settings = get_launcher_props()
+        if settings.game_default == 'main_menu':
+            return 'Open the Tag Test main menu'
+        if features.LIVE_VIEW and settings.live_view:
+            return 'Open TagTest Live View in Blender. Use Play Game to take control'
+        return 'Open the scenario in TagTest'
+
     def execute(self, context):
+        live=_live_view_launch(self,context,False)
+        if live is not None:return live
         scene_nwo = get_scene_props()
         scene_nwo_halo_launcher = get_launcher_props()
-        launch_game(False, scene_nwo_halo_launcher, self.filepath.lower(), scene_nwo, self.ignore_play, self.report)
-        return {'FINISHED'}
+        launched = launch_game(False, scene_nwo_halo_launcher, self.filepath.lower(), scene_nwo, self.ignore_play, self.report)
+        return {'FINISHED'} if launched else {'CANCELLED'}
 
     def invoke(self, context, event):
+        live=_live_view_launch(self,context,False,invoke=True)
+        if live is not None:return live
         scene_nwo = get_scene_props()
         scene_nwo_halo_launcher = get_launcher_props()
+        if scene_nwo_halo_launcher.game_default == "main_menu":
+            self.filepath = ""
+            return self.execute(context)
         if (
             scene_nwo_halo_launcher.game_default == "default"
             or not scene_nwo.is_valid_asset
@@ -1150,6 +1331,8 @@ class NWO_HaloLauncher_TagTest(bpy.types.Operator):
 
 
 class NWO_HaloLauncherPropertiesGroup(bpy.types.PropertyGroup):
+    live_view:bpy.props.BoolProperty(name='Live View',default=False,
+        description='Open supported game previews in the Blender viewport')
     explorer_default: bpy.props.EnumProperty(
         name="Folder",
         default="asset",
@@ -1170,10 +1353,15 @@ class NWO_HaloLauncherPropertiesGroup(bpy.types.PropertyGroup):
 
     game_default: bpy.props.EnumProperty(
         name="Scenario",
-        description="Select whether to open Sapien / Tag Test and select a scenario, open the current scenario asset if it exists, or load the last scenario launched",
+        description="Choose what to open when launching Sapien, Tag Test, or Live View",
         default="asset",
         options=set(),
-        items=[("default", "Browse", "Opens a file browser. If no valid scenario is selected, fallsback to the last scenario launched"), ("asset", "Asset", "Loads the asset scenario where supported, or copies its path for legacy Sapien when enabled in preferences. Otherwise opens the file browser"), ("last", "Last", "Loads to the last scenario launched for the current project")],
+        items=[
+            ("default", "Browse", "Choose a scenario to open"),
+            ("asset", "Asset", "Opens the current asset's scenario. Sapien builds without automatic opening use their file browser"),
+            ("last", "Last", "Opens the last scenario selected for the current project"),
+            ("main_menu", "Main Menu", "Open the standalone Tag Test main menu. Sapien opens the scenario browser"),
+        ],
     )
 
     open_model: bpy.props.BoolProperty(
@@ -1282,9 +1470,70 @@ class NWO_HaloLauncherPropertiesGroup(bpy.types.PropertyGroup):
 
     ##### game launch #####
 
+    tagtest_profile: bpy.props.EnumProperty(
+        name='Player Profile', description='Saved player name, armor, and colors applied on this game\'s TagTest or TagPlay launch',
+        items=profile_items, get=selected_get, set=selected_set, options=set(),
+    )
+
+    reach_font_scale: bpy.props.FloatProperty(
+        name="Debug Font Scale",
+        description="Scale Reach TagTest and Tag Play's default monospace debug text, including the animation debugger. 1.0 is the original size. Applies on the next launch; large values can crowd debug panels",
+        default=1.0,
+        min=1.0,
+        max=4.0,
+        step=25,
+        precision=2,
+    )
+
+    start_mouse_unlocked: bpy.props.BoolProperty(
+        name="Start with Mouse Unlocked",
+        description="Launch TagTest without capturing the mouse. Click inside its game window or press Ctrl+M to capture it; Ctrl+M releases it again. Applies to TagTest and Tag Play",
+        default=True,
+    )
+
+    run_in_background: bpy.props.BoolProperty(
+        name="Run in Background",
+        description="Keep Sapien and tag test running when unfocused using a memory patch at launch. No HaloScript command is executed. Uncheck to keep the tool's normal behaviour",
+        default=True,
+    )
+
+    enable_haloscript: bpy.props.BoolProperty(
+        name="HaloScript Connection",
+        description="Connect Blender to verified Halo 1 TagTest or Halo 2, Halo 3, ODST, Reach, Halo 4 and 2AMP tools. Reach also receives its loop_it fix",
+        default=True,
+    )
+
+    h1_fresh_save: bpy.props.BoolProperty(
+        name="Start with a Fresh Save",
+        description="Back up the active Halo 1 profile's savegame.bin so Tag Test can start fresh. "
+                    "Each launch replaces the previous Foundry backup",
+        default=False,
+    )
+
+    h1_tag_reload: bpy.props.BoolProperty(
+        name="Reload H1 Tags in Sapien",
+        description="Automatically reload loaded shader and sound environment tags after saves while Blender is running. Applies to newly launched H1 Sapien sessions; other tag types still require reopening the map",
+        default=True,
+    )
+
     use_play : bpy.props.BoolProperty(
         name="Use Play Variant",
         description="Launches sapien_play / tag_play instead. These versions have less debug information and should load faster",
+    )
+
+    difficulty: bpy.props.EnumProperty(
+        name="Difficulty",
+        description="Starting difficulty for Tag Test, Tag Play, and Live View",
+        items=tuple((name, name.title(), "") for name in DIFFICULTIES),
+        default="normal",
+    )
+
+    coop_players: bpy.props.IntProperty(
+        name="Co-op Players",
+        description="Total players to spawn in a co-op scenario, including the first player. Halo 1 and Halo 2 use up to two players",
+        default=1,
+        min=1,
+        max=4,
     )
 
     run_game_scripts: bpy.props.BoolProperty(
@@ -1307,6 +1556,12 @@ class NWO_HaloLauncherPropertiesGroup(bpy.types.PropertyGroup):
     show_debugging: bpy.props.BoolProperty(
         name="Show Debugging/Errors",
         description="If disabled, will turn off debugging text spew and error geometry",
+        default=True,
+    )
+
+    filter_debug_events: bpy.props.BoolProperty(
+        name="Filter Debug Events",
+        description="Reduce on-screen AI event spam and Reach Tag Test stance warnings",
         default=True,
     )
     

@@ -7,6 +7,7 @@ import bpy
 import numpy as np
 from pathlib import Path
 from uuid import uuid4
+from ..bitmap_color_space import DATA, bitmap_color_space_id, set_bitmap_color_space
 from .halo3_odst_io import (_put, _value, _mapping, _set_coordinates,
                            _remember, _vector, source_texture)
 from .water_coordinates import texture as _texture, add_uv_nodes
@@ -60,9 +61,9 @@ def padded_slope_atlas(image, *, label='Reach water'):
         return atlas
     # Read encoded normal channels directly, without a color transfer curve.
     source = image
-    if image.colorspace_settings.name != 'Non-Color':
+    if bitmap_color_space_id(image) != DATA:
         source = image.copy()
-        source.colorspace_settings.name = 'Non-Color'
+        set_bitmap_color_space(source, DATA)
     pixels = np.empty(width * height * depth * 4, np.float32)
     source.pixels.foreach_get(pixels)
     # TIFF has slice 0 at the top; Blender pixel rows start at the bottom.
@@ -73,7 +74,7 @@ def padded_slope_atlas(image, *, label='Reach water'):
                                     height=(height + 2) * depth, float_buffer=True)
     elif tuple(atlas.size) != (width + 2, (height + 2) * depth):
         atlas.scale(width + 2, (height + 2) * depth)
-    atlas.colorspace_settings.name = 'Non-Color'
+    set_bitmap_color_space(atlas, DATA)
     atlas.alpha_mode = 'CHANNEL_PACKED'
     atlas.pixels.foreach_set(layers.reshape(-1))
     atlas.pack()

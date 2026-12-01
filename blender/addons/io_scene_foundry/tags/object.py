@@ -52,7 +52,7 @@ class ObjectDocument(TagDocument):
         for _ in range(4):
             if struct.field('model') is not None:
                 return struct
-            for name in ('object', 'unit', 'item', 'device'):
+            for name in ('object', 'unit', 'item', 'device', 'entity'):
                 if struct.field(name) is not None:
                     struct = self.nested(struct, name)
                     break
@@ -228,7 +228,12 @@ class ObjectDocument(TagDocument):
         return [label for label, marker in self.get_vehicle_seats()]
 
     def get_weapon_names(self):
+        if self.game == 'halo1':
+            return '', self.value(self.tag.root(), 'label')
         return self.value(self.tag.root(), 'weapon class'), self.value(self.tag.root(), 'weapon name')
+
+    def can_dual_wield(self):
+        return self.game != 'halo1' and self.optional_flag(self.tag.root(), 'flags', 'can be dual wielded')
 
     def get_unit_weapons(self):
         # H1 flattens inherited unit fields into the biped/vehicle root.
@@ -236,6 +241,17 @@ class ObjectDocument(TagDocument):
         if unit.field('weapons') is None:
             return []
         return [ref for e in self.block(unit, 'weapons') if (ref := self.reference(e, 'weapon'))]
+
+    def get_assassination_weapon(self):
+        unit = self.nested(self.tag.root(), 'unit')
+        if unit.field('assassination weapon') is None:
+            return None
+        weapon = self.reference(unit, 'assassination weapon')
+        if weapon is None:
+            return None
+        return (weapon, str(self.value(unit, 'assassination weapon stow marker') or ''),
+                str(self.value(unit, 'assassination weapon out marker') or 'primary_weapon'),
+                str(self.value(unit, 'assassination weapon anchor marker') or ''))
 
     def get_circular_aiming(self) -> bool | None:
         """None means the source does not expose a unit circular-aiming flag."""
@@ -251,12 +267,11 @@ class ObjectDocument(TagDocument):
                     return bool(field.get_flag('circular aiming'))
         return None
 
-    def get_weapon_markers(self):
+    def get_weapon_markers(self, *, left_hand=False):
         if self.game == 'halo1':
-            # H1 attaches the weapon origin to the unit's right-hand marker.
-            return 'right hand', ''
+            return ('left hand' if left_hand else 'right hand'), ''
         unit = self.nested(self.tag.root(), 'unit')
-        hand = unit.field('right_hand_node')
+        hand = unit.field('left_hand_node' if left_hand else 'right_hand_node')
         nodes = unit.field('more damn nodes')
         gun = nodes.as_struct().field('preferred_gun_node') if nodes is not None else None
         return (hand.value if hand is not None else '',
