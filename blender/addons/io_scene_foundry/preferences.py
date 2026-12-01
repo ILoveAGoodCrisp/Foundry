@@ -1254,7 +1254,7 @@ class FoundryPreferences(AddonPreferences):
 
     patch_tool_prediction_quanta: BoolProperty(
         name="Increase Cache Prediction Limit",
-        description="Allow Reach cache builds to store up to 32,767 resource prediction quanta (normally 20,480)",
+        description="Expand the temporary tag lookup for large Reach maps and store up to 32,767 resource prediction quanta (normally 20,480)",
         default=True,
     )
 
