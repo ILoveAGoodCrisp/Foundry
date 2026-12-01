@@ -283,15 +283,16 @@ class CacheBuilder:
         return not result.lightmap_failed
     
     def build_cache(self, event_level=None) -> bool:
-        # Get scenario type
-        
+        patches = ToolPatcher(Path(self.project_dir, "tool.exe")).cache_build_patches(self.game)
         try:
             utils.run_tool(
                 cache_build_command(self.game, self.scenario, self.halo1_mode),
                 event_level=event_level,
                 force_tool=True,
+                tool_patches=patches,
             )
-        except Exception:
+        except Exception as error:
+            utils.print_error(str(error))
             return False
 
         return self.map.exists()

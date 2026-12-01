@@ -2,7 +2,7 @@ from pathlib import Path
 import struct
 import bpy
 
-from .tool_patch_data import IMPORT_PATCH_PROFILES
+from .tool_patch_data import IMPORT_PATCH_PROFILES, REACH_CACHE_PATCH_PROFILES
 
 
 # JMS/ASS importers do not have Reach's Frame ID node comparators. H1 has
@@ -42,6 +42,17 @@ class ToolPatcher:
         if not requested:
             return []
 
+        return self._verified_patches(game, IMPORT_PATCH_PROFILES, requested, 'import')
+
+    def cache_build_patches(self, game):
+        if game != 'reach':
+            return []
+        prefs = bpy.context.preferences.addons[__package__.rpartition('.')[0]].preferences
+        if not (prefs.allow_tool_patches and prefs.patch_tool_prediction_quanta):
+            return []
+        return self._verified_patches(game, REACH_CACHE_PATCH_PROFILES, ['prediction_quanta'], 'cache build')
+
+    def _verified_patches(self, game, profiles, requested, operation):
         with open(self.tool_path, 'rb') as tool:
             header = tool.read(64)
             if len(header) != 64 or header[:2] != b'MZ':
@@ -53,10 +64,10 @@ class ToolPatcher:
             identity = (struct.unpack_from('<H', pe, 4)[0],
                         struct.unpack_from('<I', pe, 8)[0],
                         struct.unpack_from('<I', pe, 80)[0])
-            profile = IMPORT_PATCH_PROFILES.get(identity)
+            profile = profiles.get(identity)
             if profile is None or profile[0] != game:
                 raise RuntimeError(
-                    f'Unsupported {game} Tool build for import patches: {self.tool_path}. '
+                    f'Unsupported {game} Tool build for {operation} patches: {self.tool_path}. '
                     'Disable Allow Tool Patches to run this build without patches.')
 
             records = []

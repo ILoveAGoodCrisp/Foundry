@@ -990,6 +990,7 @@ def draw_foundry_preferences(layout, prefs, context=None, show_save_button=False
         patches.enabled = prefs.allow_tool_patches
         if project and project.game == 'reach':
             patches.prop(prefs, 'patch_tool_node_depth_sort')
+            patches.prop(prefs, 'patch_tool_prediction_quanta')
         if project and project.game in {'halo2', 'halo3', 'halo3odst', 'reach'}:
             patches.prop(prefs, 'patch_tool_uncompressed_vertex_weights')
         if project and project.game in {'halo2', 'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'}:
@@ -1249,6 +1250,12 @@ class FoundryPreferences(AddonPreferences):
         name="Ignore Node Depth Sort",
         description="Patch Reach tool.exe and tool_fast.exe so render and animation nodes sort by Frame ID instead of hierarchy depth first",
         default=False,
+    )
+
+    patch_tool_prediction_quanta: BoolProperty(
+        name="Increase Cache Prediction Limit",
+        description="Allow Reach cache builds to store up to 32,767 resource prediction quanta (normally 20,480)",
+        default=True,
     )
 
     patch_tool_uncompressed_vertex_weights: BoolProperty(

@@ -1,8 +1,8 @@
-"""Verified MCC Tool import patches, expressed as PE file offsets.
+"""Verified MCC Tool import and cache-build patches at PE file offsets.
 
 Each profile is keyed by (machine, COFF timestamp, SizeOfImage), independently
-of the installation directory or executable name. Every record also validates
-the surrounding instructions. See TOOL_PATCHES.md for scope and verification.
+of the installation directory or executable name. Each record includes
+the expected original bytes for validation before launch.
 No disassembler or third-party package is required at runtime.
 """
 
@@ -372,4 +372,94 @@ IMPORT_PATCH_PROFILES = {
             ),
         },
     ),
+}
+
+
+# Reach Tool test x64, 16 July 2023. The gestalt's
+# cache_file_tag_resource_prediction_quantum_block permits 0x7FFF elements.
+# A molecule also sign-extends its 16-bit first quantum index and reserves -1.
+# Quanta are four bytes each. The shared predictor uses two otherwise unused
+# padding fields for its data offset (+4) and capacity (+0x3F05A, after the
+# 16-bit atom salt). Its atom, molecule and published span layouts stay intact.
+REACH_CACHE_PATCH_PROFILES = {
+    (0x8664, 0x64B47BC1, 0x1B9F0000): ('reach', 'tool', {'prediction_quanta': (
+        # The compiler owns one predictor on its stack. Reserve an extra 128 KiB
+        # after it. Adjust RBP, the stack probe, the cookie, saved RBX and the epilogue.
+        _record(0xC610D4, "d0 3f f2 ff", "d0 3f f0 ff"),
+        _record(0xC610D9, "30 c1 0d 00", "30 c1 0f 00"),
+        _record(0xC610F2, "20 c0 0d 00", "20 c0 0f 00"),
+        _record(0xC61734, "20 c0 0d 00", "20 c0 0f 00"),
+        _record(0xC61744, "88 c1 0d 00", "88 c1 0f 00"),
+        _record(0xC6174B, "30 c1 0d 00", "30 c1 0f 00"),
+        # Matching Win64 unwind offsets and GS handler data for that frame.
+        _record(0x2480B1A, "88 c1 0d 00", "88 c1 0f 00"),
+        _record(0x2480B20, "30 c1 0d 00", "30 c1 0f 00"),
+        _record(0x2480B38, "20 c1 0d 00", "20 c1 0f 00"),
+        # The embedded runtime predictor shares these methods. Zero its four empty
+        # spans, then initialise the inline buffer offset and its original capacity.
+        _record(0xF91773,
+                "48 89 8f 60 28 03 00 89 8f 58 28 03 00 48 89 8f "
+                "70 28 03 00 89 8f 68 28 03 00 48 89 8f 80 28 03 "
+                "00 89 8f 78 28 03 00 48 89 8f 90 28 03 00 89 8f "
+                "88 28 03 00",
+                "0f 57 c0 0f 11 87 58 28 03 00 0f 11 87 68 28 03 "
+                "00 0f 11 87 78 28 03 00 0f 11 87 88 28 03 00 c7 "
+                "87 54 28 00 00 5c f0 03 00 66 c7 87 aa 18 04 00 "
+                "00 50 90 90"),
+        # The cache compiler selects its private buffer at predictor + 0xDB078.
+        # The following predictor reset initialises all four counts.
+        _record(0xC6148A,
+                "89 b5 fc 3f 05 00 89 b5 00 40 0a 00 89 b5 04 c0 "
+                "0c 00 89 b5 08 c0 0d 00",
+                "c7 85 a4 0f 00 00 78 b0 0d 00 66 c7 85 fa ff 03 "
+                "00 ff 7f 90 90 90 90 90"),
+        # Publish quanta spans using the per-instance buffer and the original count field.
+        # Use LEA where a preceding TEST supplies flags to a following branch.
+        _record(0xF96BB0,
+                "48 8d 87 5c f0 03 00 8b a8 00 40 01 00",
+                "8b 47 04 48 8d 04 07 8b af 5c 30 05 00"),
+        _record(0xF9719C,
+                "48 8d 87 5c f0 03 00 8b a8 00 40 01 00",
+                "8b 47 04 48 8d 04 07 8b af 5c 30 05 00"),
+        _record(0xF9747C,
+                "49 8d 84 24 5c f0 03 00 8b 98 00 40 01 00 4c 8b "
+                "74 24 48 48 63 fb 48 89 44 24 28 74 15 48 81 ff "
+                "ff ff ff 7f 76 0c",
+                "41 8b 44 24 04 49 8d 04 04 41 8b 9c 24 5c 30 05 "
+                "00 4c 8b 74 24 48 48 63 fb 48 89 44 24 28 74 12 "
+                "85 db 79 0e 90 90"),
+        _record(0xF981EC, "48 8d 83 5c f0 03 00", "8b 43 04 48 8d 04 03"),
+        _record(0xF98200, "8b b0 00 40 01 00", "8b b3 5c 30 05 00"),
+        # Return the quanta span to the cache gestalt writer.
+        _record(0xF98585, "48 81 c1 5c f0 03 00", "8b 41 04 48 8d 0c 01"),
+        # Compare atoms using the same backing array for both ranges.
+        _record(0xF97B84,
+                "41 8b 9c 9d 5c f0 03 00 48 8d 3c 85 00 00 00 00 "
+                "49 03 fd 49 8d 86 17 fc 00 00 48 8d b7 5c f0 03 "
+                "00 48 8d 0c 87",
+                "41 8b 7d 04 49 03 fd 8b 1c 9f 48 8d 34 87 4a 8d "
+                "0c b6 90 90 90 90 90 90 90 90 90 90 90 90 90 90 "
+                "90 90 90 90 90"),
+        # Resolve the array and subtract the first index from the count for duplicate lookup.
+        _record(0xF990A7,
+                "4c 8d b3 17 fc 00 00 48 63 9f 5c 30 05 00 48 c1 "
+                "e3 02 48 8d b7 5c f0 03 00 4e 8d 34 b7 49 2b de "
+                "48 03 de 48 c1 fb 02",
+                "8b 77 04 48 03 f7 4c 8d 34 9e 48 63 87 5c 30 05 "
+                "00 48 2b c3 48 8b d8 90 90 90 90 90 90 90 90 90 "
+                "90 90 90 90 90 90 90"),
+        # Use the instance capacity for the append check and original full-table diagnostic.
+        # The count stays at predictor + 0x5305C, outside both buffers.
+        _record(0xF9912A,
+                "81 bf 5c 30 05 00 00 50 00 00 74 64 48 63 9e 00 "
+                "40 01 00 81 fb ff 4f 00 00 77 04 8b cb eb 12",
+                "44 0f b7 b7 5a f0 03 00 48 63 9f 5c 30 05 00 41 "
+                "3b de 73 5c 8b cb eb 19 90 90 90 90 90 90 90"),
+        _record(0xF99155, "8b 8e 00 40 01 00", "8b 8f 5c 30 05 00"),
+        _record(0xF99160, "89 8e 00 40 01 00", "89 8f 5c 30 05 00"),
+        _record(0xF99177, "8b 8e 00 40 01 00", "8b 8f 5c 30 05 00"),
+        _record(0xF991D5, "41 b8 00 50 00 00", "45 8b c6 90 90 90"),
+        # Rolling back the last atom can only shrink its instance's vector.
+        _record(0xF981BE, "81 ff 00 50 00 00", "3b bb 5c 30 05 00"),
+    )}),
 }
