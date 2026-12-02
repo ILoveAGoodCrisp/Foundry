@@ -2315,7 +2315,7 @@ class VirtualNode:
         
         if not self.invalid and (self.tag_type in scene.export_tag_types or self.for_pca):
             # Skip writing mesh data for non-selected bsps/permutations
-            if scene.limit_bsps and region not in scene.selected_bsps: return
+            if scene.limit_bsps and region not in scene.selected_bsps and region != 'shared': return
             if scene.limit_permutations and permutation not in scene.selected_permutations: return
             self._setup(id, scene, proxies, template_node, bones, parent_matrix)
         
