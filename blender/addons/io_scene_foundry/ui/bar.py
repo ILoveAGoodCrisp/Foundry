@@ -1,4 +1,4 @@
-import multiprocessing
+import os
 from pathlib import Path
 import bpy
 
@@ -778,6 +778,8 @@ class NWO_HaloExportSettingsFlags(bpy.types.Panel):
             col.prop(scene_nwo_export, "force_imposter_policy_never")
             if scenario:
                 col.prop(scene_nwo_export, "create_debug_zone_set")
+                if not h4:
+                    col.prop(scene_nwo_export, "preserve_non_asset_bsps")
                 if h4:
                     col.prop(scene_nwo_export, "relink_lighting")
                 else:
@@ -1261,7 +1263,7 @@ class NWO_HaloExportPropertiesGroup(bpy.types.PropertyGroup):
     )
     lightmap_all_bsps: bpy.props.BoolProperty(
         name="All BSPs",
-        description="Export and lightmap all BSPs instead of the specific BSP",
+        description="Export geometry for all BSPs and lightmap them when lightmapping is enabled",
         default=True,
         options=set(),
     )
@@ -1276,20 +1278,15 @@ class NWO_HaloExportPropertiesGroup(bpy.types.PropertyGroup):
     
     lightmap_specific_bsp: bpy.props.EnumProperty(
         name="Specific BSP",
-        description="The BSP to export and lightmap when All BSPs is disabled",
+        description="The BSP whose geometry is exported and lightmapped when All BSPs is disabled",
         options=set(),
         items=bsp_items,
     )
     
     def get_lightmap_threads(self):
-        try:
-            cpu_count = multiprocessing.cpu_count()
-            if self.get("lightmap_threads", 0):
-                if self.lightmap_threads < cpu_count:
-                    return self['lightmap_threads']
-            return cpu_count
-        except:
-            return self['lightmap_threads']
+        cpu_count = os.cpu_count() or 1
+        requested = self.get("lightmap_threads", 0)
+        return min(requested, cpu_count) if requested > 0 else cpu_count
     
 
     def set_lightmap_threads(self, value):
