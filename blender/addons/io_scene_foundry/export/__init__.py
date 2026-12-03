@@ -33,6 +33,7 @@ from ..tags.polyart import export_polyart
 
 from .imposter_flags import export_imposter_flags
 from .process import ExportScene
+from .settings import print_export_settings
 
 from ..icons import get_icon_id, get_icon_id_in_directory
 from ..ui.bar import NWO_MT_ProjectChooserMenuDisallowNew, draw_halo1_lightmap_settings, draw_halo1_model_type
@@ -474,7 +475,7 @@ class NWO_ExportScene(Operator, ExportHelper):
 
             print(export_title)
 
-
+        print_export_settings(scene_nwo, scene_nwo_export, legacy=legacy, for_cache_build=self.for_cache_build)
 
         self.failed = False
         self.fail_explanation = ""
@@ -835,6 +836,8 @@ class NWO_ExportScene(Operator, ExportHelper):
                 col.prop(scene_nwo_export, "force_imposter_policy_never")
                 if scenario:
                     col.prop(scene_nwo_export, "create_debug_zone_set")
+                    if game == 'reach':
+                        col.prop(scene_nwo_export, "preserve_non_asset_bsps")
                     if h4:
                         col.prop(scene_nwo_export, "relink_lighting")
                     else:
@@ -973,6 +976,15 @@ def export_asset(context, sidecar_path_full, sidecar_path, asset_name, asset_pat
         scene_settings.export_game = project.game
 
     asset_type = scene_settings.asset_type
+    if project is not None and project.game == 'reach' and asset_type == 'scenario':
+        from ..tools.scenario.skies import draft_for
+
+        draft = draft_for(context.scene)
+        if draft and draft.order:
+            root = Path(project.tags_directory).resolve()
+            scenario = (root / utils.relative_path(asset_path) / f'{asset_name}.scenario').resolve()
+            if (draft.source, draft.root) == (str(scenario), str(root)):
+                raise ExportCancelled('Save Scenario Tag to publish the new sky order before exporting its BSPs.')
     if is_camera_animation_graph(scene_settings):
         if project is None:
             raise ExportCancelled('Select a project before exporting a camera graph')

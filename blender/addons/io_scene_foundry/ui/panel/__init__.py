@@ -1103,7 +1103,6 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         col = box.column()
         col.use_property_split = True
         draw_tag_path(col, nwo, "template_scenario")
-        col.prop(nwo, "scenario_add_globals")
         col.prop(nwo, "scenario_auto_bsp_by_origin")
         col.separator()
         col.label(text="Skies")
@@ -1123,6 +1122,9 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
             row.prop(sky, "path", text="Sky Tag")
             row.operator("nwo.get_tags_list", icon="VIEWZOOM", text="").list_type = "sky_path"
             row.operator("nwo.tag_explore", icon="FILE_FOLDER", text="").prop = "sky_path"
+            row = col.row(align=True)
+            row.operator("nwo.scenario_sky_import", icon='IMPORT')
+            row.operator("nwo.scenario_sky_remove_imported", icon='TRASH')
         col.operator("nwo.scenario_skies_update", text="Update Scenario Skies", icon_value=get_icon_id('sky'))
         
     def draw_decals(self, box: bpy.types.UILayout, nwo):

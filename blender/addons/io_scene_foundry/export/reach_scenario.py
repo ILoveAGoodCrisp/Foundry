@@ -1,4 +1,4 @@
-"""Template-backed Reach scenario authoring across native sidecar imports."""
+"""Preserve Reach scenario authoring across native sidecar imports."""
 from contextlib import contextmanager
 from pathlib import Path
 import xml.etree.ElementTree as ET
@@ -8,8 +8,7 @@ from ..scenario_authoring_scope import require_reach_authoring_coverage
 from ..tags.backend import read_only_tags
 from ..tags.scenario import ScenarioDocument
 from ..tags.scenario_resources import _copy_field, _copy_struct
-from .. import utils
-from .halo3_scenario import Halo3Scenario, PARTIAL_SCENARIO_AUTHORING_ERROR, strip_compiled, writes_whole_scenario_authoring
+from .halo3_scenario import Halo3Scenario, strip_compiled, template_path
 
 
 class ReachScenario(Halo3Scenario):
@@ -45,40 +44,7 @@ class ReachScenario(Halo3Scenario):
                 raise ExportCancelled(f'The Reach Tags Only sidecar contains unselected {label} ({names}). '
                                       'Export intermediates for the selected BSPs or select all BSPs.')
 
-    def guard_existing_export(self, outputs=None):
-        settings = self.export.export_settings
-        tags_only = settings.export_mode == 'TAGS'
-        if self.fresh or (not tags_only and not (settings.export_structure or settings.export_design)):
-            return
-        writes_authoring = writes_whole_scenario_authoring(self.export, self.game)
-        if outputs is None:
-            outputs = self.sidecar_outputs()
-        structures = self.selected_outputs(outputs, 'scenario_structure_bsp')
-        design_only = not structures and bool(self.selected_outputs(outputs, 'structure_design'))
-        # Tags Only compiles structure inputs from the saved sidecar even if
-        # the Blender structure toggle is off.
-        if not structures and not design_only and not writes_authoring:
-            return
-        with read_only_tags(), ScenarioDocument(self.destination, tags_root=self.root,
-                                                game=self.game, must_exist=True) as document:
-            slots = document.block(document.tag.root(), 'structure bsps')
-            bsp_count = len(slots)
-        if len({path.stem.casefold() for path in structures}) >= bsp_count:
-            return
-        if design_only:
-            raise ExportCancelled('Reach design-only exports require a scenario template to retain existing BSP links. '
-                                  'Assign a template or also export structure for all BSPs.')
-        if writes_authoring:
-            raise ExportCancelled(PARTIAL_SCENARIO_AUTHORING_ERROR)
-        if tags_only:
-            raise ExportCancelled('Partial Reach Tags Only exports require a scenario template to retain unselected BSPs. '
-                                  'Assign a scenario template or export intermediates for all BSPs.')
-        raise ExportCancelled('Partial Reach Full exports require a scenario template to retain unselected BSPs. '
-                              'Assign a scenario template or export all BSPs.')
-
-    def prepare_sidecar(self, outputs=None):
-        if outputs is None:
-            outputs = self.sidecar_outputs()
+    def geometry_outputs(self, outputs):
         structures = self.selected_outputs(outputs, 'scenario_structure_bsp')
         designs = self.selected_outputs(outputs, 'structure_design')
         settings = self.export.export_settings
@@ -89,10 +55,12 @@ class ReachScenario(Halo3Scenario):
                 structures = []
             if not settings.export_design:
                 designs = []
-        if not structures and not designs:
-            return False
+        return structures, designs
+
+    def prepare_sidecar(self, outputs, structures, designs):
         self.designs = designs
-        self.prepare(structures, {})
+        if not self.prepare(structures, {}):
+            return False
         for path in outputs:
             self.backup(self.path(path))
         self.bind_designs()
@@ -107,12 +75,13 @@ class ReachScenario(Halo3Scenario):
         with ScenarioDocument(self.destination, tags_root=self.root, game=self.game) as document:
             block = document.block(document.tag.root(), 'structure designs')
             for path in self.designs:
-                matches = [i for i, row in enumerate(block)
-                           if (ref := document.reference(row, 'structure design'))
-                           and ref.ShortName.casefold() == path.stem.casefold()]
-                if len(matches) > 1:
-                    raise ExportCancelled(f'{path.stem}: ambiguous scenario structure design')
-                index = matches[0] if matches else block.add()
+                target = document.reference_from_path(path)
+                references = [(i, ref) for i, row in enumerate(block)
+                              if (ref := document.reference(row, 'structure design')) is not None]
+                exact = [i for i, ref in references
+                         if ref.RelativePathWithExtension.casefold() == target.RelativePathWithExtension.casefold()]
+                names = [i for i, ref in references if ref.ShortName.casefold() == path.stem.casefold()]
+                index = exact[0] if exact else names[0] if len(names) == 1 else block.add()
                 document.set_reference(block[index], 'structure design', path)
             document.tag_has_changes = True
 
@@ -154,7 +123,9 @@ class ReachScenario(Halo3Scenario):
                 while len(target) <= index:
                     target.add()
                 _copy_struct(row, target[index])
-            strip_compiled(document)
+            strip_compiled(document, self.bindings)
+            if self.retain_paths is not None:
+                document.retain_structure_bsps(self.retain_paths)
             document.tag_has_changes = True
 
 
@@ -164,26 +135,21 @@ def scenario_preservation(export):
     if export.project_game != 'reach' or export.asset_type.name != 'SCENARIO':
         yield
         return
-    name = export.scene_settings.template_scenario.strip()
-    root = Path(export.tags_dir).resolve()
-    template = (root / utils.relative_path(name)).resolve() if name else None
-    if template is not None and not template.is_relative_to(root):
-        raise ExportCancelled('Scenario templates must be inside the project tags folder')
+    template = template_path(export)
     preservation = ReachScenario(export, template)
-    has_template = template is not None and template.is_file()
-    if (has_template or not preservation.fresh) and writes_whole_scenario_authoring(export, 'reach'):
+    if template is not None or not preservation.fresh:
         require_reach_authoring_coverage(export.scene_settings)
-    outputs = None
+    outputs = preservation.sidecar_outputs()
     if export.export_settings.export_mode == 'TAGS' and export.selected_bsps:
-        outputs = preservation.sidecar_outputs()
         preservation.guard_tags_only_selection(outputs)
-    if not has_template:
-        preservation.guard_existing_export(outputs)
+    structures, designs = preservation.geometry_outputs(outputs)
+    if not (structures or designs) or not (
+            template is not None or not preservation.fresh):
         yield
         return
     export.reach_scenario_preservation = preservation
     try:
-        if not preservation.prepare_sidecar(outputs):
+        if not preservation.prepare_sidecar(outputs, structures, designs):
             export.reach_scenario_preservation = None
         yield
     except BaseException:

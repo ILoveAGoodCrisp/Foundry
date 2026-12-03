@@ -2030,6 +2030,8 @@ class ExportScene:
                         if len(material.name) > 4 and material.name[4].isdigit():
                             sky_index = utils.get_sky_perm(material)
                             sky_indices.add(sky_index)
+                        elif self.project_game == 'reach':
+                            sky_indices.add(None)
                     elif material.name.startswith("+seamsealer"):
                         seamsealer_materials.append(material)
                     elif material.name.startswith("+seam"):
@@ -2037,11 +2039,8 @@ class ExportScene:
                     
             if materials_count == len(sky_materials):
                 mesh_props["bungie_face_type"] = FaceType.sky.value
-                if len(sky_indices) < 2:
-                    if sky_indices:
-                        mesh_props["bungie_sky_permutation_index"] = list(sky_indices)[0]
-                    # else:
-                    #     mesh_props["bungie_sky_permutation_index"] = 0
+                if len(sky_indices) == 1 and None not in sky_indices:
+                    mesh_props["bungie_sky_permutation_index"] = next(iter(sky_indices))
                     
             elif materials_count == len(seamsealer_materials):
                 mesh_props["bungie_face_type"] = FaceType.seam_sealer.value
@@ -3329,9 +3328,10 @@ class ExportScene:
             with ScenarioMetadataTag(path=scenario_path, tag_must_exist=False) as scenario:
                 self.print_pre(f"--- Setting up new scenario of type {self.scene_settings.scenario_type}")
                 copied_profiles = False
-                if self.project_game in {'halo4', 'halo2a'} and self.scene_settings.template_scenario:
-                    template_path = Path(self.tags_dir, utils.relative_path(self.scene_settings.template_scenario))
-                    if template_path.is_file():
+                if self.project_game in {'halo4', 'halo2a'}:
+                    from .halo3_scenario import find_scenario_template
+                    template_path = find_scenario_template(self)
+                    if template_path is not None:
                         with read_only_tags(), ScenarioMetadataTag(path=template_path) as template:
                             copied_profiles = scenario.initialize_template_starting_profiles(template)
                 if copied_profiles:
@@ -3664,14 +3664,12 @@ class ExportScene:
         if self.asset_type != AssetType.SCENARIO or not self.scene_settings.skies_authored_from_blender:
             return
         scenario_path = Path(self.tags_dir, self.asset_path_relative, self.asset_name).with_suffix('.scenario')
-        sky_paths = [item.path for item in self.scene_settings.scenario_skies]
-        with ScenarioMetadataTag(path=scenario_path) as scenario:
-            scenario.set_skies(sky_paths)
-        self.print_post(f'--- Updated {len(sky_paths)} scenario skies')
+        from ..tools.set_sky_permutation_index import write_asset_sky_paths
+        message = write_asset_sky_paths(self.scene_settings, scenario_path, self.tags_dir, self.project_game)
+        self.print_post(f'--- {message}')
 
     def export_scenario_decals(self):
-        if (self.asset_type == AssetType.SCENARIO and self.export_settings.export_structure and
-                self.scene_settings.decals_from_blender):
+        if self.asset_type == AssetType.SCENARIO and self.scene_settings.decals_from_blender:
             game = utils.get_project(self.scene_settings.scene_project).game
             self.print_post(f"--- Writing {len(self.decals)} decal placements")
             export_decals(self.decals,
@@ -3679,12 +3677,10 @@ class ExportScene:
                           tags_root=self.tags_dir, game=game, new_scenario=self.setup_scenario)
 
     def export_scenario_marker_tags(self):
-        if self.asset_type != AssetType.SCENARIO or not self.export_settings.export_structure:
+        if self.asset_type != AssetType.SCENARIO:
             return
         game = utils.get_project(self.scene_settings.scene_project).game
-        template = self.scene_settings.template_scenario
-        templated_reexport = (game in {'halo3', 'halo3odst', 'halo2a'} and not self.setup_scenario
-                              and bool(template) and Path(self.tags_dir, utils.relative_path(template)).is_file())
+        existing_scenario = (game in {'halo3', 'halo3odst', 'halo2a'} and not self.setup_scenario)
         existing_reach_scenario = game == 'reach' and not self.setup_scenario
         export_scenario_objects(context=self.context, object_scope=self.object_scope,
                                 scenario_path=Path(self.asset_path_relative, self.asset_name).with_suffix('.scenario'),
@@ -3694,10 +3690,10 @@ class ExportScene:
                                 tags_root=self.tags_dir, game=game,
                                 clear_player_starts=self.scene_settings.player_starts_from_blender,
                                 clear_cutscene_flags=self.scene_settings.cutscene_flags_from_blender,
-                                preserve_player_starts=((game == 'halo2a' and templated_reexport)
+                                preserve_player_starts=((game == 'halo2a' and existing_scenario)
                                     or getattr(self, 'halo3_scenario_preservation', None) is not None
                                     or existing_reach_scenario),
-                                preserve_imported_flags=(templated_reexport and game != 'halo2a') or existing_reach_scenario)
+                                preserve_imported_flags=(existing_scenario and game != 'halo2a') or existing_reach_scenario)
         if self.scene_settings.camera_points_from_blender:
             export_camera_points(context=self.context, object_scope=self.object_scope,
                                  scenario_path=Path(self.asset_path_relative, self.asset_name).with_suffix('.scenario'),
@@ -3734,11 +3730,8 @@ class ExportScene:
         """Tag edits to run after Tool import is called."""
         child_template = None
         if self.asset_type == AssetType.SCENARIO and self.setup_scenario and self.project_game in {'halo4', 'halo2a'}:
-            name = self.scene_settings.template_scenario
-            if name:
-                path = Path(self.tags_dir, utils.relative_path(name))
-                if path.is_file():
-                    child_template = path
+            from .halo3_scenario import find_scenario_template
+            child_template = find_scenario_template(self)
         if child_template is None:
             self.export_scenario_decals()
             self.export_scenario_marker_tags()
@@ -3780,21 +3773,22 @@ class ExportScene:
                                      and self.project_game not in {'halo1', 'halo2'})
             preservation = (getattr(self, 'halo3_scenario_preservation', None)
                             or getattr(self, 'reach_scenario_preservation', None))
-            if (self.setup_scenario or create_debug_zone_set
-                    or preservation is not None and preservation.fresh and self.scene_settings.scenario_add_globals):
+            fresh_preserved = preservation is not None and preservation.fresh
+            if self.setup_scenario or create_debug_zone_set or fresh_preserved:
                 lm_value = 6 if self.corinth else 3
                 with ScenarioMetadataTag() as scenario:
-                    if self.setup_scenario:
-                        for bsp in self.virtual_scene.structure:
+                    if self.setup_scenario and self.project_game not in {'halo1', 'halo2'}:
+                        for bsp in getattr(getattr(self, 'virtual_scene', None), 'structure', ()):
                             res = scenario.set_bsp_lightmap_res(bsp, lm_value, 0)
                             self.print_post(f"--- Setting scenario lightmap resolution to {res}")
-                    if (self.scene_settings.template_scenario and preservation is None
-                            and (self.project_game not in {'halo4', 'halo2a'} or self.setup_scenario)):
-                        template_path = Path(self.tags_dir, utils.relative_path(self.scene_settings.template_scenario))
-                        if template_path.is_file():
-                            self.print_pre(f"--- Copying palettes from {self.scene_settings.template_scenario}")
-                            with ScenarioMetadataTag(path=template_path) as template_scenario:
-                                scenario.copy_template_data(template_scenario)
+                    if self.setup_scenario or fresh_preserved:
+                        from .halo3_scenario import find_scenario_template
+                        template_path = preservation.template if fresh_preserved else find_scenario_template(self)
+                        if template_path is not None:
+                            self.print_pre(f"--- Initializing scenario from {self.scene_settings.template_scenario}")
+                            with read_only_tags(), ScenarioMetadataTag(path=template_path) as template_scenario:
+                                if not fresh_preserved:
+                                    scenario.copy_template_data(template_scenario)
                                 if self.setup_scenario and self.project_game in {'halo4', 'halo2a'}:
                                     scenario.initialize_template_header(template_scenario)
                                     from ..tags.halo4_zone_set_templates import initialize_zone_sets
@@ -3803,25 +3797,32 @@ class ExportScene:
                                         self.print_post(f"--- Initialized {count} zone sets from the scenario template")
                                 if self.setup_scenario and self.project_game == 'halo4':
                                     from .halo4_cluster_templates import initialize_cluster_environment
-                                    count = initialize_cluster_environment(scenario, template_scenario)
-                                    if count:
-                                        self.print_post(f"--- Initialized cluster environments for {count} BSPs from the scenario template")
-                                if self.scene_settings.scenario_add_globals:
-                                    scenario.copy_template_globals(template_scenario)
+                                    try:
+                                        count = initialize_cluster_environment(scenario, template_scenario)
+                                    except (ExportCancelled, OSError) as error:
+                                        utils.print_warning(f"Could not copy template cluster environments: {error}")
+                                    else:
+                                        if count:
+                                            self.print_post(f"--- Initialized cluster environments for {count} BSPs from the scenario template")
+                                scenario.copy_template_globals(template_scenario, localize_inherited=fresh_preserved)
 
                     if create_debug_zone_set:
                         self.print_post("--- Adding debug zone set")
                         scenario.write_foundry_zone_set()
 
-                    if self.scene_settings.scenario_add_globals:
+                    if (self.setup_scenario or fresh_preserved) and self.scene_settings.scenario_add_globals:
                         scenario.ensure_global_tags()
 
             if child_template is not None:
                 from .halo4_child_scenario_templates import initialize_children
                 parent_path = Path(self.tags_dir, self.asset_path_relative, f'{self.asset_name}.scenario')
-                count = initialize_children(parent_path, child_template, self.tags_dir, game=self.project_game)
-                if count:
-                    self.print_post(f"--- Initialized {count} child scenarios from the scenario template")
+                try:
+                    count = initialize_children(parent_path, child_template, self.tags_dir, game=self.project_game)
+                except (ExportCancelled, OSError) as error:
+                    utils.print_warning(f"Could not copy child scenarios from the template: {error}")
+                else:
+                    if count:
+                        self.print_post(f"--- Initialized {count} child scenarios from the scenario template")
                 self.export_scenario_decals()
                 self.export_scenario_marker_tags()
                 if self.project_game == 'halo4':
@@ -3838,8 +3839,11 @@ class ExportScene:
                             self.print_post(f"--- Initialized {count} ordnance drop sets from the scenario template")
             elif self.project_game == 'halo4' and not self.setup_scenario and self.export_settings.export_structure:
                 from .halo4_cluster_templates import refresh_cluster_environment
-                with ScenarioMetadataTag() as scenario:
-                    refresh_cluster_environment(scenario)
+                try:
+                    with ScenarioMetadataTag() as scenario:
+                        refresh_cluster_environment(scenario)
+                except ExportCancelled as error:
+                    utils.print_warning(f"Could not refresh Halo 4 cluster environments: {error}")
 
             if self.project_game == 'reach':
                 with ScenarioMetadataTag() as scenario:
@@ -3860,27 +3864,14 @@ class ExportScene:
                             or (self.corinth and self.asset_type in {AssetType.MODEL, AssetType.SKY})))
         if light_asset:
             time.sleep(0.1) # fix an issue where light tag can't yet be written to
-            if light_asset:
-                if self.limit_bsps_to_selection:
-                    bsps = [bsp for bsp in self.selected_bsps if bsp.lower() != "shared"]
-                else:
-                    bsps = [bsp for bsp in self.regions if bsp.lower() != "shared"]
-                if self.lights or (not self.corinth and self.lightmap_regions):
-                    self.print_post(f"--- Writing lighting data from {len(self.lights)} light{'s' if len(self.lights) > 1 else ''}")
-                    # if self.is_child_asset:
-                    #     export_lights(str(self.parent_asset_path_relative), self.parent_asset_name, self.lights, bsps, self.lightmap_regions)
-                    # else:
-                    export_lights(self.asset_path_relative, self.asset_name, self.lights, bsps, self.lightmap_regions,
-                                  mirror=self.mirror and self.project_game in {'halo3', 'halo3odst'})
-                else:
-                    # if self.is_child_asset:
-                    #     export_lights(str(self.parent_asset_path_relative), self.parent_asset_name, [], bsps, self.lightmap_regions) # this will clear the lighting info tag
-                    # else:
-                    export_lights(self.asset_path_relative, self.asset_name, {}, bsps, self.lightmap_regions,
-                                  mirror=self.mirror and self.project_game in {'halo3', 'halo3odst'})
-                        
+            bsps = [bsp for bsp in self.regions if bsp.lower() != "shared"]
+            if self.lights or (not self.corinth and self.lightmap_regions):
+                self.print_post(f"--- Writing lighting data from {len(self.lights)} light{'s' if len(self.lights) > 1 else ''}")
+            export_lights(self.asset_path_relative, self.asset_name, self.lights, bsps, self.lightmap_regions,
+                          mirror=self.mirror and self.project_game in {'halo3', 'halo3odst'})
 
-        if self.export_settings.export_structure and self.scene_settings.airprobes_from_blender and utils.supports_game_feature('airprobes') and self.asset_type == AssetType.SCENARIO:
+        if (self.asset_type == AssetType.SCENARIO and self.scene_settings.airprobes_from_blender
+                and utils.supports_game_feature('airprobes')):
             self.print_post(f"--- Writing {len(self.airprobes)} airprobe{'s' if len(self.airprobes) != 1 else ''}")
             export_airprobes(self.airprobes)
                 

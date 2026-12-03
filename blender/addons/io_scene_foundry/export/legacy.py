@@ -895,11 +895,12 @@ class LegacyExportScene(ExportScene):
             lightprobe_settings = ({source: collect_lightprobe_settings(self, source.stem)
                                     for source in structure_sources}
                                    if self.target_game == 'halo2' else {})
-            if halo2_preservation is not None:
-                halo2_preservation.prepare(structure_sources)
+            if halo2_preservation is not None and not halo2_preservation.prepare(structure_sources):
+                self.halo2_scenario_preservation = None
             halo3_preservation = getattr(self, 'halo3_scenario_preservation', None)
-            if halo3_preservation is not None:
-                halo3_preservation.prepare(structure_sources, design_sources)
+            if halo3_preservation is not None and not halo3_preservation.prepare(structure_sources, design_sources):
+                self.halo3_scenario_preservation = None
+                self.setup_scenario = True
             if self.target_game == 'halo1':
                 self.update_halo1_material_emissives()
             def compile_source(source):
@@ -1494,6 +1495,10 @@ class LegacyExportScene(ExportScene):
                 if getattr(self.scene_settings, 'output_' + kind, False)
             }
             for kind in sorted(outputs):
+                if kind == 'scenario':
+                    if (preservation := getattr(self, 'halo1_scenario_preservation', None)) is not None and preservation.template is not None:
+                        templates[kind] = preservation.template
+                    continue
                 template = getattr(self.scene_settings, 'template_' + kind, '').strip()
                 if not template:
                     continue
@@ -1972,7 +1977,12 @@ class LegacyExportScene(ExportScene):
             if not bound:
                 scenario.ensure_structure_bsps(bsp_paths)
             if (structure_sources and 'structure' in self.export_tag_types
-                    and not bound and not self.limit_bsps_to_selection and not self.export_settings.preserve_non_asset_bsps):
+                    and (not bound or self.target_game in {'halo1', 'halo2'})
+                    and not self.limit_bsps_to_selection and not getattr(self, 'limit_perms_to_selection', False)
+                    and getattr(self.export_settings, 'export_mode', None) != 'TAGS'
+                    and not getattr(self.scene_settings, 'export_visible_only', False)
+                    and not getattr(self.scene_settings, 'export_selected_only', False)
+                    and not self.export_settings.preserve_non_asset_bsps):
                 scenario.retain_structure_bsps(bsp_paths)
             if design_paths:
                 scenario.set_structure_designs(design_paths)
@@ -1990,6 +2000,7 @@ class LegacyExportScene(ExportScene):
                             str(utils.relative_path(seams)).replace('/', '\\').casefold())):
                         scenario.set_reference(scenario.tag.root(), 'structure seams', None)
             if is_new:
+                self.setup_scenario = True
                 scenario.create_default_profile()
                 scenario.set_scenario_type(self.scene_settings.scenario_type)
         print(f'--- Wrote {destination}')
@@ -3407,10 +3418,7 @@ def export_legacy_asset(context, asset_name, asset_path, scene_settings, export_
             warnings_before_tags = len(export.warnings)
             # Classic scenario compilation creates the scenario tag later in
             # write_tags, so it cannot be opened during preprocessing.
-            from .halo3_scenario import template_path as halo3_scenario_template
-            classic_scenario = (scene_settings.asset_type == 'scenario'
-                                and (project.game in {'halo1', 'halo2'}
-                                     or halo3_scenario_template(export) is not None))
+            classic_scenario = scene_settings.asset_type == 'scenario'
             if project.game != 'halo1' and not classic_scenario:
                 export.preprocess_tags()
             export.write_tags(single_animation, postprocess=True)

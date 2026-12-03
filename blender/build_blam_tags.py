@@ -52,12 +52,14 @@ def stage_schemas(source, addon):
         destination = addon / 'tags/definitions' / profile
         destination.mkdir(parents=True, exist_ok=True)
         names = set(SCHEMAS)
+        if profile == 'haloreach_mcc':
+            names.add('multilingual_unicode_string_list.json')
         if profile in {'haloce_mcc', 'halo2_mcc'}:
             names.update(path.name for path in (source / 'definitions' / profile).glob('*.json'))
         for name in sorted(names):
             schema = source / 'definitions' / profile / name
             if not schema.is_file():
-                if name in ('camera_track.json', '_meta.json'):
+                if name in ('camera_track.json', '_meta.json') or (profile == 'haloreach_mcc' and name == 'multilingual_unicode_string_list.json'):
                     raise FileNotFoundError(schema)
                 continue  # Not every title has every tag group.
             shutil.copy2(schema, destination / name)

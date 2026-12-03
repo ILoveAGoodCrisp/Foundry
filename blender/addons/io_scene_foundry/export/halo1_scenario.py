@@ -22,10 +22,6 @@ def key(path):
 
 
 def imported_bsps(settings, attribute='halo1_scenario_sources'):
-    # Clearing the template opts out of preservation, including saved identities
-    # used by partial-import marker writes. Keep them stored for re-enabling it.
-    if not getattr(settings, 'template_scenario', '').strip():
-        return []
     raw = getattr(settings, attribute, '')
     if not raw:
         return []
@@ -144,23 +140,34 @@ def preserve_environment(source, target):
             row.field(name).set(value)
 
 
+def require_complete_classic_authoring(export, game):
+    settings = export.scene_settings
+    rows = imported_bsps(settings, f'{game}_scenario_sources')
+    if all(row['imported'] for row in rows):
+        return
+    from ..tags.scenario_objects import authoring_property, object_types
+
+    owners = [authoring_property(block) for block, *_ in object_types(game)]
+    owners.extend(('decals_from_blender', 'decorators_from_blender',
+                   'camera_points_from_blender', 'cutscene_flags_from_blender'))
+    if any(getattr(settings, name, False) for name in owners):
+        raise ExportCancelled('Whole-scenario authoring cannot replace lists from a partial import. '
+                              'Import the missing authoring data or disable the affected Author in Blender options.')
+
+
 class Halo1Scenario:
     def __init__(self, export):
         self.export = export
         self.root = Path(export.tags_dir).resolve()
         self.destination = self.path(Path(export.asset_path_relative, export.asset_name).with_suffix('.scenario'))
-        self.rows = imported_bsps(export.scene_settings)
+        from .halo3_scenario import template_path
+
+        self.template = template_path(export)
         self.sources = {}
         self.outputs = {}
         self.backups = {}
-        self.template = export.scene_settings.template_scenario.strip()
-        if self.rows:
-            names = [row['region'].casefold() for row in self.rows if row['imported']]
-            if len(names) != len(set(names)):
-                raise ExportCancelled('Imported BSPs have duplicate region names; their output mapping is ambiguous')
-            with read_only_tags(), TagDocument(self.path(self.template), tags_root=self.root,
-                    game='halo1', must_exist=True) as source:
-                self.validate_slots(source)
+        self.bindings = {}
+        self.references = []
 
     def path(self, relative):
         path = (self.root / relative).resolve()
@@ -168,43 +175,35 @@ class Halo1Scenario:
             raise ExportCancelled('Scenario preservation sources and outputs must be inside the project tags folder')
         return path
 
-    def validate_slots(self, document):
-        block = document.block(document.tag.root(), 'structure bsps')
-        for row in self.rows:
-            index = row['index']
-            if index >= len(block):
-                raise ExportCancelled('Scenario BSP list changed; reimport before exporting to preserve indexed gameplay data')
-            ref = document.reference(block[index], 'structure bsp')
-            expected = {key(row['path']), key(Path(self.export.asset_path_relative, row['region']).with_suffix('.scenario_structure_bsp'))}
-            if ref is None or key(ref.RelativePathWithExtension) not in expected:
-                raise ExportCancelled('Scenario BSP order changed; reimport before exporting to preserve indexed gameplay data')
-
     def prepare(self, sources):
-        if self.rows:
-            if not all(row['imported'] for row in self.rows):
-                from ..tags.scenario_objects import object_types, authoring_property
-                owners = [authoring_property(block) for block, *_ in object_types('halo1')]
-                owners.extend(('decals_from_blender', 'decorators_from_blender', 'camera_points_from_blender',
-                               'cutscene_flags_from_blender'))
-                if any(getattr(self.export.scene_settings, name, False) for name in owners):
-                    raise ExportCancelled('Partial H1 scenario imports cannot replace whole-scenario object, '
-                                          'decal, decorator or camera lists; import all BSPs before enabling those edits')
-            with read_only_tags(), TagDocument(self.destination if self.destination.is_file() else self.path(self.template),
-                    tags_root=self.root, game='halo1', must_exist=True) as scenario:
-                self.validate_slots(scenario)
-                self.slot_count = len(scenario.block(scenario.tag.root(), 'structure bsps'))
-        for source in sources:
-            matches = [row for row in self.rows if row['imported'] and row['region'].casefold() == source.stem.casefold()]
-            destination = self.path(Path(self.export.asset_path_relative, source.stem).with_suffix('.scenario_structure_bsp'))
-            if self.rows and len(matches) != 1:
-                raise ExportCancelled(f'{source.stem}: cannot match the exported BSP to its imported source')
-            self.outputs[source.stem] = destination
-            original = None
-            if self.template:
-                original = destination if destination.is_file() else self.path(matches[0]['path']) if matches else None
-            if original is not None:
-                with read_only_tags(), TagDocument(original, tags_root=self.root, game='halo1', must_exist=True) as document:
-                    self.sources[source.stem] = document.tag
+        from .halo3_scenario import bsp_bindings, exported_bsps_are_complete
+
+        require_complete_classic_authoring(self.export, 'halo1')
+        paths = [Path(self.export.asset_path_relative, source.stem).with_suffix('.scenario_structure_bsp')
+                 for source in sources]
+        self.outputs = {path.stem: self.path(path) for path in paths}
+        scenario = self.destination if self.destination.is_file() else self.template
+        if scenario is not None:
+            with read_only_tags(), TagDocument(scenario, tags_root=self.root,
+                    game='halo1', must_exist=True) as document:
+                self.references = [document.reference(row, 'structure bsp')
+                                   for row in document.block(document.tag.root(), 'structure bsps')]
+            complete = exported_bsps_are_complete(self.export, fresh=self.template is not None)
+            self.bindings, _ = bsp_bindings(self.references, paths,
+                                           allow_single_rename=complete)
+            if self.template is not None and complete and any(
+                    ref and index not in self.bindings for index, ref in enumerate(self.references)):
+                print('Warning: Scenario template BSPs do not match this map. Using scenario defaults.')
+                self.template = None
+                self.bindings.clear()
+            for index, output in self.bindings.items():
+                original = self.path(output)
+                if not original.is_file():
+                    original = self.path(self.references[index].RelativePathWithExtension)
+                if original.is_file():
+                    with read_only_tags(), TagDocument(original, tags_root=self.root,
+                            game='halo1', must_exist=True) as document:
+                        self.sources[output.stem] = document.tag
         for path in [self.destination, *self.outputs.values()]:
             self.backups[path] = path.read_bytes() if path.is_file() else None
 
@@ -212,29 +211,33 @@ class Halo1Scenario:
         source = self.sources.get(name)
         if source is None:
             return
-        with TagDocument(self.outputs[name], tags_root=self.root, game='halo1', must_exist=True) as target:
-            preserve_environment(source, target.tag)
-            target.tag_has_changes = True
+        try:
+            with TagDocument(self.outputs[name], tags_root=self.root, game='halo1', must_exist=True) as target:
+                preserve_environment(source, target.tag)
+                target.tag_has_changes = True
+        except ExportCancelled as error:
+            print(f'Warning: Could not carry over the cluster environment for {name}: {error}')
 
     def bind_bsps(self, scenario, paths):
-        if not self.rows:
+        if not self.bindings:
             return False
-        self.validate_slots(scenario)
-        by_name = {Path(path).stem.casefold(): path for path in paths}
-        for row in self.rows:
-            path = by_name.get(row['region'].casefold())
-            if row['imported'] and path is not None:
-                block = scenario.block(scenario.tag.root(), 'structure bsps')
-                scenario.set_reference(block[row['index']], 'structure bsp', path)
-        # Tool may append its new output references after the template's slots.
-        # Remove only those appended duplicates; original gameplay indices stay put.
-        outputs = {key(path) for path in paths}
         block = scenario.block(scenario.tag.root(), 'structure bsps')
-        for index in range(len(block)-1, getattr(self, 'slot_count', len(self.rows))-1, -1):
+        outputs = {}
+        for index, path in self.bindings.items():
+            reference = self.references[index]
+            current = scenario.reference(block[index], 'structure bsp') if index < len(block) else None
+            expected = {key(reference.RelativePathWithExtension), key(path)}
+            if current is None or key(current.RelativePathWithExtension) not in expected:
+                continue
+            scenario.set_reference(block[index], 'structure bsp', path)
+            outputs[key(path)] = index
+        # Tool can append rebuilt tags after the original slots.
+        for index in range(len(block) - 1, len(self.references) - 1, -1):
             ref = scenario.reference(block[index], 'structure bsp')
-            if ref is not None and key(ref.RelativePathWithExtension) in outputs:
+            if ref is not None and (slot := outputs.get(key(ref.RelativePathWithExtension))) is not None and slot != index:
                 block.delete(index)
                 scenario.tag_has_changes = True
+        scenario.ensure_structure_bsps(paths)
         return True
 
     def rollback(self):
