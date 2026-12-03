@@ -28,7 +28,7 @@ def row(kind, value, source, target):
         result[field] = index(value[field], palette, source, target)
     if kind == 'cell':
         for name, (palette, _) in CHOICES.items():
-            for entry in result['choices'][name]: entry['index'] = index(entry['index'], palette, source, target)
+            for entry in result['choices'].get(name, ()): entry['index'] = index(entry['index'], palette, source, target)
     return result
 
 
@@ -61,5 +61,5 @@ def references(kind, values):
         return [(palette, values[field]) for field, palette in POINT_FIELDS.items()]
     if kind == 'cell':
         return [('vehicle', values['vehicle type'])] + [
-            (palette, entry['index']) for name, (palette, _) in CHOICES.items() for entry in values['choices'][name]]
+            (palette, entry['index']) for name, (palette, _) in CHOICES.items() for entry in values['choices'].get(name, ())]
     return ()

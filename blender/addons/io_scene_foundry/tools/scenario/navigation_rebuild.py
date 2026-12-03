@@ -57,14 +57,15 @@ def build_for(scene, path):
                                       zlib.decompress(b64decode(item['data'], validate=True)), count, unresolved,
                                       tuple(area) if area is not None else None, links, scope[0] if scope else 0,
                                       tuple(map(tuple, scope[1])) if len(scope) > 1 else (),
-                                      scope[2] if len(scope) > 2 else 0, scope[3] if len(scope) > 3 else False)
+                                      scope[2] if len(scope) > 2 else 0, scope[3] if len(scope) > 3 else False,
+                                      scope[4] if len(scope) > 4 else None)
 
 
 def pack_build(result):
     return result, {
         'metadata': json.dumps((result.stamp, result.inputs, result.dependencies, result.count,
                                 result.unresolved, result.area, result.jump_links, result.bsp_mask, result.covered_areas,
-                                result.requested_bsp_mask, result.all_bsps)),
+                                result.requested_bsp_mask, result.all_bsps, result.rail_links)),
         'data': b64encode(zlib.compress(result.data, level=1)).decode('ascii'),
     }
 
@@ -76,12 +77,13 @@ def accept_saved(scene, path, build):
     before = scene[DRAFT][key].to_dict()
     del scene[DRAFT][key]
     hint_draft = jump_hints.draft_for(scene)
-    hint_targets = hint_draft.rebuild_targets if hint_draft else ''
+    hint_targets = (hint_draft.rebuild_targets, hint_draft.well_rebuild_targets) if hint_draft else None
     draft = navigation_edit.draft_for(scene)
     pending = (draft.rebuild_targets, draft.rebuild_areas, draft.rebuild_shapes)
     if build.area is None and (build.all_bsps or not build.bsp_mask):
         navigation_edit.set_rebuild_needed(draft, False, source=str(path))
         jump_hints.set_rebuild_needed(scene, path, False)
+        jump_hints.set_rebuild_needed(scene, path, False, wells=True)
     elif build.area is not None and not build.unresolved:
         navigation_edit.accept_partial_rebuild(draft, (build.area,), str(path))
     elif build.bsp_mask and not build.unresolved:
@@ -91,7 +93,7 @@ def accept_saved(scene, path, build):
         scene[DRAFT][key] = before
         draft.rebuild_targets, draft.rebuild_areas, draft.rebuild_shapes = pending
         if hint_draft is not None:
-            hint_draft.rebuild_targets = hint_targets
+            hint_draft.rebuild_targets, hint_draft.well_rebuild_targets = hint_targets
 
     return restore
 
@@ -322,7 +324,8 @@ class NWO_OT_RebuildAINavigation(bpy.types.Operator):
         try:
             path, root = trigger_volumes.source_path(draft.source)
             if (navigation_edit.collect_changes(context, draft) or context.scene.nwo_objective_draft.pending
-                    or jump_hints.edit_for(context, path, root)):
+                    or jump_hints.edit_for(context, path, root)
+                    or jump_hints.well_hints.edit_for(jump_hints.draft_for(context.scene), path, root)):
                 raise ValueError('Save Scenario Tag before rebuilding AI navigation.')
             reads = save_history.floor_reads(context.scene, path)
             revision = draft.revision
@@ -767,9 +770,12 @@ def draw(layout, context):
                 box.label(text=f'Sapien skipped {skipped} BSP(s)')
         else:
             box.label(text='Navigation staged for Save Scenario Tag', icon='DOT')
+        if len(data) > 11 and data[11]:
+            box.label(text=f'{data[11]:,} giant rail links generated')
         box.operator('nwo.discard_ai_navigation_build', icon='LOOP_BACK')
         return
-    if navigation_edit.rebuild_needed(draft) or jump_hints.needs_rebuild(context.scene, draft.source):
+    if (navigation_edit.rebuild_needed(draft) or jump_hints.needs_rebuild(context.scene, draft.source)
+            or jump_hints.needs_rebuild(context.scene, draft.source, wells=True)):
         box.label(text='Saved edits need navigation updates', icon='INFO')
     row = box.row(align=True)
     row.operator_context = 'INVOKE_DEFAULT'

@@ -54,6 +54,9 @@ def read_records(source, tags_root, game):
     return records
 
 
+_UNSET = object()
+
+
 @dataclass
 class Prepared:
     scene: object
@@ -88,6 +91,7 @@ class Prepared:
             if custom:
                 if old is None: owner.pop(name, None)
                 else: owner[name] = old
+            elif old is _UNSET: owner.property_unset(name)
             else: setattr(owner, name, old)
         for ob in self.created: bpy.data.objects.remove(ob, do_unlink=True)
         for collection in reversed(self.collections): bpy.data.collections.remove(collection)
@@ -95,20 +99,27 @@ class Prepared:
             if self.window.scene == self.scene: self.window.scene = self.previous_scene
             bpy.data.scenes.remove(self.scene)
 
-    def set(self, owner, name, value, *, custom=False):
+    def set(self, owner, name, value, *, custom=False, initialize=False):
+        if initialize and owner.is_property_set(name):
+            return
         old = owner.get(name) if custom else getattr(owner, name)
         # IDProperty arrays must be copied before the backing property is replaced.
         if hasattr(old, 'to_list'): old = old.to_list()
-        self.changed.append((owner, name, old, custom))
+        self.changed.append((owner, name, _UNSET if initialize else old, custom))
         if custom: owner[name] = value
         else: setattr(owner, name, value)
 
 
-def merge(context, records, source, game, prepared=None):
+def merge(context, records, source, game, prepared=None, *, tags_root=None):
     """Reuse exact identities, recover unique legacy matches, add only missing rows."""
     prepared = prepared or Prepared(context.scene, context.scene, context.window)
-    markers = [ob for ob in context.scene.objects
-               if ob.type == 'EMPTY' and ob.nwo.marker_type == SCENARIO_OBJECT
+    from .scenario.object_collections import ObjectCollections, ROOT, SOURCE, source_key, belongs_to_project, legacy_projects
+    tags_root = Path(tags_root or utils.get_tags_path())
+    legacy_sources = legacy_projects(context.scene)
+    roots = [c for c in context.scene.collection.children_recursive if c.get(ROOT)]
+    foreign = {ob for c in roots if not belongs_to_project(c, tags_root, legacy_sources) for ob in c.all_objects}
+    markers = [ob for ob in context.scene.objects if ob not in foreign
+               and ob.type == 'EMPTY' and ob.nwo.marker_type == SCENARIO_OBJECT
                and not ob.nwo.get('live_drop_kept', False)]
     saved, legacy = {}, []
     for ob in markers:
@@ -136,9 +147,8 @@ def merge(context, records, source, game, prepared=None):
                            and (ob.name.casefold() == point.name.casefold() if point.unique_name else same_matrix(ob.matrix_world, world))]
             if len(matches) == 1: legacy_claims[matches[0]] += 1
             planned.append((point, parent, name_index, rows, world, identity, matches))
-    from .scenario.object_collections import ObjectCollections, ROOT, SOURCE, source_key
     hierarchies = {}
-    imported_sources = {c.get(SOURCE) for c in context.scene.collection.children_recursive if c.get(ROOT)}
+    imported_sources = {c.get(SOURCE) for c in roots if belongs_to_project(c, tags_root, legacy_sources)}
     hierarchy_blocks = {}
     for point, *_ in planned:
         owner = source_key(point.source_scenario) if source_key(point.source_scenario) in imported_sources else source_key(source)
@@ -162,6 +172,8 @@ def merge(context, records, source, game, prepared=None):
             prepared.reused += 1
             prepared.set(ob.nwo, 'scenario_object_identifier', point.identifier.encode())
             prepared.set(ob.nwo, 'scenario_object_source_scenario', point.source_scenario)
+            if game == 'reach' and point.map_variant_parent is not None:
+                prepared.set(ob.nwo, 'scenario_map_variant_parent', point.map_variant_parent, initialize=True)
             # Keep Blender's unsaved placement edits. Unchanged authored objects
             # adopt the current runtime pose when their first link resolves.
             preserve = not same_matrix(ob.matrix_world, world)
@@ -182,7 +194,7 @@ def merge(context, records, source, game, prepared=None):
         owner_key = source_key(owner_source)
         hierarchy = hierarchies.get(owner_key)
         if hierarchy is None:
-            hierarchy = ObjectCollections(context.scene, source=owner_source, created=prepared.collections,
+            hierarchy = ObjectCollections(context.scene, source=owner_source, tags_root=tags_root, created=prepared.collections,
                                           record=prepared.set, blocks=hierarchy_blocks[owner_key])
             hierarchies[owner_key] = hierarchy
         memberships = hierarchy.place(ob, point.block, ob.nwo.scenario_editor_folder)
@@ -224,6 +236,9 @@ def preserve_pose(ob):
 def prepare(context, source, tags_root, game, *, new_scene=False, geometry=False,ai_points=False,sync_objects=True,
             cubemap_points=False):
     records = read_records(source, tags_root, game) if sync_objects else []
+    if ai_points and game == 'reach' and not new_scene:
+        from .scenario.ai import has_placement_draft
+        ai_points = not has_placement_draft(context.scene, tags_root, source)
     if ai_points:
         from ..tags.scenario_ai import read as read_ai
         ai_catalog=read_ai(tags_root,source,game)
@@ -240,7 +255,11 @@ def prepare(context, source, tags_root, game, *, new_scene=False, geometry=False
             scene.nwo['game_view_scene'] = True
             window.scene = scene
         with context.temp_override(scene=scene, view_layer=window.view_layer):
-            if sync_objects:merge(context, records, source, game, prepared)
+            if ai_points and game == 'reach':
+                from .scenario import ai_authoring
+                root = Path(tags_root).resolve()
+                ai_authoring.check_scenario_switch(context, (root / source).resolve(), root)
+            if sync_objects:merge(context, records, source, game, prepared, tags_root=tags_root)
             if sync_objects and game == 'reach':
                 from .scenario import object_edits
                 prepared.set(scene, object_edits.LEDGER, scene.get(object_edits.LEDGER, '{}'), custom=True)
@@ -252,7 +271,6 @@ def prepare(context, source, tags_root, game, *, new_scene=False, geometry=False
                 prepared.created.extend(prepared.ai_created)
                 prepared.collections.extend(set(bpy.data.collections)-before)
                 if game == 'reach':
-                    from .scenario import ai_authoring
                     for name in ('source', 'root', 'revision', 'baseline', 'data'):
                         draft = context.scene.nwo_ai_authoring
                         prepared.set(draft, name, getattr(draft, name))

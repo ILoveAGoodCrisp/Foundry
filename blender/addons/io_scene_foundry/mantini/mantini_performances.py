@@ -276,14 +276,24 @@ class Document:
         self.doc.required_field(self.row(path, index), name).set(selected)
         self.changed()
 
-    def _role_references(self, perf_index):
-        for field in self._walk(self.block(['thespian'])[perf_index]):
-            if 'custom' in field.type_name and 'block index' in field.type_name and field.name.casefold() in {'actor', 'actor type'}:
-                yield field
+    def role_references(self, perf_index):
+        """Yield each authored role selector and the row path used by the inspector."""
+        def walk(row, path):
+            for field in row.fields():
+                kind = field.type_name
+                if kind == 'block':
+                    for i, child in enumerate(field.as_block()):
+                        yield from walk(child, (*path, field.name, i))
+                elif kind == 'struct':
+                    yield from walk(field.as_struct(), path)
+                elif 'custom' in kind and 'block index' in kind and field.name.casefold() in {'actor', 'actor type'}:
+                    yield path, field
+
+        yield from walk(self.row(['thespian'], perf_index), ('thespian', perf_index))
 
     def _index_references(self, path):
         if len(path) == 3 and path[0] == 'thespian' and path[-1] == 'Actors':
-            return list(self._role_references(path[1]))
+            return [field for _, field in self.role_references(path[1])]
         if path[0] == 'scripting data' and path[-1] == 'point sets':
             return [self.doc.required_field(row, 'Point set') for row in self.block(['thespian'])]
         if path[0] == 'scripting data' and path[-1] == 'points':

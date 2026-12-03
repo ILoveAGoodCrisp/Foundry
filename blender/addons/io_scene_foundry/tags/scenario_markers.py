@@ -97,6 +97,35 @@ PLAYER_FIELDS = {
 }
 
 
+def editor_folder_table(document):
+    rows = document.block(document.tag.root(), 'editor folders')
+    return tuple((document.value(row, 'parent folder'), document.value(row, 'name')) for row in rows)
+
+
+def folder_chain(folders, index):
+    chain = []
+    seen = set()
+    while index != -1:
+        if index in seen or not 0 <= index < len(folders):
+            raise ValueError('The editor folder hierarchy is invalid. Choose another folder.')
+        seen.add(index)
+        chain.append((index, folders[index]))
+        index = folders[index][0]
+    return tuple(reversed(chain))
+
+
+@lru_cache(maxsize=8)
+def folder_options(folders):
+    items = [('-1', 'No Editor Folder', '')]
+    for index in range(len(folders)):
+        try:
+            path = '/'.join(row[1] for _, row in folder_chain(folders, index))
+        except ValueError:
+            continue
+        items.append((str(index), path or f'Folder {index}', ''))
+    return tuple(items)
+
+
 def editor_folder_name(document, index):
     field = document.tag.root().field('editor folders')
     if field is None or not 0 <= index < len(field.as_block()):

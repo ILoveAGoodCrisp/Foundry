@@ -1,4 +1,5 @@
 """Publish the mission dialogue reference used by the Reach AI playback code."""
+from collections import Counter
 from math import isfinite
 from pathlib import PureWindowsPath
 import struct
@@ -31,6 +32,10 @@ class MissionDialogue(CompiledMemory):
             self.document = doc
             self.dependencies = Dependencies(doc)
             self.current = tags.catalog(doc)
+            scenario = doc.tag.root()
+            self.saved_squads = tuple((f's:{index}', doc.value(row, 'name') or '')
+                                      for index, row in enumerate(doc.block(scenario, 'squads')))
+            self.saved_groups = tuple(doc.value(row, 'name') or '' for row in doc.block(scenario, 'squad groups'))
         self.staging = self
         self.loaded, self.resident = {}, set()
         self.names = tags.lines(root, self.current.path)
@@ -85,7 +90,7 @@ class MissionDialogue(CompiledMemory):
         tags.line_names_preserved(needed, names)
         return guards
 
-    def apply(self, edit, deadline):
+    def apply(self, edit, deadline, *, performance_uses=None):
         self.check()
         if edit == self.accepted:
             return ''
@@ -94,7 +99,7 @@ class MissionDialogue(CompiledMemory):
             self.accepted = edit
             return ''
         with read_only_tags(), ScenarioDocument(self.path, tags_root=self.tags_root, game='reach', must_exist=True) as doc:
-            names = tags.validate(doc, edit)
+            names = tags.validate(doc, edit, current=self.names, uses=performance_uses)
         scripts = self.script_guards(names)
         datum = 0xffffffff
         if desired.path:
@@ -122,14 +127,44 @@ class MissionDialogue(CompiledMemory):
             arena.close(deadline)
         return 'Mission dialogue is updated in Sapien.'
 
-    def preview(self, client, deadline, line):
+    def speakers(self, ai):
+        if ai is None:
+            squads, groups = self.saved_squads, self.saved_groups
+        else:
+            squads = tuple((row['key'], row['fields']['name']) for row in ai.model['squads'])
+            groups = tuple(row['name'] for row in ai.model['groups'])
+        counts = Counter(name.casefold() for name in (*groups, *(name for _, name in squads)))
+        result = {}
+        for identity, name in squads:
+            if not name.strip() or '/' in name or counts[name.casefold()] != 1:
+                continue
+            try:
+                quote(name)
+            except ValueError:
+                continue
+            result[name] = identity
+        return result
+
+    def preview(self, client, deadline, line, *, squad='', face_player=False):
         self.check()
         if line not in self.names:
             raise ValueError('Choose a line from the mission dialogue currently loaded in Sapien.')
-        player = client.request('(player_get 0)', max(.001, deadline-time.monotonic())).raw_value
-        if player in (0, 0xffffffff):
-            raise ValueError('Place the player in Sapien before previewing a line.')
-        response = client.request(f'(ai_play_line_on_object (player_get 0) {quote(line)})', max(.001, deadline-time.monotonic()))
+        def request(expression):
+            return client.request(expression, max(.001, deadline-time.monotonic()))
+
+        if not squad or face_player:
+            if request('(player_get 0)').raw_value in (0, 0xffffffff):
+                raise ValueError('Place the player in Sapien before previewing this line.')
+        if squad:
+            argument = quote(squad)
+            count = request(f'(ai_living_count {argument})').value
+            if type(count) is not int or count <= 0:
+                raise ValueError(f'Place a living member of {squad} before previewing this line.')
+            command = 'ai_play_line_at_player' if face_player else 'ai_play_line'
+            expression = f'({command} {argument} {quote(line)})'
+        else:
+            expression = f'(ai_play_line_on_object (player_get 0) {quote(line)})'
+        response = request(expression)
         self.check()
         if not isinstance(response.value, (int, float)) or not isfinite(response.value) or response.value <= 0:
             raise ValueError(f'Sapien could not play {line}. Check its sound variants and game log.')

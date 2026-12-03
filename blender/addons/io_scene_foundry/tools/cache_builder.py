@@ -115,6 +115,44 @@ class CacheBuilder:
             if self.do_mp_validation and own_asset:
                 self._multiplayer_validation(tag)
                 
+    def _validate_required_resources(self, tag: ScenarioMetadataTag):
+        is_mp = self.scenario_type == ScenarioType.MULTIPLAYER
+        if is_mp:
+            default = (r"levels\multi\multiplayer.scenario_required_resource" if self.game == "reach"
+                       else r"levels\multi\mp_required_resources.scenario_required_resource")
+        else:
+            default = r"levels\firefight\firefight_required_resources.scenario_required_resource"
+        try:
+            reference = tag.required_resources()
+        except ValueError as exc:
+            utils.print_warning(str(exc))
+            return False
+        path = reference.RelativePathWithExtension if reference else default
+        if self.game == "reach":
+            from ..tags.scenario_structure_inspection import check_required_resources
+            from ..tags.scenario_world_references import REQUIRED_RESOURCES, assign
+            if reference and reference.Extension != "scenario_required_resource":
+                utils.print_warning(f"Required Resources expects a scenario_required_resource tag. The scenario references {path}.")
+                return False
+            report = check_required_resources(tag, path)
+            if report.issues:
+                for issue in report.issues:
+                    utils.print_warning(f"{issue.owner} · {issue.path}. {issue.detail}")
+                return False
+            if reference is None:
+                assign(tag, REQUIRED_RESOURCES, path)
+                tag.tag_has_changes = True
+        elif reference is None:
+            if not (self.tags_dir / path).is_file():
+                utils.print_warning(f"Required resources file is missing at {path}")
+                return False
+            tag.set_required_resources(path)
+        if reference is None:
+            print(f"--- Added reference to {path}")
+        else:
+            print(f"--- Required resources validated: {path}")
+        return True
+
     def _multiplayer_validation(self, tag: ScenarioMetadataTag):
         if self.game in LEGACY_GAMES:
             if not tag.player_starting_transforms():
@@ -124,24 +162,9 @@ class CacheBuilder:
         type_txt = "multiplayer" if is_mp else "firefight"
         print(f"\n\n{type_txt.capitalize()} Validation")
         print("-----------------------------------------------------------------------\n")
-        # Add MP resources
-        resource_reference = tag.required_resources()
-        if resource_reference is None:
-            if is_mp:
-                if self.game_engine == "HaloReach":
-                    path = r"levels\multi\multiplayer.scenario_required_resource"
-                else:
-                    path = r"levels\multi\mp_required_resources.scenario_required_resource"
-            else:
-                path = r"levels\firefight\firefight_required_resources.scenario_required_resource"
-                
-            if Path(self.tags_dir, path).exists():
-                tag.set_required_resources(path)
-                print(f"--- Added reference to {path}")
-            else:
-                return utils.print_warning(f"Failed to find required resources file for {type_txt}. File does not exist at: {path}")
-        else:
-            print(f"--- Required resources validated: {resource_reference.RelativePath}")
+        resources_valid = self._validate_required_resources(tag)
+        if not resources_valid and self.game != 'reach':
+            return
             
         if is_mp: # Don't do this for firefight
             initial_spawn_point = r"objects\multi\spawning\initial_spawn_point.scenery"
@@ -214,7 +237,8 @@ class CacheBuilder:
                     # except:
                     #     pass
         
-        print(f"--- Scenario validated for {type_txt}")
+        if resources_valid:
+            print(f"--- Scenario validated for {type_txt}")
                 
     def texture_analysis(self):
         for zone_set in self.zone_sets:

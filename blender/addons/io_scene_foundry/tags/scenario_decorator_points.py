@@ -100,8 +100,13 @@ def read_types(root,path,*,dependencies=None):
     return tuple(result)
 
 
-def normalized(rows):
-    data=np.frombuffer(rows,dtype=WIRE).copy();cached=(data['info'][:,3]&2)!=0
+def normalized(rows, *, copy=True):
+    """Return authored fields, optionally sharing storage for uncached rows."""
+    data=np.frombuffer(rows,dtype=WIRE)
+    cached=(data['info'][:,3]&2)!=0
+    if not cached.any():
+        return data.copy() if copy else data
+    data=data.copy()
     data['position'][cached]=data['origin'][cached]
     data['scale'][cached]=data['normal'][cached,0]
     data['info'][:,3]&=253

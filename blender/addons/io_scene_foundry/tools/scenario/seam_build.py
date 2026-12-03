@@ -10,7 +10,7 @@ from uuid import uuid4
 import bpy
 
 from ... import scenario_build_logs, utils
-from ...game import reach_seam_build
+from ...game import reach_lightmap_preview, reach_seam_build
 from ...tool_process import MonitoredToolProcess
 from . import navigation_rebuild, trigger_volumes
 
@@ -64,8 +64,19 @@ def run_logged_tool(arguments, working, filename, cancelled, patches=None):
     return output
 
 
-def run_lightmap_tool(executable, cancelled, patches, working, arguments):
-    run_logged_tool([str(executable), *arguments], working, f'{arguments[0]}.log', cancelled, patches)
+def run_lightmap_tool(executable, cancelled, patches, working, arguments, *, stop=None):
+    filename = arguments[0]
+    if filename.startswith('faux_farm_') and len(arguments) == 4:
+        filename += f'-{arguments[2]}'
+        scenario_build_logs.note(f'{arguments[0]} · worker {int(arguments[2]) + 1} of {arguments[3]}')
+    stop = stop or cancelled
+    try:
+        output = run_logged_tool([str(executable), *arguments], working, f'{filename}.log', stop, patches)
+    except (OSError, RuntimeError) as exc:
+        if stop.is_set():
+            raise CancelledError('Rebuilt lightmap bake cancelled.') from exc
+        raise RuntimeError(f'{filename}: {exc}') from exc
+    reach_lightmap_preview.check_tool_output(filename, output)
 
 
 def default_source(state):
@@ -90,6 +101,8 @@ class NWO_OT_CompileSeamPreview(bpy.types.Operator):
         options={'SKIP_SAVE'})
     bake_lightmaps: bpy.props.BoolProperty(name='Bake Rebuilt Lightmaps',
         description='Bake the BSPs with saved lightmaps in an isolated Tool session. Bake all BSPs for a new map', options={'SKIP_SAVE'})
+    lightmap_bsp: bpy.props.StringProperty(name='Lighting Preview BSP',
+        description='Choose one BSP to preview its rebuilt lighting. Leave empty to bake all lit BSPs', options={'SKIP_SAVE'})
     prepare_save: bpy.props.BoolProperty(name='Prepare for Save Scenario Tag',
         description='Build lighting, navigation, visibility and audibility in isolation. Verify every zone set before staging',
         options={'SKIP_SAVE'})
@@ -130,9 +143,12 @@ class NWO_OT_CompileSeamPreview(bpy.types.Operator):
                 if self.verify_bsps:
                     self.layout.prop(self, 'verify_all_zones')
                     self.layout.prop(self, 'bake_lightmaps')
+                    if self.bake_lightmaps and (state := clusters.browser(context)) is not None and state.bsps:
+                        self.layout.prop_search(self, 'lightmap_bsp', state, 'bsps')
             if (self.prepare_save or self.verify_bsps and self.bake_lightmaps) and (
                     settings := getattr(context.scene, 'nwo_export', None)) is not None:
                 self.layout.prop(settings, 'lightmap_quality')
+                self.layout.prop(settings, 'lightmap_threads')
 
     def execute(self, context):
         global _job, _executor
@@ -181,14 +197,22 @@ class NWO_OT_CompileSeamPreview(bpy.types.Operator):
                         navigation_build_scope(document, navigation_zone)
                 bake = None
                 if self.bake_lightmaps or self.prepare_save:
-                    from ...game.reach_lightmap_preview import bake as bake_preview
                     from ...game.patches import ToolPatcher
 
                     patches = ToolPatcher(tool).reach_lightmap_color(return_patches=True) if tool.name == 'tool_fast.exe' else None
-                    quality = getattr(getattr(context.scene, 'nwo_export', None), 'lightmap_quality', '') or 'direct_only'
+                    settings = getattr(context.scene, 'nwo_export', None)
+                    quality = getattr(settings, 'lightmap_quality', '') or 'direct_only'
+                    workers = getattr(settings, 'lightmap_threads', 1)
+                    only_bsp = ''
+                    if self.lightmap_bsp and not self.prepare_save:
+                        selected = clusters.selected_bsp(state, self.lightmap_bsp)
+                        if selected is None:
+                            raise ValueError('Choose a lighting preview BSP from the current scenario.')
+                        only_bsp = selected.path
                     runner = partial(run_lightmap_tool, tool, cancelled, patches)
-                    bake = lambda working, path, baseline: bake_preview(working, path, baseline, self.root,
-                                                                        runner, cancelled, report_progress, quality=quality)
+                    bake = lambda working, path, baseline: reach_lightmap_preview.bake(
+                        working, path, baseline, self.root, runner, cancelled, report_progress,
+                        quality=quality, workers=workers, only_bsp=only_bsp)
                 verifier = partial(verify, project, self.path, self.root, cancelled=cancelled,
                                    progress=report_progress, all_zones=self.verify_all_zones, bake=bake,
                                    prepare_save=self.prepare_save, navigation_zone=navigation_zone)
@@ -304,7 +328,8 @@ def draw(layout, state, preview):
                 if result.unresolved_clusters:
                     layout.label(text=f'{len(result.unresolved_clusters)} BSPs have stale cluster records', icon='INFO')
                 if lightmaps := result.lightmaps:
-                    layout.label(text=f'Lightmaps verified for {len(lightmaps.bsps)} BSPs')
+                    label = lightmaps.bsps[0] if len(lightmaps.bsps) == 1 else f'{len(lightmaps.bsps)} BSPs'
+                    layout.label(text=f'Lightmaps verified for {label}')
                 for kind, count in result.unresolved_attachments:
                     layout.label(text=f'{kind.capitalize()} bindings needing review · {count}', icon='INFO')
     if staged_for(state.scene, Path(state.source)) is not None:

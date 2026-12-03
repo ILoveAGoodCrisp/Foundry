@@ -32,6 +32,7 @@ class Slots:
         for s in state['squads']:
             si = result[s['key']] = self.index('squads', s['key'])
             result.update({p['key']: (si, i) for i, p in enumerate(s['points'])})
+            result.update({f['key']: (si, i) for i, f in enumerate(s.get('formations', ()))})
         return result
 
     def arrange(self, state, groups, squads, previous):
@@ -51,6 +52,7 @@ class Slots:
                         struct.pack_into('<hhh', node.raw, 38, -1, -1, -1)
                         struct.pack_into('<h', node.raw, 44, -1)
                         node.children[('spawn points',)] = []
+                        node.children[('spawn formations',)] = []
                         node.children[('designer', 'cells')] = []
                         node.children[('templated', 'cells')] = []
                 physical.append(node)
@@ -70,5 +72,10 @@ def retired_squads(before, after, slots):
     """
     current = {s['key']: s for s in after['squads']}
     def children(s):return s['branch'], [c['key'] for c in s['cells']], [p['key'] for p in s['points']]
+    def formations_shifted(old, new):
+        # Appending a formation leaves every running actor's spawn selector valid.
+        prior = [f['key'] for f in old.get('formations', ())]
+        return prior != [f['key'] for f in new.get('formations', ())][:len(prior)]
     return [slots.index('squads', s['key']) for s in before['squads']
-            if s['key'] not in current or children(s) != children(current[s['key']])]
+            if s['key'] not in current or children(s) != children(current[s['key']])
+            or formations_shifted(s, current[s['key']])]

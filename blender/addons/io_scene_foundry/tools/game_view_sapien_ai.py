@@ -2,7 +2,6 @@
 from collections import Counter
 from copy import deepcopy
 from pathlib import Path
-import json
 import time
 
 from ..game import sapien_ai
@@ -44,6 +43,53 @@ class Sampler:
         self.palette_targets=set()
         self.palette_rows={}
         self.palette_sent=self.palette_blocked=False
+        self.formations = {}
+        self.preview_at = 0.
+        self.preview_token = self.preview_transform = None
+        self.frame_request = 0
+        self.frame_notice = None
+
+    def preview_request(self, context, now):
+        from .scenario import formation_preview, workspaces
+        if now < self.preview_at:
+            return None
+        self.preview_at = now + .25
+        scene = context.scene
+        if ('ai' not in self.controller.state or workspaces.mode(context.workspace) != 'PLACEMENTS'
+                or not scene.nwo_show_formation_pattern
+                or Path(scene.nwo_ai_authoring.source) != self.controller.root / self.controller.source):
+            self.preview_token = self.preview_transform = None
+            return None
+        ob = formation_preview.selected_spawn(context)
+        pose = formation_preview.local_spawn(scene, ob)
+        if pose is None:
+            self.preview_token = self.preview_transform = None
+            return None
+        token = (scene.session_uid, ob.session_uid, pose.index, pose.binding.frame)
+        if token != self.preview_token:
+            self.preview_transform = None
+        self.preview_token = token
+        return token
+
+    def inspect_preview(self, token, deadline):
+        from ..game.sapien_ai import live_spawn_frame
+        from ..game.sapien_reference_frames import read_table, sample
+        writer = self.controller.state['ai']
+        index, frame = token[-2:]
+        try:
+            table, _, _ = read_table(writer)
+            live_spawn_frame(table, (index, -1, frame.pack().hex()))
+            return token, sample(writer.session, writer.expected, [frame], deadline).get(frame)
+        except (OSError, RuntimeError, ValueError):
+            pass
+        return token, None
+
+    def consume_preview(self, context, result):
+        token, transform = result
+        if token == self.preview_token and transform != self.preview_transform:
+            self.preview_transform = transform
+            if context.area:
+                context.area.tag_redraw()
 
     def note(self, owner):
         from .scenario.ai_authoring import KEY
@@ -61,6 +107,10 @@ class Sampler:
         self.dirty.update(self.identity_keys[i] for i in self.rejected if i in self.identity_keys)
 
     def restore(self):
+        self.frame_request += 1
+        self.frame_notice = None
+        self.preview_at = 0.
+        self.preview_token = self.preview_transform = None
         self.signature=None;self.next_scan=0.;self.samples.clear()
         self.dirty={'refresh'}  # Pending even before the next viewport tick.
         self.errors.clear();self.replace=None;self.last_error=''
@@ -99,10 +149,14 @@ class Sampler:
         from .scenario import ai_authoring as ui
         c=self.controller;draft=context.scene.nwo_ai_authoring
         signature=(draft.source,draft.root,draft.baseline,draft.data)
+        if ('loadout_source' in self.errors or 'formation_source' in self.errors) and time.monotonic() >= self.next_scan:
+            self.signature = None
+            self.last_error = ''
         if signature!=self.signature:
             self.signature=signature;self.registry.clear();self.definitions.clear();self.identities.clear()
             self.dirty.clear();self.errors.clear();self.next_scan=0.
             self.catalog=None
+            self.formations.clear()
             self.baseline_sent=None
             self.palette_targets.clear()
             self.palette_rows.clear()
@@ -110,10 +164,22 @@ class Sampler:
             if not draft.data or Path(draft.source).resolve()!=(c.root/c.source).resolve() or Path(draft.root).resolve()!=c.root.resolve():
                 return
             state=deepcopy(ui.data(context))
-            present={ob.nwo.get(ui.KEY) for ob in context.scene.objects if ob.nwo.get(ui.KEY)}
+            if any('formations' not in squad for squad in state['squads']):
+                self.last_error = 'Restore the matching scenario tag to sync its squad formations.'
+                self.errors['formation_source'] = self.last_error
+                self.next_scan = time.monotonic() + 1.
+                return
+            if any(edits.EQUIPMENT not in cell['choices'] or any('conditions' not in choice for choices in cell['choices'].values() for choice in choices)
+                   for squad in state['squads'] for cell in squad['cells']):
+                self.last_error = 'Restore the matching scenario tag to sync its cell loadouts.'
+                self.errors['loadout_source'] = self.last_error
+                self.next_scan = time.monotonic() + 1.
+                return
+            present={ob.nwo[ui.KEY] for ob in context.scene.objects if ob.nwo.get(ui.KEY) and ui.belongs_to_draft(ob.nwo,draft)}
             self.point_presence=present
             for squad in state['squads']:
                 squad['points']=[p for p in squad['points'] if p['key'] in present]
+                self.formations.update((row['key'], (squad, row)) for row in squad['formations'])
             current=canonical(state)
             entries=list(sapien_ai.rows(current))
             counts=Counter(k for _,k,_ in entries)
@@ -125,7 +191,10 @@ class Sampler:
             self.group_indices={g['key']:g['native'] for g in current['groups']}
             self.cell_indices={s['native']:{c['key']:c['native'] for c in s['cells']} for s in current['squads']}
             self.catalog=dict(topology=sapien_ai.topology(current),palettes=state['palettes'],zones=state['zones'],objectives=state['objectives'],
-                              baseline=json.loads(draft.baseline))
+                              baseline=ui.data(context, 'baseline'))
+            self.catalog['pose_frames'] = {self.identities[row['key']]: row['pose_frame']
+                for squad in state['squads'] for family in ('points', 'formations') for row in squad[family]
+                if 'pose_frame' in row}
             manager = getattr(c.state.get('ai'), 'palette_loader', None)
             if manager is not None:
                 pending = {kind: {i for i, path in enumerate(paths)
@@ -141,19 +210,38 @@ class Sampler:
         now=time.monotonic()
         if now>=self.next_scan:
             self.next_scan=now+1.
-            owners=[(owner.get(ui.KEY),owner) for owner in context.scene.collection.children_recursive if owner.get(ui.KEY)]
-            owners.extend((ob.nwo.get(ui.KEY),ob) for ob in context.scene.objects if ob.nwo.get(ui.KEY))
+            owners=[(owner[ui.KEY],owner) for owner in context.scene.collection.children_recursive
+                    if owner.get(ui.KEY) and ui.belongs_to_draft(owner,draft)]
+            owners.extend((ob.nwo[ui.KEY],ob) for ob in context.scene.objects if ob.nwo.get(ui.KEY) and ui.belongs_to_draft(ob.nwo,draft))
             present={k for k,owner in owners if hasattr(owner,'nwo_ai_point')}
             if present!=self.point_presence:
                 self.signature=None
                 self.refresh(context)
                 return
+            # Previously imported formation markers may have only a native
+            # source path. Preserve logical formation rows even without a marker.
+            missing = self.formations.keys() - present
+            if missing:
+                from .scenario import spawn_formations
+                try:
+                    lookup = spawn_formations.markers(context)
+                    for key in missing:
+                        squad, row = self.formations[key]
+                        marker = spawn_formations.marker_for(context, squad, row, lookup)
+                        if marker is not None:
+                            owners.append((key, marker))
+                except ValueError as exc:
+                    self.errors['formation_markers'] = str(exc)
+                    return
+            self.errors.pop('formation_markers', None)
             counts=Counter(k for k,_ in owners)
             self.registry={k:owner for k,owner in owners if k in self.definitions and counts[k]==1}
             self.uid_keys={owner.session_uid:k for k,owner in self.registry.items() if hasattr(owner,'nwo_ai_point')}
             for k in self.definitions:
                 if k not in self.registry:
-                    if counts[k]==0 and self.identities[k][0]=='point':
+                    if counts[k] == 0 and k in self.formations:
+                        self.errors.pop(k, None)
+                    elif counts[k]==0 and self.identities[k][0]=='point':
                         self.structure_pending=True  # Ordinary Blender Delete is authored too.
                         self.errors.pop(k,None)
                     else:self.errors[k]='Missing or duplicate AI collection/marker; use the AI authoring controls'
@@ -166,6 +254,13 @@ class Sampler:
 
     def sample(self, context, key, graph):
         from .scenario import ai, ai_authoring as ui
+        if key in self.formations:
+            from .scenario import spawn_formations
+            _, row = self.formations[key]
+            marker = self.registry.get(key)
+            if marker is not None:
+                row = spawn_formations.sample_row(context, marker, deepcopy(row), graph)
+            return sapien_ai.formation_values(row)
         owner=self.registry[key];identity=self.identities[key];kind=identity[0]
         value=deepcopy(self.definitions[key])
         p=owner.nwo_ai_point if kind=='point' else owner.nwo_ai_group
@@ -180,13 +275,16 @@ class Sampler:
         elif kind=='cell':
             value.update({'normal diff count':p.count,'vehicle type':int(p.vehicle or '-1'),
                           'vehicle variant':p.vehicle_variant,'Placement script':p.script})
-            value['choices']={name:[dict(index=int(c.index or '-1'),chance=c.chance) for c in getattr(p,prop)]
-                for name,prop in (('character type','characters'),('initial weapon','weapons'),('initial secondary weapon','secondary'))}
+            for name in ui.CHOICE_PROPS:
+                value['choices'][name] = ui.sampled_choices(p, name, value['choices'][name])
         elif kind=='point':
-            if owner.nwo.get('scenario_ai_local_frame'): return value
-            position,rotation=ai.sample_spawn(owner,context,graph)
-            if not edits.equal(position,value['position']):value['position']=list(position)
-            if not edits.rotation_equal(rotation,value['rotation']):value['rotation']=list(rotation)
+            if owner.nwo.get('scenario_ai_local_frame'):
+                if ui.spawn_for_object(owner, ui.data(context), context.scene.nwo_ai_authoring) is None:
+                    return deepcopy(self.definitions[key])
+            else:
+                position,rotation=ai.sample_spawn(owner,context,graph)
+                if not edits.equal(position,value['position']):value['position']=list(position)
+                if not edits.rotation_equal(rotation,value['rotation']):value['rotation']=list(rotation)
             cells=self.cell_indices[identity[1]]
             if p.cell not in {'NONE',''} and p.cell not in cells: raise ValueError('Choose a loaded cell')
             value['cell']=cells.get(p.cell,-1)
@@ -198,7 +296,7 @@ class Sampler:
     def tick(self, context):
         from .scenario import ai_authoring as ui
         self.refresh(context)
-        if self.catalog is None or self.palette_blocked:return {},None,None
+        if self.catalog is None or self.palette_blocked or 'formation_markers' in self.errors:return {},None,None
         if self.structure_pending:
             self.structure_pending=False
             model=self.controller.state.get('ai')
@@ -222,9 +320,9 @@ class Sampler:
             self.dirty.remove(k);count+=1
             if with_palette:
                 eligible.remove(k)
-            if k not in self.registry:continue
+            if k not in self.registry and (k not in self.formations or k in self.errors):continue
             try:
-                if self.identities[k][0]=='point' and graph is None:graph=context.evaluated_depsgraph_get()
+                if self.identities[k][0] in {'point','formation'} and k in self.registry and graph is None:graph=context.evaluated_depsgraph_get()
                 value=self.sample(context,k,graph)
                 self.errors.pop(k,None)
                 if with_palette:
@@ -268,13 +366,15 @@ class Sampler:
         for k in self.replace_keys:self.samples.pop(k,None)
         if self.last_error:self.structure_pending=True
         self.last_error=''
+        self.frame_request += 1
+        self.frame_notice = None
         self.replace=dict(key=squad_key,mode='REPLACE')
 
     def request_action(self, context, target_key, mode):
         self.refresh(context)
         identity=self.identities.get(target_key)
-        if identity is None or identity[0] not in {'squad','group','point'}:
-            raise ValueError('Select a squad, squad group or starting point')
+        if identity is None or identity[0] not in {'squad','group','point','formation'}:
+            raise ValueError('Select a squad, squad group, starting point or formation')
         if self.errors:raise ValueError(next(iter(self.errors.values())))
         # Flush only this squad/group and its selectors. A group includes its
         # descendants, not every unrelated spawn in the scenario.
@@ -294,4 +394,40 @@ class Sampler:
         for k in self.replace_keys:self.samples.pop(k,None)
         if self.last_error:self.structure_pending=True
         self.last_error=''
+        self.frame_request += 1
+        self.frame_notice = None
         self.replace=dict(key=target_key,mode=mode)
+        if mode == 'FRAME':
+            self.replace['view'] = self.frame_context(context)
+            self.replace['request'] = self.frame_request
+
+    def frame_context(self, context):
+        from .scenario import ai_authoring as ui
+        view = self.controller.view
+        if (context.scene != view.scene or context.mode != 'OBJECT' or not context.window
+                or not ui.can_frame_spawn(context)):
+            return None
+        owner = ui.active(context)
+        inspected = owner.nwo_ai_group.inspected_spawn if owner else None
+        return (context.window.as_pointer(), context.screen.session_uid, context.view_layer.as_pointer(),
+                owner.session_uid if owner else None, inspected.session_uid if inspected else None,
+                context.active_object.session_uid if context.active_object else None)
+
+    def frame_actors(self, context, request, answer):
+        from ..coordinate_system import CoordinateSystem
+        from .scenario import objectives
+        if (request['request'] != self.frame_request or request['view'] is None
+                or request['view'] != self.frame_context(context)):
+            return
+        name, total, positions = answer
+        if positions:
+            coordinates = CoordinateSystem.from_scene(context.scene.nwo)
+            points = [coordinates.position(p, world_units=True) for p in positions]
+            if not objectives.frame_points(context.screen, points, coordinates.distance(2., world_units=True)):
+                return
+            notice = f'{name} · framed {len(points)} of {total} actors'
+        else:
+            notice = (f'{name} has no living actors' if total == 0 else
+                      f'{name} · actor positions are unavailable')
+        self.frame_notice = request['key'], notice
+        self.controller.status = notice

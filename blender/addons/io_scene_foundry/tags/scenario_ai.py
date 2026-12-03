@@ -13,6 +13,12 @@ from .scenario_markers import block_fields, scenario_schema
 from .scenario_objects import supports_child_scenarios
 
 
+def valid_placement_name(name):
+    # Shipped squads include names such as 1stbowl_elite. Keep new names
+    # distinguishable from integer literals when used in unquoted source.
+    return isinstance(name, str) and bool(re.fullmatch(r'[A-Za-z0-9_]{1,31}', name)) and not name.isdigit()
+
+
 def block(row,name):
     f=row.field(name)
     return f.as_block() if f is not None else ()
@@ -103,8 +109,9 @@ def reach_placement_targets(root):
         name = value(squad, 'name')
         if name:
             targets.append(('SQUAD', name))
-            targets.extend(('POINT', f'{name}/{start}') for point in block(squad, 'spawn points')
-                           if (start := value(point, 'name')))
+            for kind, field in (('POINT', 'spawn points'), ('FORMATION', 'spawn formations')):
+                targets.extend((kind, f'{name}/{start}') for row in block(squad, field)
+                               if (start := value(row, 'name')))
     return tuple(targets)
 
 
@@ -255,17 +262,19 @@ def stage_spawns(doc, edits):
         squad_index, index = (step[1] for step in spawn.path)
         new_name = edit.new_name
         if new_name is not None:
-            if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,30}', new_name):
-                raise ValueError('Use a name of up to 31 letters, digits or underscores, starting with a letter or underscore.')
+            if not valid_placement_name(new_name):
+                raise ValueError('Use up to 31 letters, digits or underscores, including a letter or underscore.')
             if squad_index not in names:
                 squad_rows = rows(squad_index)
                 names[squad_index] = {value(row, 'name', '').casefold() for row in squad_rows}
+                squad = block(doc.tag.root(), 'squads')[squad_index]
+                names[squad_index].update(value(row, 'name', '').casefold() for row in block(squad, 'spawn formations'))
                 counts[squad_index] = len(squad_rows)
             if counts[squad_index] >= limit:
                 raise ValueError('This squad has reached its spawn-point limit.')
             key = new_name.casefold()
             if key in names[squad_index]:
-                raise ValueError(f'{new_name}: a spawn with that name already exists in the squad.')
+                raise ValueError(f'{new_name}: a starting point or formation already uses this name in the squad.')
             names[squad_index].add(key)
             counts[squad_index] += 1
         else:

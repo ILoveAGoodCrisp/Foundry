@@ -1759,6 +1759,7 @@ class NWO_ScenarioSky(PropertyGroup):
         self['path'] = utils.relative_path(path) if path and path != '.' else ''
 
     path: bpy.props.StringProperty(name="Sky Tag", description="Tag-relative path to a sky or scenery tag", update=clean_path, options=set())
+    imported_collection: bpy.props.PointerProperty(type=bpy.types.Collection, options={'HIDDEN'})
 
 
 class NWO_ZoneSets_ListItems(PropertyGroup):
@@ -3599,18 +3600,14 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
         options=set(),
     )
     template_scenario: bpy.props.StringProperty(
-        name="Scenario Palettes Template",
-        description="Tag relative path to the scenario tag to use as a base if this asset does not already have one. Only palettes and camera effects/globals will be copied from the referenced scenario",
+        name="Scenario Template",
+        description="Scenario tag in this project's tags folder. Seeds a new scenario with palettes, globals and compatible authoring on its first export",
         update=template_scenario_clean_tag_path,
         options=set(),
     )
     
-    scenario_add_globals: bpy.props.BoolProperty(
-        name="Add Camera/Atmosphere Globals",
-        default=False,
-        options=set(),
-        description="Adds empty camera and atmosphere globals to the scenario if they do not exist. If a scenario template is in use then these will first be instead copied from the template scenario"
-    )
+    # Honour the old opt-in for existing blend files when creating their tags.
+    scenario_add_globals: bpy.props.BoolProperty(options={'HIDDEN'})
     scenario_auto_bsp_by_origin: bpy.props.BoolProperty(
         name="Assign BSP by Object Origin",
         default=False,

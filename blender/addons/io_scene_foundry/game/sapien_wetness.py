@@ -1,5 +1,5 @@
 """Publish Reach wetness atlases through the native renderer tag loader."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path, PureWindowsPath
 import struct
@@ -17,13 +17,19 @@ from ..tags.scenario_save_history import transaction
 
 
 LIGHTMAP = 0x734c6454
+LIGHTMAP_BSP = int.from_bytes(b'Lbsp', 'big')
 WETNESS = 0x7765746e
 BITMAP = 0x6269746d
 FORMATS = {'dxt5': 0x10, 'a8r8g8b8': 0x0b}
 BITMAPS = 0x7c
 BITMAP_REFERENCE = 0x1c
+AIRPROBE_OFFSET = 0x10
+PROBE_WORDS = 0x2c
 PROBE_ROWS = 0x38
 INSTANCE_OFFSETS = 0x50
+LIGHTMAP_AIRPROBES = 0x12c  # Reach Sapien's loaded lightmap BSP layout.
+AIRPROBE_STRIDE = 56
+LIGHTING_REFRESH = 'render_debug_object_lighting_refresh'
 
 
 def lightmap_binding(memory, path):
@@ -45,6 +51,9 @@ class Binding:
     desired: bytes
     probes: bytes
     slot: int = -1
+    airprobes: str = ''
+    words: tuple[int, ...] = ()
+    airprobe_offset: int | None = None
 
 
 class Wetness(Memory):
@@ -57,6 +66,9 @@ class Wetness(Memory):
             raise PendingEdit('The wetness draft belongs to a different scenario.')
         self.bindings = {}
         self.scratch = None
+        self.airprobe_names = {'': 0}
+        self.lighting_refresh_pending = False
+        self.restore_lighting_refresh = False
 
     def definition(self, mask):
         p = self.process
@@ -78,7 +90,7 @@ class Wetness(Memory):
         guards.append((root + 4, checksums))
         at = root + BITMAP_REFERENCE
         raw = p.read(at, 16)
-        if struct.unpack_from('<I', raw)[0] != BITMAP:
+        if mask.bitmap and struct.unpack_from('<I', raw)[0] != BITMAP:
             raise PendingEdit('Sapien’s wetness data has no bitmap reference.')
         return at, raw, guards
 
@@ -102,6 +114,61 @@ class Wetness(Memory):
         guards.append((start, current))
         writes = [(start + first, before, after) for first in range(0, length, 64)
                   if (before := current[first:first+64]) != (after := desired[first:first+64])]
+        return guards, writes
+
+    def airprobe_writes(self, address, mask, previous, desired, offset, deadline):
+        from .sapien_ai_tree import intern_strings
+
+        layout = mask.airprobes
+        changes = tuple((i, old, new) for i, (old, new) in enumerate(zip(previous.words, desired, strict=True)) if old != new)
+        slots = tuple(i * 32 + j for i, old, new in changes for j in range(32) if (old ^ new) & (1 << j))
+        if any(i >= len(layout.rows) for i in slots):
+            raise PendingEdit('The wetness bits outside the baked airprobe range changed. Reload Live View.')
+        if offset != previous.airprobe_offset:
+            slots = range(len(layout.rows))
+        intern_strings(self.process, self.airprobe_names, (layout.rows[i].name for i in slots), self.operations, deadline)
+
+        p = self.process
+        lightmap, guards = lightmap_binding(self, mask.lightmap)
+        entries, checked = self.block(lightmap + 4, 32, 32)
+        guards.extend(checked)
+        if mask.bsp_index >= len(entries):
+            raise PendingEdit('The selected BSP has no loaded airprobe lighting binding.')
+        ref = p.read(entries[mask.bsp_index], 16)
+        guards.append((entries[mask.bsp_index], ref))
+        datum = struct.unpack_from('<I', ref, 12)[0]
+        lighting, checked = tag_address(self, datum, layout.lighting, tag_group=LIGHTMAP_BSP,
+                                       suffix='.scenario_lightmap_bsp_data', label='baked airprobe lighting')
+        guards.extend(checked)
+        points, count, checked = self.block_data(lighting + LIGHTMAP_AIRPROBES, AIRPROBE_STRIDE, 1 << 16)
+        guards.extend(checked)
+        if count != len(layout.rows):
+            raise PendingEdit('The loaded baked airprobe count differs from the tag. Reload Live View.')
+        for i in slots:
+            point = layout.rows[i]
+            at = points + AIRPROBE_STRIDE * i
+            raw = p.read(at, 16)
+            name = struct.unpack_from('<I', raw, 12)[0]
+            if (raw[:12] != struct.pack('<3f', *point.position)
+                    or name != self.airprobe_names[point.name] and (point.name or name != 0xffffffff)):
+                raise PendingEdit('A loaded baked airprobe differs from the tag. Reload Live View.')
+            guards.append((at, raw))
+
+        root = address - BITMAP_REFERENCE
+        offset_at = root + AIRPROBE_OFFSET
+        old_offset = struct.pack('<i', previous.airprobe_offset)
+        if p.read(offset_at, 4) != old_offset:
+            raise PendingEdit('The loaded wetness airprobe offset differs from the tag. Reload Live View.')
+        guards.append((offset_at, old_offset))
+        start, count, checked = self.block_data(root + PROBE_WORDS, 4, 1 << 20)
+        guards.extend(checked)
+        prefix = struct.pack(f'<{len(previous.words)}I', *previous.words)
+        if count != layout.word_count or p.read(start, len(prefix)) != prefix:
+            raise PendingEdit('The loaded packed airprobe exposure differs from the tag. Reload Live View.')
+        guards.append((start, prefix))
+        writes = [(start + i * 4, struct.pack('<I', old), struct.pack('<I', new)) for i, old, new in changes]
+        if offset != previous.airprobe_offset:
+            writes.append((offset_at, old_offset, struct.pack('<i', offset)))
         return guards, writes
 
     def texture_handle(self, datum, deadline, guards=()):
@@ -198,37 +265,75 @@ class Wetness(Memory):
                 if attempt == 2:
                     raise
 
+    def refresh_airprobe_lighting(self, client, deadline):
+        def request(expression):
+            self.check()
+            return client.request(expression, max(.001, deadline - monotonic())).value
+
+        def restore():
+            if request(f'(set {LIGHTING_REFRESH} false)') is not False:
+                raise PendingEdit('Sapien did not restore its object lighting debug setting. Retry Wetness Sync.')
+            self.restore_lighting_refresh = False
+
+        if self.restore_lighting_refresh:
+            restore()
+        if deadline - monotonic() < .6:
+            raise PendingEdit('Retry Wetness Sync to refresh the updated object lighting.')
+        refresh = request(LIGHTING_REFRESH)
+        if type(refresh) != bool:
+            raise PendingEdit('Sapien did not report its object lighting debug setting. Retry Wetness Sync.')
+        if not refresh:
+            # Keep the flag set briefly while Reach refreshes existing object lighting.
+            self.restore_lighting_refresh = True
+            try:
+                if request(f'(set {LIGHTING_REFRESH} true)') is not True:
+                    raise PendingEdit('Sapien did not refresh its object lighting. Retry Wetness Sync.')
+                sleep(min(.25, max(0., deadline - monotonic() - .2)))
+            finally:
+                restore()
+        self.lighting_refresh_pending = False
+
     def publish(self, client, bsps, edits, reads, deadline):
         self.check()
         by_bsp = {edit.bsp: edit for edit in edits}
         staged, completed = [], []
         guards, writes = [], []
+        refresh_lighting = False
         with transaction(reads), read_only_tags(), ScenarioDocument(self.path, tags_root=self.tags_root,
                                                                    game='reach', must_exist=True) as document:
             for bsp in bsps:
-                mask, _, _, _, bitmap = tags.read_bound(document, bsp)
                 edit = by_bsp.get(bsp)
+                previous = self.bindings.get(bsp)
+                with_airprobes = bool(edit and edit.edits_airprobes or previous and previous.airprobes)
+                mask, _, _, _, bitmap = tags.read_bound(document, bsp, with_airprobes=with_airprobes)
                 if edit:
                     tags.validate_edit(mask, edit)
                 _, reference, _ = self.definition(mask)
-                previous = self.bindings.get(bsp)
                 stamp = bytes.fromhex(mask.stamp)
-                if previous is None:
+                if previous is None or with_airprobes and not previous.airprobes:
                     loaded = mask
                     if reads:
                         with transaction():
-                            loaded, _, _, _, _ = tags.read_bound(document, bsp)
-                    owner = struct.unpack_from('<I', reference, 12)[0]
-                    self.verify_texture(loaded.bitmap, owner, loaded, deadline)
-                    live_stamp = bytes.fromhex(loaded.stamp)
-                    previous = Binding(reference, live_stamp, loaded.layout, reference, live_stamp, loaded.probes)
-                if reference != previous.active or mask.layout != previous.layout:
+                            loaded, _, _, _, _ = tags.read_bound(document, bsp, with_airprobes=with_airprobes)
+                    if previous is None:
+                        if loaded.bitmap:
+                            owner = struct.unpack_from('<I', reference, 12)[0]
+                            self.verify_texture(loaded.bitmap, owner, loaded, deadline)
+                        live_stamp = bytes.fromhex(loaded.stamp)
+                        previous = Binding(reference, live_stamp, loaded.layout, reference, live_stamp, loaded.probes)
+                    if with_airprobes:
+                        previous = replace(previous, airprobes=replace(loaded.airprobes, offset=0).stamp,
+                                           words=loaded.airprobes.words, airprobe_offset=loaded.airprobes.offset)
+                if (reference != previous.active or mask.layout != previous.layout
+                        or with_airprobes and replace(mask.airprobes, offset=0).stamp != previous.airprobes):
                     raise PendingEdit('The Sapien wetness binding changed. Reload Live View before painting.')
                 samples = edit.samples if edit else ()
-                probes = tags.desired_probes(mask, edit.probes if edit else ())
+                probes, words = tags.probe_targets(mask, edit)
+                offset = tags.airprobe_offset(mask.airprobes, edit.airprobes_enabled if edit else None)
                 payload = tags.paint_bitmap(mask, bitmap, samples) if samples or stamp != previous.stamp else None
                 desired = sha256(payload).digest() if payload is not None else stamp
-                if desired == previous.desired and probes == previous.probes:
+                if (desired == previous.desired and probes == previous.probes and words == previous.words
+                        and offset == previous.airprobe_offset):
                     continue
                 if desired == previous.desired:
                     target, texture_path, slot = previous.active, None, previous.slot
@@ -240,10 +345,10 @@ class Wetness(Memory):
                     slot = 0 if previous.slot != 0 else 1
                     texture_path, datum = self.load_private(client, mask, bitmap, slot, deadline)
                     target = previous.original[:12] + struct.pack('<I', datum)
-                staged.append((mask, samples, previous, target, texture_path, payload, desired, probes, slot))
+                staged.append((mask, samples, previous, target, texture_path, payload, desired, probes, words, offset, slot))
             # Loading or refreshing the private textures can move tag tables.
             # Collect all commit addresses and guards after the loads finish.
-            for mask, samples, previous, target, texture_path, payload, desired, probes, slot in staged:
+            for mask, samples, previous, target, texture_path, payload, desired, probes, words, offset, slot in staged:
                 at, reference, checked = self.definition(mask)
                 if reference != previous.active:
                     raise PendingEdit('The Sapien wetness binding changed while staging the preview.')
@@ -252,13 +357,26 @@ class Wetness(Memory):
                     datum = struct.unpack_from('<I', target, 12)[0]
                     guards.extend(self.verify_texture(texture_path, datum, mask, deadline, payload, samples))
                     writes.append((at, reference, target))
-                if probes != previous.probes:
+                offset_changed = offset != previous.airprobe_offset
+                refresh_lighting |= offset_changed or (offset == 0 and words != previous.words)
+                if probes != previous.probes or offset_changed:
                     verified, changes = self.probe_writes(at, mask, previous.probes, probes)
                     guards.extend(verified)
                     writes.extend(changes)
-                completed.append((mask.bsp, Binding(previous.original, previous.stamp, previous.layout,
-                                                    target, desired, probes, slot)))
+                if words != previous.words or offset_changed:
+                    verified, changes = self.airprobe_writes(at, mask, previous, words, offset, deadline)
+                    guards.extend(verified)
+                    writes.extend(changes)
+                completed.append((mask.bsp, replace(previous, active=target, desired=desired,
+                                                    probes=probes, words=words, airprobe_offset=offset, slot=slot)))
         if writes:
             native.exchange(self.session, self.expected, guards, writes, deadline)
             self.bindings.update(completed)
+            self.lighting_refresh_pending |= refresh_lighting
+        if self.lighting_refresh_pending or self.restore_lighting_refresh:
+            try:
+                self.refresh_airprobe_lighting(client, deadline)
+            except TimeoutError as exc:
+                self.check()
+                raise PendingEdit('Retry Wetness Sync to finish refreshing object lighting.') from exc
         return 'Wetness masks are updated in Sapien.' if writes else ''

@@ -1,5 +1,6 @@
 """Blender-owned Reach cue blocks; Sapien rebuilds generated cues atomically."""
 from copy import copy
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 import struct
@@ -13,6 +14,16 @@ from ..tags import scenario_cues as tags
 from ..tags.scenario_ai import block, value
 from ..tags.backend import read_only_tags
 from ..tags.scenario import ScenarioDocument
+
+
+def sample_frames(writer, requests, deadline):
+    from .sapien_reference_frames import read_table, sample
+    layout, _, _ = read_table(writer)
+    for i, frame in requests:
+        pending = tags.draft_frame(i)
+        if (pending != frame if pending is not None else frame not in layout):
+            raise ValueError('The cue anchor in Sapien changed. Reload AI Placements.')
+    return sample(writer.session, writer.expected, (frame for _, frame in requests), deadline, require_anchor=True)
 
 
 def reference_guards(owner,after):
@@ -86,9 +97,10 @@ class Cues(Memory):
         rows=[]
         for c in edit.after.rows:
             old=next((r for r in edit.before.rows if r.uid==c.uid),None)
-            tasks=tuple(self.aliases.get(pair,pair) if old and pair in old.tasks else pair for pair in c.tasks)
+            tasks=tuple(dict.fromkeys(self.aliases.get(pair,pair) if old and pair in old.tasks
+                                      and (c.uid, pair) not in edit.resolved_tasks else pair for pair in c.tasks))
             rows.append(replace(c,tasks=tasks))
-        return tags.Edit(edit.before,replace(edit.after,rows=tuple(rows)))
+        return replace(edit, after=replace(edit.after,rows=tuple(rows)))
 
     def objective_refs(self,before,after,*,mapping=None,previous_mapping=None):
         """Keep cue task selectors in the objective writer's atomic commit."""
@@ -133,6 +145,8 @@ class Cues(Memory):
         if len(addresses)!=self.slot_count or any(self.slot_ids.get(k)!=v for k,v in actual.items()):
             self.slot_ids=actual;self.slot_count=len(addresses)
         combat={};inactive=[]
+        unresolved = set()
+        anchor_poses = {}
         for c in desired.rows:
             i=indices[c.uid][2];address=addresses[i]
             # Reach's full-cue expander clears "not initially placed".
@@ -154,21 +168,42 @@ class Cues(Memory):
             # Cue grounding updates BSP/sector but leaves the cluster copied
             # from the template (or NONE for a new full cue). Resolve it at the
             # current position, so AI visibility tests use the correct cluster.
-            from .sapien_navigation import floor_sector
-            key=c.position,c.bsp
-            if key not in self.locations:
-                hit=floor_sector(self.session,(*c.position[:2],c.position[2]+.2),.6,deadline,self.expected)
-                self.locations[key]=(hit.bsp,hit.sector,hit.cluster) if hit else (-1,-1,-1)
-            bsp,sector,cluster=self.locations[key]
+            position = c.position
+            if c.frame >= 0:
+                if c.frame not in anchor_poses:
+                    try:
+                        frame = tags.frame_identity(desired, c.frame, desired.frames)
+                        anchor_poses[c.frame] = sample_frames(self, ((c.frame, frame),), deadline).get(frame)
+                    except ValueError:
+                        anchor_poses[c.frame] = None
+                anchor = anchor_poses[c.frame]
+                position = anchor.point(c.position, to_world=True) if anchor else None
+            key = position, c.bsp
+            if c.frame == -1 and key in self.locations:
+                bsp, sector, cluster = self.locations[key]
+            else:
+                from .sapien_navigation import floor_sector
+                hit = floor_sector(self.session, (*position[:2], position[2]+.2), .6, deadline, self.expected) if position else None
+                bsp, sector, cluster = (hit.bsp, hit.sector, hit.cluster) if hit else (-1, -1, -1)
+                if c.frame == -1:
+                    self.locations[key] = bsp, sector, cluster
             # A missing/ambiguous ray must not erase an existing binding.
-            cluster=cluster if cluster>=0 and (bsp,sector)==struct.unpack_from('<hh',raw,24) else struct.unpack_from('<h',raw,22)[0]
+            if cluster < 0 or (bsp,sector) != struct.unpack_from('<hh',raw,24):
+                unresolved.add(c.uid)
+                cluster = struct.unpack_from('<h',raw,22)[0]
             if struct.unpack_from('<h',raw,22)[0]!=cluster:
                 native.exchange(self.session,self.expected,[*generated_guards,*payload_guards,(rows[0],raw)],[(rows[0]+22,raw[22:24],struct.pack('<h',cluster))],deadline)
                 raw=raw[:22]+struct.pack('<h',cluster)+raw[24:]
             combat[c.uid]=dict(position=struct.unpack_from('<3f',raw),normal=struct.unpack_from('<2f',raw,28),facing=struct.unpack_from('<f',raw,36)[0])
             combat[c.uid].update(zip(('reference frame','structure bsp'),struct.unpack_from('<2h',raw,12)))
             combat[c.uid].update(zip(('area','cluster index','bsp index','sector index'),struct.unpack_from('<4h',raw,20)))
-        self.prepared=dict(values=tags.values(desired),combat=combat)
+        ground_frames = {}
+        if any(location['reference frame'] >= 0 for location in combat.values()):
+            from .sapien_reference_frames import read_table
+            layout, _, _ = read_table(self)
+            ground_frames = {uid: layout[index].pack().hex() if index < len(layout) else ''
+                             for uid, location in combat.items() if (index := location['reference frame']) >= 0}
+        self.prepared=dict(values=tags.values(desired),combat=combat,unresolved=unresolved,ground_frames=ground_frames)
         navigation=getattr(self.session,'sapien_authoring_state',{}).get('navigation')
         if navigation:navigation.capture_external(replace_definition='combat_cue_payload_block_struct')
         for uid in inactive:self.inspect(uid,deadline,2,remember=False)
@@ -226,6 +261,16 @@ class Cues(Memory):
                 self.documents[revision]=doc.tag.write_to_bytes()
         doc=copy(self.document);doc._tag=doc.api.TagFile.read_from_bytes(self.documents[revision]);return doc
 
+    def confirm_ground(self, edit):
+        if not self.prepared or not self.prepared.get('unresolved'):
+            return
+        old = {c.uid: c for c in edit.before.rows}
+        for c in edit.after.rows:
+            prior = old.get(c.uid)
+            if (c.uid in self.prepared['unresolved'] and (c.frame >= 0 or prior and prior.frame >= 0)
+                    and (not prior or tags.pose(c) != tags.pose(prior) or tags.distribution_changes(prior, c) is None)):
+                raise PendingEdit(f'Load the anchor and place {c.name} on a reachable surface, then retry cue sync.')
+
     def apply(self,edit,deadline):
         self.check()
         native.require_ready(self.process)
@@ -244,21 +289,51 @@ class Cues(Memory):
                 self.preview={keys.get(uid,uid):mode for uid,mode in self.preview.items()}
         effective=self.effective(edit)
         if tags.values(effective.after)==tags.values(self.current):
-            self.prepare(edit.after,deadline);self.accepted=edit;return ''
+            self.prepare(edit.after,deadline)
+            self.confirm_ground(edit)
+            self.accepted=edit
+            return ''
         doc=self.document_for(edit.before.revision)
         baseline=tags.catalog(doc,template_names=edit.before.templates)
         available=baseline
+        placements = getattr(self.session, 'sapien_authoring_state', {}).get('placements')
+        if placements:
+            from .sapien_palettes import AI_CATEGORIES
+            manager = placements.palette_loader
+            needed = [(AI_CATEGORIES[kind], path + '.' + kind) for kind, path in tags.added_filters(effective, effective.before)]
+            waiting = manager.pending(needed)
+            if waiting:
+                raise PendingEdit(f'Wait for the AI palette to load {waiting[0][1]} before applying this cue filter.')
+            live = manager.ai_paths()
+            available = replace(available, characters=tags.palette_names(live['character'], 'character', effective.after.characters),
+                                weapons=tags.palette_names(live['weapon'], 'weapon', effective.after.weapons))
         if self.objectives:
             objects=self.objectives.tree.slots.names();rows=block(doc.tag.root(),'ai objectives');rows.clear()
             for o in objects:
                 row=rows[rows.add()];row.field('name').set(o['name']);tasks=block(row,'tasks')
                 for t in o['tasks']:tasks[tasks.add()].field('name').set(t)
-            available=replace(baseline,tasks=tags.task_names(doc))
+            available=replace(available,tasks=tags.task_names(doc))
         try:tags.stage(doc,effective,baseline=baseline,preparing=True,available=available)
         except ValueError as exc:raise PendingEdit(str(exc)) from exc
         try:tags.guard_names(doc,tags.Edit(self.current,effective.after))
         except ValueError as exc:raise PendingEdit(str(exc)) from exc
         script_guards=reference_guards(self,effective.after)
+        # Tag rows and the running session can append shared frames in a
+        # different order. Project the staged cue fields by object/node identity.
+        from .sapien_reference_frames import FramePublication
+        frame_plan = None
+        local_rows = [row for name, _, _ in tags.BLOCKS.values() for row in block(doc.tag.root(), name)
+                      if value(row, 'reference frame') >= 0]
+        if local_rows:
+            table = tags.scenario_reference_frames.catalog(doc)
+            used = sorted({value(row, 'reference frame') for row in local_rows})
+            if used[-1] >= len(table):
+                raise PendingEdit('A cue reference frame is missing from the scenario. Reload AI Placements.')
+            may_add = {f for c in effective.after.rows if (f := tags.draft_frame(c.frame)) is not None}
+            frame_plan = FramePublication(self, tuple(table[i] for i in used), may_add=may_add)
+            slots_by_frame = dict(zip(used, frame_plan.slots, strict=True))
+            for row in local_rows:
+                row.field('reference frame').set(slots_by_frame[value(row, 'reference frame')])
         for address,raw in self.guards:
             if self.process.read(address,len(raw))!=raw:raise PendingEdit('AI cues changed in Sapien. Reload from Blender before editing.')
         from .sapien_cue_slots import allocate
@@ -301,14 +376,24 @@ class Cues(Memory):
             staged=arena.allocate_many(((len(rows),stride,old[8:],256) for _,old,rows,stride in jobs),deadline)
             self.staging.fill([(item.slot,rows) for item,(_,_,rows,_) in zip(staged,jobs)],deadline)
             writes=[(header,old,item.header) for item,(header,old,_,_) in zip(staged,jobs)]
-            native.exchange(self.session,self.expected,guards+arena.guards,writes,deadline,cue_updates=updates)
-            for item,(_,old,_,_) in zip(staged,jobs):arena.published(item,old)
+            with frame_plan.stage(deadline) if frame_plan else nullcontext():
+                all_guards = guards + arena.guards
+                if frame_plan:
+                    all_guards.extend(frame_plan.guards)
+                    if frame_plan.write:
+                        writes.append(frame_plan.write)
+                native.exchange(self.session,self.expected,all_guards,writes,deadline,cue_updates=updates,
+                                frame_append=frame_plan.append if frame_plan else None)
+                if frame_plan:
+                    frame_plan.published = True
+                for item,(_,old,_,_) in zip(staged,jobs):arena.published(item,old)
         finally:
             arena.close(deadline)
         try:
             self.check()
             self.slot_ids,self.slot_count=slots,count
             self.current=effective.after
+            self.accepted=None
             self.prepare(edit.after,deadline,refresh=False)
             changed_indices={u[3] for u in updates}
             for uid,(_,_,index) in self.indices().items():
@@ -316,5 +401,6 @@ class Cues(Memory):
         except Exception:
             self.process.sapien_sync_uncertain=True
             raise
+        self.confirm_ground(edit)
         self.accepted=edit
         return 'AI cues updated; running AI preserved.'

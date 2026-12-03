@@ -1,4 +1,5 @@
 """Keep Thespian point choices attached to the script-point editor's identities."""
+from collections import Counter
 from dataclasses import dataclass
 
 from .scenario_ai import block, value
@@ -109,8 +110,44 @@ class Bindings:
                        for field in editor._walk(editor.row(row_path[:-1], row_path[-1])))):
             raise ValueError('Clear this performance’s point assignments before changing its point set.')
 
+    def uses(self, editor, performance):
+        """The four Reach fields that select a local point in the performance's set."""
+        def assigned(path, field, row):
+            if (*path, field) in self.edits or value(row, field) >= 0:
+                yield path, field, self.ref(editor, path, field)
+
+        root = ('thespian', performance)
+        for i, actor in enumerate(editor.block((*root, 'Actors'))):
+            yield from assigned((*root, 'Actors', i), 'debug spawn point', actor)
+        for i, line in enumerate(editor.block((*root, 'Lines'))):
+            for name, field in (('Point interaction', 'point'), ('Sync Actions', 'attach to point'), ('Sounds', 'attach to point')):
+                for j, row in enumerate(block(line, name)):
+                    yield from assigned((*root, 'Lines', i, name, j), field, row)
+
     def moved(self, path, previous, index, action):
         self.edits = move_rows(self.edits, path, previous, index, action)
+
+
+def point_matches(table, uses, target):
+    if target is not None and (len(target) != 2 or target[1] is not None or table.position(target) is None):
+        raise ValueError('Choose an available point set.')
+    names = {}
+    if target is not None:
+        for ref, name in table.choices(target):
+            if name:
+                names.setdefault(name.casefold(), []).append(ref)
+    source = next((old for _, _, old in uses if old), None)
+    counts = Counter(name.casefold() for _, name in table.choices((source[0], None)) if name) if source else {}
+    matches, missing = [], []
+    for path, field, old in uses:
+        source = table.name(old)
+        name = source[1] if source else ''
+        candidates = names.get(name.casefold(), ()) if name and counts.get(name.casefold()) == 1 else ()
+        if len(candidates) == 1 and table.position(candidates[0]) is not None:
+            matches.append((path, field, candidates[0]))
+        else:
+            missing.append(name or 'Unavailable point')
+    return matches, missing
 
 
 def move_rows(edits, path, previous, index, action):

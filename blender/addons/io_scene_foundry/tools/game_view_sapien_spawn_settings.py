@@ -19,7 +19,7 @@ class Sampler:
             return None
         self.dirty = False
         try:
-            edit = spawn_settings.edit_for(context, *self.identity, include_unchanged=True)
+            edit = spawn_settings.edit_for(context, *self.identity, include_unchanged=True, live_only=True)
             if edit is None:
                 if self.original is None:
                     return None

@@ -14,6 +14,7 @@ from ..scenario_object_identity import ObjectIdentifier
 from ..tags import scenario_objective_edits as edits
 from ..tags import scenario_objective_behaviour as behaviour
 from ..tags.scenario_ai import block
+from ..tags.scenario_markers import folder_chain
 
 TABLE = 0x3f47840
 TASK_FIELDS = {'movement': (6, 'h', 'movement'), 'attitude': (102, 'h', 'attitude'),
@@ -73,7 +74,7 @@ def fixed_properties_only(old, new):
         if a['settings']['opposing'] != b['settings']['opposing']: return False
         if len(a['tasks']) != len(b['tasks']): return False
         for x, y in zip(a['tasks'], b['tasks']):
-            if any(x.get(k) != y.get(k) for k in (*edits.LINKS, 'areas', 'conditions', 'deleted')): return False
+            if any(x.get(k) != y.get(k) for k in (*edits.LINKS, 'areas', 'conditions', 'directions', 'deleted')): return False
             if x['fields']['tag_name'] != y['fields']['tag_name']: return False
             for k in behaviour.SCRIPTS:
                 if any(x['behaviour'][n] != y['behaviour'][n] for n in (k, k + '_index')): return False
@@ -110,6 +111,30 @@ class Memory:
         native.check_context(self.session, self.expected)
 
 
+def editor_folder_guards(owner, document, folders, assigned):
+    if not assigned:
+        return []
+    offset, stride = root_layout()['editor folders']
+    if stride != 260:
+        raise PendingEdit('Unverified Reach editor folder layout.')
+    addresses, guards = owner.block(owner.root + offset, stride, 32767)
+    rows = block(document.tag.root(), 'editor folders')
+    indices = {index for slot in assigned for index, _ in folder_chain(folders, slot)}
+    for index in sorted(indices):
+        if index >= len(addresses):
+            raise PendingEdit('The selected editor folder is missing in Sapien. Reload Live View.')
+        # The parent index and terminated name identify the folder. Ignore padding.
+        raw = bytes(rows[index].raw)
+        data = raw[:4] + raw[4:].split(b'\0', 1)[0]
+        if len(data) < stride:
+            data += b'\0'
+        address = addresses[index]
+        if owner.process.read(address, len(data)) != data:
+            raise PendingEdit('The selected editor folder differs in Sapien. Reload Live View.')
+        guards.extend((address+i, data[i:i+64]) for i in range(0, len(data), 64))
+    return guards
+
+
 def root_layout():
     """Native schema sizes, never the serialized tag-file offsets."""
     from ..tags.scenario_markers import scenario_schema, field_name
@@ -132,7 +157,7 @@ def root_layout():
         if kind == 'block':
             definition = schema['blocks'][f['definition']]
             result[field_name(f['name'])] = offset, schema['structs'][definition['struct']]['size']
-        elif kind in {'angle', 'real'}:
+        elif kind in {'angle', 'real', 'long_integer', 'short_integer', 'string_id'}:
             result[field_name(f['name'])] = offset, size
         offset += size
     if offset != root['size'] or result['ai objectives'] != (0x734, 36):
@@ -467,10 +492,10 @@ class Objectives(Memory):
                 except ValueError as exc: return str(exc)
                 self.baseline = deepcopy(baseline)
             return ''
-        from .sapien_objective_tree import normalized
+        from .sapien_objective_tree import normalized, same_saved_snapshot
         saved_snapshot = (self.navigation.objective_snapshot(self.accepted, self.navigation_source)
                           if hasattr(self,'navigation') else normalized(self.accepted))
-        if baseline == desired and saved_snapshot == desired:
+        if baseline == desired and same_saved_snapshot(saved_snapshot, desired):
             self.tree.validate(baseline,desired)
             self.tree.slots=self.tree.slots.plan(baseline,desired)
             self.accepted = deepcopy(desired)

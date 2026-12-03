@@ -4,16 +4,18 @@ import json
 import struct
 
 from . import sapien_ai_tree as tree, sapien_sync_native as native
+from .sapien_authoring import editor_folder_guards
 from .sapien_objective_tree import PendingEdit
 from ..tags import scenario_devices as tags
 from ..tags.scenario_ai import block
+from ..tags.scenario_markers import editor_folder_table
 
 
 GROUP_LAYOUT_CHANGED = 'Loaded device groups differ from the scenario; merge the device resource and reopen Live View'
 
 
 def settings(row):
-    return {k: v for k, v in row.items() if k != 'native'}
+    return {k: v for k, v in row.items() if k not in ('native', 'folder_path')}
 
 
 class Groups:
@@ -60,10 +62,15 @@ class Plan:
         self.nodes = deepcopy(o.nodes['device groups'])
         self.changed = {key for key in self.values.keys() | groups.values.keys()
                         if key not in self.values or key not in groups.values
-                        or settings(self.values[key]) != settings(groups.values[key])}
+                        or settings(self.values[key]) != settings(groups.values[key])
+                        or tags.folder_changed(self.values[key], groups.values[key])}
         if self.changed and not groups.matches_authored:
             raise PendingEdit(GROUP_LAYOUT_CHANGED)
         self.guards, self.runtime = [], []
+        assigned = {row['folder'] for key in self.changed if (row := self.values.get(key))
+                    and row['folder'] >= 0 and tags.folder_changed(row, groups.values.get(key))}
+        if assigned:
+            self.guards.extend(editor_folder_guards(o, document, editor_folder_table(document), assigned))
         for key in self.values:
             if key not in self.slots:
                 if len(self.nodes) >= 128:
@@ -76,6 +83,9 @@ class Plan:
             index = self.slots[key]
             if row:
                 node = tree.from_tag(o.layout, source_rows[self.source.index(key)], o.definitions['device groups'])
+                if not tags.folder_changed(row, old):
+                    # Sapien may have reserved a different slot for the group's current folder.
+                    node.raw[40:42] = self.nodes[index].raw[40:42]
             else:
                 node = deepcopy(self.nodes[index])
                 node.raw[:40] = bytes(40)

@@ -25,6 +25,37 @@ class Scoring:
         return cls(score, tuple(tuple(row) for row in bonuses))
 
 
+@dataclass(frozen=True)
+class CompletionPreview:
+    score: int
+    multiplier: float
+    threshold: float | None
+
+
+def preview_completion(scoring, minutes, subtotal, *, insertion_point=0):
+    """Apply Reach's authored completion-time multiplier to a score subtotal."""
+    scoring = validate(scoring)
+    if not isfinite(minutes) or minutes < 0:
+        raise ValueError('Enter a finite, non-negative completion time.')
+    if not 0 <= subtotal < 2**31:
+        raise ValueError('Enter a non-negative Reach score subtotal.')
+
+    threshold, multiplier = None, 1.
+    if scoring.par_score is not None and insertion_point <= 0:
+        # Reach takes the first stored row whose limit exceeds the elapsed time.
+        threshold, multiplier = next(((limit, factor) for limit, factor in scoring.bonuses
+                                      if minutes < limit), (None, 1.))
+
+    try:
+        subtotal, = SCORE.unpack(SCORE.pack(subtotal))
+        total, = SCORE.unpack(SCORE.pack(subtotal * multiplier))
+    except OverflowError as exc:
+        raise ValueError('The result is outside Reach’s score range.') from exc
+    if not -2**31 <= total < 2**31:
+        raise ValueError('The result is outside Reach’s score range.')
+    return CompletionPreview(int(total), multiplier, threshold)
+
+
 def read(root):
     rows = root.field(BLOCK).as_block()
     if not len(rows):

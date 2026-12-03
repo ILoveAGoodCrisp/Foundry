@@ -31,9 +31,75 @@ def new_identity(context, ob, source):
     return identity
 
 
-def markers(scene):
-    return [ob for ob in scene.objects if ob.type == 'EMPTY' and ob.nwo.marker_type == objects.SCENARIO_OBJECT
+def markers(scene, root=None, *, candidates=None):
+    from .object_collections import foreign_objects
+    foreign = foreign_objects(scene, root) if root is not None else ()
+    return [ob for ob in (scene.objects if candidates is None else candidates) if ob not in foreign
+            and ob.type == 'EMPTY' and ob.nwo.marker_type == objects.SCENARIO_OBJECT
             and not ob.nwo.get('runtime_read_only')]
+
+
+def find_placement(scene, path, root, encoded):
+    identifier = ObjectIdentifier.decode(encoded)
+    matches = []
+    for ob in markers(scene, root):
+        source = ob.nwo.scenario_object_source_scenario
+        if not source or root / source != path:
+            continue
+        try:
+            candidate = ObjectIdentifier.decode(ob.nwo.scenario_object_identifier)
+        except ValueError:
+            continue
+        if candidate is not None and candidate.key == identifier.key:
+            matches.append(ob)
+    if not matches:
+        raise ValueError('The source placement is missing from this scene. It may have been deleted in Blender.')
+    if len(matches) != 1:
+        raise ValueError('More than one Blender object has this placement ID. Resolve the duplicate before selecting its source.')
+    return matches[0]
+
+
+def placement_tags(scene, scenario, root, *, candidates=None, block=None):
+    """Authored palette members in this project and scenario, including newly placed objects."""
+    scenario, root = Path(scenario), Path(root)
+    members = {}
+    for ob in markers(scene, root, candidates=candidates):
+        n = ob.nwo
+        if block is not None and n.scenario_object_type != block:
+            continue
+        source = n.scenario_object_source_scenario
+        if (source and root / source != scenario) or (not source and n.scenario_child_scenario):
+            continue
+        path = Path(n.marker_game_instance_tag_name)
+        if path.is_absolute():
+            if not path.is_relative_to(root):
+                continue
+            path = path.relative_to(root)
+        if path.suffix and '..' not in path.parts:
+            members[ob] = n.scenario_object_type, path.as_posix().casefold()
+    return members
+
+
+def placed_loadout_tags(scene, source, root, kind):
+    block = {'weapon': 'weapons', 'equipment': 'equipment', 'vehicle': 'vehicles'}.get(kind)
+    if block is None:
+        return set()
+    return {path for _, path in placement_tags(scene, source, root, block=block).values() if path.endswith('.' + kind)}
+
+
+def check_baseline_project(scene, target, root, state, local_rows):
+    """An older .blend could have recorded an ID owned only by a different kit."""
+    if state.get('project_scoped'):
+        return
+    missing = set(state['baseline']).difference(ob.nwo.scenario_object_identifier for ob in local_rows)
+    if missing:
+        from .object_collections import foreign_objects
+        for ob in foreign_objects(scene, root):
+            if (ob.type == 'EMPTY' and ob.nwo.marker_type == objects.SCENARIO_OBJECT
+                    and ob.nwo.scenario_object_identifier in missing
+                    and (root / ob.nwo.scenario_object_source_scenario) == target):
+                raise ValueError(f'Reload Scenario Objects for {target.name}. The older Blender placement list includes an ID from another project.')
+    state['project_scoped'] = True
 
 
 def sources(path, root):
@@ -57,10 +123,13 @@ def sources(path, root):
 
 
 def begin(context, path, root):
+    from . import workspaces
     root = Path(root).resolve()
     path = (root / path).resolve()
     ledger = json.loads(context.scene.get(LEDGER, '{}'))
-    for target in sources(path, root):
+    family = sources(path, root)
+    workspaces.note_family(path, family)
+    for target in family:
         relative = target.relative_to(root).as_posix()
         key = str(target).casefold()
         if key in ledger:
@@ -68,10 +137,10 @@ def begin(context, path, root):
         with read_only_tags(), ScenarioDocument(target, tags_root=root, game='reach', must_exist=True) as doc:
             from ...tags.scenario_resource_layout import object_layout
             known = {point.identifier.encode() for point, _, _ in tags.read_placements(doc) if point.identifier}
-            imported = [ob.nwo.scenario_object_identifier for ob in markers(context.scene)
+            imported = [ob.nwo.scenario_object_identifier for ob in markers(context.scene, root)
                         if ob.nwo.scenario_object_source_scenario.replace('\\', '/').casefold() == relative.casefold()
                         and ob.nwo.scenario_object_identifier in known]
-            ledger[key] = dict(revision=tags.revision(doc), baseline=imported, layout=object_layout(doc))
+            ledger[key] = dict(revision=tags.revision(doc), baseline=imported, layout=object_layout(doc), project_scoped=True)
     context.scene[LEDGER] = json.dumps(ledger)
     from . import devices
     devices.begin(context, path, root)
@@ -183,14 +252,17 @@ def merged_references(scene_objects, placements, complete):
     """Retain tracked rows, newly added rows in complete categories, and their parents."""
     matches = refresh_matches(scene_objects, [point for point, _, _ in placements])
     named = {slot: i for i, (point, _, slot) in enumerate(placements) if point.unique_name}
+    identities = {point.identifier.encode(): i for i, (point, _, _) in enumerate(placements)
+                  if point.unique_name and point.identifier}
     selected = set(matches)
     selected.update(i for i, (point, _, _) in enumerate(placements) if point.block in complete)
     pending = list(selected)
     while pending:
-        _, parent, _ = placements[pending.pop()]
-        if parent in named and named[parent] not in selected:
-            selected.add(named[parent])
-            pending.append(named[parent])
+        point, parent, _ = placements[pending.pop()]
+        for i in (named.get(parent), identities.get(point.map_variant_parent)):
+            if i is not None and i not in selected:
+                selected.add(i)
+                pending.append(i)
     return [row for i, row in enumerate(placements) if i in selected]
 
 
@@ -320,7 +392,7 @@ def reuse_placements(incoming, points, matches, managed_collections):
 
 
 def collect(context, path, root):
-    available = markers(context.scene)
+    available = markers(context.scene, root)
     if not available and not context.scene.get(LEDGER) and not context.scene.nwo_device_groups.source:
         return [], []
     begin(context, path, root)
@@ -339,6 +411,7 @@ def collect(context, path, root):
         grouped[target].append(ob)
     for target, rows in grouped.items():
         state = ledger[str(target).casefold()]
+        check_baseline_project(context.scene, target, root, state, rows)
         from . import attachments
         attachments.prepare(context, rows)
         with read_only_tags(), ScenarioDocument(target, tags_root=root, game='reach', must_exist=True) as doc:
@@ -372,7 +445,7 @@ def accept(context, saved, bindings, *, layout_source=None, placement_layout=Non
         from . import devices
         device_restores.append(devices.accept(context.scene, path, result.devices))
         state = ledger.setdefault(str(path).casefold(), {})
-        state.update(revision=result.revision, baseline=result.baseline)
+        state.update(revision=result.revision, baseline=result.baseline, project_scoped=True)
         for ob, identity in zip(rows, result.identifiers):
             old.append((ob, ob.nwo.scenario_object_identifier, ob.nwo.scenario_object_source_scenario))
             ob.nwo.scenario_object_identifier = identity.encode()

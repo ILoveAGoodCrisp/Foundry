@@ -14,6 +14,7 @@ from .sapien_authoring import root_layout
 from .sapien_objective_tree import PendingEdit
 from .sapien_clusters import tag_address
 from .sapien_decals import packed
+from .sapien_staging import Arena
 
 
 def projection_keys(owner, root, compiled):
@@ -130,50 +131,34 @@ def confirm_projections(owner, baked, missing, deadline, *, active_bsps=0xffff):
             for bsp in match.bsps}
 
 
-@dataclass
-class Allocation:
-    slot: int
-    address: int
-    header: bytes
-    old: bytes | None = None
-
-
 class Batch:
     def __init__(self,owner,desired,*,secondary=False):
         self.owner=owner;self.process=owner.process;self.desired=desired
         self.memory=self.process.sapien_sync_callback
-        # A one-row audit may run while the full detached cache is alive.
-        # Its allocation headers must never overwrite those of that cache.
-        self.allocation_base=self.memory+native.SCRATCH+(0x400 if secondary else 0x100)
-        self.allocation_limit=8 if secondary else 40
-        self.allocations=[];self.candidates=[];self.guards=list(owner.guards)
+        self.candidates=[];self.guards=list(owner.guards)
         self.generations=self.process.read(self.memory+native.DECAL_EPOCHS,128)
         if any(self.generations[64:]):raise PendingEdit('Waiting for the current BSP decal rebuild to finish.')
         self.guards.extend(((self.memory+native.DECAL_EPOCHS,self.generations[:64]),(self.memory+native.DECAL_EPOCHS+64,self.generations[64:])))
         self.closed=self.published=False
         self.palette=self.placements=None
+        self.sources=[]
+        # One-row verification may run while the full detached cache is alive.
+        self.arena=Arena(owner, capacity=8 if secondary else 40)
 
     def operations(self,jobs,deadline):return self.owner.staging.operations(jobs,deadline)
 
-    def allocate(self,size,deadline,*,definition=None,stride=40,old=None):
-        if len(self.allocations)>=self.allocation_limit:raise PendingEdit('Too many detached decal allocations.')
-        at=self.allocation_base+len(self.allocations)*16
+    def allocate(self,size,deadline,*,definition=None,stride=40):
         if definition is None:
             definition=self.process.read(self.owner.root+root_layout()['decals'][0]+8,4)
-        self.process.write(at,bytes(8)+definition)
-        allocation=Allocation(at,0,bytes(8)+definition,old)
-        self.allocations.append(allocation)
         count=(size+stride-1)//stride
-        self.operations([(1,at,count,0,0)],deadline)
-        addresses,guards=self.owner.block(at,stride,65536)
-        allocation.address=addresses[0] if addresses else 0
-        allocation.header=self.process.read(at,12)
-        self.guards.extend(guards)
+        start=len(self.arena.guards)
+        allocation=self.arena.allocate(count,stride,definition,deadline,limit=65536)
+        self.guards.extend(self.arena.guards[start:])
         return allocation
 
     def blob(self,data,deadline,**options):
         allocation=self.allocate(len(data),deadline,**options)
-        if data:self.process.write(allocation.address,data+bytes((-len(data))%40))
+        if data:self.arena.write(allocation.address,data+bytes((-len(data))%40))
         return allocation
 
     def prepare(self,deadline,*,indices=None):
@@ -182,10 +167,12 @@ class Batch:
             scenario=p.read(o.root,2136)
             indices_by_key={entry.uid:i for i,entry in enumerate(self.desired.palette)}
             at=root_layout()['decals'][0]
-            self.placements=self.blob(b''.join(packed(row,indices_by_key) for row in self.desired.rows),deadline,old=scenario[at:at+12])
+            self.placements=self.blob(b''.join(packed(row,indices_by_key) for row in self.desired.rows),deadline)
+            self.sources.append((o.root+at, self.placements, scenario[at:at+12]))
             palette_header=scenario[0x368:0x374]
             if self.desired.palette!=o.model.palette:
-                self.palette=self.allocate(len(self.desired.palette)*16,deadline,definition=palette_header[8:],stride=16,old=palette_header)
+                self.palette=self.allocate(len(self.desired.palette)*16,deadline,definition=palette_header[8:],stride=16)
+                self.sources.append((o.root+0x368, self.palette, palette_header))
                 palette_header=self.palette.header
                 paths=b'';jobs=[]
                 for i,entry in enumerate(self.desired.palette):
@@ -285,8 +272,8 @@ class Batch:
             for i,at in enumerate(candidate['addresses']):
                 add(at+0x20,candidate['source'][i*140+0x20:i*140+0x24],p.read(candidate['clusters'].address+i*140+0x20,4))
             at,raw=candidate['epoch'];add(at,raw,struct.pack('<I',(struct.unpack('<I',raw)[0]+1)&0xffffffff))
-        for allocation,name in ((self.placements,'decals'),(self.palette,'decal palette')):
-            if allocation is not None:add(self.owner.root+root_layout()[name][0],allocation.old,allocation.header)
+        for address,allocation,previous in self.sources:
+            add(address,previous,allocation.header)
         return self.guards,writes
 
     def published_generation(self):
@@ -300,17 +287,20 @@ class Batch:
         if self.closed or getattr(self.process,'sapien_sync_uncertain',False):return
         self.closed=True;p=self.process
         try:
+            if self.published:
+                for _,allocation,previous in self.sources:
+                    self.arena.published(allocation,previous)
+            jobs=[]
             for candidate in self.candidates:
                 root=candidate['root'].address
                 if candidate['initialized']:
                     if self.published:p.write(root+0x340,candidate['original'][0x340:0x3e8])
-                    self.operations([(37,p.base+code.GEOMETRY,root+0x340,1,0)],deadline)
+                    jobs.append((37,p.base+code.GEOMETRY,root+0x340,1,0))
                 for at in (0x1d0,0x328,0x334):
                     if self.published:p.write(root+at,candidate['original'][at:at+12])
-                    self.operations([(1,root+at,0,0,0)],deadline)
-            for allocation in self.allocations:
-                if self.published and allocation.old is not None:p.write(allocation.slot,allocation.old)
-                self.operations([(1,allocation.slot,0,0,0)],deadline)
+                    jobs.append((1,root+at,0,0,0))
+            if jobs:self.operations(jobs,deadline)
+            self.arena.close(deadline)
         except Exception:
             # Do not retry cleanup after an ambiguous ownership transfer.
             p.sapien_sync_uncertain=True

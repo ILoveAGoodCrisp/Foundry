@@ -60,6 +60,7 @@ def complete(data, baseline=()):
             tasks = old.get('tasks', ())
             original = tasks[ti] if ti < len(tasks) else {}
             task.setdefault('behaviour', deepcopy(original.get('behaviour', defaults())))
+            task.setdefault('directions', deepcopy(original.get('directions')))
     return result
 
 

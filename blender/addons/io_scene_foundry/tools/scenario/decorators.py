@@ -8,6 +8,7 @@ from functools import lru_cache
 from pathlib import Path
 from textwrap import wrap
 from uuid import uuid4
+from weakref import WeakKeyDictionary
 import struct
 
 import bpy
@@ -35,6 +36,7 @@ _ids={}
 _loading=False
 _keymaps=[]
 _type_files={}
+_reference_clouds=WeakKeyDictionary()
 
 
 def draft_for(scene):return getattr(scene,'nwo_decorator_draft',None)
@@ -64,10 +66,10 @@ def types(root,path):
     except (OSError,ValueError,RuntimeError):return ()
 
 
-def changed(self=None,context=None,*,scene=None,object_ids=None,authored=False):
+def changed(self=None,context=None,*,scene=None,object_ids=None,authored=False,brush_stroke=False):
     if _loading:return
     from ..game_view_sapien_decorators import changed as notify
-    notify(self,context,scene=scene,object_ids=object_ids,authored=authored)
+    notify(self,context,scene=scene,object_ids=object_ids,authored=authored,brush_stroke=brush_stroke)
 
 
 def objects(draft):return (ob for ob in mission.marker_objects(draft.collection) if ROW in ob)
@@ -87,6 +89,12 @@ def matrix(scene):
     result.resize_4x4()
     result.col[0]*=1/cs.to_world_scale;result.col[1]*=1/cs.to_world_scale;result.col[2]*=1/cs.to_world_scale
     return result
+
+
+def cloud_transformed(delta):
+    # Blender decomposes the assigned matrix into object transforms before
+    # sampling it again. Treat its float32 rotation roundoff consistently.
+    return any(abs(delta[r][c] - (1. if r == c else 0.)) > 1e-5 for r in range(4) for c in range(4))
 
 
 def attribute(cloud,name,kind):
@@ -112,21 +120,67 @@ def selection(ob):
     return data!=0
 
 
-def write_cloud(ob,row,cat,root,selected=()):
-    cloud=ob.data;data=points.normalized(row.rows);cloud.resize(len(data))
+def sparse_cloud_indices(previous, row):
+    """Find the Blender slots that need rewriting, including moved IDs and new points."""
+    count = len(row.ids) // 4
+    shared = min(count, len(previous.ids) // 4)
+    limit = min(128, count // 32)
+    if not limit or count - shared > limit:
+        return None
+    # Paint appends and tail removals preserve every earlier record.
+    if ((row.rows.startswith(previous.rows) and row.ids.startswith(previous.ids))
+            or (previous.rows.startswith(row.rows) and previous.ids.startswith(row.ids))):
+        return np.arange(shared, count)
+    wire = np.dtype(f'V{points.WIRE.itemsize}')
+    different = np.frombuffer(previous.rows, wire, shared) != np.frombuffer(row.rows, wire, shared)
+    different |= np.frombuffer(previous.ids, '<u4', shared) != np.frombuffer(row.ids, '<u4', shared)
+    indices = np.flatnonzero(different)
+    if len(indices) + count - shared > limit:
+        return None
+    return np.concatenate((indices, np.arange(shared, count))) if shared < count else indices
+
+
+def write_cloud(ob, row, cat, root, selected=(), *, previous=None):
+    cloud = ob.data
+    ids = np.frombuffer(row.ids, dtype='<i4')
+    sparse = None
+    if (previous is not None and previous.path == row.path and len(cloud.points) == len(previous.ids) // 4
+            and cloud.attributes.get(CONTACT_NORMAL) is not None and cloud.attributes.get(CONTACT_OFFSET) is not None):
+        sparse = sparse_cloud_indices(previous, row)
+    rows = row.rows if sparse is None else np.frombuffer(row.rows, dtype=points.WIRE)[sparse].tobytes()
+    data = points.normalized(rows)
+    if len(cloud.points) != len(ids):
+        cloud.resize(len(ids))
+
+    def write(name, kind, prop, values):
+        slots = attribute(cloud, name, kind).data
+        if sparse is None:
+            slots.foreach_set(prop, np.ascontiguousarray(values).ravel())
+        elif prop == 'color' and np.any((values < 0) | (values > 1)):
+            # Individual RNA color assignments clamp signed quaternion channels.
+            # The bulk API preserves their bits on the existing FLOAT_COLOR layer.
+            colors = np.empty((len(ids), 4), dtype=np.float32)
+            slots.foreach_get(prop, colors.ravel())
+            colors[sparse] = values
+            slots.foreach_set(prop, colors.ravel())
+        else:
+            for i, value in zip(sparse, values):
+                setattr(slots[int(i)], prop, value.item() if values.ndim == 1 else value)
+
     world=points.display_positions(data,cat.group,types(root,row.path)) if row.path else data['position']
-    attribute(cloud,'position','FLOAT_VECTOR').data.foreach_set('vector',np.asarray(world,dtype=np.float32).ravel())
-    attribute(cloud,ID,'INT').data.foreach_set('value',np.frombuffer(row.ids,dtype='<i4'))
-    attribute(cloud,CONTACT_OFFSET,'FLOAT_VECTOR').data.foreach_set('vector',(data['origin']-data['position']).ravel())
-    attribute(cloud,CONTACT_NORMAL,'FLOAT_VECTOR').data.foreach_set('vector',np.ascontiguousarray(data['normal']).ravel())
+    write('position', 'FLOAT_VECTOR', 'vector', np.asarray(world, dtype=np.float32))
+    write(ID, 'INT', 'value', ids if sparse is None else ids[sparse])
+    write(CONTACT_OFFSET, 'FLOAT_VECTOR', 'vector', data['origin'] - data['position'])
+    write(CONTACT_NORMAL, 'FLOAT_VECTOR', 'vector', data['normal'])
     tint=np.ones((len(data),4),dtype=np.float32);tint[:,:3]=data['tint']
     values={'rotation':data['rotation'],'scale':data['scale'],'tint':tint,
             'type':data['info'][:,0].astype(np.int32),'motion':data['info'][:,1].astype(np.int32),
             'ground':data['info'][:,2].astype(np.int32),'flags':data['info'][:,3].astype(np.int32)}
-    for name,kind,prop,width in ATTRS:attribute(cloud,'foundry_decorator_'+name,kind).data.foreach_set(prop,np.ascontiguousarray(values[name]).ravel())
-    radius=np.full(len(data),.025,dtype=np.float32)
+    for name,kind,prop,width in ATTRS:
+        write('foundry_decorator_'+name, kind, prop, values[name])
+    radius=np.full(len(ids),.025,dtype=np.float32)
     attribute(cloud,'radius','FLOAT').data.foreach_set('value',radius)
-    selected=np.isin(np.frombuffer(row.ids,dtype='<u4'),tuple(selected))
+    selected=np.isin(ids,tuple(selected)) if len(selected) else np.zeros(len(ids), bool)
     attribute(cloud,'.selection','BOOLEAN').data.foreach_set('value',selected)
     cloud.update_tag()
 
@@ -139,32 +193,115 @@ def make_object(context,draft,row,cat):
     return ob
 
 
-def sample(ob,source,cat,scene,root):
+def reference_cloud(source, group, metadata):
+    # Only cache the immutable tag projection. Read the editable Blender
+    # attributes on every sample, including the final stroke conflict check.
+    key = group[80:128], metadata
+    entry = _reference_clouds.get(source)
+    if entry is None or entry[0] != key:
+        normalized = points.normalized(source.rows, copy=False)
+        positions = np.asarray(points.display_positions(normalized, group, metadata), dtype=np.float32)
+        normalized.setflags(write=False)
+        positions.setflags(write=False)
+        entry = key, normalized, positions
+        _reference_clouds[source] = entry
+    return entry[1], entry[2]
+
+
+def retained_points(ids, original_ids):
+    """Match Blender points to original tag rows, keeping brush appends contiguous."""
+    if ids.startswith(original_ids) or original_ids.startswith(ids):
+        prefix = slice(0, min(len(ids), len(original_ids)) // 4)
+        return prefix, prefix
+    keys = np.frombuffer(ids, dtype='<u4')
+    original = np.frombuffer(original_ids, dtype='<u4')
+    order = np.argsort(original)
+    where = np.searchsorted(original, keys, sorter=order)
+    current = np.flatnonzero(where < len(original))
+    old = order[where[current]]
+    match = original[old] == keys[current]
+    return current[match], old[match]
+
+
+class StrokeSnapshot:
+    """Keep a stroke's actual Blender inputs so release can compare them directly."""
+    # ID, position, contact offset and normal, plus the editable point fields.
+    bytes_per_point = 4 * (10 + sum(width for _, _, _, width in ATTRS))
+
+    def __init__(self):
+        self.remaining = 32 * 1024 * 1024
+        self.sets = {}
+
+    def sample(self, ob, source, cat, scene, root, metadata):
+        cloud = ob.data
+        frame = matrix(scene).inverted() @ ob.matrix_world
+        key = (scene.session_uid, ob.session_uid, cloud.session_uid, len(cloud.points), root,
+               cat.group[80:128], tuple(tuple(row) for row in frame), metadata,
+               cloud.attributes.get(CONTACT_OFFSET) is not None, cloud.attributes.get(CONTACT_NORMAL) is not None)
+        previous = self.sets.get(source.uid)
+        if previous is not None:
+            original, inputs, fields, result = previous
+            if original is source and inputs == key:
+                for name, prop, width, dtype, before in fields:
+                    actual = read_attribute(cloud, name, prop, width, dtype)
+                    if not np.array_equal(actual.view(np.uint32), before.view(np.uint32)):
+                        break
+                else:
+                    return result
+            return _sample_cloud(ob, source, cat, scene, metadata, read_attribute)
+
+        if len(cloud.points) * self.bytes_per_point > self.remaining:
+            return _sample_cloud(ob, source, cat, scene, metadata, read_attribute)
+        fields = []
+        def capture(cloud, name, prop, width, dtype=np.float32):
+            values = read_attribute(cloud, name, prop, width, dtype)
+            fields.append((name, prop, width, dtype, values))
+            return values
+        result = _sample_cloud(ob, source, cat, scene, metadata, capture)
+        self.sets[source.uid] = source, key, fields, result
+        self.remaining -= sum(values.nbytes for *_, values in fields)
+        return result
+
+
+def sample(ob,source,cat,scene,root,*,snapshot=None):
     from .decorator_geometry import is_preview
     if (ob.type!='POINTCLOUD' or ob.parent or ob.constraints or len(ob.modifiers)>1 or any(not is_preview(m) for m in ob.modifiers) or ob.animation_data
             or ob.library or ob.override_library or ob.data.users!=1 or len(ob.users_collection)!=1):
         raise ValueError(f'{ob.name}: use a local decorator point cloud without parents, constraints, modifiers or animation.')
+    metadata=types(root,source.path) if source.path else ()
+    if snapshot is not None:
+        return snapshot.sample(ob, source, cat, scene, root, metadata)
+    return _sample_cloud(ob, source, cat, scene, metadata, read_attribute)
+
+
+def _sample_cloud(ob,source,cat,scene,metadata,read):
     cloud=ob.data;count=len(cloud.points)
-    ids=read_attribute(cloud,ID,'value',1,np.int32).astype('<u4',copy=False).tobytes()
-    if not tags.valid_ids(ids):raise ValueError('Use Duplicate in the Decorators panel to copy points with new identities, or undo the point addition.')
+    ids=read(cloud,ID,'value',1,np.int32).astype('<u4',copy=False).tobytes()
+    same_ids = ids == source.ids
+    valid_ids = source.ids_valid if same_ids else tags.valid_ids(ids)
+    if not valid_ids:
+        raise ValueError('Use Duplicate in the Decorators panel to copy points with new identities, or undo the point addition.')
     next_ids(scene,draft_for(scene),source.uid,0,ids)
-    keys=np.frombuffer(ids,dtype='<u4');old_keys=np.frombuffer(source.ids,dtype='<u4')
-    order=np.argsort(old_keys);sorted_keys=old_keys[order]
-    indices=np.searchsorted(sorted_keys,keys)
-    known=indices<len(sorted_keys)
-    safe=np.minimum(indices,max(0,len(sorted_keys)-1))
-    if len(sorted_keys):known&=sorted_keys[safe]==keys
-    else:known[:]=False
-    original=np.frombuffer(source.rows,dtype=points.WIRE)
-    data=np.empty(count,dtype=points.WIRE);data[:]=np.frombuffer(tags.point(),dtype=points.WIRE)[0]
-    if known.any():data[known]=original[order[indices[known]]]
-    normalized=points.normalized(data.tobytes())
-    values={name:read_attribute(cloud,'foundry_decorator_'+name,prop,width,np.int32 if kind=='INT' else np.float32)
+    current_indices, source_indices = (slice(None), slice(None)) if same_ids else retained_points(ids, source.ids)
+    changed = np.ones(count, dtype=bool)
+    changed[current_indices] = False
+    normalized,original_world=reference_cloud(source,cat.group,metadata)
+    values={name:read(cloud,'foundry_decorator_'+name,prop,width,np.int32 if kind=='INT' else np.float32)
             for name,kind,prop,width in ATTRS}
     original_offset=normalized['origin']-normalized['position']
-    contact_offset=read_attribute(cloud,CONTACT_OFFSET,'vector',3) if cloud.attributes.get(CONTACT_OFFSET) else original_offset
-    contact_normal=read_attribute(cloud,CONTACT_NORMAL,'vector',3) if cloud.attributes.get(CONTACT_NORMAL) else normalized['normal']
-    positions=read_attribute(cloud,'position','vector',3)
+    def contact(name, expected, default):
+        if cloud.attributes.get(name):
+            return read(cloud,name,'vector',3)
+        # Older Blender clouds can predate the explicit support attributes.
+        if same_ids:
+            return expected
+        result = np.empty((count,3), dtype=np.float32)
+        result[:] = default
+        result[current_indices] = expected[source_indices]
+        return result
+    contact_offset=contact(CONTACT_OFFSET,original_offset,(0.,0.,0.))
+    contact_normal=contact(CONTACT_NORMAL,normalized['normal'],(0.,0.,1.))
+    positions=read(cloud,'position','vector',3)
     delta=matrix(scene).inverted()@ob.matrix_world
     linear=delta.to_3x3();sizes=tuple(c.length for c in linear.col)
     scale=sum(sizes)/3
@@ -173,18 +310,17 @@ def sample(ob,source,cat,scene,root):
     rotation=linear*(1/scale)
     if any(abs(rotation.col[a].dot(rotation.col[b]))>1e-5 for a,b in ((0,1),(0,2),(1,2))):
         raise ValueError('Decorator clouds cannot contain shear.')
-    transformed=any(abs(delta[r][c]-(1. if r==c else 0.))>1e-5 for r in range(4) for c in range(4))
-    metadata=types(root,source.path) if source.path else ()
-    original_world=np.asarray(points.display_positions(normalized,cat.group,metadata),dtype=np.float32)
-    def differs(a,b):return ~((a==b)|(np.isnan(a)&np.isnan(b)))
-    changed=(~known)|differs(positions,original_world).any(axis=1)
-    changed|=differs(values['rotation'],normalized['rotation']).any(axis=1)
-    changed|=differs(values['scale'],normalized['scale'])
-    changed|=differs(values['tint'][:,:3],normalized['tint']).any(axis=1)
-    changed|=differs(contact_offset,original_offset).any(axis=1)|differs(contact_normal,normalized['normal']).any(axis=1)
+    transformed=cloud_transformed(delta)
+    for actual, expected in ((positions,original_world),(values['rotation'],normalized['rotation']),
+                             (values['scale'],normalized['scale']),(values['tint'][:,:3],normalized['tint']),
+                             (contact_offset,original_offset),(contact_normal,normalized['normal'])):
+        actual, expected = actual[current_indices], expected[source_indices]
+        if not np.array_equal(actual,expected):
+            different = ~((actual==expected)|(np.isnan(actual)&np.isnan(expected)))
+            changed[current_indices] |= different.any(axis=1) if different.ndim==2 else different
     for name,index in (('type',0),('motion',1),('ground',2),('flags',3)):
         if np.any((values[name]<0)|(values[name]>255)):raise ValueError('Decorator type, motion, ground tint and flags must fit unsigned bytes.')
-        changed|=values[name]!=normalized['info'][:,index]
+        changed[current_indices] |= values[name][current_indices] != normalized['info'][source_indices, index]
     if transformed:
         positions=np.asarray(positions,dtype=np.float64)@np.asarray(linear,dtype=np.float64).T+np.asarray(delta.translation)
         q=rotation.to_quaternion();qx,qy,qz,qw=q.x,q.y,q.z,q.w
@@ -195,9 +331,20 @@ def sample(ob,source,cat,scene,root):
         basis=points.frame(cat.group)[1]
         contact_offset=np.linalg.solve(basis,np.asarray(linear,dtype=np.float64)@basis@contact_offset.T).T
         contact_normal=contact_normal@np.asarray(rotation,dtype=np.float64).T
-    if changed.any():
-        for i in np.flatnonzero(changed):
-            kind=int(values['type'][i])
+    has_changes = changed.any()
+    if same_ids and not has_changes:
+        return source
+    # Copy whole wire records so opaque bytes survive point erases and reordering.
+    raw = np.frombuffer(source.rows, dtype=f'V{points.WIRE.itemsize}')
+    if same_ids:
+        data = raw.copy().view(points.WIRE)
+    else:
+        data = np.empty(count, dtype=points.WIRE)
+        wire = data.view(raw.dtype)
+        wire[:] = np.frombuffer(tags.point(), dtype=raw.dtype)[0]
+        wire[current_indices] = raw[source_indices]
+    if has_changes:
+        for kind in np.unique(values['type'][changed]):
             if kind>=len(metadata) or not metadata[kind].valid:
                 raise ValueError('Choose a decorator type with a valid render-model instance before editing it.')
         # Only changed points are inverted. Untouched float32 display positions
@@ -209,20 +356,20 @@ def sample(ob,source,cat,scene,root):
         data['info'][changed,3]&=253
         data['origin'][changed]=origin+contact_offset[changed];data['normal'][changed]=contact_normal[changed]
         data['cache'][changed]=-1
-    rows=data.tobytes()
-    return source if rows==source.rows and ids==source.ids else replace(source,rows=rows,ids=ids)
+    return replace(source,rows=data.tobytes(),ids=ids)
 
 
-def collect(context,draft,*,cache=None,changed=None):
+def collect(context,draft,*,cache=None,changed=None,snapshot=None):
     if not draft or not draft.collection:return None
     if context.scene.library or context.scene.override_library or draft.collection.users!=2:
         raise ValueError('Use a local scene with its own decorator collection.')
     cs=CoordinateSystem.from_scene(context.scene.nwo)
     if (cs.scale,cs.forward)!=(draft.scale,draft.forward):raise ValueError('Restore the scene units and forward axis used to load decorators.')
     context.view_layer.update()
-    before,layout=decode(draft.baseline),decode(draft.layout)
+    baseline_text,layout_text=draft.baseline,draft.layout
+    before,layout=decode(baseline_text),decode(layout_text)
     collections=(draft.collection,*draft.collection.children_recursive)
-    signature=(draft.baseline,draft.layout,tuple((c.session_uid,len(c.objects),len(c.children)) for c in collections))
+    signature=(baseline_text,layout_text,tuple((c.session_uid,len(c.objects),len(c.children)) for c in collections))
     rebuild=cache is None or cache.get('signature')!=signature
     if rebuild:
         controls={}
@@ -242,7 +389,7 @@ def collect(context,draft,*,cache=None,changed=None):
             raise ValueError('A decorator cloud left its authoring collection. Undo the change or reload Set Dressing.')
         source=old.get(item.uid,item)
         if source.path!=item.path:source=replace(source,path=item.path)
-        result=sample(ob,source,layout,context.scene,draft.tags_root)
+        result=sample(ob,source,layout,context.scene,draft.tags_root,snapshot=snapshot)
         cached[item.uid]=result;sets.append(result)
     after=replace(layout,sets=tuple(sets));edit=tags.Edit(before,after)
     tags.validate(edit,before)
@@ -250,16 +397,17 @@ def collect(context,draft,*,cache=None,changed=None):
 
 
 def live_edit(context,draft,*,cache=None,changed=None):
-    before=_saved.get(draft.source) or decode(draft.baseline)
-    after=collect(context,draft,cache=cache,changed=changed).after
-    return tags.Edit(before,after) if tags.values(before)!=tags.values(after) else tags.Edit(before,before)
+    edit=collect(context,draft,cache=cache,changed=changed)
+    before=_saved.get(draft.source) or edit.before
+    after=edit.after
+    return tags.Edit(before,before if tags.same_values(before,after) else after)
 
 
 def edit_for(context,path,root):
     d=draft_for(context.scene)
     if not d or not d.collection or (d.source,d.tags_root)!=(str(path),str(root)):return None
     edit=live_edit(context,d)
-    return edit if tags.values(edit.before)!=tags.values(edit.after) else None
+    return edit if edit.before is not edit.after else None
 
 
 def accept_saved(scene,saved):
@@ -339,13 +487,15 @@ def load(context,path,root):
     context.view_layer.update();workspaces._visibility.clear();changed(context=context)
 
 
-def commit(context,after,selected=None,*,expected=None):
+def commit(context,after,selected=None,*,expected=None,snapshot=None,brush_stroke=False):
     global _loading
-    d=draft_for(context.scene);before=_saved.get(d.source) or decode(d.baseline)
+    d=draft_for(context.scene)
+    edit=collect(context,d,snapshot=snapshot)
+    before=_saved.get(d.source) or edit.before
     tags.validate(tags.Edit(before,after),before,d.tags_root)
-    current=collect(context,d).after;prior={s.uid:s for s in current.sets}
+    current=edit.after;prior={s.uid:s for s in current.sets}
     frame_changed=after.group[80:128]!=current.group[80:128]
-    if expected is not None and tags.values(current)!=tags.values(expected):
+    if expected is not None and not tags.same_values(current,expected):
         raise ValueError('Decorator points changed during the stroke. Start the stroke again.')
     controls={ob[ROW]:ob for ob in objects(d)}
     active=context.object;editing=active.name if active and active.mode=='EDIT' else None
@@ -364,10 +514,13 @@ def commit(context,after,selected=None,*,expected=None):
             if row.uid not in controls:
                 controls[row.uid]=make_object(context,d,row,after);touched.add(controls[row.uid].session_uid)
             elif row!=prior[row.uid] or frame_changed:
-                write_cloud(controls[row.uid],row,after,d.tags_root,selected.get(row.uid,()) if selected else ())
-                controls[row.uid].matrix_world=matrix(context.scene)
+                ob = controls[row.uid]
+                transform = matrix(context.scene)
+                previous = prior[row.uid] if not frame_changed and not cloud_transformed(transform.inverted() @ ob.matrix_world) else None
+                write_cloud(ob, row, after, d.tags_root, selected.get(row.uid, ()) if selected else (), previous=previous)
+                ob.matrix_world=transform
                 touched.add(controls[row.uid].session_uid)
-        metadata_after=tags.encode(layout_for(after,decode(d.baseline),decode(metadata_before)))
+        metadata_after=tags.encode(layout_for(after,edit.before,decode(metadata_before)))
         if metadata_before!=metadata_after:
             d.layout=metadata_after;d.layout_stamp=uuid4().hex;lists(d,after)
         if selected:
@@ -383,7 +536,7 @@ def commit(context,after,selected=None,*,expected=None):
     if removed_preview:cleanup()
     workspaces._visibility.clear()
     changed(context=context, object_ids=touched if metadata_before == metadata_after else None,
-            authored=tags.values(after) != tags.values(current))
+            authored=not tags.same_values(after,current), brush_stroke=brush_stroke)
 
 
 class NWO_DecoratorEntry(bpy.types.PropertyGroup):
@@ -846,6 +999,7 @@ def register():
 
 
 def unregister():
+    _reference_clouds.clear()
     from . import decorator_build
     decorator_build.unregister()
     from . import decorator_geometry

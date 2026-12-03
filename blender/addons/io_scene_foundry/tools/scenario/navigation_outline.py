@@ -184,6 +184,9 @@ class NWO_OT_AINavigationOutlineVertices(bpy.types.Operator):
                     for key in ('outline', 'outline_reference', 'outline_frame'):
                         change.pop(key, None)
                 draft.changes = ui.encode(changes)
+                from . import navigation_frames, script_point_frames
+                if script_point_frames.offline(context):
+                    navigation_frames.restore_saved(context, draft)
                 current = next((v for v in handles(collection) if not v.hide_get()), None)
             else:
                 vertices = handles(collection)

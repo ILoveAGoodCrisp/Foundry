@@ -5,6 +5,7 @@ from pathlib import Path
 import struct
 
 from .sapien_authoring import Memory
+from .sapien_edit_status import RebuildRequired
 from .sapien_objective_tree import Layout, PendingEdit
 from .sapien_staging import Arena
 from . import sapien_ai_tree as tree, sapien_sync_native as native
@@ -36,6 +37,9 @@ class JumpHints(Memory):
             expected = [bytes(row.raw[:width]) for row in block(groups[0], name)] if len(groups) else []
             if expected != [row[:width] for row in self.authored.get(name, ())]:
                 raise PendingEdit('Loaded Sapien hints differ from the saved tag. Reload Live View before editing.')
+        rails = tags.rail_rows(groups[0]) if len(groups) else ()
+        if [bytes(row.raw[:2]) for row in rails] != [row[:2] for row in self.rails]:
+            raise PendingEdit('Loaded giant rails differ from the saved tag. Reload Live View before editing hints.')
 
     def flat(self, header, stride, guards):
         addresses, more = self.block(header, stride, 65536)
@@ -49,9 +53,17 @@ class JumpHints(Memory):
         groups, guards = self.block(self.root+0x404, 132, 1)
         self.group = groups[0] if groups else None
         self.authored = {}
+        self.rails = []
         if groups:
             for name, at, size in tags.AUTHORED:
                 self.authored[name] = self.flat(groups[0]+at, size, guards)
+            # Climb edits can reuse a line slot only while its rail consumers are unchanged.
+            giants_at = next(at for name, at, _, _ in self.layout.fields('user_hint_block') if name == tags.GIANTS)
+            giants, more = self.block(groups[0]+giants_at, self.layout.schema['structs']['user_hint_giant_block']['size'], 1)
+            guards.extend(more)
+            if giants:
+                rails_at = next(at for name, at, _, _ in self.layout.fields('user_hint_giant_block') if name == tags.RAILS)
+                self.rails = self.flat(giants[0]+rails_at, self.layout.schema['structs']['user_hint_giant_rail_block']['size'], guards)
         self.hint_guards = guards
         self.path_headers, self.path_guards = self.block(self.root+0x3f8, 148, 16)
         self.graphs, self.graph_guards = {}, {}
@@ -196,6 +208,12 @@ class JumpHints(Memory):
         if edit == self.accepted: return ''
         doc = self.document_for(edit.revision)
         before_revision = graph.revision(doc)
+        before = tags.catalog(doc).hints
+        if tags.needs_build(before, edit):
+            raise RebuildRequired('Moving hints and giant rails need Save Scenario Tag and Rebuild AI Navigation.')
+        current = tuple(hint for hint in self.current_catalog.hints.values() if tags.build_required(hint))
+        if current != tuple(hint for hint in before.values() if tags.build_required(hint)):
+            raise RebuildRequired('Rebuild AI Navigation and reload Live View to apply the saved moving hints or giant rails.')
         try:
             tags.stage(doc, edit)
             catalog = tags.catalog(doc)

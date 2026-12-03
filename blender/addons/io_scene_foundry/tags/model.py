@@ -262,7 +262,7 @@ class ModelDocument(TagDocument):
                 for region, choices in self._variant_region_choices(
                     variant, state, render_regions).items()}
 
-    def _halo2_region_permutations(self, variants, region, name, variant_index):
+    def _region_permutations(self, variants, region, name, variant_index):
         """Follow a region's parent variant to its authored permutations."""
         visited = {variant_index}
         permutations = self.block(region, 'permutations')
@@ -300,7 +300,7 @@ class ModelDocument(TagDocument):
             render_region = default_region if name == 'default' else name
             if render_region not in selection:
                 continue
-            permutations = self._halo2_region_permutations(variants, region, name, index)
+            permutations = self._region_permutations(variants, region, name, index)
             if not len(permutations):
                 continue
             # A blank permutation hides the region. Pick the highest authored
@@ -313,7 +313,7 @@ class ModelDocument(TagDocument):
             selection[render_region] = max(valid, key=lambda choice: choice[1])[0]
         return selection
 
-    def _variant_region_choices(self, variant, state=-1, render_regions=None):
+    def _variant_region_choices(self, variant, state=-1, render_regions=None, *, collision=False):
         """Resolve render names and weights, retaining blank (hidden) choices."""
         if not variant:
             return {}
@@ -333,8 +333,8 @@ class ModelDocument(TagDocument):
             result = {}
             for region in self.block(element, 'regions'):
                 name = self.value(region, 'region name')
-                permutations = (self._halo2_region_permutations(variants, region, name, variant_index)
-                                if self.game == 'halo2' else self.block(region, 'permutations'))
+                permutations = (self._region_permutations(variants, region, name, variant_index)
+                                if self.game == 'halo2' or collision else self.block(region, 'permutations'))
                 if name == 'default':
                     name = default_region
                 options = result.setdefault(name, [])
@@ -348,7 +348,7 @@ class ModelDocument(TagDocument):
                     if weight <= 0:
                         continue
                     name_in_render = self.value(permutation, 'permutation name')
-                    if not name_in_render and not weighted:
+                    if not name_in_render and not (weighted or collision):
                         continue
                     # Explicit names must match the render model, including
                     # 'default'. Instance-only regions can omit that empty

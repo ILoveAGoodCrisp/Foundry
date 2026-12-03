@@ -4789,7 +4789,7 @@ class NWOImporter:
     
     # Model Import
 
-    def import_skies(self, paths, existing_armature, parent_collection=None, make_non_export=False):
+    def import_skies(self, paths, existing_armature, parent_collection=None, make_non_export=False, *, sky_collection=None):
         imported_objects = []
         imported_animations = []
         scene_collection = parent_collection or self.scene_collection
@@ -4802,8 +4802,10 @@ class NWOImporter:
                     source_tag_root = mover.potential_source_tag_dir if mover.needs_to_move else self.tags_dir
                     render = sky.get_model_path(source_tag_root)
                     animation = sky.get_animation_path(source_tag_root)
-                    model_collection = bpy.data.collections.new(sky.tag_path.ShortName)
-                    scene_collection.children.link(model_collection)
+                    model_collection = sky_collection
+                    if model_collection is None:
+                        model_collection = bpy.data.collections.new(sky.tag_path.ShortName)
+                        scene_collection.children.link(model_collection)
                     if make_non_export:
                         model_collection.nwo.type = 'exclude'
                     sky_lights = sky.lights_to_blender(model_collection)
@@ -5114,7 +5116,7 @@ class NWOImporter:
         return fp_objects, fp_arms_path, change_colors
 
     @_game_object_import
-    def import_object(self, paths, existing_armature, pose=None, make_non_export=False, for_instance_conversion=False, return_cin_stuff=False, blender_scene=None, parent_collection=None, *, region_permutations=(), defer_variant_child_parenting=True) -> tuple[list[bpy.types.Object], list] | bpy.types.Collection:
+    def import_object(self, paths, existing_armature, pose=None, make_non_export=False, for_instance_conversion=False, return_cin_stuff=False, blender_scene=None, parent_collection=None, *, region_permutations=(), defer_variant_child_parenting=True, sky_collection=None) -> tuple[list[bpy.types.Object], list] | bpy.types.Collection:
         imported_objects = []
         imported_animations = []
         armature = None
@@ -5284,11 +5286,11 @@ class NWOImporter:
                                 allowed_region_permutations = {(r, p) for r, p in allowed_region_permutations if r not in overrides}
                                 allowed_region_permutations.update(overrides.items())
                             selection = 'MCC Customisation' if mcc_appearance is not None else temp_variant or self.tag_permutation
-                            if selection:
-                                model_collection = bpy.data.collections.new(f"{model.tag_path.ShortName} [{selection}]")
-                            else:
-                                model_collection = bpy.data.collections.new(model.tag_path.ShortName)
-                            scene_collection.children.link(model_collection)
+                            model_collection = sky_collection
+                            if model_collection is None:
+                                name = f"{model.tag_path.ShortName} [{selection}]" if selection else model.tag_path.ShortName
+                                model_collection = bpy.data.collections.new(name)
+                                scene_collection.children.link(model_collection)
                             
                             if make_non_export:
                                 model_collection.nwo.type = 'exclude'
@@ -6379,7 +6381,7 @@ class NWOImporter:
                 if placement.parent_index >= 0:
                     child_objects[ob] = placement.parent_index
                 if hierarchy is None:
-                    hierarchy = ObjectCollections(bpy.context.scene, parent=parent_collection, source=scenario.path,
+                    hierarchy = ObjectCollections(bpy.context.scene, parent=parent_collection, source=scenario.path, tags_root=scenario.tags_root,
                                                   blocks=(point.block for point, _, _ in records))
                 hierarchy.place(ob, block_name, point.editor_folder)
                 if placement.not_automatically:
@@ -6572,6 +6574,36 @@ class NWOImporter:
             print(f"Finished creating {len(objects)} decorators in {elapsed:.3f}s total")
         return objects
     
+    def import_scenario_sky(self, tag_path, parent):
+        """Import one scenario sky into an export-excluded collection."""
+        path = Path(self.tags_dir, tag_path)
+        print(f"Importing Sky - {path.stem}")
+        self.tag_render = True
+        collection = bpy.data.collections.new(path.stem)
+        parent.children.link(collection)
+        try:
+            import_tag = self.import_skies if path.suffix.lower() == '.sky' else self.import_object
+            objects, _ = import_tag([str(path)], None, sky_collection=collection, make_non_export=True)
+            if not objects:
+                remove_collection_hierarchy(collection)
+                return [], None
+            collection['foundry_scenario_sky_path'] = utils.relative_path(path)
+            for member in (*collection.children_recursive, *collection.all_objects):
+                member['foundry_scenario_sky_member'] = True
+        except Exception:
+            remove_collection_hierarchy(collection)
+            raise
+
+        factor = 1 / 0.03048 if self.scene_nwo.scale == 'max' else 1
+        if self.context.screen:
+            for area in self.context.screen.areas:
+                if area.type == 'VIEW_3D':
+                    for space in area.spaces:
+                        if space.type == 'VIEW_3D' and space.clip_end < 100_000 * factor:
+                            space.clip_start = factor
+                            space.clip_end = 100_000 * factor
+        return objects, collection
+
     def import_scenarios(self, paths, build_blender_materials, always_extract_bitmaps, return_collection=False, merge_sky_to_scenario_collection=False, bsp_mask=None):
         self._refreshed_decorator_bitmaps.clear()
         imported_objects = []
@@ -6638,34 +6670,12 @@ class NWOImporter:
                             imported_objects.extend(design_objects)
                             
                     if self.tag_sky:
-                        sky_name = Path(self.tag_sky).with_suffix("").name
-                        print(f"Importing Sky - {sky_name}")
-                        self.tag_render = True
-                        sky_path = str(Path(utils.get_tags_path(), self.tag_sky))
-                        if Path(sky_path).suffix.lower() == '.sky':
-                            sky_objects, _ = self.import_skies(
-                                [sky_path], None,
-                                parent_collection=scenario_collection if merge_sky_to_scenario_collection else None,
-                                make_non_export=True)
-                        else:
-                            sky_objects, _ = self.import_object(
-                                [sky_path], None, make_non_export=True,
-                                parent_collection=scenario_collection if merge_sky_to_scenario_collection else None)
+                        sky_objects, collection = self.import_scenario_sky(
+                            self.tag_sky, scenario_collection if merge_sky_to_scenario_collection else self.scene_collection)
                         imported_objects.extend(sky_objects)
-                            
-                        factor = 1
-                        if self.scene_nwo.scale == 'max':
-                            factor = 1 / 0.03048
-                        
-                        sky_view = 100_000 * factor
-                        
-                        for area in bpy.context.screen.areas:
-                            if area.type == "VIEW_3D":
-                                for space in area.spaces:
-                                    if space.type == "VIEW_3D":
-                                        if space.clip_end < sky_view:
-                                            space.clip_start = 1 * factor
-                                            space.clip_end = sky_view
+                        for slot in scene_skies:
+                            if Path(slot.path) == Path(self.tag_sky):
+                                slot.imported_collection = collection
                                             
                     def import_scenario_data(child_scenario, child_collection):
                         first_object = len(imported_objects)
@@ -6822,6 +6832,8 @@ class NWOImporter:
                                 for index, path in all_bsps.items()]))
                             scene_nwo.player_starts_from_blender = self.tag_scenario_import_markers
                         self.scene_nwo_export.create_debug_zone_set = False
+                        if scenario.game in {'halo1', 'halo2', 'halo3', 'halo3odst', 'reach'}:
+                            self.scene_nwo_export.preserve_non_asset_bsps = set(bsps) != set(all_bsps)
                         # scenario.zone_sets_to_blender(self.tag_zone_set)
         
         if return_collection:

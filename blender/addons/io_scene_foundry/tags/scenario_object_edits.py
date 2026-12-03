@@ -6,10 +6,12 @@ from collections import Counter
 from pathlib import Path
 
 from .scenario_objects import (ObjectExport, object_types, object_fields, native_field, placement_path,
-    placement_identifier, object_identifier, replace_objects)
+    placement_identifier, object_identifier, native_object_type, replace_objects, validate_option, validate_pose,
+    write_option, write_pose)
 from .scenario_resources import _fingerprint
 from .scenario_markers import scenario_schema, field_name
 from .scenario_node_orientations import canonical, read_node_orientations
+from . import scenario_map_variant_parents as forge
 
 
 def revision(document):
@@ -25,6 +27,7 @@ def read_placements(scenario, inherited_bsps=()):
     result = []
     root = scenario.tag.root()
     names = [str(scenario.value(row, 'name')) for row in scenario.block(root, 'object names')]
+    forge_slots = {}
     for block, palette, extension, _ in object_types(scenario.game):
         # The game's current schema can include categories absent from older tags.
         if root.field(block) is None or root.field(palette) is None:
@@ -80,11 +83,26 @@ def read_placements(scenario, inherited_bsps=()):
                 folder_field = owner.field('editor folder')
                 if folder_field is not None:
                     folder = editor_folder_name(scenario, folder_field.value)
+            forge_parent = None
+            if scenario.game == 'reach':
+                field = native_field(row, forge.PATH, required=False)
+                if field is not None:
+                    if field.value == -1:
+                        forge_parent = ''
+                    else:
+                        forge_slots[len(result)] = field.value
             result.append((ObjectExport(block, name, definition, position,
                 (rotation.yaw, rotation.pitch, rotation.roll), scale, unique_name, options,
                 mirrored=mirrored, editor_folder=folder,
                 identifier=placement_identifier(scenario.game, block, index, row),
-                source_scenario=scenario.path, node_orientations=pose), parent_index, name_index))
+                source_scenario=scenario.path, node_orientations=pose, map_variant_parent=forge_parent), parent_index, name_index))
+    if forge_slots:
+        slots = forge.named_slots((point.identifier.encode(), slot if point.unique_name else -1)
+                                  for point, _, slot in result if point.identifier)
+        owners = {slot: key for key, slot in slots.items()}
+        for i, slot in forge_slots.items():
+            point, parent, own = result[i]
+            result[i] = replace(point, map_variant_parent=forge.reference(slot, owners)), parent, own
     return result
 
 
@@ -170,8 +188,69 @@ def preserve_hidden_flags(document, point, existing):
     return replace(point, options=options)
 
 
-def stage(document, edit, expected_revision=None, *, check_trigger_anchors=True, remap_scenery_actions=True,
-          bound_scenery_actions=()):
+def stage_placement_fields(document, current, existing, modified, rows):
+    """Save transforms and properties without rebuilding placement slots, palettes or name aliases."""
+    by_block = {}
+    for key in modified:
+        before, after = existing[key], current[key]
+        structure = replace(after, options=before.options, position=before.position,
+                            rotation=before.rotation, scale=before.scale, map_variant_parent=before.map_variant_parent)
+        if before.options.keys() != after.options.keys() or not equal(before.__dict__, structure.__dict__):
+            return False
+        by_block.setdefault(after.block, {})[key] = (before, after)
+
+    writes = []
+    poses = []
+    parent_writes = []
+    if any(current[k].map_variant_parent != existing[k].map_variant_parent for k in modified):
+        before_links = {k: point.map_variant_parent for k, point in existing.items()}
+        forge.check_cycles(before_links, before_links | {k: current[k].map_variant_parent for k in modified})
+        slots = forge.named_slots((point.identifier.encode(), slot if point.unique_name else -1)
+                                  for point, _, slot in rows if point.identifier)
+    for block, pending in by_block.items():
+        fields = {field.path: field for field in object_fields(document.game, block)}
+        type_index = native_object_type(document.game, block)
+        for row in document.block(document.tag.root(), block):
+            if document.value(row, 'type') == -1:
+                continue
+            identity = object_identifier(row)
+            pair = pending.pop(identity.encode(), None) if identity is not None else None
+            if pair is None:
+                continue
+            before, point = pair
+            if before.map_variant_parent != point.map_variant_parent:
+                parent_field = native_field(row, forge.PATH, required=False)
+                if parent_field is None:
+                    raise ValueError(f'{point.name}: this placement has no Map Variant Parent.')
+                parent_writes.append((parent_field, forge.slot_for(point.map_variant_parent, slots, point.name)))
+            if identity.type != type_index:
+                raise ValueError(f'{point.name}: its scenario ID does not match its placement type.')
+            changes = {field: not equal(getattr(before, field), getattr(point, field))
+                       for field in ('position', 'rotation', 'scale')}
+            if any(changes.values()):
+                validate_pose(point)
+                poses.append((row, point, changes))
+            for path, value in point.options.items():
+                if not equal(value, before.options[path]):
+                    field = fields[path]
+                    validate_option(document, point.name, field, value)
+                    writes.append((row, point.name, field, value))
+            if not pending:
+                break
+        if pending:
+            raise ValueError(f'Could not locate all modified {block} placements.')
+    for row, name, field, value in writes:
+        write_option(row, name, field, value)
+    for row, point, changes in poses:
+        write_pose(row, document.game, point, **changes)
+    for field, slot in parent_writes:
+        field.set(slot)
+    document.tag_has_changes = True
+    return True
+
+
+def stage(document, edit, expected_revision=None, *, check_trigger_anchors=True, check_frame_anchors=True,
+          remap_scenery_actions=True, bound_scenery_actions=(), deferred_frame_checks=None):
     if edit is None:
         return None
     if edit.revision != (expected_revision or revision(document)):
@@ -215,6 +294,8 @@ def stage(document, edit, expected_revision=None, *, check_trigger_anchors=True,
             if not point.unique_name:
                 point = replace(point, name=existing[key].name)
             point = preserve_hidden_flags(document, point, existing[key])
+            if point.map_variant_parent is None:
+                point = replace(point, map_variant_parent=existing[key].map_variant_parent)
             if pose is None and point.definition.replace('\\', '/').casefold() == existing[key].definition.replace('\\', '/').casefold():
                 point = replace(point, node_orientations=existing[key].node_orientations)
             point = replace(point, source_scenario=existing[key].source_scenario)
@@ -235,6 +316,15 @@ def stage(document, edit, expected_revision=None, *, check_trigger_anchors=True,
     if not changed:
         return Saved(revision(document), tuple(p.identifier for p in edit.placements),
                      saved_devices.count if saved_devices else 0, tuple(current), saved_devices)
+    if check_frame_anchors:
+        from . import scenario_frame_users
+        frame_changes = scenario_frame_users.changed_anchors(
+            {key: existing[key] for key in deleted | modified}, desired)
+        if frame_changes:
+            if deferred_frame_checks is None:
+                scenario_frame_users.check_saved(document, frame_changes)
+            else:
+                deferred_frame_checks.append((document, frame_changes))
     trigger_rebinds = ()
     if check_trigger_anchors:
         from .scenario_trigger_anchors import placement_rebinds
@@ -244,9 +334,12 @@ def stage(document, edit, expected_revision=None, *, check_trigger_anchors=True,
         scenery.remap(document, scenery.changes(scenery.placements(existing), scenery.placements(desired)),
                       bound=bound_scenery_actions)
     blocks = {current[key].block for key in modified} | {existing[key].block for key in deleted} | {p.block for p in added}
-    counts = Counter(p.identifier.encode() for p, _, _ in rows if p.block in blocks and p.identifier is not None)
+    counts = Counter(p.identifier.key for p, _, _ in rows if p.block in blocks and p.identifier is not None)
     if any(count > 1 for count in counts.values()):
         raise ValueError('A changed object category contains duplicate native object IDs. Repair its IDs before saving placements.')
+    if not added and not deleted and stage_placement_fields(document, current, existing, modified, rows):
+        return Saved(revision(document), tuple(p.identifier for p in edit.placements),
+                     changed + (saved_devices.count if saved_devices else 0), tuple(current), saved_devices, trigger_rebinds)
     output = [current.get(key, point) for key, point in existing.items() if key not in deleted and point.block in blocks] + added
     root = document.tag.root()
     # Rename in place, preserving indices used by scripts and attachments.

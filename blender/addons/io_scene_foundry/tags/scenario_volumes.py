@@ -7,10 +7,11 @@ import struct
 
 from .backend import TagDocument, read_only_tags
 from .scenario import ScenarioDocument
-from .scenario_markers import block_definition
+from .scenario_markers import block_definition, editor_folder_table, folder_chain
 from .scenario_resources import _fingerprint, _references
 from . import scenario_sectors, scenario_trigger_behaviour as behaviour
 from . import scenario_trigger_anchors as anchors
+from . import scenario_volume_templates as templates
 
 
 BLOCK = 'trigger volumes'
@@ -30,6 +31,8 @@ class TriggerBox:
     up: tuple
     extents: tuple
     anchor: anchors.Anchor | None = None
+    template: templates.Template | None = None
+    folder: tuple | None = None
 
 
 def fingerprint(path):
@@ -122,7 +125,7 @@ def read_box(document, row, index):
     return TriggerBox(index, document.value(row, 'name'), *values)
 
 
-def read_volumes(path, tags_root, *, include_anchors=False):
+def read_volumes(path, tags_root, *, include_anchors=False, include_folders=False):
     path = scenario_path(path, tags_root)
     main_stamp = fingerprint(path)
     with read_only_tags(), ScenarioDocument(path, tags_root=tags_root, game='reach', must_exist=True) as document:
@@ -137,6 +140,14 @@ def read_volumes(path, tags_root, *, include_anchors=False):
         resolver = anchors.Resolver.from_document(document) if include_anchors else None
         boxes = tuple(read_volume(document, row, i, resolver) for i, row in enumerate(rows)
                       if editable(document, row, resolver))
+        if include_folders:
+            folders = editor_folder_table(document)
+            def with_folder(shape):
+                try:
+                    return replace(shape, folder=templates.saved_folder(folders, rows[shape.index]))
+                except ValueError:
+                    return shape
+            boxes = tuple(with_folder(shape) for shape in boxes)
         names = frozenset(document.value(row, 'name').casefold() for row in rows)
         if fingerprint(path) != main_stamp:
             raise ValueError('The scenario changed while reading its trigger volumes. Try again.')
@@ -194,12 +205,23 @@ def stage_boxes(document, resource, baseline, boxes, removed=(), *, defer_source
     indices = set()
     updates = []
     bindings = []
+    folder_updates = {}
+    folders = editor_folder_table(document) if any(box.folder is not None for box in boxes) else ()
     new_count = 0
     invalidate_collision = bool(removed)
     for box in boxes:
         if box.index in removed:
             raise ValueError('A trigger volume cannot be edited and deleted together')
         validate(box)
+        if box.folder is not None:
+            slot = templates.folder_slot(box.folder)
+            prior = document.value(rows[box.index], 'editor folder') if 0 <= box.index < len(rows) else -1
+            if prior == 0 and not folders:
+                prior = -1
+            if slot != prior:
+                if not -1 <= slot <= 32767 or folder_chain(folders, slot) != box.folder:
+                    raise ValueError('The selected trigger editor folder changed. Choose its current folder.')
+                folder_updates[len(updates)] = box.folder
         if isinstance(box, TriggerSector):
             box = scenario_sectors.counterclockwise(box)
         if box.index == -1:
@@ -210,7 +232,7 @@ def stage_boxes(document, resource, baseline, boxes, removed=(), *, defer_source
             bindings.append(box.anchor is not None)
             continue
         if box.index in indices:
-            raise ValueError(f'{box.name}: multiple Blender objects refer to the same volume. Use Add Box or Add Sector for new volumes.')
+            raise ValueError(f'{box.name}: multiple Blender objects refer to the same volume. Use Duplicate Trigger Volume to make a copy.')
         indices.add(box.index)
         if not 0 <= box.index < len(rows) or not editable(document, rows[box.index], resolver):
             raise ValueError(f'{box.name}: the original trigger volume could not be found')
@@ -233,9 +255,20 @@ def stage_boxes(document, resource, baseline, boxes, removed=(), *, defer_source
     if len(rows) + new_count - len(removed) > block_definition(document.game, BLOCK)['max_count']:
         raise ValueError('The scenario has reached its trigger volume limit')
 
-    changed = sum(dirty for _, dirty in updates) + len(removed)
+    changed = sum(dirty or ordinal in folder_updates for ordinal, (_, dirty) in enumerate(updates)) + len(removed)
     if not changed and not any(bindings):
         return tuple(box.index for box, _ in updates), baseline, 0
+    if folder_updates and resource is not None:
+        from .scenario_trigger_resource_merge import guard_paired_save
+        guard_paired_save(document, document.tag.root(), resource.tag.root(), {BLOCK})
+        templates.verify_split_folders(document, resource)
+    main_slots = {i: templates.folder_slot(folder) for i, folder in folder_updates.items()}
+    split_slots = {i: templates.split_folder(resource, folder) for i, folder in folder_updates.items()} if resource is not None else {}
+    if folder_updates and not removed and not any(dirty for _, dirty in updates) and not any(bindings):
+        if resource is not None:
+            patch_boxes(resource, updates, invalidate_collision=False, resource=True, folder_slots=split_slots)
+        saved = patch_boxes(document, updates, invalidate_collision=False, folder_slots=main_slots)
+        return saved, volume_revision(document, resource), changed
     desired_names = {i: n for i, n in enumerate(old_names) if i not in removed}
     desired_names.update((box.index, box.name) for box, _ in updates if box.index >= 0)
     final_names = list(desired_names.values()) + [box.name for box, _ in updates if box.index == -1]
@@ -247,8 +280,8 @@ def stage_boxes(document, resource, baseline, boxes, removed=(), *, defer_source
     if defer_sources:document._trigger_renames = (old_names, desired_names)
     else:behaviour.stage_names(document, old_names, desired_names)
     if resource is not None:
-        patch_boxes(resource, updates, invalidate_collision=invalidate_collision)
-    saved = patch_boxes(document, updates, invalidate_collision=invalidate_collision)
+        patch_boxes(resource, updates, invalidate_collision=invalidate_collision, resource=True, folder_slots=split_slots)
+    saved = patch_boxes(document, updates, invalidate_collision=invalidate_collision, folder_slots=main_slots)
     if removed:
         mapping = {i: -1 if i in removed else i - sum(j < i for j in removed) for i in range(len(rows))}
         for owner in (document, resource):
@@ -315,9 +348,9 @@ def remap_references(document, mapping, *, removed_names=None, skip_blocks=()):
                 f.set(result if result < 0x80000000 else result-0x100000000)
 
 
-def patch_boxes(document, updates, *, invalidate_collision):
+def patch_boxes(document, updates, *, invalidate_collision, resource=False, folder_slots=None):
     saved = []
-    for box, changed in updates:
+    for ordinal, (box, changed) in enumerate(updates):
         index = box.index
         if index == -1:
             index = document.block(document.tag.root(), BLOCK).add()
@@ -325,6 +358,13 @@ def patch_boxes(document, updates, *, invalidate_collision):
             for name, value in (('type', SECTOR if isinstance(box, TriggerSector) else BOX), ('name', box.name), ('object name', -1),
                                 ('kill trigger volume', -1), ('editor folder', -1)):
                 document.required_field(row, name).set(value)
+            if box.template:
+                metadata = box.template.resource if resource else box.template.main
+                if metadata is None:
+                    raise ValueError('The trigger resource changed since duplication. Re-import the source volume.')
+                templates.seed(document, row, metadata, inherit_folder=box.folder is None)
+        if folder_slots and ordinal in folder_slots:
+            document.block(document.tag.root(), BLOCK)[index].field('editor folder').set(folder_slots[ordinal])
         if changed:
             row = document.block(document.tag.root(), BLOCK)[index]
             document.required_field(row, 'name').set(box.name)

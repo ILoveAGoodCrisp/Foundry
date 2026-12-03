@@ -9,7 +9,7 @@ import bpy
 
 from ...coordinate_system import CoordinateSystem
 from ...tags import scenario_structure_inspection as tags
-from . import airprobes, cubemaps, seam_build
+from . import airprobes, cubemaps, object_probes, seam_build
 from .objective_overlay import Overlay
 
 if TYPE_CHECKING:
@@ -23,6 +23,7 @@ _overlay = Overlay()
 _issue_overlay = Overlay()
 _seam_preview = None
 _placement_issues = ()
+_report_key = None
 
 
 @dataclass(frozen=True)
@@ -67,12 +68,16 @@ def placement_issues(preview):
 
 
 def request(state):
-    global _executor
     if state.view not in VIEWS or not state.source or state.view in _pending or state.view in _catalogs or state.view in _errors:
         return
+    submit(state.view, VIEWS[state.view], state.source, state.root)
+
+
+def submit(view, reader, source, root):
+    global _executor
     if _executor is None:
         _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='Foundry Structure Inspection')
-    _pending[state.view] = _executor.submit(VIEWS[state.view], state.source, state.root)
+    _pending[view] = _executor.submit(reader, source, root)
     if not bpy.app.timers.is_registered(finish):
         bpy.app.timers.register(finish, first_interval=.1)
 
@@ -86,19 +91,26 @@ def finish():
         del _pending[view]
         try:
             _catalogs[view] = future.result()
-        except (OSError, ValueError, RuntimeError, TypeError) as exc:
+        except Exception as exc:
+            # Native tag parsing errors are also returned through this future.
             _errors[view] = str(exc)
         else:
             if view == 'SEAMS':
                 populate_seams(state)
-            else:
+            elif view == 'PROBES':
                 populate_probes(state)
+            elif view == 'STRUCTURE_TAGS':
+                state.structure_issues.clear()
+                for index, item in enumerate(_catalogs[view].issues):
+                    row = state.structure_issues.add()
+                    row.index, row.name = index, f'{index + 1} · {item.owner}'
+                state.structure_issue = state.structure_issues[0].name if state.structure_issues else ''
         clusters.redraw()
     return .1 if _pending else None
 
 
 def clear(state=None):
-    global _seam_preview, _placement_issues
+    global _seam_preview, _placement_issues, _report_key
     if bpy.app.timers.is_registered(finish):
         bpy.app.timers.unregister(finish)
     for future in _pending.values():
@@ -108,6 +120,7 @@ def clear(state=None):
     _errors.clear()
     _seam_preview = None
     _placement_issues = ()
+    _report_key = None
     _overlay.clear()
     _issue_overlay.clear()
     if state is not None:
@@ -116,6 +129,116 @@ def clear(state=None):
         state.seam_issues.clear()
         state.seam_issue = ''
         state.probes.clear()
+
+
+class NWO_OT_CheckStructureTags(bpy.types.Operator):
+    bl_idname = 'nwo.check_structure_tags'
+    bl_label = 'Check Saved Structure Tags'
+    bl_description = 'Check resource lists, BSPs, designs, seams, placed light dependencies, baked lighting, wetness and cubemaps'
+    scenario: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    def execute(self, context):
+        global _report_key
+        from .trigger_volumes import source_path
+        from ... import utils
+        key = (context.scene.session_uid, self.scenario, str(utils.get_tags_path()))
+        try:
+            path, root = source_path(self.scenario)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        view = 'STRUCTURE_TAGS'
+        if view in _pending:
+            if key == _report_key:
+                return {'FINISHED'}
+            _pending.pop(view).cancel()
+        _report_key = key
+        _errors.pop(view, None)
+        _catalogs.pop(view, None)
+        submit(view, tags.read_structure_report, path, root)
+        return {'FINISHED'}
+
+
+class NWO_OT_FrameStructureLight(bpy.types.Operator):
+    bl_idname = 'nwo.frame_structure_light'
+    bl_label = 'Frame Light'
+    bl_description = 'Center the editor view on the selected problem in the saved structure report'
+    scenario: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    def execute(self, context):
+        from ... import utils
+        from .. import game_view
+        from .objectives import frame_points
+
+        tags_root = str(utils.get_tags_path())
+        key = context.scene.session_uid, self.scenario, tags_root
+        report = _catalogs.get('STRUCTURE_TAGS')
+        state = context.window_manager.nwo_cluster_browser
+        row = state.structure_issues.get(state.structure_issue)
+        if _report_key != key or report is None or row is None or row.index not in range(len(report.issues)):
+            return {'CANCELLED'}
+        position = report.issues[row.index].position
+        if position is None:
+            return {'CANCELLED'}
+        live = game_view._live
+        live_here = live and live.window == context.window and live.scene == context.scene
+        if live_here:
+            from ...game.object_transform import key as map_key
+            root = Path(tags_root)
+            relative = (root / self.scenario.strip().strip('"')).relative_to(root)
+            loaded_map = map_key(live.map[0]).removesuffix('.scenario')
+            if not game_view.sapien_session(live.session) or map_key(relative.with_suffix('')) != loaded_map:
+                self.report({'WARNING'}, 'Open this scenario in Sapien Editor View to frame this location.')
+                return {'CANCELLED'}
+        coordinates = CoordinateSystem.from_scene(context.scene.nwo)
+        point = coordinates.position(position, world_units=True)
+        if not frame_points(context.screen, (point,), coordinates.distance(2, world_units=True)):
+            return {'CANCELLED'}
+        if live_here and live.camera_source == 'GAME':
+            live.set_camera_source('BLENDER')
+        return {'FINISHED'}
+
+
+def draw_structure_check(layout, context, source):
+    if not source:
+        return
+    header, box = layout.panel('foundry_bsp_saved_structure', default_closed=True)
+    header.label(text='Structure Tag Check')
+    if box is None:
+        return
+    from ... import utils
+    view = 'STRUCTURE_TAGS'
+    same = _report_key == (context.scene.session_uid, source, str(utils.get_tags_path()))
+    button = box.row()
+    button.enabled = not (same and view in _pending)
+    button.operator('nwo.check_structure_tags', text='Checking…' if not button.enabled else 'Check Saved Structure Tags',
+                    icon='VIEWZOOM').scenario = source
+    if not same or view in _pending:
+        return
+    if error := _errors.get(view):
+        for line in wrap(error, 55):
+            box.label(text=line, icon='ERROR')
+        return
+    report = _catalogs.get(view)
+    if report is None:
+        return
+    box.label(text=f'{report.checked} references checked · {len(report.issues)} issues')
+    if report.issues:
+        state = context.window_manager.nwo_cluster_browser
+        box.prop_search(state, 'structure_issue', state, 'structure_issues', text='Issue')
+        row = state.structure_issues.get(state.structure_issue)
+        if row is not None and row.index in range(len(report.issues)):
+            item = report.issues[row.index]
+            for line in wrap(item.detail, 55):
+                box.label(text=line)
+            if item.position is not None:
+                action = 'Frame Seam' if item.path.lower().endswith('.structure_seams') else 'Frame Light'
+                box.operator('nwo.frame_structure_light', text=action, icon='VIEWZOOM').scenario = source
+            if item.path:
+                for line in wrap(item.path, 55):
+                    box.label(text=line)
+                copy = box.operator('wm.context_set_string', text='Copy Tag Path', icon='COPYDOWN')
+                copy.data_path, copy.value = 'window_manager.clipboard', item.path
 
 
 def shutdown():
@@ -172,7 +295,7 @@ def populate_seams(state, context=None):
 
 def probe_rows(state):
     probes = _catalogs.get('PROBES')
-    if probes is None:
+    if probes is None or state.probe_kind == 'OBJECTS':
         return ()
     return probes.airprobes if state.probe_kind == 'AIRPROBES' else probes.cubemaps
 
@@ -207,6 +330,12 @@ def selected_placement_issue(state):
 
 def draw_browser(layout, context, state):
     issue = None
+    if state.view == 'PROBES':
+        layout.prop(state, 'probe_kind', expand=True)
+        if state.probe_kind == 'OBJECTS':
+            from .clusters import selected_bsp
+            object_probes.draw_list(layout, context, state, selected_bsp(state))
+            return
     if state.view == 'SEAMS':
         seam_build.draw(layout, state, _seam_preview)
         if state.seam_preview and state.seam_issues:
@@ -251,7 +380,6 @@ def draw_browser(layout, context, state):
             filtered = state.seam_bsp and can_filter_seams(state)
             layout.label(text='No seams match the selected BSP.' if filtered else 'No compiled seams.')
     else:
-        layout.prop(state, 'probe_kind', expand=True)
         if state.probe_kind == 'AIRPROBES':
             collection = state.airprobe_collection
             airprobes.draw_controls(layout, context, state, collection)
@@ -279,6 +407,10 @@ def bsp_names(paths, mask):
 
 
 def draw_inspector(layout, context, state):
+    if state.view == 'PROBES' and state.probe_kind == 'OBJECTS':
+        from .clusters import selected_bsp
+        object_probes.draw_inspector(layout, object_probes.selected(state, selected_bsp(state)))
+        return
     if state.view == 'SEAMS':
         seam = selected_seam(state)
         if seam is not None:
@@ -369,6 +501,15 @@ def marker_lines(center, size):
 
 
 def draw_overlay(context, state):
+    if state.view == 'PROBES' and state.probe_kind == 'OBJECTS':
+        from .clusters import selected_bsp
+        probe = object_probes.selected(state, selected_bsp(state))
+        if probe is not None:
+            coordinates = CoordinateSystem.from_scene(context.scene.nwo)
+            _overlay.draw_geometry((probe, coordinates), lambda: object_probes.lines(probe, coordinates),
+                                   (True, bool(probe.bounds)), ((1, .65, .2, 1), (.42, .8, 1, .85)),
+                                   (2.5, 1.3), xray=state.xray)
+        return
     catalog = seam_catalog(state) if state.view == 'SEAMS' else _catalogs.get(state.view)
     if catalog is None:
         return
@@ -447,11 +588,15 @@ class NWO_OT_FrameBspInspection(bpy.types.Operator):
         if state is None or self.floor and state.view != 'SEAMS':
             return {'CANCELLED'}
         catalog = seam_catalog(state) if state.view == 'SEAMS' else _catalogs.get(state.view)
-        if catalog is None:
+        object_view = state.view == 'PROBES' and state.probe_kind == 'OBJECTS'
+        if catalog is None and not object_view:
             return {'CANCELLED'}
         coordinates = CoordinateSystem.from_scene(context.scene.nwo)
         collection = state.airprobe_collection if state.view == 'PROBES' and state.probe_kind == 'AIRPROBES' else None
-        if collection is not None:
+        if object_view:
+            probe = object_probes.selected(state, clusters.selected_bsp(state))
+            points = tuple(coordinates.position(point, world_units=True) for point in object_probes.frame_positions(probe)) if probe else ()
+        elif collection is not None:
             ob = airprobes.selected(context, collection)
             points = (ob.matrix_world.translation,) if ob else ()
         elif state.view == 'PROBES' and state.probe_kind == 'CUBEMAPS' and state.cubemap_collection is not None:

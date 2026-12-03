@@ -10,6 +10,7 @@ from .backend import TagDocument, read_only_tags
 from .scenario import ScenarioDocument
 from .scenario_ai import block, value
 from . import scenario_navigation as navigation
+from . import scenario_reference_frames as frames
 from .scenario_navigation import at, check_revision, revision, set_position, world_position
 from . import scenario_pathfinding as pathfinding
 from .scenario_pathfinding import PATH_DATA, bsp_stamps, check_bsps, invalidate_task_connectivity
@@ -26,6 +27,18 @@ COVER_CAST_ABOVE = .5
 COVER_CAST_BELOW = 4.
 SECTOR_WALKABLE = 1
 SECTOR_MOBILE = 1 << 2
+
+
+@dataclass(frozen=True)
+class FiringPlacement:
+    position: tuple
+    normal: tuple
+    heading: float
+    frame: frames.Frame | None = None
+    transform: frames.Transform | None = None
+    ground: bool = True
+    flags: tuple[str, ...] | None = None
+    cover_edge: bool = False
 
 
 @dataclass(frozen=True)
@@ -189,11 +202,33 @@ def has_clearance(position, existing, clearance):
     return clearance <= 0 or not any(dist(position, p) < clearance for p in existing)
 
 
-def moving_nodes(data, frame):
+def object_nodes(data, owners):
     for row in block(data, 'object refs'):
         identifier = ObjectIdentifier(*unpack('<IhBB', row.field('object id').as_struct().raw))
-        if identifier.key == frame.object_id.key:
-            yield from (node for node in block(row, 'bsps') if value(node, 'node_index') == frame.node)
+        if identifier.key in owners:
+            for node in block(row, 'bsps'):
+                yield (identifier.key, value(node, 'node_index')), node
+
+
+def moving_nodes(data, frame):
+    for (_, index), node in object_nodes(data, {frame.object_id.key}):
+        if index == frame.node:
+            yield node
+
+
+def placement_surface_nodes(document, owners):
+    """Collect model nodes with saved moving-surface references for these placements."""
+    data_rows = block(document.tag.root(), PATH_DATA)
+    if not len(data_rows):
+        return None
+    return {key for data in data_rows for key, node in object_nodes(data, owners)
+            if len(block(node, 'bsp2d refs'))}
+
+
+def moving_surface_nodes(document, frames):
+    wanted = {(frame.object_id.key, frame.node) for frame in frames}
+    found = placement_surface_nodes(document, {identity for identity, _ in wanted})
+    return None if found is None else wanted.intersection(found)
 
 
 def has_moving_surface(document, frame):
@@ -229,6 +264,7 @@ class SurfaceLookup:
         self.data = block(root, PATH_DATA)
         self.structures = block(root, 'structure bsps')
         self.bsps = {}
+        self.read_stamps = {}
 
     def cover_samples(self, outline, bottom, top, settings, bsp, active_bsps, *, frame=None, to_area=None):
         polygon = tuple((p[0], p[1]) for p in outline)
@@ -267,17 +303,19 @@ class SurfaceLookup:
                             raise ValueError('Use a smaller outline to sample at most 4,096 cover positions at once.')
                         yield index, adjacent, position
 
+    def structure_path(self, index):
+        row = self.structures[index]
+        for name in ('local structure bsp', 'structure bsp'):
+            ref = self.document.reference(row, name)
+            if ref is not None:
+                path = dependency_path(self.document.tags_root, ref.RelativePathWithExtension)
+                if path.is_file():
+                    return path
+        raise ValueError(f'Structure BSP {index} is missing. Restore the tag before attaching points.')
+
     def structure(self, index):
         if index not in self.bsps:
-            row = self.structures[index]
-            for name in ('local structure bsp', 'structure bsp'):
-                ref = self.document.reference(row, name)
-                if ref is not None:
-                    path = dependency_path(self.document.tags_root, ref.RelativePathWithExtension)
-                    if path.is_file():
-                        break
-            else:
-                raise ValueError(f'Structure BSP {index} is missing. Restore the tag before attaching firing points.')
+            path = self.structure_path(index)
             bsp = self.documents.enter_context(TagDocument(path, tags_root=path.parent, game='reach', must_exist=True))
             self.bsps[index] = bsp.tag.root()
         return self.bsps[index]
@@ -309,14 +347,7 @@ class SurfaceLookup:
         local = tuple(sum(a * b for a, b in zip(offset, axis)) / scale for axis in axes)
         if not all(map(isfinite, (*normal, *local))) or not any(normal):
             return None
-        # Reach projects the collision plane in instance space. A world floor
-        # can be a wall in the exported mesh. The native table prefers Z, then
-        # Y on ties and reverses the projected axes for negative-facing planes.
-        axis = max((2, 1, 0), key=lambda index: abs(normal[index]))
-        first, second = (axis + 1) % 3, (axis + 2) % 3
-        if normal[axis] < 0:
-            first, second = second, first
-        return value(refs[hit.surface], 'node ref or sector ref'), (local[first], local[second])
+        return value(refs[hit.surface], 'node ref or sector ref'), plane_point(normal, local)
 
     def check(self, hit, bsp=-1):
         if (hit is None or hit.kind not in (1, 3) or hit.reference_frame != -1
@@ -411,6 +442,16 @@ def upward(normal):
     return all(map(isfinite, normal)) and normal[2] > max(abs(normal[0]), abs(normal[1]), .2)
 
 
+def plane_point(normal, local):
+    # A world floor can be a wall in the collision model. Reach prefers Z,
+    # then Y on ties, and swaps the projected axes on negative-facing planes.
+    axis = max((2, 1, 0), key=lambda index: abs(normal[index]))
+    first, second = (axis + 1) % 3, (axis + 2) % 3
+    if normal[axis] < 0:
+        first, second = second, first
+    return local[first], local[second]
+
+
 def generate(path, root, expected_revision, bsp, samples, bottom, top, cast, *, trace=None, retained=(), clearance=0.):
     with read_only_tags(), ExitStack() as documents, ScenarioDocument(path, tags_root=root, game='reach', must_exist=True) as document:
         check_revision(document, expected_revision, revision(document))
@@ -492,6 +533,30 @@ def update_area(area, points, clusters):
             field.set(mask - 0x100000000 if mask >= 0x80000000 else mask)
 
 
+def changed_firing_rows(document, saved):
+    from .scenario_navigation_structure import remap_key
+
+    for key, points in navigation.firing_changes(saved.changes):
+        original_zone = int(key.split(':')[0])
+        zone_index, area_index = map(int, remap_key(key, saved.zone_indices, saved.area_indices).split(':'))
+        zone = at(block(document.tag.root(), 'zones'), zone_index)
+        area = at(block(zone, 'areas'), area_index)
+        rows = block(zone, 'firing positions')
+        indices = saved.point_indices.get(original_zone, {})
+        yield key, value(area, 'bsp index'), [(p, at(rows, int(indices.get(p, p)))) for p in points]
+
+
+def is_world_ground(row):
+    return value(row, 'reference frame') == -1 and row.field('flags').get_flag('ground point')
+
+
+def world_request(row, bsp, addition):
+    if is_world_ground(row):
+        position = world_position(row, 'position (local)')
+        if position is not None:
+            return navigation.WorldGroundPoint(tuple(position), bsp, bool(addition and addition.get('generated')))
+
+
 def prepare_save(path, root, edit, cast, *, bind_moving=None, bind_airborne=None):
     """Resolve changed firing rows against an in-memory preview of the save."""
     stamp = sha256(path.read_bytes()).hexdigest()
@@ -511,23 +576,14 @@ def prepare_save(path, root, edit, cast, *, bind_moving=None, bind_airborne=None
         saved = navigation.stage(document, edit, revision(document), bind_ground=resolve_ground)
         bindings = {}
         pending_air = []
-        for key, points in navigation.firing_changes(saved.changes):
-            from .scenario_navigation_structure import remap_key
-            original_zone = int(key.split(':')[0])
-            zone_index, area_index = map(int, remap_key(key, saved.zone_indices, saved.area_indices).split(':'))
-            zone = at(block(document.tag.root(), 'zones'), zone_index)
-            area = at(block(zone, 'areas'), area_index)
-            bsp = value(area, 'bsp index')
-            rows = block(zone, 'firing positions')
-            indices = saved.point_indices.get(original_zone, {})
+        for key, bsp, rows in changed_firing_rows(document, saved):
             attached = bindings[tuple(map(int, key.split(':')))] = {}
-            for point in points:
-                row = at(rows, int(indices.get(point, point)))
-                if row.field('flags').get_flag('ground point') and value(row, 'reference frame') == -1:
-                    position = world_position(row, 'position (local)')
-                    added = saved.changes[key].get('added', {}).get(point)
-                    request = navigation.WorldGroundPoint(tuple(position), bsp, bool(added and added.get('generated'))) if position is not None else None
-                    attached[point] = resolve_ground(document, request) if request is not None else None
+            for point, row in rows:
+                request = world_request(row, bsp, saved.changes[key].get('added', {}).get(point))
+                if request is not None:
+                    attached[point] = resolve_ground(document, request)
+                elif is_world_ground(row):
+                    attached[point] = None
                 elif (position := air_position(row)) is not None:
                     pending_air.append((attached, point, position, bsp))
         locations = bind_airborne(tuple(p for _, _, p, _ in pending_air)) if bind_airborne and pending_air else {}
@@ -537,11 +593,11 @@ def prepare_save(path, root, edit, cast, *, bind_moving=None, bind_airborne=None
         return SaveAttachments(stamp, structures, bindings, ground)
 
 
-def apply_saved_attachments(document, saved, attachments):
+def apply_area_bindings(document, saved, areas):
     scene = document.tag.root()
     zones = block(scene, 'zones')
     pending = navigation.shape_changes(saved.changes)
-    for (zone_index, area_index), bindings in attachments.areas.items():
+    for (zone_index, area_index), bindings in areas.items():
         from .scenario_navigation_structure import remap_key
         original_zone = zone_index
         original_area = area_index
@@ -555,7 +611,10 @@ def apply_saved_attachments(document, saved, attachments):
             if binding is None:
                 pending.add(f'{original_zone}:{original_area}')
                 continue
-            attach_point(at(rows, int(indices.get(key, key))), binding)
+            row = at(rows, int(indices.get(key, key)))
+            attach_point(row, binding)
+            if binding[1] >= 0 and value(row, 'reference frame') >= 0:
+                row.field('structure bsp').set(-1)
             include_airborne_bsp(zone, binding)
             bsp, _, cluster = binding
             if cluster >= 0 and bsp == value(area, 'bsp index'):

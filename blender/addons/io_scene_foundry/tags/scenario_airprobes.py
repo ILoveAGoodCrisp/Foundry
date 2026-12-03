@@ -1,4 +1,5 @@
 """Reach scenario airprobes and their named object lighting assignments."""
+from collections import Counter
 from dataclasses import dataclass, replace
 from math import isfinite
 from pathlib import Path, PureWindowsPath
@@ -6,7 +7,7 @@ import struct
 
 from .backend import TagDocument
 from .scenario_markers import block_definition
-from .scenario_objects import bsp_references, native_field, object_types
+from .scenario_objects import bsp_references, native_field, object_identifier, object_types
 from .scenario_resources import _references
 
 
@@ -124,11 +125,23 @@ def stage(document, edit):
     return tuple(replace(point, index=i) for i, point in enumerate(points))
 
 
-def check_named_users(document, edit, staged):
+class AirprobeInUse(ValueError):
+    pass
+
+
+def check_named_users(document, edit, staged, *, live_placements=None):
     """Duplicate probes may share a name. Preserve any name still used by objects."""
     removed = {p.name for p in edit.before if p.name} - {p.name for p in edit.after}
     if not removed:
         return
+
+    assignment = ('object data', 'light airprobe name')
+    if live_placements is not None:
+        for placement in live_placements.values():
+            name = placement.options.get(assignment)
+            if name in removed:
+                raise AirprobeInUse(f'{placement.name or placement.block} still uses airprobe {name!r}. '
+                                    'Change its lighting assignment or retain a probe with that name.')
 
     def check(owner):
         root = owner.tag.root()
@@ -136,11 +149,22 @@ def check_named_users(document, edit, staged):
             field = root.field(block)
             if field is None:
                 continue
-            for index, row in enumerate(field.as_block()):
-                setting = native_field(row, ('object data', 'light airprobe name'), required=False)
-                if setting is not None and setting.value in removed:
-                    raise ValueError(f'{owner.system_path.name}, {block} {index}, still uses airprobe {setting.value!r}. '
-                                     'Change its lighting assignment or retain a probe with that name.')
+            rows = field.as_block()
+            id_counts = None
+            for index, row in enumerate(rows):
+                setting = native_field(row, assignment, required=False)
+                if setting is None or setting.value not in removed:
+                    continue
+                if owner is document and live_placements is not None:
+                    identifier = object_identifier(row)
+                    placement = live_placements.get(identifier.encode()) if identifier else None
+                    if placement and placement.block == block and assignment in placement.options:
+                        if id_counts is None:
+                            id_counts = Counter(obj.key for r in rows if (obj := object_identifier(r)))
+                        if id_counts[identifier.key] == 1:
+                            continue  # This unique object's live assignment supersedes the saved one.
+                raise AirprobeInUse(f'{owner.system_path.name}, {block} {index}, still uses airprobe {setting.value!r}. '
+                                    'Change its lighting assignment or retain a probe with that name.')
 
     check(document)
     for reference, _ in _references(document):

@@ -10,6 +10,7 @@ from .sapien_live_scripts import CompiledMemory
 from .sapien_objective_tree import PendingEdit
 from .sapien_palettes import Dependencies, load_tags
 from .sapien_script_point_sets import Staging
+from .sapien_staging import Arena
 from ..tags import scenario_lights as tags
 from ..tags import scenario_light_names as names
 from ..tags.backend import read_only_tags
@@ -298,43 +299,40 @@ class Lights(CompiledMemory):
 
         p = self.process
         scratch = p.sapien_sync_callback+native.SCRATCH
-        detached = []
-        def allocate(table,slot,count,stride,*,clone=False):
-            original = table.guards[0][1]
-            p.write(slot,bytes(8)+original[8:])
-            detached.append((slot,original))
-            if clone:
-                self.staging.operations([(2,table.header,slot,0,0)],deadline)
-            self.staging.operations([(1,slot,count,0,0)],deadline)
-            pointer,allocated,_ = self.block_data(slot,stride,count)
-            if allocated != count:
-                raise PendingEdit('Sapien could not stage the light block.')
-            return pointer
-
+        replace_palette = bool(before.palette != desired.palette or requests)
+        arena = Arena(self, capacity=1 + int(renamed) + int(replace_palette))
+        replacements = []
         try:
             staged_names = current_header
             if renamed:
-                slot = scratch+0x420
-                pointer = allocate(name_table,slot,len(target_names),8)
+                previous_names = name_table.guards[0][1]
+                item = arena.allocate(len(target_names), 8, previous_names[8:], deadline, limit=names.LIMIT)
+                replacements.append((item, previous_names))
                 changed_slots = {i for i,entry in enumerate(target_names) if i >= len(values) or entry != values[i]}
                 self.staging.intern((target_names[i][0] for i in sorted(changed_slots)),deadline)
-                p.write(pointer,b''.join(
-                    struct.pack('<Ihh',self.staging.strings[label],kind,index) if i in changed_slots else name_table.rows[i]
-                    for i,(label,kind,index) in enumerate(target_names)))
-                staged_names = p.read(slot,12)
+                if target_names:
+                    arena.write(item.address, b''.join(
+                        struct.pack('<Ihh',self.staging.strings[label],kind,index) if i in changed_slots else name_table.rows[i]
+                        for i,(label,kind,index) in enumerate(target_names)))
+                staged_names = item.header
             palette_header = palette.guards[0][1]
-            if before.palette != desired.palette or requests:
-                slot = scratch+0x400
-                pointer = allocate(palette,slot,len(desired.palette),16)
+            if replace_palette:
+                item = arena.allocate(len(desired.palette), 16, palette_header[8:], deadline, limit=tags.MAX_PALETTE)
+                replacements.append((item, palette_header))
                 for i,palette_entry in enumerate(desired.palette):
                     if palette_entry.path:
                         path = tags.tag_path(palette_entry.path)
                         name = str(PureWindowsPath(palette_entry.path).with_suffix('')).encode('ascii')+b'\0'
                         p.write(scratch+0x800,name)
-                        self.staging.operations([(9,pointer+16*i,self.group,scratch+0x800,self.loaded.get(path,NONE))],deadline)
-                palette_header = p.read(slot,12)
-            slot = scratch+0x410
-            pointer = allocate(rows,slot,len(slots),SIZE,clone=bool(rows.rows))
+                        self.staging.operations([(9,item.address+16*i,self.group,scratch+0x800,self.loaded.get(path,NONE))],deadline)
+                palette_header = item.header
+            previous_rows = rows.guards[0][1]
+            if rows.rows:
+                placements = arena.clone(rows.header, len(slots), SIZE, previous_rows[8:], deadline, limit=tags.MAX_PLACEMENTS)
+            else:
+                placements = arena.allocate(len(slots), SIZE, previous_rows[8:], deadline, limit=tags.MAX_PLACEMENTS)
+            replacements.append((placements, previous_rows))
+            pointer = placements.address
             indices = tags.indices(desired)
             if slots:
                 source = p.read(pointer,len(slots)*SIZE)
@@ -350,27 +348,23 @@ class Lights(CompiledMemory):
                             raw = p.read(pointer+i*SIZE,SIZE)
                         raw = b'\xff'*4+bytes(0x20)+raw[0x24:0x30]+bytes(0x60)
                     payload.extend(packed(targets.get(uid),indices,raw,assigned.get(uid,-1),group_links.get(uid)))
-                p.write(pointer,bytes(payload))
+                arena.write(pointer, bytes(payload))
 
             out = p.sapien_sync_callback+native.LIGHT_DATA
-            header = struct.pack('<II',len(records),0)+p.read(slot,12)+palette_header+staged_names
+            header = struct.pack('<II',len(records),0)+placements.header+palette_header+staged_names
             payload = b''.join(struct.pack('<4I',*record) for record in records)
             p.write(out,header.ljust(sapien_light_native.RECORD_OFFSET,b'\0')+payload)
-            result, = native.exchange(self.session,self.expected,guards,(),deadline,operations=((47,out,0,0,0),))
+            result, = native.exchange(self.session,self.expected,guards + arena.guards,(),deadline,
+                                      operations=((47,out,0,0,0),))
             if result != 1:
                 raise PendingEdit('Sapien could not create the light. The previous lights were retained.')
-            self.current,self.slots,self.name_slots = desired,tuple(slots),name_slots
-            self.name_indices = assigned
-            self.device_links = group_links
-            if edit is not None:
-                self.accepted = edit
-            try:
-                for slot,original in detached:
-                    p.write(slot,original)
-            except (OSError,RuntimeError,ValueError):
-                p.sapien_sync_uncertain = True
-                raise
+            for replacement, previous in replacements:
+                arena.published(replacement, previous)
         finally:
-            if detached and not getattr(p,'sapien_sync_uncertain',False):
-                self.staging.operations([(1,slot,0,0,0) for slot,_ in detached],deadline)
+            arena.close(deadline)
+        self.current,self.slots,self.name_slots = desired,tuple(slots),name_slots
+        self.name_indices = assigned
+        self.device_links = group_links
+        if edit is not None:
+            self.accepted = edit
         return 'Light volumes updated in Sapien.'

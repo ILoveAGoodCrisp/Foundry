@@ -14,7 +14,7 @@ from ..tags.scenario import ScenarioDocument
 from ..tags.scenario_save_history import transaction
 
 
-def build(executable, project, root, path, edit, selection, reads, cancel, progress):
+def build(executable, project, root, path, edit, selection, reads, cancel, progress, *, sky_edit=None):
     name = 'foundry_visibility_' + uuid4().hex
     scratch, working = root / name, project / name
     if scratch.resolve() != scratch or scratch.parent != root or working.resolve() != working:
@@ -34,7 +34,7 @@ def build(executable, project, root, path, edit, selection, reads, cancel, progr
 
     with transaction(reads), read_only_tags(), ScenarioDocument(path, tags_root=root, game='reach', must_exist=True) as document:
         check()
-        plan, picks = tags.prepare(document, edit, selection)
+        plan, picks = tags.prepare(document, edit, selection, sky_edit=sky_edit)
         check()
         scratch.mkdir(exist_ok=False)
         try:

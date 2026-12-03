@@ -98,6 +98,22 @@ def same_used_frames(before, after):
     return all(definition(before, i) == definition(after, i) for i in used)
 
 
+def acknowledge_frame_append(document, observed, table):
+    """Advance an open, clean editor when another family appended shared frames."""
+    if len(table) <= len(observed.frames) or table[:len(observed.frames)] != observed.frames:
+        return None
+    # The staged document already contains the new frames. Check its on-disk
+    # preimage before acknowledging a revision that also guards script data.
+    with ScenarioDocument(document.system_path, tags_root=document.tags_root, game='reach', must_exist=True) as original:
+        before = catalog(original)
+    if before.revision != observed.revision or before.frames != observed.frames:
+        return None
+    after = catalog(document)
+    if (after.sets, after.points, after.bsps) != (before.sets, before.points, before.bsps):
+        return None
+    return Saved(replace(after, identities=identities(observed)), 0)
+
+
 def catalog(document):
     root = document.tag.root()
     points = {}

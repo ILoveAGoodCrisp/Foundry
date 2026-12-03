@@ -5,6 +5,7 @@ import json
 import math
 
 from .scenario_ai import block, value
+from .scenario_markers import editor_folder_table, folder_chain
 from .scenario_resources import _fingerprint
 from .scenario_objects import object_fields
 
@@ -18,11 +19,26 @@ def revision(document):
 
 
 def snapshot(document):
-    return [dict(key=f'group:{i}', native=i, name=value(row, 'name'),
+    groups = [dict(key=f'group:{i}', native=i, name=value(row, 'name'),
                  initial=value(row, 'initial value'),
                  flags=sum(1 << bit for bit, _, on in row.field('flags').options().flags if on),
                  folder=value(row, 'editor folder'), deleted=not bool(value(row, 'name')))
             for i, row in enumerate(block(document.tag.root(), 'device groups'))]
+    if any(group['folder'] >= 0 and not group['deleted'] for group in groups):
+        folders = editor_folder_table(document)
+        for group in groups:
+            if group['folder'] >= 0 and not group['deleted']:
+                try:
+                    group['folder_path'] = encode(folder_chain(folders, group['folder']))
+                except ValueError:
+                    # Keep malformed inherited indices intact until explicitly reassigned.
+                    pass
+    return groups
+
+
+def folder_changed(row, previous):
+    return previous is None or previous['deleted'] or row['folder'] != previous['folder'] or (
+        bool(row.get('folder_path')) and row.get('folder_path') != previous.get('folder_path'))
 
 
 @dataclass(frozen=True)
@@ -76,6 +92,16 @@ def stage(document, edit):
     old = {row['key']: row for row in before}
     count = sum(row['key'] not in old or row != old[row['key']] for row in after)
     if count:
+        assignments = [row for row in after if not row['deleted'] and folder_changed(row, old.get(row['key']))]
+        folders = editor_folder_table(document) if any(row['folder'] != -1 for row in assignments) else ()
+        for row in assignments:
+            slot = row['folder']
+            if not isinstance(slot, int) or not -1 <= slot <= 32767:
+                raise ValueError('Invalid device group editor folder. Choose a saved folder.')
+            if slot >= 0:
+                current = encode(folder_chain(folders, slot))
+                if row.get('folder_path') and current != row['folder_path']:
+                    raise ValueError('The selected device group editor folder changed on disk. Choose its current folder.')
         retired = {i for i, (previous, row) in enumerate(zip(before, after)) if row['deleted'] and not previous['deleted']}
         guard_linked_lights(document, tuple(row['name'] for row in before), retired=retired)
         copies = {row['key']: rows.snapshot(row['native']) for row in before}

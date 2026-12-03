@@ -1,5 +1,6 @@
 """Reach avoidance volumes and flying-AI routes; unrelated hints stay intact."""
 from dataclasses import asdict, dataclass, replace
+from functools import lru_cache
 from hashlib import sha256
 import json
 from math import dist, isfinite
@@ -12,6 +13,8 @@ GROUP = 'ai user hint data'
 BLOCKS = {'AVOIDANCE': ('volume avoidance hints', 72, 'user_hint_volume_avoidance_struct'),
           'FLIGHT': ('flight hints', 60, 'user_hint_flight_block'),
           'SPLINE': ('spline hints', 84, 'user_hint_spline_block')}
+ROUTE_POINT_LIMITS = {'FLIGHT': 10, 'SPLINE': 32}
+AREA_POINT_LIMIT = 64
 
 
 @dataclass(frozen=True)
@@ -37,12 +40,15 @@ class Catalog:
     rows: tuple
     bsps: tuple
     areas: tuple = ()
+    layout: tuple = ()
+    flight_slots: tuple = ()
 
 
 @dataclass(frozen=True)
 class Edit:
     before: Catalog
     after: Catalog
+    navigation: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -62,7 +68,9 @@ def decode(text):
         for name in ('points', 'tangents', 'areas'): row[name] = tuple(map(tuple, row[name]))
         for name in ('direction', 'flags'): row[name] = tuple(row[name])
         rows.append(Hint(**row))
-    return Catalog(data['revision'], tuple(rows), tuple(data['bsps']), tuple(map(tuple, data['areas'])))
+    layout = tuple((zone, tuple(map(tuple, areas))) for zone, areas in data.get('layout', ()))
+    return Catalog(data['revision'], tuple(rows), tuple(data['bsps']), tuple(map(tuple, data['areas'])), layout,
+                   tuple(map(tuple, data.get('flight_slots', ()))))
 
 
 def values(cat):
@@ -77,14 +85,89 @@ def area_rows(doc):
             for ai, a in enumerate(block(z, 'areas'))]
 
 
+def navigation_changes(changes):
+    """Retain only the navigation fields which determine flight assignments."""
+    result = []
+    for key, change in changes.items():
+        create = change.get('create')
+        if create or set(change) & {'name', 'delete', 'bsp'}:
+            result.append((tuple(map(int, key.split(':'))), create is not None, bool(change.get('delete')),
+                           change.get('name', (create or {}).get('name')),
+                           change.get('bsp', (create or {}).get('bsp'))))
+    return tuple(sorted(result))
+
+
+@lru_cache(maxsize=8)
+def area_slots(layout, changes):
+    """Map navigation's stable draft slots to saved and projected raw tag names."""
+    edits = {slot: (create, deleted, name, bsp) for slot, create, deleted, name, bsp in changes}
+    unchanged = (False, False, None, None)
+    zones = list(layout)
+    slots = {}
+    for slot, create, *_ in changes:
+        if create and len(slot) == 1:
+            if slot[0] != len(zones):
+                raise ValueError('The flight route and AI zone drafts use different source layouts.')
+            zones.append((None, ()))
+    for zi, (original_zone, original_areas) in enumerate(zones):
+        _, deleted, name, _ = edits.get((zi,), unchanged)
+        zone = original_zone if name is None else name
+        areas = list(original_areas)
+        for slot, create, *_ in changes:
+            if create and len(slot) == 2 and slot[0] == zi:
+                if slot[1] != len(areas):
+                    raise ValueError('The flight route and AI area drafts use different source layouts.')
+                areas.append((None, -1))
+        for ai, (original_area, saved_bsp) in enumerate(areas):
+            _, removed, name, bsp = edits.get((zi, ai), unchanged)
+            before = (original_zone, original_area) if original_area is not None else None
+            after = None if deleted or removed else (zone, original_area if name is None else name)
+            slots[f'{zi}:{ai}'] = before, after, saved_bsp if bsp is None else bsp
+    return slots
+
+
+def inherited(edit):
+    if not edit.navigation:
+        return edit.before
+    slots = area_slots(edit.before.layout, edit.navigation)
+    flights = iter(edit.before.flight_slots)
+    rows = []
+    for hint in edit.before.rows:
+        if hint.kind == 'FLIGHT':
+            keys = next(flights)
+            hint = replace(hint, areas=tuple(sorted({slots[key][1] for key in keys if slots[key][1] is not None})))
+        rows.append(hint)
+    return replace(edit.before, areas=tuple(after for _, after, _ in slots.values() if after is not None), rows=tuple(rows))
+
+
+def project_document(doc, changes):
+    """Apply only names, BSP indices and slot compaction to a detached flight-planning tag."""
+    zones = block(doc.tag.root(), 'zones')
+    for slot, create, _, name, bsp in changes:
+        rows = zones if len(slot) == 1 else block(zones[slot[0]], 'areas')
+        if create and rows.add() != slot[-1]:
+            raise ValueError('The flight planning copy does not match the AI navigation draft.')
+        row = rows[slot[-1]]
+        if name is not None:
+            row.field('name').set(name)
+        if bsp is not None:
+            row.field('bsp index').set(bsp)
+    for slot, _, deleted, _, _ in reversed(changes):
+        if deleted:
+            rows = zones if len(slot) == 1 else block(zones[slot[0]], 'areas')
+            rows.delete(slot[-1])
+
+
 def catalog(doc, identities=None):
     root = doc.tag.root(); groups = block(root, GROUP); rows = []
     bsps = tuple((r.ShortName if (r := doc.reference(b, 'structure bsp')) else '') for b in block(root, 'structure bsps'))
     areas = tuple((value(z, 'name'), value(a, 'name')) for _, _, z, a in area_rows(doc))
-    links = {}
-    for _, _, z, a in area_rows(doc):
+    links = {}; slots = {}
+    for zi, ai, z, a in area_rows(doc):
         for ref in block(a, 'flight_hints'):
-            links.setdefault(value(ref, 'flight hint index'), set()).add((value(z, 'name'), value(a, 'name')))
+            index = value(ref, 'flight hint index')
+            links.setdefault(index, set()).add((value(z, 'name'), value(a, 'name')))
+            slots.setdefault(index, set()).add(f'{zi}:{ai}')
     prior = {kind: [h for h in identities.rows if h.kind == kind] for kind in BLOCKS} if identities else {}
     if len(groups):
         for kind, (name, _, _) in BLOCKS.items():
@@ -103,7 +186,10 @@ def catalog(doc, identities=None):
                 rows.append(row)
     # Ignore generated lengths/intersections/area indices in the authoring
     # revision. Native postprocessing is allowed to refresh those fields.
-    cat = Catalog('', tuple(rows), bsps, areas)
+    layout = tuple((value(z, 'name'), tuple((value(a, 'name'), value(a, 'bsp index')) for a in block(z, 'areas')))
+                   for z in block(root, 'zones'))
+    cat = Catalog('', tuple(rows), bsps, areas, layout,
+                  tuple(tuple(sorted(slots.get(i, ()))) for i in range(sum(h.kind == 'FLIGHT' for h in rows))))
     return replace(cat, revision=sha256(repr((values(cat), bsps)).encode()).hexdigest())
 
 
@@ -111,6 +197,14 @@ def read(path, root):
     from .backend import read_only_tags
     from .scenario import ScenarioDocument
     with read_only_tags(), ScenarioDocument(path, tags_root=root, game='reach', must_exist=True) as doc: return catalog(doc)
+
+
+def after_navigation(doc, edit):
+    actual = catalog(doc, edit.before)
+    expected = inherited(edit)
+    if actual.areas != expected.areas or values(actual) != values(expected):
+        raise ValueError('Flight assignments and AI navigation changed independently. Refresh the area selection.')
+    return Edit(actual, edit.after)
 
 
 def validate(edit, actual):
@@ -131,7 +225,7 @@ def validate(edit, actual):
         if old == h: continue # Preserve legacy unset BSPs and unfinished paths.
         if h.kind != 'FLIGHT' and not 0 <= h.bsp < len(actual.bsps): raise ValueError('Choose a BSP for this hint.')
         count = len(h.points)
-        if not (count == 1 if h.kind == 'AVOIDANCE' else 2 <= count <= (10 if h.kind == 'FLIGHT' else 32)):
+        if not (count == 1 if h.kind == 'AVOIDANCE' else 2 <= count <= ROUTE_POINT_LIMITS[h.kind]):
             raise ValueError('Use one volume origin, 2–10 flight points, or 2–32 spline points.')
         vectors = (*h.points, *h.tangents, h.direction)
         if any(len(p) != 3 or any(not isfinite(v) or abs(v) > 1e8 for v in p) for p in vectors): raise ValueError('Invalid hint coordinates.')
@@ -154,7 +248,7 @@ def validate(edit, actual):
     for pair in assigned:
         before = tuple(h for h in edit.before.rows if h.kind == 'FLIGHT' and pair in h.areas)
         after = tuple(h for h in edit.after.rows if h.kind == 'FLIGHT' and pair in h.areas)
-        if after != before and (len(after) > 10 or sum(len(h.points) for h in after) > 64):
+        if after != before and (len(after) > 10 or sum(len(h.points) for h in after) > AREA_POINT_LIMIT):
             raise ValueError('An AI area supports at most ten flight hints and 64 flight points.')
 
 
@@ -192,7 +286,10 @@ def stage(doc, edit, derived=None, *, preparing=False):
     if restriction: raise ValueError(restriction)
     guard_names(doc, edit)
     if derived is None and not preparing: raise ValueError('Connect Sapien Live View to rebuild flying-AI routes before saving.')
-    if derived is not None: validate_compiled(edit.after, derived)
+    if derived is not None:
+        validate_compiled(edit.after, derived)
+        if derived.get('area_layout', actual.areas) != actual.areas:
+            raise ValueError('The saved navigation layout and live flight rebuild differ. Finish syncing navigation and rebuild the flight routes before saving.')
     groups = block(doc.tag.root(), GROUP); group = groups[0] if len(groups) else groups[groups.add()]
     for kind, (name, _, _) in BLOCKS.items():
         rows = block(group, name)

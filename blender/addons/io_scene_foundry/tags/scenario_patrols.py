@@ -100,6 +100,33 @@ def waypoint_pose(catalog, waypoint):
     return waypoint.position, waypoint.bsp, waypoint_frame(catalog, waypoint) or waypoint.frame
 
 
+def binding_requests(edit):
+    before = {w.uid: w for p in edit.before.rows for t in p.transitions for w in t.waypoints}
+    for patrol in edit.after.rows:
+        for transition in patrol.transitions:
+            for waypoint in transition.waypoints:
+                previous = before.get(waypoint.uid)
+                if (waypoint.frame >= 0 or previous and previous.frame >= 0) and (
+                        previous is None or waypoint_pose(edit.before, previous) != waypoint_pose(edit.after, waypoint)):
+                    yield waypoint, waypoint_frame(edit.after, waypoint)
+
+
+def check_binding(waypoint, binding, bsp_count):
+    if not (0 <= binding[0] < bsp_count and 0 <= binding[1] <= 32767 and waypoint.bsp in (-1, binding[0])):
+        raise ValueError('The patrol waypoint has an invalid sector attachment. Check its floor position.')
+
+
+def finish_bindings(document, draft, bindings):
+    for patrol, row in zip(draft.rows, block(document.tag.root(), BLOCK), strict=True):
+        for transition, child in zip(patrol.transitions, block(row, 'transitions'), strict=True):
+            for waypoint, target in zip(transition.waypoints, block(child, 'waypoints'), strict=True):
+                if waypoint.uid in bindings:
+                    binding = bindings[waypoint.uid]
+                    check_binding(waypoint, binding, len(draft.bsps))
+                    target.field('bsp index').set(binding[0])
+                    target.field('sector index').set(binding[1])
+
+
 def used_frames(catalog):
     return {frame for patrol in catalog.rows for transition in patrol.transitions for waypoint in transition.waypoints
             if (frame := waypoint_frame(catalog, waypoint)) is not None}
@@ -277,7 +304,8 @@ def frame_selectors(doc, draft, *, append):
     return result
 
 
-def stage(doc, edit, *, baseline=None, bindings=None, check_sources=True, namespaces=None, defer_frames=False):
+def stage(doc, edit, *, baseline=None, bindings=None, check_sources=True, namespaces=None, defer_frames=False,
+          deferred_bindings=()):
     if edit is None:return None
     actual = baseline or catalog(doc, edit.before)
     validate(edit, actual)
@@ -317,12 +345,13 @@ def stage(doc, edit, *, baseline=None, bindings=None, check_sources=True, namesp
                 previous=next((x for op in edit.before.rows for ot in op.transitions for x in ot.waypoints if x.uid==w.uid),None)
                 binding=(bindings or {}).get(w.uid)
                 same = previous and waypoint_pose(edit.before, previous) == waypoint_pose(edit.after, w)
-                if not same and (w.frame != -1 or previous and previous.frame != -1) and binding in (None, (-1,-1)):
-                    raise ValueError('Validate the waypoint’s new reference frame in Sapien Live View before saving.')
+                if (not same and (w.frame != -1 or previous and previous.frame != -1)
+                        and binding in (None, (-1,-1)) and w.uid not in deferred_bindings):
+                    raise ValueError('Validate the waypoint’s new reference frame and ground sector before saving.')
                 if binding is None:
                     binding = (w.sector_bsp, w.sector) if same else (-1,-1)
-                if binding!=(-1,-1) and not (0<=binding[0]<len(available.bsps) and 0<=binding[1]<=32767 and w.bsp in (-1,binding[0])):
-                    raise ValueError('Invalid patrol waypoint sector attachment. Re-sync Live View before saving.')
+                if binding != (-1, -1):
+                    check_binding(w, binding, len(available.bsps))
                 target.field('bsp index').set(binding[0]);target.field('sector index').set(binding[1])
     result=catalog(doc,edit.after,namespaces=namespaces)
     count = sum(a!=b for a,b in zip(values(edit.before),values(result)))+abs(len(edit.before.rows)-len(result.rows))

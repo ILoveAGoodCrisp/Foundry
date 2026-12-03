@@ -1019,6 +1019,8 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
     scenario_object_identifier: bpy.props.StringProperty(name="Scenario Object ID", options={'HIDDEN'},
         description="Preserved scenario placement identity used for unnamed live object sync")
     scenario_object_source_scenario: bpy.props.StringProperty(name="Source Scenario", options={'HIDDEN'})
+    scenario_map_variant_parent: bpy.props.StringProperty(name="Map Variant Parent", options={'HIDDEN'},
+        description="Named scenario placement used as this object's Forge parent", update=placement_changed)
     def get_scenario_object_tag(self):
         return self.marker_game_instance_tag_name
     def set_scenario_object_tag(self, value):

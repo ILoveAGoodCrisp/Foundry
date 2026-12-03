@@ -41,7 +41,7 @@ def _unique_matches(source, destination):
     return {i: slots[key] for i, key in enumerate(source) if source_counts[key] == 1 and key in slots}
 
 
-def _match_slots(source, destination, geometry):
+def _match_slots(source, destination, geometry, *, allow_single_rename=True):
     matches = _unique_matches(source, destination)
     if not geometry:
         return matches
@@ -53,7 +53,7 @@ def _match_slots(source, destination, geometry):
     for old, new in _unique_matches(source_names, destination_names).items():
         if old not in matches and new not in used:
             matches[old] = new
-    if not matches and len(source) == len(destination) == 1 and source[0] and destination[0]:
+    if allow_single_rename and not matches and len(source) == len(destination) == 1 and source[0] and destination[0]:
         matches[0] = 0
     return matches
 

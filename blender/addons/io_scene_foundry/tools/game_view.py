@@ -462,12 +462,17 @@ class View:
         from .scenario.node_poses import EDITING
         arm = context.object if context.mode == 'POSE' else None
         editing_nodes = arm is not None and arm.get(EDITING) is not None
-        if editing_nodes and self.node_pose_overlays is None and self.space.shading.type == 'RENDERED':
+        local_preview = editing_nodes
+        if context.mode == 'PAINT_TEXTURE':
+            from .scenario.terrain_painter import SURFACE
+            painting = context.scene.get(SURFACE)
+            local_preview = painting is not None and context.object == painting.get('object')
+        if local_preview and self.node_pose_overlays is None and self.space.shading.type == 'RENDERED':
             self.node_pose_overlays = self.space.overlay.show_overlays
             self.space.overlay.show_overlays = True
             self.space.shading.type = 'SOLID'
             self.area.tag_redraw()
-        elif not editing_nodes and self.restore_node_pose_preview():
+        elif not local_preview and self.restore_node_pose_preview():
             # Axis views and orthographic cameras are useful for posing. Resume
             # the game capture in perspective if the artist used one of them.
             try:
@@ -601,7 +606,7 @@ class View:
         if self.undoing:
             self.performance().pause()
             return
-        if self.sapien_sync is not None and (context.mode == 'POSE' or self.node_pose_overlays is not None):
+        if self.sapien_sync is not None and (context.mode in {'POSE', 'PAINT_TEXTURE'} or self.node_pose_overlays is not None):
             self.update_node_pose_preview(context)
         if getattr(self,'window_visibility',None) is not None:self.window_visibility.check()
         if not self.check(context):
@@ -1459,9 +1464,10 @@ def note_transform_updates(scene, depsgraph):
                or (isinstance(u.id, bpy.types.Collection) and u.id.original.get(MISSION_COLLECTION)) for u in depsgraph.updates):
             from .game_view_sapien_mission import changed as mission_changed
             mission_changed()
-        from .scenario.cues import ROW as CUE_ROW, COLLECTION as CUE_COLLECTION
-        if any((isinstance(u.id,bpy.types.Object) and CUE_ROW in u.id.original)
-               or (isinstance(u.id,bpy.types.Collection) and u.id.original.get(CUE_COLLECTION)) for u in depsgraph.updates):
+        from .scenario.cues import ROW as CUE_ROW, COLLECTION as CUE_COLLECTION, FOLDER as CUE_FOLDER
+        if any((isinstance(u.id,bpy.types.Object) and CUE_ROW in u.id.original and view.sapien_sync.cues.transformed(u.id.original))
+               or (isinstance(u.id,bpy.types.Collection) and (CUE_COLLECTION in u.id.original or CUE_FOLDER in u.id.original))
+               for u in depsgraph.updates):
             from .game_view_sapien_cues import changed as cues_changed
             cues_changed()
         from .scenario.air_hints import ROW as AIR_ROW, COLLECTION as AIR_COLLECTION
@@ -2141,9 +2147,35 @@ def draw_edit_settings(layout, context, session):
         layout.prop(context.window_manager.nwo_haloscript.transform, 'wake_physics')
 
 
+def report_host(session):
+    image = getattr(getattr(session, 'process', None), 'image', None)
+    digest = getattr(getattr(image, 'build', None), 'sha256', None)
+    host = {'executable': Path(getattr(session, 'executable', '')).name,
+            'tool': getattr(getattr(image, 'profile', None), 'tool', None),
+            'sha256': digest}
+    if sapien_session(session):
+        from ..game.sapien_editor import SHA256, FILE_VERSION
+        host['verified_sapien_sha256'] = SHA256
+        host['matches_verified_build'] = digest == SHA256 if digest else None
+        if digest == SHA256:
+            host['file_version'] = FILE_VERSION
+    return host
+
+
 def performance_report(view):
     report=view.performance().snapshot(fresh=True).copy()
     report['game']=view.session.protocol.game
+    report['host'] = report_host(view.session)
+    report['blender_version'] = bpy.app.version_string
+    report['graphics_backend'] = None if bpy.app.background else gpu.platform.backend_type_get()
+    controller = getattr(view, 'sapien_sync', None)
+    if controller is not None:
+        from .game_view_sapien import FEATURES
+        connection = controller.readiness.connection
+        report['authoring'] = {
+            'connection': {'state': connection.phase.value, 'detail': connection.message},
+            'features': {FEATURES[key][0]: {'state': status.phase.value, 'detail': status.message}
+                         for key, status in controller.readiness.features.items()}}
     report['resolution']=list(view.frame[:2]) if view.frame else None
     report['game_resolution']=list(game_view_geometry.source_size(view.frame)) if view.frame else None
     report['transfer']='Direct GPU sharing' if view.frame and isinstance(view.frame[2],SharedPixels) else 'Standard transfer'
@@ -2154,7 +2186,7 @@ def performance_report(view):
 class NWO_OT_GameViewPerformanceCopy(bpy.types.Operator):
     bl_idname='nwo.game_view_performance_copy'
     bl_label='Copy Performance Report'
-    bl_description='Copy rolling frame intervals, CPU costs and deferred work counts'
+    bl_description='Copy host build, graphics backend, frame timings and Sapien authoring status'
     @classmethod
     def poll(cls,context):return _live is not None
     def execute(self,context):
@@ -2269,6 +2301,10 @@ def draw_authoring_status(layout, context):
     box = layout.box()
     status = controller.readiness.connection
     box.label(text=f'Sapien authoring · {status.phase.value}', icon='ERROR' if status.actionable else 'LINKED')
+    host = report_host(controller.view.session)
+    if host.get('matches_verified_build') is not None:
+        label = f"Verified build {host['file_version']}" if host['matches_verified_build'] else 'Unverified build'
+        box.label(text=f"{label} · {host['sha256'][:12]}")
     for line in wrap(status.message, width=46):
         box.label(text=line)
     for name, status in controller.readiness.features.items():

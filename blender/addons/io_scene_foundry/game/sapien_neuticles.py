@@ -8,6 +8,7 @@ from .sapien_live_scripts import CompiledMemory
 from .sapien_objective_tree import PendingEdit
 from .sapien_palettes import Dependencies, load_tags
 from .sapien_script_point_sets import Staging
+from .sapien_staging import Arena
 from ..tags import scenario_neuticles as tags
 from ..tags.backend import read_only_tags
 from ..tags.scenario import ScenarioDocument
@@ -111,26 +112,24 @@ class Neuticles(CompiledMemory):
                 requests.append(tags.tag_path(new_paths[row.palette]))
         load_tags(self, self.dependencies, requests, deadline, self.loaded, self.resident)
 
-        process = self.process
-        scratch = process.sapien_sync_callback + native.SCRATCH
-        detached = []
+        resize_rows = len(target_rows) != len(rows[4])
+        candidates = ((palette_changed, palette, len(desired.palette), tags.MAX_PALETTE),
+                      (resize_rows, rows, len(target_rows), tags.MAX_PLACEMENTS))
+        jobs = [(header, guards[0][1], count, stride, limit)
+                for replace, (header, _, stride, guards, _), count, limit in candidates if replace]
+        arena = Arena(self, capacity=len(jobs)) if jobs else None
+        scratch = self.process.sapien_sync_callback + native.SCRATCH + 0x800
         writes = []
-        def allocate(block, slot, size):
-            header, _, stride, guards, _ = block
-            old = guards[0][1]
-            process.write(slot, bytes(8) + old[8:])
-            detached.append((slot, old))
-            self.staging.operations([(1, slot, size, 0, 0)], deadline)
-            pointer, count, _ = self.block_data(slot, stride, size)
-            if count != size:
-                raise PendingEdit('Sapien could not allocate the emitter block.')
-            writes.append((header, old, process.read(slot, 12)))
-            return pointer
-
         try:
+            replacements = {}
+            if arena:
+                allocations = ((count, stride, previous[8:], limit) for _, previous, count, stride, limit in jobs)
+                staged = arena.allocate_many(allocations, deadline)
+                for replacement, (header, previous, _, _, _) in zip(staged, jobs):
+                    writes.append((header, previous, replacement.header))
+                    replacements[header] = replacement, previous
             if palette_changed:
-                slot = scratch + 0x400
-                pointer = allocate(palette, slot, len(desired.palette))
+                pointer = replacements[palette[0]][0].address
                 for index, entry in enumerate(desired.palette):
                     if entry.path:
                         path = tags.tag_path(entry.path)
@@ -138,8 +137,8 @@ class Neuticles(CompiledMemory):
                         # active entries retain their names and datums even
                         # if allocation or resource loading is rejected.
                         name = str(PureWindowsPath(entry.path).with_suffix('')).encode('ascii') + b'\0'
-                        process.write(scratch + 0x800, name)
-                        self.staging.operations([(9, pointer + index * palette[2], self.group, scratch + 0x800,
+                        self.process.write(scratch, name)
+                        self.staging.operations([(9, pointer + index * palette[2], self.group, scratch,
                                                   self.loaded.get(path, 0xffffffff))], deadline)
             else:
                 for index, (entry, raw) in enumerate(zip(before.palette, palette[4])):
@@ -147,27 +146,23 @@ class Neuticles(CompiledMemory):
                         value = struct.pack('<I', datum)
                         if raw[12:] != value:
                             writes.append((palette[1] + index*palette[2] + 12, raw[12:], value))
-            if len(target_rows) != len(rows[4]):
-                pointer = allocate(rows, scratch + 0x410, len(target_rows))
+            if resize_rows:
                 if target_rows:
-                    process.write(pointer, b''.join(target_rows))
+                    arena.write(replacements[rows[0]][0].address, b''.join(target_rows))
             else:
                 writes.extend((rows[1] + i*rows[2], old, new)
                               for i, (old, new) in enumerate(zip(rows[4], target_rows)) if old != new)
 
             # The native spawn pass reads both live blocks each frame on the
             # update thread. Existing particles retain their native lifetime.
-            native.exchange(self.session, self.expected, palette[3] + rows[3], writes, deadline)
-            self.current, self.accepted = desired, edit
-            try:
-                for slot, old in detached:
-                    process.write(slot, old)
-            except (OSError, RuntimeError, ValueError):
-                process.sapien_sync_uncertain = True
-                raise
+            guards = palette[3] + rows[3] + (arena.guards if arena else [])
+            native.exchange(self.session, self.expected, guards, writes, deadline)
+            for replacement, previous in replacements.values():
+                arena.published(replacement, previous)
         finally:
-            if detached and not getattr(process, 'sapien_sync_uncertain', False):
-                self.staging.operations([(1, slot, 0, 0, 0) for slot, _ in detached], deadline)
+            if arena:
+                arena.close(deadline)
+        self.current, self.accepted = desired, edit
         return 'Particle emitters updated in Sapien.'
 
     def verify(self, model, palette, rows):

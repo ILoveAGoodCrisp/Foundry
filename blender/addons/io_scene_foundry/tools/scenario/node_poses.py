@@ -196,10 +196,10 @@ def pose_channels(arm):
             for bone in arm.pose.bones]
 
 
-def restore_channels(arm, saved):
+def restore_channels(arm, saved, selected=None):
     if 'channels' in saved:
         for name, mode, location, euler, quaternion, axis_angle, scale in saved['channels']:
-            if (bone := arm.pose.bones.get(name)) is not None:
+            if (selected is None or name in selected) and (bone := arm.pose.bones.get(name)) is not None:
                 bone.rotation_mode = mode
                 bone.location = location
                 bone.rotation_euler = euler
@@ -209,7 +209,7 @@ def restore_channels(arm, saved):
     else:
         # Older .blend files may have been saved during an open edit.
         for name, mode, basis in saved['bones']:
-            if (bone := arm.pose.bones.get(name)) is not None:
+            if (selected is None or name in selected) and (bone := arm.pose.bones.get(name)) is not None:
                 bone.rotation_mode, bone.matrix_basis = mode, Matrix(basis)
 
 
@@ -252,11 +252,13 @@ class NWO_OT_ScenarioNodePose(bpy.types.Operator):
     bl_options = {'UNDO'}
 
     action: bpy.props.EnumProperty(items=(('IMPORT', 'Import Editable Rig', ''), ('EDIT', 'Edit Nodes', ''),
-        ('APPLY', 'Apply Node Pose', ''), ('CANCEL', 'Cancel Node Edit', ''), ('CLEAR', 'Clear Node Pose', '')))
+        ('APPLY', 'Apply Node Pose', ''), ('CANCEL', 'Cancel Node Edit', ''), ('CLEAR', 'Clear Node Pose', ''),
+        ('REVERT_SELECTED', 'Revert Selected Nodes', 'Restore selected bones to the pose at the start of this edit')))
 
     @classmethod
     def description(cls, context, properties):
         return {
+            'REVERT_SELECTED': 'Restore the selected model nodes to the start of this edit and continue posing',
             'IMPORT': 'Import a local rig and model for this placement',
             'EDIT': ('Edit the rig’s current pose with Blender’s bone rotation and move tools. Bone scale is locked during the edit. '
                      'Sapien Live View shows the Blender model until you apply or cancel'),
@@ -275,11 +277,25 @@ class NWO_OT_ScenarioNodePose(bpy.types.Operator):
         try:
             if marker.library or marker.override_library:
                 raise ValueError('Make this scenario placement local before editing nodes.')
-            if self.action == 'CANCEL':
+            if self.action in {'CANCEL', 'REVERT_SELECTED'}:
                 arm = active_edit(marker)
                 if arm is None:
                     raise ValueError('This rig has no active node edit.')
                 saved = json.loads(arm[EDITING])
+                if self.action == 'REVERT_SELECTED':
+                    if context.mode != 'POSE' or context.object != arm:
+                        raise ValueError('Select the bones to revert in this rig’s Pose Mode.')
+                    if key(saved['definition']) != key(definition(marker.nwo)):
+                        raise ValueError('The placement model changed. Cancel the node edit and open the new model.')
+                    names = {bone.name for bone in context.selected_pose_bones or ()}
+                    model_nodes = saved.get('scale_locks')
+                    if model_nodes is None:
+                        model_nodes = [node.name for node in nodes_for(marker.nwo)]
+                    names.intersection_update(model_nodes)
+                    if not names:
+                        raise ValueError('Select at least one model node to revert.')
+                    restore_channels(arm, saved, names)
+                    return {'FINISHED'}
                 restore_channels(arm, saved)
                 self.finish(context, marker, arm, saved)
                 return {'FINISHED'}
@@ -330,15 +346,27 @@ class NWO_OT_ScenarioNodePose(bpy.types.Operator):
                     raise ValueError('Start Edit Nodes for this model first.')
                 context.view_layer.update()
                 pose = capture(arm, nodes, CoordinateSystem.from_scene(context.scene.nwo), before)
-                self.finish(context, marker, arm, saved)
             else:
                 if arm.get(EDITING):
                     raise ValueError('Finish the current node edit before clearing overrides.')
                 pose = None
+            from . import trigger_anchors, trigger_volumes
+            bindings = ()
+            path = None
+            source = marker.nwo.scenario_object_source_scenario
+            if pose != before and source:
+                path, _ = trigger_volumes.source_path(source)
+                bindings = trigger_anchors.node_previews(context, path, marker, definition(marker.nwo), pose)
+            if self.action == 'APPLY':
+                self.finish(context, marker, arm, saved)
             apply_pose(arm, nodes, pose)
             if pose != before:
                 pose = pose or CLEAR
                 marker.nwo[POSE] = json.dumps((definition(marker.nwo), pose.rotations, pose.translations))
+                for binding in bindings:
+                    trigger_anchors.set_binding(*binding, preserve_basis=True)
+                from . import ai_frame_preview
+                ai_frame_preview.pose_changed(context, path)
                 from ..game_view_sapien_objects import changed
                 changed(context=context)
         except (OSError, ValueError, RuntimeError, IndexError, KeyError, TypeError) as exc:
@@ -370,6 +398,8 @@ def draw(layout, context):
     if active_edit(marker) is not None:
         button('APPLY', 'Apply Node Pose', 'CHECKMARK')
         button('CANCEL', 'Cancel', 'X')
+        if context.mode == 'POSE':
+            layout.operator('nwo.scenario_node_pose', text='Revert Selected Nodes', icon='LOOP_BACK').action = 'REVERT_SELECTED'
     elif any(child.type == 'ARMATURE' and marker_for(child) == marker for child in marker.children_recursive):
         button('EDIT', 'Edit Nodes', 'POSE_HLT')
         if context.mode == 'OBJECT':

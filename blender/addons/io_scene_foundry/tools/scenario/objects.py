@@ -1,6 +1,7 @@
 """Scenario Object export, refresh and child-scenario selection."""
 from collections import Counter, defaultdict
 from dataclasses import replace
+from functools import lru_cache
 from pathlib import Path
 from math import pi
 from types import SimpleNamespace
@@ -118,7 +119,8 @@ def object_placement(ob, game, scenario, *, names=None):
         parent_name=parent_name, editor_folder=nwo.scenario_editor_folder,
         identifier=ObjectIdentifier.decode(getattr(nwo, 'scenario_object_identifier', '')) if game != 'halo1' else None,
         source_scenario=getattr(nwo, 'scenario_object_source_scenario', ''),
-        node_orientations=staged(nwo) if game == 'reach' else None)
+        node_orientations=staged(nwo) if game == 'reach' else None,
+        map_variant_parent=nwo.scenario_map_variant_parent if game == 'reach' and nwo.is_property_set('scenario_map_variant_parent') else None)
 
 
 def _clear_missing_device_groups(scenario, placements, warnings):
@@ -207,6 +209,10 @@ def apply_object_properties(nwo, point, game):
     nwo.scenario_object_type = point.block
     nwo.marker_game_instance_tag_name = point.definition
     nwo.scenario_object_unique_name = point.unique_name
+    if game == 'reach' and point.map_variant_parent is not None:
+        nwo.scenario_map_variant_parent = point.map_variant_parent
+    elif nwo.is_property_set('scenario_map_variant_parent'):
+        nwo.property_unset('scenario_map_variant_parent')
     _remember_scenario_object_name(nwo, point)
     nwo.scenario_object_identifier = point.identifier.encode() if point.identifier is not None else ''
     nwo.scenario_object_source_scenario = point.source_scenario if point.identifier is not None else ''
@@ -352,7 +358,7 @@ def refresh_scenario_objects(context, *, scenario_path=None, tags_root=None, gam
     scoped = scenario_path is not None and game == 'reach'
     tags_root = Path(tags_root or utils.get_tags_path()).resolve()
     scenario_path = (tags_root / (scenario_path or utils.get_asset_tag('.scenario', True))).resolve()
-    from .object_collections import ObjectCollections, PATH, ROOT, SOURCE, source_key
+    from .object_collections import ObjectCollections, PATH, ROOT, SOURCE, source_key, legacy_projects, belongs_to_project
     # Read everything before deleting any Blender placement. A broken tag leaves the scene intact.
     records = []
     visited = set()
@@ -379,7 +385,7 @@ def refresh_scenario_objects(context, *, scenario_path=None, tags_root=None, gam
                 from ...tags.scenario_resource_layout import object_layout
                 baselines[str(full_path).casefold()] = dict(revision=scenario_object_edits.revision(scenario),
                     baseline=sorted({point.identifier.encode() for point, _, _ in placements if point.identifier}),
-                    layout=object_layout(scenario))
+                    layout=object_layout(scenario), project_scoped=True)
                 if full_path == scenario_path:
                     group_snapshot = scenario_devices.snapshot(scenario), scenario_devices.revision(scenario)
             if merge is None and supports_child_scenarios(game):
@@ -391,12 +397,15 @@ def refresh_scenario_objects(context, *, scenario_path=None, tags_root=None, gam
     with read_only_tags():
         read(scenario_path)
     sources = {source_key(path.relative_to(tags_root)) for path in visited}
+    legacy_sources = legacy_projects(context.scene)
+    foreign = {ob for c in context.scene.collection.children_recursive if scoped and c.get(ROOT)
+               and not belongs_to_project(c, tags_root, legacy_sources) for ob in c.all_objects}
     def belongs(ob):
         if ob.type != 'EMPTY' or ob.nwo.marker_type != SCENARIO_OBJECT:
             return False
         if not scoped:
             return True
-        return (source_key(ob.nwo.scenario_object_source_scenario) in sources
+        return (ob not in foreign and source_key(ob.nwo.scenario_object_source_scenario) in sources
                 and not ob.nwo.get('runtime_read_only') and not ob.nwo.get('live_drop_kept'))
     old = {ob for ob in context.scene.objects if belongs(ob)}
     # Collection instances are also placements even when their source objects are not linked to the scene.
@@ -418,7 +427,7 @@ def refresh_scenario_objects(context, *, scenario_path=None, tags_root=None, gam
             point.identifier.encode() for point, _, _ in placements if point.identifier is not None})
     old_collections = [collection for collection in context.scene.collection.children_recursive
                        if collection.get('nwo_scenario_object_placements')
-                       and (not scoped or collection.get(SOURCE) in sources)]
+                       and (not scoped or collection.get(SOURCE) in sources and belongs_to_project(collection, tags_root, legacy_sources))]
     if scoped:
         shared = {collection for scene in bpy.data.scenes if scene != context.scene
                   for collection in scene.collection.children_recursive}
@@ -443,7 +452,7 @@ def refresh_scenario_objects(context, *, scenario_path=None, tags_root=None, gam
                 else:
                     owner = source_key(source)
                 categories[owner].add(point.block)
-        hierarchies = {owner: ObjectCollections(context.scene, source=owners[owner], created=prepared.collections,
+        hierarchies = {owner: ObjectCollections(context.scene, source=owners[owner], tags_root=tags_root, created=prepared.collections,
                        reuse=scoped, record=prepared.set, blocks=blocks) for owner, blocks in categories.items()}
         for child_name, placements in records:
             named = {}
@@ -599,6 +608,8 @@ class NWO_OT_RefreshScenarioObjects(bpy.types.Operator):
                 if self.scenario:
                     args = dict(scenario_path=path, tags_root=root, game='reach')
             placements = refresh_scenario_objects(context, **args)
+            from . import multiplayer_placements
+            multiplayer_placements.clear_preview()
             if self.scenario or utils.get_game() == 'reach':
                 save_history.forget_external(context.scene, path)
         except Exception as exc:
@@ -610,13 +621,77 @@ class NWO_OT_RefreshScenarioObjects(bpy.types.Operator):
 
 _child_items = []
 _airprobe_items = []
+_airprobe_numbers = {}
+
+
+@lru_cache(maxsize=None)
+def placement_probe_property(game, block):
+    return next((field.property_name() for field in object_fields(game, block)
+                 if field.path[-1] == 'light airprobe name'), None)
+
+
+def placement_probe_source(context):
+    from . import placement_tools, workspaces
+    from .object_collections import foreign_objects
+
+    root = Path(utils.get_tags_path()).resolve()
+    ob = context.object
+    game = utils.get_project().game
+    if ob is None or ob.nwo.marker_type != SCENARIO_OBJECT or ob.nwo.get('runtime_read_only'):
+        raise ValueError('Select a scenario placement to assign its lighting.')
+    source = None
+    if game == 'reach':
+        if ob in foreign_objects(context.scene, root):
+            raise ValueError('This placement belongs to another project.')
+        owner = ob.nwo.scenario_object_source_scenario
+        if workspaces.mode(context.workspace) == 'OBJECTS':
+            path, _ = placement_tools.scenario_path(context)
+            if owner and root / owner != path and not workspaces.editing_source(context.workspace, root / owner, children=True):
+                raise ValueError('The selected placement belongs to another scenario.')
+            source = path
+        elif owner:
+            source = owner
+    if not source:
+        source = utils.get_asset_tag('.scenario', True)
+    if not source:
+        raise ValueError('Choose the scenario for this placement first.')
+    path = (root / source).resolve()
+    if not path.is_relative_to(root) or path.suffix.lower() != '.scenario' or not path.is_file():
+        raise ValueError('The placement’s scenario is unavailable in this project.')
+    return path, root, game
+
+
+def placement_probe_names(context, path, root, game):
+    if game == 'reach':
+        from . import airprobes
+        collection = airprobes.collection_for(context.scene, path)
+        if collection is not None:
+            return {ob.nwo_airprobe.name for ob in collection.objects
+                    if ob.type == 'EMPTY' and ob.nwo.marker_type == airprobes.tags.MARKER and ob.nwo_airprobe.name}
+        with airprobes.source_document(context.scene, path, root) as doc:
+            return {name for row in doc.block(doc.tag.root(), 'airprobes') if (name := doc.value(row, 'airprobe name'))}
+    with read_only_tags(), ScenarioDocument(path, tags_root=root, game=game, must_exist=True) as doc:
+        field = doc.tag.root().field('airprobes')
+        if field is None:
+            return set()
+        return {name for row in field.as_block() if (name := doc.value(row, 'airprobe name'))}
 
 
 class NWO_OT_GetScenarioAirprobes(bpy.types.Operator):
     bl_idname = 'nwo.get_scenario_airprobes'
     bl_label = 'Scenario Airprobes'
-    bl_description = 'Select a light airprobe from the asset scenario'
+    bl_description = 'Choose a named lighting probe for this placement'
     bl_options = {'UNDO'}
+    bl_property = 'airprobe'
+
+    create: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    new_name: bpy.props.StringProperty(name='New Airprobe Name', options={'SKIP_SAVE'})
+
+    @classmethod
+    def description(cls, context, properties):
+        if properties.create:
+            return 'Create a named airprobe at the placement origin and assign it to this object'
+        return cls.bl_description
 
     @classmethod
     def poll(cls, context):
@@ -624,31 +699,74 @@ class NWO_OT_GetScenarioAirprobes(bpy.types.Operator):
 
     def items(self, context):
         global _airprobe_items
-        if not utils.current_project_valid():
-            _airprobe_items = [('', 'None', 'Use automatic lighting')]
+        if context is None:
             return _airprobe_items
-        names = []
-        project = utils.get_project()
-        path = utils.get_asset_tag('.scenario', True)
-        if project and path and (Path(utils.get_tags_path()) / path).is_file():
-            with read_only_tags(), ScenarioDocument(path, tags_root=utils.get_tags_path(),
-                    game=project.game, must_exist=True) as scenario:
-                block = scenario.tag.root().field('airprobes')
-                if block is not None:
-                    names = sorted({str(scenario.value(row, 'airprobe name')) for row in block.as_block()
-                                    if scenario.value(row, 'airprobe name')})
-        _airprobe_items = [('', 'None', 'Use automatic lighting')] + [(name, name, '') for name in names]
+        names = getattr(self, 'choices', None)
+        if names is None:
+            try:
+                names = placement_probe_names(context, *placement_probe_source(context)) if utils.current_project_valid() else ()
+            except (OSError, RuntimeError, ValueError):
+                names = ()
+        automatic = 'AUTOMATIC'
+        while automatic in names:
+            automatic += '_'
+        _airprobe_items = [(automatic, 'Automatic Lighting', 'Clear the named lighting assignment', 0)]
+        for name in sorted(names, key=str.casefold):
+            number = _airprobe_numbers.setdefault(name, len(_airprobe_numbers) + 1)
+            _airprobe_items.append((name, name, '', number))
         return _airprobe_items
 
-    airprobe: bpy.props.EnumProperty(name='Light Airprobe', items=items)
+    airprobe: bpy.props.EnumProperty(name='Light Airprobe', items=items, options={'SKIP_SAVE'})
+
+    def invoke(self, context, event):
+        try:
+            source = placement_probe_source(context)
+            self.opened = (context.scene.session_uid, context.object.session_uid, source)
+            self.choices = placement_probe_names(context, *source)
+            if self.create:
+                base = _imported_scenario_object_name(context.object) + '_probe'
+                name, suffix = base, 2
+                existing = {choice.casefold() for choice in self.choices}
+                while name.casefold() in existing:
+                    name = f'{base}_{suffix}'
+                    suffix += 1
+                self.new_name = name
+                return context.window_manager.invoke_props_dialog(self)
+            context.window_manager.invoke_search_popup(self)
+            return {'RUNNING_MODAL'}
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+
+    def draw(self, context):
+        self.layout.prop(self, 'new_name')
 
     def execute(self, context):
         if not utils.require_project(self):
             return {'CANCELLED'}
-        nwo = context.object.nwo
-        for field in object_fields(utils.get_project().game, nwo.scenario_object_type):
-            if field.path[-1] == 'light airprobe name':
-                setattr(nwo, field.property_name(), self.airprobe)
+        try:
+            source = placement_probe_source(context)
+            ob = context.object
+            if hasattr(self, 'opened') and self.opened != (context.scene.session_uid, ob.session_uid, source):
+                raise ValueError('The scenario or placement changed. Open the airprobe picker again.')
+            path, root, game = source
+            prop = placement_probe_property(game, ob.nwo.scenario_object_type)
+            if prop is None or not ob.is_editable:
+                raise ValueError('This placement cannot be assigned a lighting probe.')
+            if self.create:
+                from . import airprobes, placement_tools
+                if not placement_tools.can_edit(context):
+                    raise ValueError('Open Halo Scenario Objects to create a placement airprobe.')
+                airprobes.create_for_placement(context, path, root, ob, prop, self.new_name)
+            else:
+                automatic = self.properties.get('airprobe', 0) == 0
+                name = '' if automatic else self.airprobe
+                if not automatic and name not in placement_probe_names(context, *source):
+                    raise ValueError('This airprobe is no longer available.')
+                setattr(ob.nwo, prop, name)
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
         return {'FINISHED'}
 
 
@@ -717,6 +835,7 @@ def _expandable_box(layout, nwo, path, title):
 
 def draw_scenario_object(layout, nwo, game):
     from .object_authoring import draw as draw_authoring
+    from . import multiplayer_placements
     draw_authoring(layout, bpy.context)
     if game == 'reach':
         from .object_authoring import controller
@@ -748,8 +867,18 @@ def draw_scenario_object(layout, nwo, game):
         heading = ' / '.join(name.replace('_', ' ').removesuffix(' data').title() for name in field.path[:-1]) or 'Placement'
         if path not in groups:
             groups[path] = _expandable_box(layout, nwo, path, heading)
+            if groups[path] is not None and game == 'reach' and path == multiplayer_placements.forge.GROUP:
+                multiplayer_placements.draw_parent(groups[path], nwo)
         box = groups[path]
         if box is None:
+            continue
+        if game == 'reach' and path == multiplayer_placements.GROUP and field.path[-1] in multiplayer_placements.BOUNDARY_FIELDS:
+            if field.path[-1] == multiplayer_placements.SHAPE:
+                multiplayer_placements.draw_boundary(box, nwo)
+                if can_edit(bpy.context) and bpy.context.active_object == nwo.id_data:
+                    copy = box.row()
+                    copy.operator_context = 'INVOKE_DEFAULT'
+                    copy.operator('nwo.copy_multiplayer_placement', text='Copy Settings to Selected…', icon='COPYDOWN')
             continue
         if field.kind.endswith('_flags'):
             flags = _expandable_box(box, nwo, field.path, field.path[-1].title())
@@ -764,7 +893,21 @@ def draw_scenario_object(layout, nwo, game):
                 from .devices import draw_assignment
                 if draw_assignment(row, bpy.context, nwo, field): continue
             row.prop(nwo, field.property_name())
-            if field.path[-1] == 'variant name' and bpy.ops.nwo.get_model_variants.poll():
+            if game == 'reach' and path == multiplayer_placements.forge.GROUP and field.path[-1] in {'parent marker', 'connection marker'}:
+                picker = row.row(align=True)
+                picker.enabled = (bpy.context.active_object == nwo.id_data and (field.path[-1] == 'connection marker'
+                                  or bool(nwo.scenario_map_variant_parent) or not nwo.is_property_set('scenario_map_variant_parent')))
+                picker.operator_context = 'INVOKE_DEFAULT'
+                op = picker.operator('nwo.pick_attachment_marker', text='', icon='VIEWZOOM')
+                op.map_variant = True
+                op.field = field.path[-1]
+            elif field.path[-1] == 'variant name' and bpy.ops.nwo.get_model_variants.poll():
                 row.operator_menu_enum('nwo.get_model_variants', 'variant', text='', icon='DOWNARROW_HLT')
             elif field.path[-1] == 'light airprobe name':
-                row.operator_menu_enum('nwo.get_scenario_airprobes', 'airprobe', text='', icon='DOWNARROW_HLT')
+                if game == 'reach':
+                    row.operator_context = 'INVOKE_DEFAULT'
+                    row.operator('nwo.get_scenario_airprobes', text='', icon='VIEWZOOM')
+                    if can_edit(bpy.context):
+                        row.operator('nwo.get_scenario_airprobes', text='', icon='ADD').create = True
+                else:
+                    row.operator_menu_enum('nwo.get_scenario_airprobes', 'airprobe', text='', icon='DOWNARROW_HLT')

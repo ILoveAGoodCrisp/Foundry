@@ -39,6 +39,7 @@ class Build:
     covered_areas: tuple[tuple[int, int], ...] = ()
     requested_bsp_mask: int = 0
     all_bsps: bool = False
+    rail_links: int | None = None
 
 
 def inputs(document, *, scoped=False):
@@ -281,6 +282,17 @@ def pack(document, *, full):
     return generated.write_to_bytes()
 
 
+def link_counts(document, bsp_mask):
+    jump_links = rail_links = 0
+    for i, bsp in enumerate(block(document.tag.root(), PATH_DATA)):
+        if not bsp_mask or in_scope(i, bsp_mask):
+            for hint in block(bsp, 'pathfinding hints'):
+                kind = value(hint, 'hint type')
+                jump_links += kind in ('jump link', 'vault link')
+                rail_links += kind == 'rail link'
+    return jump_links, rail_links
+
+
 def stage(document, build):
     if build is None:
         return False
@@ -293,6 +305,8 @@ def stage(document, build):
         sectors, unresolved = merge_generated(document, generated, build.bsp_mask, all_bsps=build.all_bsps)
         if (sectors, unresolved) != (build.count, build.unresolved):
             raise ValueError('The staged navigation data is incomplete. Rebuild again.')
+        if build.rail_links is not None and link_counts(document, build.bsp_mask) != (build.jump_links, build.rail_links):
+            raise ValueError('The staged navigation links changed. Rebuild AI Navigation again.')
     else:
         apply_attachments(document, generated, build.area)
     return True
@@ -322,13 +336,11 @@ def prepare(path, tags_root, expected_revision, scratch, generate, *, bsp_mask=0
             checkpoint(tags_root, checks)
             with ScenarioDocument(scratch, tags_root=tags_root, game='reach', must_exist=True) as generated:
                 sectors, unbound = merge_generated(original, generated, bsp_mask, all_bsps=all_bsps)
-            jump_links = sum(value(hint, 'hint type') in ('jump link', 'vault link')
-                             for i, bsp in enumerate(block(original.tag.root(), PATH_DATA))
-                             if not bsp_mask or in_scope(i, bsp_mask) for hint in block(bsp, 'pathfinding hints'))
+            jump_links, rail_links = link_counts(original, bsp_mask)
             covered = tuple((zi, ai) for zi, zone in enumerate(block(original.tag.root(), 'zones'))
                             for ai, area in enumerate(block(zone, 'areas')) if in_scope(value(area, 'bsp index'), bsp_mask))
             return Build(stamp, source_inputs, checks, pack(original, full=True), sectors, unbound,
                          jump_links=jump_links, bsp_mask=bsp_mask, covered_areas=covered,
-                         requested_bsp_mask=requested, all_bsps=all_bsps)
+                         requested_bsp_mask=requested, all_bsps=all_bsps, rail_links=rail_links)
         finally:
             scratch.unlink(missing_ok=True)

@@ -81,7 +81,7 @@ class Airprobes(Memory):
         finally:
             arena.close(deadline)
 
-    def apply(self, edit, deadline):
+    def apply(self, edit, deadline, *, live_placements=None):
         self.check()
         previous = self.current
         if edit.before not in self.baselines and edit.before != previous:
@@ -103,7 +103,7 @@ class Airprobes(Memory):
             raise PendingEdit('Save Scenario Tag and reload Live View to apply this airprobe name.')
         if {p.name for p in previous} - {p.name for p in desired}:
             with read_only_tags(), ScenarioDocument(self.path, tags_root=self.tags_root, game='reach', must_exist=True) as document:
-                tags.check_named_users(document, tags.Edit(previous, desired), {})
+                tags.check_named_users(document, tags.Edit(previous, desired), {}, live_placements=live_placements)
         self.staging.intern(names, deadline)
         pointers, guards = self.block(self.header, STRIDE, LIMIT)
         if len(pointers) != len(previous):

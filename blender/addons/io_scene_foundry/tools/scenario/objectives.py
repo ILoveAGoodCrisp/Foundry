@@ -13,7 +13,8 @@ from ...coordinate_system import CoordinateSystem, axis_rotation
 from ...tags import scenario_objectives
 from ...tags import scenario_objective_edits as edits
 from . import ai, clusters, jump_hints, objective_authoring, objective_behaviour, objective_draft, objective_live, objective_overlay, trigger_volumes, navigation, navigation_edit, navigation_playtest, navigation_rebuild, workspaces
-from . import script_points, mission, players, patrols, air_hints, cues
+from . import script_points, mission, players, patrols, air_hints, cues, multiplayer_placements
+from . import task_directions
 
 
 WORKSPACE = workspaces.WORKSPACE
@@ -23,6 +24,8 @@ _objective_cache = {}
 _overlay = objective_overlay.Overlay()
 _navigation_overlay = objective_overlay.Overlay()
 _reference_overlay = objective_overlay.Overlay()
+_saved_projections = {}
+_pending_projections = {}
 _active_point_overlay = objective_overlay.Overlay()
 _navigation_cache = {}
 _preview_cache = {}
@@ -200,51 +203,153 @@ class ReferenceOverlay:
     areas: tuple
     unassigned: tuple
     visible: tuple
+    directions: tuple = ()
+    direction_index: int = -1
+    spatial_frames: tuple = ()
 
     def frames(self):
-        return navigation.frame_dependencies(self.areas, self.unassigned, outlines=self.visible[0],
-                                             points=any(self.visible[1:]))
+        area_frames = navigation.frame_dependencies(self.areas, self.unassigned, outlines=self.visible[0],
+                                                   points=any(self.visible[1:]))
+        direction_frames = (point[1] for point in self.directions if point is not None and point[1] is not None)
+        return tuple(dict.fromkeys((*area_frames, *direction_frames, *self.spatial_frames)))
 
 
 def reference_overlay(context):
     mode = workspaces.mode(context.workspace)
-    if mode not in {'AI', 'OBJECTIVES'} or (state := browser(context)) is None:
+    if mode == 'MISSION':
+        from . import performance_viewport
+        return performance_viewport.reference_overlay(context)
+    if (mode not in {'AI', 'OBJECTIVES'} or (state := browser(context)) is None
+            or not workspaces.editing_source(context.workspace, state.source)):
         return None
     prefix = state.scene.session_uid, state.source, mode, id(_catalog)
-    if mode == 'AI' and state.show_navigation:
-        visible = state.navigation_boundaries, state.navigation_points, state.navigation_unbound
+    if mode == 'AI':
+        visible = (state.navigation_boundaries, state.navigation_points, state.navigation_unbound) if state.show_navigation else (False,) * 3
+        areas = unassigned = hint_frames = ()
+        key = hint_key = well_key = None
+        active = jump_hints.jump_hint_frames.active_overlay(context)
+        if active and active[0].source == state.source:
+            _, ob, hint = active
+            hint_frames = tuple(frame for frame in jump_hints.jump_hint_frames.records(hint) if frame is not None)
+            hint_key = ob.session_uid, hint
+        hint_draft = jump_hints.draft_for(context.scene)
+        if hint_draft and hint_draft.source == state.source:
+            well = jump_hints.well_hints.active_guide(hint_draft)
+            if well and well.frames:
+                hint_frames += well.frames
+                well_key = well
         if any(visible):
             key, selected = navigation_selection(state, for_overlay=True)
-            return ReferenceOverlay((*prefix, key, visible), state.source, selected.areas, selected.framed_unassigned, visible)
+            areas, unassigned = selected.areas, selected.framed_unassigned
+        if any(visible) or hint_frames:
+            return ReferenceOverlay((*prefix, key, visible, hint_key, well_key), state.source, areas, unassigned, visible,
+                                    spatial_frames=hint_frames)
     if mode == 'OBJECTIVES' and (selected := task(state)) is not None:
         visible = state.show_areas, state.show_firing_points, False
-        if any(visible):
+        directions = ()
+        direction_index = -1
+        if state.inspector == 'DIRECTION' and (draft := selected_draft(context)) is not None:
+            directions = task_directions.preview_points(draft.directions, _catalog.frames)
+            direction_index = draft.direction_index
+        if any(visible) or directions:
             catalog = navigation_catalog(state)
-            key = id(catalog), selected.areas
-            return ReferenceOverlay((*prefix, key, visible), state.source, objective_overlay.selected_areas(catalog, selected), (), visible)
+            key = id(catalog), selected.areas, directions
+            return ReferenceOverlay((*prefix, key, visible), state.source, objective_overlay.selected_areas(catalog, selected),
+                                    (), visible, directions, direction_index)
 
 
-def reference_projection(context, overlay):
+def load_saved_projection(scene, key, draft_for, requested_frames):
+    from . import ai_frame_preview, save_history, script_point_frames
+    draft = draft_for(scene)
+    if (not draft or (draft.source, draft.tags_root) != key[:2]
+            or (save_history.epoch(scene, draft.source), ai_frame_preview.pose_stamp(scene)) != key[3]):
+        return None
+    try:
+        poses = script_point_frames.saved_poses(draft, requested_frames())
+    except (ImportError, OSError, RuntimeError, ValueError):
+        poses = {}
+    if len(_saved_projections) >= 8:
+        _saved_projections.pop(next(iter(_saved_projections)))
+    result = (object(), poses) if poses else None
+    _saved_projections[key] = result
+    return result
+
+
+def refresh_saved_projections():
+    requests = tuple(_pending_projections.values())
+    _pending_projections.clear()
+    scenes = {scene.session_uid: scene for scene in bpy.data.scenes}
+    for uid, key, draft_for, requested_frames in requests:
+        if uid in scenes and key not in _saved_projections:
+            load_saved_projection(scenes[uid], key, draft_for, requested_frames)
+    for window in bpy.context.window_manager.windows:
+        for area in window.screen.areas:
+            if area.type == 'VIEW_3D':
+                area.tag_redraw()
+
+
+def clear_saved_projections():
+    _saved_projections.clear()
+    _pending_projections.clear()
+    if bpy.app.timers.is_registered(refresh_saved_projections):
+        bpy.app.timers.unregister(refresh_saved_projections)
+
+
+def reference_projection(context, overlay, *, defer=False):
     from .. import game_view
+    if overlay is None:
+        return None
     live = game_view._live
-    controller = getattr(live, 'sapien_sync', None)
-    if (overlay is not None and controller is not None and live.scene == context.scene
-            and live.window == context.window and not (live.suspended or controller.failed or controller.closed)):
-        return controller.navigation.projection(overlay.key)
+    if live is not None and live.scene == context.scene:
+        controller = getattr(live, 'sapien_sync', None)
+        if controller and live.window == context.window and not (live.suspended or controller.failed or controller.closed):
+            return controller.navigation.projection(overlay.key)
+        return None
+    draft_for = objective_frame_draft if overlay.directions else navigation_edit.draft_for
+    draft = draft_for(context.scene)
+    if not draft or draft.source != overlay.source:
+        return None
+    return saved_projection(context, draft, draft_for, overlay.key, overlay.frames, defer=defer)
 
 
-def draw_reference_overlay(context, mode, coordinates, *, xray):
+def objective_frame_draft(scene):
+    return scene.nwo_objective_draft
+
+
+def saved_projection(context, draft, draft_for, selection, requested_frames, *, defer):
+    from . import ai_frame_preview, save_history
+    key = (draft.source, draft.tags_root, context.scene.session_uid,
+           (save_history.epoch(context.scene, draft.source), ai_frame_preview.pose_stamp(context.scene)),
+           draft_for, selection)
+    if key in _saved_projections:
+        return _saved_projections[key]
+    if defer:
+        # The viewport may redraw several times while the user changes areas.
+        # Read the latest selection's model poses outside the draw callback.
+        _pending_projections[context.window.as_pointer(), draft_for] = (
+            context.scene.session_uid, key, draft_for, requested_frames)
+        if not bpy.app.timers.is_registered(refresh_saved_projections):
+            bpy.app.timers.register(refresh_saved_projections)
+        return None
+    return load_saved_projection(context.scene, key, draft_for, requested_frames)
+
+
+def draw_reference_overlay(context, mode, coordinates, *, xray, direction_xray=False):
     overlay = reference_overlay(context)
-    projection = reference_projection(context, overlay)
-    if not projection:
+    if overlay is None:
         return
-    revision, transforms = projection
-    colours = (navigation.COLOURS[1:] if mode == 'AI'
-               else (objective_overlay.AREA_COLOUR, objective_overlay.POINT_COLOUR, navigation.UNBOUND_COLOUR))
-    widths = (1.8, 1.4, 2.4) if mode == 'AI' else (2.6, 1.8, 2.4)
-    _reference_overlay.draw_geometry((overlay.key, revision, coordinates),
-        lambda: navigation.projected_vertices(overlay.areas, overlay.unassigned, transforms, coordinates),
-        overlay.visible, colours, widths, xray=xray)
+    projection = reference_projection(context, overlay, defer=True)
+    revision, transforms = projection or (None, {})
+    if projection and any(overlay.visible):
+        colours = (navigation.COLOURS[1:] if mode == 'AI'
+                   else (objective_overlay.AREA_COLOUR, objective_overlay.POINT_COLOUR, navigation.UNBOUND_COLOUR))
+        widths = (1.8, 1.4, 2.4) if mode == 'AI' else (2.6, 1.8, 2.4)
+        _reference_overlay.draw_geometry((overlay.key, revision, coordinates),
+            lambda: navigation.projected_vertices(overlay.areas, overlay.unassigned, transforms, coordinates),
+            overlay.visible, colours, widths, xray=xray)
+    if overlay.directions:
+        task_directions.draw_overlay((overlay.key, revision), overlay.directions, transforms, coordinates,
+                                     overlay.direction_index, xray=direction_xray)
 
 
 def accept_saved(context, path, saved_objectives, saved_navigation, ground_status=None, saved_ai=None):
@@ -265,7 +370,9 @@ def accept_saved(context, path, saved_objectives, saved_navigation, ground_statu
             name = squad['fields']['name']
             if name:
                 targets.append(('SQUAD', name))
-                targets.extend(('POINT', name + '/' + p['fields']['name']) for p in squad['points'] if p['fields']['name'])
+                for kind, field in (('POINT', 'points'), ('FORMATION', 'formations')):
+                    targets.extend((kind, name + '/' + p['fields']['name'])
+                                   for p in squad.get(field, ()) if p['fields']['name'])
         _catalog = replace(_catalog, squad_groups=tuple(g['name'] for g in data['groups']), placement_targets=tuple(targets),
                            squads=tuple(s['fields']['name'] for s in data['squads']))
     navigation_playtest.note_saved(state)
@@ -515,6 +622,7 @@ def active_points_changed(*_):
 
 @persistent
 def update_active_points(scene, depsgraph):
+    multiplayer_placements.collections_changed(depsgraph)
     if _active_point_overlay.key is None:
         return
     draft = navigation_edit.draft_for(scene)
@@ -532,11 +640,14 @@ def draw_overlay():
     context = bpy.context
     if not context.space_data.overlay.show_overlays:
         return
+    mode = workspaces.mode(context.workspace)
+    if mode == 'OBJECTS':
+        multiplayer_placements.draw_overlay(context)
+        return
     state = browser(context)
-    if state is None:
+    if state is None or not workspaces.editing_source(context.workspace, state.source):
         return
     coordinates = CoordinateSystem.from_scene(context.scene.nwo)
-    mode = workspaces.mode(context.workspace)
     if mode == 'DRESSING':
         from . import lights
         lights.draw_overlay(context)
@@ -561,7 +672,8 @@ def draw_overlay():
     if selected is not None:
         _overlay.draw(navigation_catalog(state), selected, coordinates, state.show_areas, state.show_firing_points)
     if mode in {'AI', 'OBJECTIVES'}:
-        draw_reference_overlay(context, mode, coordinates, xray=mode == 'OBJECTIVES' or state.navigation_xray)
+        draw_reference_overlay(context, mode, coordinates, xray=mode == 'OBJECTIVES' or state.navigation_xray,
+                               direction_xray=state.direction_xray)
 
 
 def frame_task(context, screen):
@@ -783,7 +895,8 @@ class NWO_ObjectiveBrowser(bpy.types.PropertyGroup):
     task_query: bpy.props.StringProperty(name='Search Tasks', update=redraw)
     inspector: bpy.props.EnumProperty(name='Inspector', items=(('TASK', 'Task', 'Behaviour and limits'),
         ('AREAS', 'Areas', 'Assign zones and areas'), ('CONDITIONS', 'Scripts', 'Bind compiled scripts and inspect conditions'),
-        ('BEHAVIOUR', 'Behaviour', 'Follow settings, inhibitors and dialogue'), ('LIVE', 'Live', 'Inspect the task in the running game')),
+        ('BEHAVIOUR', 'Behaviour', 'Follow settings, inhibitors and dialogue'), ('LIVE', 'Live', 'Inspect the task in the running game'),
+        ('DIRECTION', 'Direction', 'Edit the ordered points that define the task direction')),
         default='TASK', update=redraw)
     objective_settings: bpy.props.BoolProperty(name='Objective Settings', update=redraw)
     advanced: bpy.props.BoolProperty(name='Advanced Behaviour', update=redraw)
@@ -793,6 +906,7 @@ class NWO_ObjectiveBrowser(bpy.types.PropertyGroup):
                                       default=True, update=redraw)
     show_firing_points: bpy.props.BoolProperty(name='Firing Points', description='Show firing points in amber',
                                               default=True, update=redraw)
+    direction_xray: bpy.props.BoolProperty(name='In Front', description='Show the task direction through geometry', update=redraw)
 
 
 class NWO_OT_ScenarioEditing(bpy.types.Operator):
@@ -801,12 +915,19 @@ class NWO_OT_ScenarioEditing(bpy.types.Operator):
     bl_description = 'Open a dedicated workspace for this Reach scenario'
     bl_options = {'UNDO'}
     scenario: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    placement_identifier: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    script_point_set: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    script_point: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
     mode: bpy.props.EnumProperty(items=workspaces.MODES, default='OBJECTIVES', options={'SKIP_SAVE'})
     reload: bpy.props.BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
     discard: bpy.props.BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
 
     @classmethod
     def description(cls, context, properties):
+        if properties.placement_identifier:
+            return 'Open Halo Scenario Objects and select the placement used for this baked probe'
+        if properties.script_point_set:
+            return 'Open the referenced script point or set in Halo Mission Editing'
         if properties.reload:
             return 'Reload the selected scenario in this workspace'
         return next(description for mode, _, description in workspaces.MODES if mode == properties.mode)
@@ -819,7 +940,7 @@ class NWO_OT_ScenarioEditing(bpy.types.Operator):
         return self.mode if self.properties.is_property_set('mode') else workspaces.mode(context.workspace) or self.mode
 
     def invoke(self, context, event):
-        from . import cubemaps, decals, decorators, flocks, neuticles, lights, mission_dialogue, named_locations, performances, scavenger, skies, spawn_settings, titles
+        from . import cubemaps, decals, decorators, flocks, neuticles, lights, mission_dialogue, mission_text, named_locations, performances, scavenger, skies, spawn_settings, titles
         mode = self.workspace_mode(context)
         cluster_mode = mode == 'BSP'
         draft = context.scene.nwo_cluster_draft if cluster_mode else context.scene.nwo_objective_draft
@@ -847,6 +968,7 @@ class NWO_OT_ScenarioEditing(bpy.types.Operator):
                 mode == 'DRESSING' and self.reload and cubemaps.protects(context, path)) or (
                 mode == 'MISSION' and (scavenger.protects(context, path, root, self.reload)
                                        or mission_dialogue.protects(context, path, root, self.reload)
+                                       or mission_text.protects(context, path, root, self.reload)
                                        or titles.protects(context, path, root, self.reload)
                                        or named_locations.protects(context, path, root, self.reload)
                                        or spawn_settings.protects(context, path, root, self.reload)
@@ -880,12 +1002,17 @@ class NWO_OT_ScenarioEditing(bpy.types.Operator):
             path, root = trigger_volumes.source_path(source)
             mode = self.workspace_mode(context)
             departing = workspaces.capture_selection(context.window.view_layer)
+            if mode == 'PLACEMENTS':
+                from . import ai_authoring
+                ai_authoring.check_scenario_switch(context, path, root)
             if mode == 'DRESSING' and self.reload and not self.discard:
                 from . import cubemaps
                 if cubemaps.protects(context, path):
                     raise ValueError('Save cubemap points or confirm discarding the edits before reloading.')
             if mode == 'MISSION' and not self.discard:
-                from . import mission_dialogue, named_locations, performances, scavenger, spawn_settings, titles
+                from . import mission_dialogue, mission_text, named_locations, performances, scavenger, spawn_settings, titles
+                if mission_text.protects(context, path, root, self.reload):
+                    raise ValueError('Save mission objective text or confirm discarding the edits before reloading.')
                 if scavenger.protects(context, path, root, self.reload):
                     raise ValueError('Save scavenger-hunt edits or confirm discarding them before reloading.')
                 if mission_dialogue.protects(context, path, root, self.reload):
@@ -908,6 +1035,14 @@ class NWO_OT_ScenarioEditing(bpy.types.Operator):
                 if self.reload or state is None or Path(state.source) != path:
                     load_browser(context, path, root, reload=self.reload, discard=self.discard)
             workspaces.load_content(context, mode, str(path), reload=self.reload, discard=self.discard)
+            selected = None
+            if mode == 'OBJECTS' and self.placement_identifier:
+                from .object_edits import find_placement
+                selected = find_placement(context.scene, path, root, self.placement_identifier)
+                if selected.hide_select or selected.hide_viewport or selected.hide_get():
+                    raise ValueError(f'Enable viewport selection and visibility for {selected.name} before editing it.')
+            elif mode == 'MISSION' and self.script_point_set:
+                selected = script_points.open_use(context, path, root, self.script_point_set, self.script_point)
             workspace = next((ws for ws in bpy.data.workspaces if workspaces.mode(ws) == mode), None)
             if workspace is None:
                 template = Path(__file__).resolve().parents[2] / 'blends' / 'foundry_ui.blend'
@@ -939,7 +1074,12 @@ class NWO_OT_ScenarioEditing(bpy.types.Operator):
             if mode == 'TRIGGERS':
                 refresh_triggers(context)
             workspaces.remember_origin(context.window, context.workspace)
-            workspaces.switch_workspace(context.window, workspace, departing=departing)
+            if selected is not None and mode == 'OBJECTS':
+                filters = workspace.nwo_scenario_object_visibility
+                category = selected.nwo.scenario_object_type.replace(' ', '_')
+                if not getattr(filters, category):
+                    setattr(filters, category, True)
+            workspaces.switch_workspace(context.window, workspace, departing=departing, select=selected)
         except (OSError, ValueError, RuntimeError, AttributeError) as exc:
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
@@ -1306,7 +1446,7 @@ class NWO_PT_ScenarioObjectives(bpy.types.Panel):
             source = draft.source or context.workspace.get(WORKSPACE_SOURCE)
             if source:
                 layout.operator('nwo.scenario_editing', text=f'Open {Path(source).name}', icon='FILE_FOLDER').scenario = source
-                reload = layout.operator('nwo.scenario_editing', text='Reload Objectives from Tag', icon='FILE_REFRESH')
+                reload = layout.operator('nwo.scenario_editing', text='Reload from Scenario Tag', icon='FILE_REFRESH')
                 reload.scenario, reload.reload = source, True
             layout.operator('nwo.scenario_editing', text='Load Halo Bridge Scenario', icon='FILE_REFRESH')
             return
@@ -1332,6 +1472,8 @@ class NWO_PT_ScenarioObjectives(bpy.types.Panel):
             return
         if mode == 'PLACEMENTS':
             from . import ai_authoring
+            if _catalog.has_separate_ai_tags:
+                layout.label(text='AI placements use separate scenario resources', icon='LOCKED')
             ai_authoring.draw_actions(layout, context)
             cues.draw_actions(layout,context)
             layout.operator('nwo.import_ai_spawns', icon='IMPORT').scenario = state.source
@@ -1499,6 +1641,10 @@ class NWO_PT_ScenarioTaskInspector(bpy.types.Panel):
             return
         content = layout.column()
         content.enabled = editable(context)
+        if state.inspector == 'DIRECTION':
+            task_directions.draw(content, draft)
+            layout.prop(state, 'direction_xray')
+            return
         if state.inspector == 'BEHAVIOUR':
             objective_behaviour.draw_behaviour(content, context, draft)
             return
@@ -1664,6 +1810,8 @@ class NWO_PT_ScenarioPlacementInspector(bpy.types.Panel):
     def draw(self, context):
         from . import ai_authoring
         ai_authoring.draw_inspector(self.layout, context)
+        if ai_authoring.inspected_spawn(context) is not None:
+            return
         self.layout.separator()
         if ai.NWO_PT_AISpawn.poll(context):
             self.layout.label(text='Starting Point · ' + context.object.name, icon='EMPTY_AXIS')
@@ -1712,6 +1860,7 @@ class NWO_PT_ScenarioObjectInspector(bpy.types.Panel):
 def clear_browser(_=None):
     global _catalog
     _catalog = None
+    clear_saved_projections()
     from . import ai_task_references
     ai_task_references.clear()
     from . import save_history
@@ -1721,8 +1870,10 @@ def clear_browser(_=None):
     _navigation_cache.clear()
     _navigation_overlay.clear()
     _reference_overlay.clear()
+    task_directions.overlay.clear()
     _active_point_overlay.clear()
     jump_hints._overlay.clear()
+    multiplayer_placements.clear_preview()
     from . import decals,decorators,flocks,neuticles,lights,mission_dialogue
     decals._saved.clear(); decals.decode.cache_clear()
     decorators._saved.clear();decorators._ids.clear();decorators._type_files.clear();decorators.decode.cache_clear();decorators._types.cache_clear()
@@ -1745,12 +1896,15 @@ def clear_browser(_=None):
 @persistent
 def after_undo(_=None):
     from . import ai_task_references
+    clear_saved_projections()
+    multiplayer_placements.clear_preview()
     ai_task_references.clear()
     objective_live.clear()
     _objective_cache.clear()
     _navigation_cache.clear()
     _navigation_overlay.clear()
     _reference_overlay.clear()
+    task_directions.overlay.clear()
     _active_point_overlay.clear()
     context = bpy.context
     draft = context.scene.nwo_objective_draft
@@ -1766,7 +1920,7 @@ def after_undo(_=None):
     _overlay.clear()
 
 
-classes = (*navigation_playtest.classes, *objective_authoring.classes, *objective_behaviour.classes, *objective_live.classes, NWO_ObjectiveRow, NWO_ObjectiveAreaChoice, NWO_TriggerChoice, NWO_ObjectiveBrowser, NWO_OT_ScenarioEditing, NWO_OT_FrameObjectiveTask,
+classes = (*navigation_playtest.classes, *objective_authoring.classes, *objective_behaviour.classes, *objective_live.classes, task_directions.NWO_OT_TaskDirectionPoint, NWO_ObjectiveRow, NWO_ObjectiveAreaChoice, NWO_TriggerChoice, NWO_ObjectiveBrowser, NWO_OT_ScenarioEditing, NWO_OT_FrameObjectiveTask,
            NWO_OT_ToggleObjectiveBranch, NWO_UL_ScenarioObjectiveTasks,
            NWO_OT_MoveObjectiveTask, NWO_OT_AssignObjectiveArea, NWO_OT_RemoveObjectiveArea,
            NWO_OT_ObjectiveSquadGroup, NWO_UL_ObjectiveAreas, NWO_OT_FrameAINavigation, NWO_OT_RefreshScenarioTriggers,

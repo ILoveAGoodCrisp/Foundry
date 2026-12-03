@@ -3,11 +3,12 @@ from copy import copy
 from pathlib import Path, PureWindowsPath
 import struct
 
-from .sapien_authoring import Memory, root_layout
+from .sapien_authoring import Memory, root_layout, editor_folder_guards
 from .sapien_objective_tree import Layout, PendingEdit
 from .sapien_script_point_sets import Staging
 from .sapien_palettes import Dependencies
 from .sapien_mission import references
+from .sapien_staging import Arena
 from . import sapien_sync_native as native
 from ..tags import scenario_players as tags
 from ..tags.backend import read_only_tags
@@ -126,6 +127,59 @@ class Players(Memory):
             if datum == 0xffffffff:raise PendingEdit(f'Sapien could not load {path}; the previous profile is unchanged.')
             self.loaded[path] = datum
 
+    def folder_guards(self, desired, doc):
+        return editor_folder_guards(self, doc, desired.folders, tags.assigned_folders(self.current, desired))
+
+    def replace_tables(self, desired, doc, guards, deadline):
+        mapping = tags.profile_map(self.current, desired)
+        script_guards, writes = references(self, (), (), mapping={'PROFILE': mapping},
+                                           types={'PROFILE': tags.TYPE}, labels={'PROFILE': 'starting_profile'})
+        player_guards, player_writes = player_references(self, mapping, deadline)
+        guards = list(dict([*guards, *script_guards, *player_guards]).items())
+        writes.extend(player_writes)
+        self.prepare(desired, deadline)
+
+        layout = root_layout()
+        jobs = []
+        requests = []
+        for name, entries in ((tags.STARTS, desired.starts), (tags.PROFILES, desired.profiles)):
+            offset, stride = layout[name]
+            header = self.root + offset
+            previous = self.process.read(header, 12)
+            jobs.append((name, entries, stride, header, previous))
+            requests.append((len(entries), stride, previous[8:], 256))
+
+        scratch = self.process.sapien_sync_callback + native.SCRATCH + 0x800
+        arena = Arena(self, capacity=len(jobs))
+        try:
+            replacements = arena.allocate_many(requests, deadline)
+            for replacement, (name, entries, stride, header, previous) in zip(replacements, jobs):
+                fields = self.fields(name)
+                for index, (entry, row) in enumerate(zip(entries, block(doc.tag.root(), name))):
+                    address = replacement.address + index * stride
+                    raw = bytearray(self.raw.get(entry.uid, row.raw))
+                    for _, at, size, _ in fields:
+                        raw[at:at + size] = row.raw[at:at + size]
+                    if name == tags.PROFILES:
+                        allocated = self.process.read(address, len(raw))
+                        for _, _, at in tags.REFERENCES.values():
+                            raw[at:at + 16] = allocated[at:at + 16]
+                    arena.write(address, bytes(raw))
+                    if name == tags.PROFILES:
+                        for field, (_, extension, at) in tags.REFERENCES.items():
+                            if path := getattr(entry, field):
+                                group = self.document.api.parse_group_tag('weap' if extension == 'weapon' else 'eqip')
+                                name_bytes = str(PureWindowsPath(path).with_suffix('')).encode('ascii') + b'\0'
+                                self.process.write(scratch, name_bytes)
+                                self.staging.operations([(9, address + at, group, scratch, self.loaded[path])], deadline)
+                writes.append((header, previous, replacement.header))
+
+            native.exchange(self.session, self.expected, guards + arena.guards, writes, deadline)
+            for replacement, (_, _, _, _, previous) in zip(replacements, jobs):
+                arena.published(replacement, previous)
+        finally:
+            arena.close(deadline)
+
     def apply(self, edit, deadline):
         self.check()
         if self.accepted == edit:return ''
@@ -133,14 +187,22 @@ class Players(Memory):
             base = self.baseline(edit)
             doc = copy(self.document)
             doc._tag = doc.api.TagFile.read_from_bytes(self.documents[base.revision])
+            if (edit.after.folders is not None and edit.after.folders != base.folders
+                    and (tags.assigned_folders(edit.before, edit.after) or tags.assigned_folders(self.current, edit.after))):
+                # The object editor may have added and saved folders since this
+                # player baseline. Only refresh the folder table in our scratch tag.
+                with read_only_tags(), ScenarioDocument(self.root_path/self.source, tags_root=self.root_path,
+                                                        game='reach', must_exist=True) as saved:
+                    block(doc.tag.root(), 'editor folders').copy_from(block(saved.tag.root(), 'editor folders'))
             desired = tags.stage(doc, edit).catalog
         except ValueError as exc:raise PendingEdit(str(exc)) from exc
         if (desired.starts, desired.profiles) == (self.current.starts, self.current.profiles):
             self.accepted = edit;return ''
-        guards = list(self.guards)
+        guards = [*self.guards, *self.folder_guards(desired, doc)]
         for uid, raw in self.raw.items():
             address = self.addresses[uid]
-            if self.process.read(address, len(raw)) != raw:raise PendingEdit('Player definitions changed in Sapien. Reload Live View to restore Blender authority.')
+            if self.process.read(address, len(raw)) != raw:
+                raise native.ReloadRequired('Player definitions changed in Sapien. Reload Live View to apply the Blender draft.')
             guards.extend((address+i, raw[i:i+64]) for i in range(0, len(raw), 64))
         structural = ([r.uid for r in desired.starts] != [r.uid for r in self.current.starts]
                       or [r.uid for r in desired.profiles] != [r.uid for r in self.current.profiles]
@@ -156,42 +218,13 @@ class Players(Memory):
                         if raw[i:i+64] != old[i:i+64]:writes.append((self.addresses[entry.uid]+i, old[i:i+64], bytes(raw[i:i+64])))
             if writes:native.exchange(self.session, self.expected, list(dict(guards).items()), writes, deadline)
         else:
-            mapping = tags.profile_map(self.current, desired)
-            more, writes = references(self, (), (), mapping={'PROFILE': mapping}, types={'PROFILE': tags.TYPE}, labels={'PROFILE': 'starting_profile'})
-            guards.extend(more)
-            more, player_writes = player_references(self, mapping, deadline)
-            guards.extend(more);writes.extend(player_writes)
-            self.prepare(desired, deadline)
-            scratch = self.process.sapien_sync_callback + native.SCRATCH
-            jobs = []
-            for i, (name, entries) in enumerate(((tags.STARTS, desired.starts), (tags.PROFILES, desired.profiles))):
-                header = self.root + root_layout()[name][0]
-                old = self.process.read(header, 12);slot = scratch+i*16
-                self.process.write(slot, bytes(8)+old[8:]);jobs.append((name, entries, slot, header, old))
-            try:
-                self.staging.operations([(1, slot, len(entries), 0, 0) for _, entries, slot, _, _ in jobs], deadline)
-                for name, entries, slot, header, old in jobs:
-                    addresses, _ = self.block(slot, root_layout()[name][1], 256)
-                    for entry, row, address in zip(entries, block(doc.tag.root(), name), addresses):
-                        allocated = self.process.read(address, len(row.raw))
-                        raw = bytearray(self.raw.get(entry.uid, row.raw))
-                        for _, at, size, _ in self.fields(name):raw[at:at+size] = row.raw[at:at+size]
-                        if name == tags.PROFILES:
-                            for _, _, at in tags.REFERENCES.values():raw[at:at+16] = allocated[at:at+16]
-                        self.process.write(address, bytes(raw))
-                        if name == tags.PROFILES:
-                            for key, (_, extension, at) in tags.REFERENCES.items():
-                                path = getattr(entry, key)
-                                if not path:continue
-                                group = self.document.api.parse_group_tag('weap' if extension == 'weapon' else 'eqip')
-                                self.process.write(scratch+0x800, str(PureWindowsPath(path).with_suffix('')).encode('ascii')+b'\0')
-                                self.staging.operations([(9, address+at, group, scratch+0x800, self.loaded[path])], deadline)
-                guards = list(dict(guards).items())
-                native.exchange(self.session, self.expected, guards, writes+[(header, old, self.process.read(slot, 12)) for _, _, slot, header, old in jobs], deadline)
-                for _, _, slot, _, old in jobs:self.process.write(slot, old)
-            finally:
-                if not getattr(self.process, 'sapien_sync_uncertain', False):
-                    self.staging.operations([(1, slot, 0, 0, 0) for _, _, slot, _, _ in jobs], deadline)
-        self.capture(desired, doc)
+            self.replace_tables(desired, doc, guards, deadline)
+        try:
+            self.check()
+            self.capture(desired, doc)
+        except Exception:
+            # A successful publication may no longer match our last acknowledged draft.
+            self.process.sapien_sync_uncertain = True
+            raise
         self.current, self.accepted = desired, edit
         return 'Player starts and profiles updated in Sapien.'

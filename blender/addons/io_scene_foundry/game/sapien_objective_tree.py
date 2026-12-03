@@ -8,12 +8,16 @@ from copy import copy, deepcopy
 from dataclasses import dataclass, field
 import struct
 
+from contextlib import nullcontext
+
 from . import sapien_sync_native as native
 from .sapien_edit_status import PendingEdit
+from .sapien_reference_frames import FramePublication
 from .sapien_staging import Arena
 from ..tags import scenario_objective_edits as edits
 from ..tags import scenario_objective_structure as structure
 from ..tags import scenario_objective_behaviour as behaviour
+from ..tags import scenario_reference_frames, scenario_task_directions
 from ..tags.scenario_ai import block
 from ..tags.scenario_markers import scenario_schema, field_name
 
@@ -218,7 +222,7 @@ class TreeEditor:
             # if it exactly describes the tree we acknowledged before the save.
             accepted = (o.navigation.objective_snapshot(o.accepted, o.navigation_source)
                         if hasattr(o, 'navigation') else normalized(o.accepted))
-            if accepted != baseline:
+            if not same_saved_snapshot(accepted, baseline):
                 raise ValueError('Objective baseline changed; save and reload Live View')
             from ..tags.backend import read_only_tags
             from ..tags.scenario import ScenarioDocument
@@ -272,6 +276,7 @@ class TreeEditor:
         native.require_ready(o.process)
         try:
             doc, original, data, references = self.validate(baseline, desired)
+            frame_plan = plan_task_frames(o, doc, desired)
             planned=self.slots.plan(baseline,desired)
             if hasattr(o, 'patrols'):references = [r for r in references if r.get('root_block') != 'squad patrols']
             if hasattr(o, 'cues'):references = [r for r in references if r.get('root_block') not in {'full cues','quick cues'}]
@@ -337,19 +342,25 @@ class TreeEditor:
             address = ref['values'][0][0]
             stride = self.layout.schema['structs'][ref['definition']]['size']
             jobs.append((address,self.reference_values[address],values,stride,65536))
-        guards = native.pack_guards(self.current_guards + ref_guards)
-        if len(leaves)>64 or len(guards)+len(refs)+len(performance_writes)+3*len(jobs) > native.MAX_ROWS:
-            raise PendingEdit('This objective tree exceeds the live transaction limit; save and reload Live View')
-        arena = Arena(o,capacity=len(jobs))
-        try:
-            staged = arena.allocate_many(((len(values),stride,old[8:],limit) for _,old,values,stride,limit in jobs),deadline)
-            for item,(_,_,values,_,_) in zip(staged,jobs): self.fill(item.slot,values,deadline)
-            headers = [(address,old,item.header) for item,(address,old,_,_,_) in zip(staged,jobs)]
-            native.exchange(o.session, o.expected, guards+arena.guards, headers+refs+performance_writes, deadline,
-                            objective_state=runtime)
-            for item,(_,old,_,_,_) in zip(staged,jobs): arena.published(item,old)
-        finally:
-            arena.close(deadline)
+        with frame_plan.stage(deadline) if frame_plan else nullcontext():
+            frame_writes = [frame_plan.write] if frame_plan and frame_plan.write else []
+            frame_guards = frame_plan.guards if frame_plan else []
+            guards = native.pack_guards(self.current_guards + ref_guards + frame_guards)
+            if (len(leaves)>64 or len(guards)+len(refs)+len(performance_writes)+len(frame_writes)+3*len(jobs)
+                    > native.MAX_ROWS):
+                raise PendingEdit('This objective tree exceeds the live transaction limit; save and reload Live View')
+            arena = Arena(o,capacity=len(jobs))
+            try:
+                staged = arena.allocate_many(((len(values),stride,old[8:],limit) for _,old,values,stride,limit in jobs),deadline)
+                for item,(_,_,values,_,_) in zip(staged,jobs): self.fill(item.slot,values,deadline)
+                headers = [(address,old,item.header) for item,(address,old,_,_,_) in zip(staged,jobs)]
+                native.exchange(o.session, o.expected, guards+arena.guards, frame_writes+headers+refs+performance_writes, deadline,
+                                objective_state=runtime, frame_append=frame_plan.append if frame_plan else None)
+                if frame_plan:
+                    frame_plan.published = True
+                for item,(_,old,_,_,_) in zip(staged,jobs): arena.published(item,old)
+            finally:
+                arena.close(deadline)
         try:
             o.check()
             self.slots=planned
@@ -423,6 +434,33 @@ class TreeEditor:
             old=p.read(task+58,2)
             writes.append((task+58,old,struct.pack('<H',struct.unpack('<H',old)[0]|1)))
         if writes: native.exchange(o.session,o.expected,[],writes,deadline)
+
+
+def plan_task_frames(owner, document, desired):
+    table = scenario_reference_frames.catalog(document)
+    selectors = {}
+    for row in scenario_task_directions.direction_rows(document, desired):
+        field = row.field('reference frame0')
+        index = field.value
+        if 0 <= index < len(table):
+            selectors.setdefault(index, []).append(field)
+    if not selectors:
+        return None
+    plan = FramePublication(owner, tuple(table[index] for index in selectors),
+                            may_add=set(scenario_task_directions.draft_frames(desired)),
+                            known=scenario_reference_frames.catalog(owner.document))
+    for (index, fields), slot in zip(selectors.items(), plan.slots, strict=True):
+        if index != slot:
+            for field in fields:
+                field.set(slot)
+    return plan
+
+
+def same_saved_snapshot(accepted, baseline):
+    if accepted == baseline:
+        return True
+    return (scenario_task_directions.stable_directions(deepcopy(accepted)) ==
+            scenario_task_directions.stable_directions(deepcopy(baseline)))
 
 
 def normalized(desired):

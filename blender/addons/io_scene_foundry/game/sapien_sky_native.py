@@ -13,8 +13,11 @@ HEADER = struct.Struct('<12s12s')
 ROW = struct.Struct('<4I')  # Slot, prior tag, replacement tag, preflight handle.
 REPLACE = 62
 LOOKUP = 63
+REKEY = 65
+KEY_ROW = struct.Struct('<4IQ')  # Old slot, new slot, scenery datum, padding, resolved object.
 LOOKUP_UNWIND = bytes.fromhex('01 04 01 00 04 42 00 00')
 REPLACE_UNWIND = bytes.fromhex('01 0f 08 00 0f 32 0b f0 09 e0 07 d0 05 c0 03 70 02 60 01 30')
+REKEY_UNWIND = bytes.fromhex('01 07 04 00 07 32 03 70 02 60 01 30')
 
 
 def lookup_callback(base, start):
@@ -24,6 +27,45 @@ def lookup_callback(base, start):
     c.emit(bytes.fromhex('48 8d 4c 24 20'))
     c.call(base + 0x1073950)
     c.emit(bytes.fromhex('48 83 c4 28 c3'))
+    return c.finish()
+
+
+def rekey_callback(base, start, lookup):
+    """Move source-4 sky identifiers while retaining their salted handles.
+
+    The native identifier lookup scans objects by type and identifier. Check
+    every moved slot before writing any identifier, including empty slots.
+    The enclosing exchange publishes the authored rows and selectors next.
+    """
+    c = _Code(start)
+    c.emit(bytes.fromhex('53 56 57 48 83 ec 20'))
+    c.emit(bytes.fromhex('8d 42 ff 83 f8 1f')); c.jump(b'\x0f\x87', 'conflict')
+    # RBX is the first record, RSI is the cursor, RDI is one past the end.
+    c.emit(bytes.fromhex('48 8b d9 48 8b f1 8b c2 48 8d 04 40 48 8d 3c c3'))
+    c.label('check')
+    c.emit(bytes.fromhex('8b 0e')); c.call(lookup)
+    c.emit(bytes.fromhex('83 f8 ff')); c.jump(b'\x0f\x84', 'absent')
+    c.emit(bytes.fromhex('8b c8 ba ff ff ff ff')); c.call(base + 0x108e870)
+    c.emit(bytes.fromhex('48 85 c0')); c.jump(b'\x0f\x84', 'conflict')
+    c.emit(bytes.fromhex('8b 08 3b 4e 08')); c.jump(b'\x0f\x85', 'conflict')
+    c.emit(bytes.fromhex('8b 0e 39 88 88 00 00 00')); c.jump(b'\x0f\x85', 'conflict')
+    c.emit(bytes.fromhex('81 b8 8c 00 00 00 ff ff 06 04')); c.jump(b'\x0f\x85', 'conflict')
+    c.jump(b'\xe9', 'checked')
+    c.label('absent')
+    c.emit(bytes.fromhex('33 c0'))
+    c.label('checked')
+    c.emit(bytes.fromhex('48 89 46 10 48 83 c6 18 48 3b f7')); c.jump(b'\x0f\x82', 'check')
+    c.emit(bytes.fromhex('48 8b f3'))
+    c.label('publish')
+    c.emit(bytes.fromhex('48 8b 46 10 48 85 c0')); c.jump(b'\x0f\x84', 'next')
+    c.emit(bytes.fromhex('8b 4e 04 89 88 88 00 00 00'))
+    c.label('next')
+    c.emit(bytes.fromhex('48 83 c6 18 48 3b f7')); c.jump(b'\x0f\x82', 'publish')
+    c.emit(bytes.fromhex('b8 01 00 00 00')); c.jump(b'\xe9', 'done')
+    c.label('conflict')
+    c.emit(bytes.fromhex('b8 03 00 00 00'))
+    c.label('done')
+    c.emit(bytes.fromhex('48 83 c4 20 5f 5e 5b c3'))
     return c.finish()
 
 

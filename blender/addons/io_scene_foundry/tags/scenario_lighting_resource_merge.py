@@ -137,7 +137,9 @@ def merge(document, resource, category, dependencies):
             raise ValueError('A named scenario sky would be removed. Keep its name to preserve script references.')
         if any(len(desired.skies) <= row.default < len(original_skies.skies) for row in desired.bsps):
             raise ValueError('Assign different BSP defaults before removing their sky slots.')
-        skies.check_removed(document, skies.Edit(original_skies, desired), read_dependencies=dependencies)
+        sky_edit = skies.Edit(original_skies, desired)
+        skies.check_added(document, sky_edit, read_dependencies=dependencies)
+        skies.check_removed(document, sky_edit, read_dependencies=dependencies)
     else:
         reference_limit = scenario_schema('reach')['blocks']['cubemap_reference_points_block']['max_count']
         for row in target:

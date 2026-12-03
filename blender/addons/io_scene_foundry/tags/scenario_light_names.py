@@ -83,12 +83,12 @@ def scripted_name_types(schema):
             if name.split('{')[0] in OBJECT_NAME_TYPES}
 
 
-def guard_disk(document, retired):
+def guard_disk(document, retired, *, skip_root=frozenset({'light volumes'})):
     if not retired:
         return
     from .scenario_markers import scenario_schema
     from .scenario_object_edits import index_fields
-    for field, _ in index_fields(document, {DEFINITION}, skip_root={'light volumes'}):
+    for field, _ in index_fields(document, {DEFINITION}, skip_root=skip_root):
         if field.value in retired:
             raise ValueError(f'{retired[field.value]} is referenced by another scenario entry.')
     types = scripted_name_types(scenario_schema('reach'))

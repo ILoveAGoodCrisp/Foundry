@@ -76,7 +76,7 @@ def snapshot(context,d):
                         or ob.get(ROW)!=w.uid or ob not in actual):raise ValueError('Use local, unparented patrol waypoint empties.')
                 if any(abs(v-1)>1e-5 for v in ob.scale) or any(abs(v)>1e-5 for v in ob.rotation_euler):
                     raise ValueError('Patrol waypoints support translation only.')
-                seen.add(w.uid);position=world(context,ob.location if w.frame!=-1 else ob.matrix_world.translation)
+                seen.add(w.uid);position=world(context,ob.location if w.frame!=-1 else ob.matrix_basis.translation)
                 old=next((x for op in base.rows for ot in op.transitions for x in ot.waypoints if x.uid==w.uid),None)
                 if old and all(abs(a-b)<1e-5 for a,b in zip(position,old.position)):position=old.position
                 waypoints.append(tags.Waypoint(w.uid,position,w.frame,w.bsp,w.sector_bsp,w.sector))
@@ -359,12 +359,24 @@ class NWO_OT_PatrolEdit(bpy.types.Operator):
                 for w in t.waypoints:
                     if w.object:bpy.data.objects.remove(w.object,do_unlink=True)
                 p.transitions.remove(p.transition_index)
-            elif self.action=='ADD_WAYPOINT' and t:
+            elif self.action in {'ADD_WAYPOINT', 'INSERT_WAYPOINT'}:
+                if t is None:raise ValueError('Choose a transition before placing a waypoint.')
                 if len(t.waypoints)>=10:raise ValueError('Reach supports 10 waypoints per transition.')
-                w=tags.Waypoint(token(),world(context,context.scene.cursor.location));row=t.waypoints.add();row.uid=w.uid;row.object=handle(context,d,w,f'{p.name} · {p.transition_index+1}.{len(t.waypoints)}')
-                t.waypoint_index=len(t.waypoints)-1
-                for ob in context.selected_objects:ob.select_set(False)
-                row.object.select_set(True);context.view_layer.objects.active=row.object
+                last = len(t.waypoints)
+                index = last
+                if self.action == 'INSERT_WAYPOINT' and 0 <= t.waypoint_index < last:
+                    index = t.waypoint_index + 1
+                w = tags.Waypoint(token(), world(context, context.scene.cursor.location))
+                ob = handle(context, d, w, f'{p.name} · Waypoint')
+                row = t.waypoints.add()
+                row.uid, row.object = w.uid, ob
+                if index != last:
+                    t.waypoints.move(last, index)
+                t.waypoint_index = index
+                context.view_layer.update()
+                if ob.visible_get(view_layer=context.view_layer):
+                    for other in context.selected_objects:other.select_set(False)
+                    ob.select_set(True);context.view_layer.objects.active=ob
             elif self.action=='REMOVE_WAYPOINT' and t and 0<=t.waypoint_index<len(t.waypoints):
                 w=t.waypoints[t.waypoint_index]
                 if w.object:bpy.data.objects.remove(w.object,do_unlink=True)
@@ -384,6 +396,130 @@ class NWO_OT_PatrolEdit(bpy.types.Operator):
                 c.patrols.action=(self.action,p.uid)
             changed(context=context);return {'FINISHED'}
         except (ValueError,RuntimeError,OSError,IndexError) as exc:self.report({'ERROR'},str(exc));return {'CANCELLED'}
+
+
+def route_frames(context, draft, patrol, *, defer=False):
+    from .. import game_view
+    from . import objectives
+
+    if not draft.collection:
+        return {}
+    view = game_view._live
+    if view is not None and view.scene == context.scene:
+        controller = getattr(view, 'sapien_sync', None)
+        if controller and view.window == context.window and not (view.suspended or controller.failed or controller.closed):
+            return controller.patrols.route_frames(draft, patrol)
+        return {}
+
+    indices = {w.frame for transition in patrol.transitions for w in transition.waypoints if w.object and w.frame >= 0}
+    if not indices:
+        return {}
+    table = working_frames(draft)
+    bindings = {index: table[index] for index in sorted(indices) if index < len(table)}
+    if not bindings:
+        return {}
+    projection = objectives.saved_projection(context, draft, draft_for, tuple(bindings.items()), bindings.values, defer=defer)
+    if not projection:
+        return {}
+    poses = projection[1]
+    return {index: poses[frame] for index, frame in bindings.items() if frame in poses}
+
+
+def waypoint_position(context, waypoint, frames, coordinates):
+    ob = waypoint.object
+    if ob is None:
+        return None
+    if waypoint.frame == -1:
+        # Patrol handles are unparented. Their authored transform is also
+        # available before a newly detached or hidden handle is evaluated.
+        return ob.matrix_basis.translation.copy()
+    frame = frames.get(waypoint.frame)
+    if frame is not None:
+        position = frame.point(world(context, ob.location), to_world=True)
+        return coordinates.position(position, world_units=True)
+
+
+def destination_positions(context, draft, names, coordinates):
+    from . import navigation, objectives
+
+    state = objectives.browser(context)
+    if not state or state.source != draft.source:
+        return []
+    catalog = objectives.navigation_catalog(state)
+    objective_draft = context.scene.nwo_objective_draft
+    keys = {(a.zone, a.area) for obj in objective_draft.objectives if not obj.deleted and obj.name in names
+            for task in obj.tasks if not task.deleted for a in task.areas}
+    areas = [catalog.areas[k] for k in keys if k in catalog.areas]
+    projection = objectives.reference_projection(context, objectives.reference_overlay(context))
+    if projection:
+        areas.extend(navigation.projected_areas(tuple(areas), projection[1]))
+    return [coordinates.position(point, world_units=True) for area in areas
+            for point in (*area.outline, *area.firing_points)]
+
+
+class NWO_OT_FramePatrol(bpy.types.Operator):
+    bl_idname = 'nwo.frame_patrol'
+    bl_label = 'Frame Patrol'
+    bl_description = 'Fit the editor viewport to the available patrol geometry'
+    bl_options = {'INTERNAL'}
+
+    scope: bpy.props.EnumProperty(items=(
+        ('PATROL', 'Patrol', 'All objective destinations and transition waypoints'),
+        ('DESTINATION', 'Destination', 'The selected objective’s areas and firing points'),
+        ('WAYPOINT', 'Waypoint', 'The current world position of the selected waypoint'),
+    ))
+
+    @classmethod
+    def poll(cls, context):
+        from .. import game_view, game_view_play
+        draft = draft_for(context.scene)
+        if not (draft and draft.baseline and selected(draft) and context.screen
+                and any(area.type == 'VIEW_3D' for area in context.screen.areas)):
+            return False
+        view = game_view._live
+        if view and view.scene == context.scene and (view.camera_source != 'BLENDER' or game_view_play.active(view)):
+            cls.poll_message_set('Switch to Editor View to frame a patrol.')
+            return False
+        return True
+
+    def execute(self, context):
+        from . import objectives
+
+        draft = draft_for(context.scene)
+        patrol = selected(draft)
+        coordinates = CoordinateSystem.from_scene(context.scene.nwo)
+        targets = []
+        if self.scope != 'WAYPOINT':
+            if self.scope == 'PATROL':
+                destinations = patrol.points
+            elif 0 <= patrol.point_index < len(patrol.points):
+                destinations = (patrol.points[patrol.point_index],)
+            else:
+                destinations = ()
+            targets = destination_positions(context, draft, {p.objective for p in destinations if p.objective}, coordinates)
+        if self.scope != 'DESTINATION':
+            frames = route_frames(context, draft, patrol)
+            if self.scope == 'PATROL':
+                waypoints = (w for t in patrol.transitions for w in t.waypoints)
+            else:
+                waypoint = selected_waypoint(draft)
+                waypoints = (waypoint,) if waypoint is not None else ()
+            for waypoint in waypoints:
+                position = waypoint_position(context, waypoint, frames, coordinates)
+                if position is not None:
+                    targets.append(position)
+        if not objectives.frame_points(context.screen, targets, coordinates.distance(2., world_units=True)):
+            if self.scope == 'DESTINATION':
+                message = 'This destination has no available objective areas or firing points.'
+            elif self.scope == 'WAYPOINT' and waypoint is not None and waypoint.frame >= 0:
+                from . import script_point_frames
+                message = ('The saved pose for this waypoint’s anchor is unavailable.' if script_point_frames.offline(context)
+                           else 'Enable Show Routes with the waypoint’s anchor active in Sapien Live View.')
+            else:
+                message = 'This patrol has no available geometry to frame.'
+            self.report({'WARNING'}, message)
+            return {'CANCELLED'}
+        return {'FINISHED'}
 
 
 class NWO_UL_PatrolRows(bpy.types.UIList):
@@ -436,7 +572,10 @@ class NWO_PT_Patrols(bpy.types.Panel):
             l.operator('nwo.retry_patrol_sync', icon='FILE_REFRESH')
         p=selected(d)
         if not p:return
-        l.prop(p,'name');l.prop(d,'show_routes')
+        l.prop(p,'name')
+        row = l.row(align=True)
+        row.prop(d, 'show_routes')
+        row.operator('nwo.frame_patrol', text='Frame Patrol', icon='VIEWZOOM').scope = 'PATROL'
         buttons(l,[('REFRESH','Refresh Squad / Objective Choices','FILE_REFRESH')])
         box=l.box();box.label(text='Squads')
         box.template_list('NWO_UL_PatrolRows','members',p,'squads',p,'squad_index',rows=2)
@@ -446,7 +585,10 @@ class NWO_PT_Patrols(bpy.types.Panel):
         box.template_list('NWO_UL_PatrolRows','points',p,'points',p,'point_index',rows=3)
         buttons(box,[('ADD_POINT','','ADD'),('REMOVE_POINT','','REMOVE')])
         if 0<=p.point_index<len(p.points):
-            q=p.points[p.point_index];box.prop_search(q,'objective',d,'objectives_choices',text='Objective')
+            q=p.points[p.point_index]
+            row = box.row(align=True)
+            row.prop_search(q,'objective',d,'objectives_choices',text='Objective')
+            row.operator('nwo.frame_patrol', text='', icon='VIEWZOOM').scope = 'DESTINATION'
             grid=box.grid_flow(columns=2,even_columns=True)
             for n in tags.TIMES:grid.prop(q,n)
         box=l.box();box.label(text='Transitions')
@@ -455,10 +597,13 @@ class NWO_PT_Patrols(bpy.types.Panel):
         if t:
             box.template_list('NWO_UL_PatrolRows','waypoints',t,'waypoints',t,'waypoint_index',rows=3)
             attached = 0 <= t.waypoint_index < len(t.waypoints) and t.waypoints[t.waypoint_index].frame >= 0
-            actions = [('ADD_WAYPOINT','At Cursor','ADD'),('REMOVE_WAYPOINT','','REMOVE'),('UP','','TRIA_UP'),('DOWN','','TRIA_DOWN')]
+            actions = [('INSERT_WAYPOINT','Insert at Cursor','ADD'),('REMOVE_WAYPOINT','','REMOVE'),('UP','','TRIA_UP'),('DOWN','','TRIA_DOWN')]
             if not attached:
                 actions.append(('SELECT','','RESTRICT_SELECT_OFF'))
-            buttons(box, actions)
+            row = box.row(align=True)
+            buttons(row, actions)
+            if selected_waypoint(d):
+                row.operator('nwo.frame_patrol', text='', icon='VIEWZOOM').scope = 'WAYPOINT'
             if attached:
                 box.label(text='Frame-attached waypoint', icon='LINKED')
             from .patrol_waypoint_frames import NWO_OT_PatrolWaypointFrame
@@ -483,18 +628,11 @@ def route_geometry(context, patrol, centers, frames, coordinates):
     for transition in patrol.transitions:
         points = [centers.get(names.get(transition.start))]
         for waypoint in transition.waypoints:
-            ob = waypoint.object
-            if ob is None:
+            if waypoint.object is None:
                 continue
-            if waypoint.frame == -1:
-                points.append(ob.matrix_world.translation.copy())
-            elif (frame := frames.get(waypoint.frame)) is None:
-                # Do not draw a shortcut through an unresolved waypoint.
-                points.append(None)
-            else:
-                position = frame.point(world(context, ob.location), to_world=True)
-                center = coordinates.position(position, world_units=True)
-                points.append(center)
+            center = waypoint_position(context, waypoint, frames, coordinates)
+            points.append(center)
+            if waypoint.frame != -1 and center is not None:
                 for axis in range(3):
                     a, b = center.copy(), center.copy()
                     a[axis] -= radius
@@ -512,7 +650,7 @@ def draw_routes():
     context=bpy.context
     if workspaces.mode(context.workspace)!='AI' or not context.space_data.overlay.show_overlays:return
     d=draft_for(context.scene);p=selected(d)
-    if not d.show_routes or not p:return
+    if not d.show_routes or not p or not workspaces.editing_source(context.workspace, d.source):return
     from . import objectives
     state=objectives.browser(context);cat=objectives.navigation_catalog(state) if state else None
     centers={};cs=CoordinateSystem.from_scene(context.scene.nwo)
@@ -532,9 +670,7 @@ def draw_routes():
         areas={link.key for obj in cat.objectives if obj.name==name for task in obj.tasks for link in task.areas}
         _area_overlay.draw_geometry((id(cat),cs,name),lambda:line_vertices([cat.areas[k] for k in areas if k in cat.areas],cs),
                                     (True,True),(AREA_COLOUR,POINT_COLOUR),(2.,1.5),xray=False)
-    from .ai_authoring import live_controller
-    active = live_controller(context)
-    frames = active.patrols.route_frames(d, p) if active and d.collection else {}
+    frames = route_frames(context, d, p, defer=True)
     geometry = route_geometry(context, p, centers, frames, cs)
     if not any(geometry):return
     from .objective_overlay import Overlay
@@ -545,10 +681,12 @@ def draw_routes():
 from .patrol_waypoint_frames import NWO_OT_PatrolWaypointFrame
 
 classes=(NWO_PatrolName,NWO_PatrolWaypoint,NWO_PatrolDestination,NWO_PatrolTransition,NWO_Patrol,NWO_PatrolDraft,
-         NWO_OT_PatrolEdit,NWO_OT_RetryPatrolSync,NWO_OT_PatrolWaypointFrame,NWO_UL_PatrolRows,NWO_PT_Patrols)
+         NWO_OT_PatrolEdit,NWO_OT_FramePatrol,NWO_OT_RetryPatrolSync,NWO_OT_PatrolWaypointFrame,NWO_UL_PatrolRows,NWO_PT_Patrols)
 @persistent
 def clear_cache(_):
     global _centers
+    from . import saved_floor
+    saved_floor.close()
     _saved.clear();decode.cache_clear();_centers=(None,{})
     for overlay in (_overlay,_area_overlay):
         if overlay:overlay.clear()
@@ -562,6 +700,8 @@ def register():
     if not bpy.app.background:_draw=bpy.types.SpaceView3D.draw_handler_add(draw_routes,(),'WINDOW','POST_VIEW')
 def unregister():
     global _draw, _overlay, _area_overlay, _centers
+    from . import saved_floor
+    saved_floor.close()
     if _draw:bpy.types.SpaceView3D.draw_handler_remove(_draw,'WINDOW');_draw=None
     if clear_cache in bpy.app.handlers.load_post:bpy.app.handlers.load_post.remove(clear_cache)
     del bpy.types.Scene.nwo_patrol_draft

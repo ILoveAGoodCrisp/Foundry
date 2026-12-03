@@ -77,11 +77,25 @@ def set_fields(layout, node, row, names):
         else:node.raw[at:at+size]=row.raw[at:at+size]
 
 
+def intern_strings(process, strings, names, operations, deadline):
+    scratch = process.sapien_sync_callback + native.SCRATCH + 0x800
+    pending = list(dict.fromkeys(name for name in names if name not in strings))
+    for start in range(0, len(pending), 12):
+        batch = pending[start:start + 12]
+        for i, name in enumerate(batch):
+            if len(name) > 127 or not name.isascii() or '\0' in name:
+                raise PendingEdit('Reach string IDs require at most 127 ASCII characters without embedded nulls.')
+            process.write(scratch + i * 128, name.encode('ascii') + b'\0')
+        values = operations([(4, scratch + i * 128, 0, 0, 0) for i in range(len(batch))], deadline)
+        strings.update(zip(batch, values))
+
+
 class Staging:
     def __init__(self, owner):
         self.owner=owner
         self.strings={'':0}
         self.origins={}
+        self.origin_frames = {}
         self.documents={}
         self.remember(owner.model)
         self.documents[edits.encode(owner.model)]=owner.document.tag.write_to_bytes()
@@ -102,9 +116,13 @@ class Staging:
             current[g['key']]=self.physical['groups'][g['key']]
         for s in state['squads']:
             node=current[s['key']]=self.physical['squads'][s['key']]
-            for name,items,path in (('cells',s['cells'],(s['branch'],'cells')),('points',s['points'],('spawn points',))):
+            for items,path in ((s['cells'],(s['branch'],'cells')), (s['points'],('spawn points',)),
+                               (s.get('formations', ()), ('spawn formations',))):
                 if len(items)!=len(node.children[path]):raise ValueError('Sapien AI children changed outside Blender')
-                for item,child in zip(items,node.children[path]):current[item['key']]=deepcopy(child)
+                for item,child in zip(items,node.children[path]):
+                    current[item['key']]=deepcopy(child)
+                    if path in {('spawn points',), ('spawn formations',)}:
+                        self.origin_frames[item['key']] = edits.spawn_frame(item), item.get('pose_frame')
         self.origins.update(deepcopy(current))
         # Cache already-interned names/variants. Empty IDs are always zero.
         for identity,k,values in o.rows(state):
@@ -130,19 +148,21 @@ class Staging:
         doc._tag=doc.api.TagFile.read_from_bytes(self.documents[encoded])
         return doc
 
-    def prepare(self, baseline, desired, *, palette_paths=None):
+    def prepare(self, baseline, desired, *, palette_paths=None, frame_plan=None):
         o=self.owner
         doc=self.document(baseline)
         try:edits.stage(doc,edits.Edit(edits.revision(doc),edits.encode(baseline),edits.encode(desired)))
         except (ValueError,IndexError,KeyError) as exc:raise PendingEdit(str(exc)) from exc
-        current,guards=self.remember(o.model)
+        _,guards=self.remember(o.model)
+        previous_rows = {key: row for _, key, row in o.rows(o.model)}
+        pose_bindings = []
+        frame_table = None
         # Existing modeled fields are guarded against outside edits, even
         # though hidden fields are preserved from the current native records.
         guards.extend(o.owned_guards())
-        def template(item, kind, squad=None):
+        def template_key(item, kind, squad=None):
             k=item['key']
-            if k in current:return deepcopy(current[k])
-            if k in self.origins:return deepcopy(self.origins[k])
+            if k in self.origins:return k
             index=item.get('template',item['native'])
             if index<0:return None
             if kind=='group':source=baseline['groups'][index]
@@ -150,19 +170,23 @@ class Staging:
             else:
                 si=squad.get('template',squad['native'])
                 if si<0:return None
-                source=baseline['squads'][si]['cells' if kind=='cell' else 'points'][index]
-            return deepcopy(self.origins.get(source['key']))
+                children = {'cell': 'cells', 'point': 'points', 'formation': 'formations'}
+                source=baseline['squads'][si][children[kind]][index]
+            return source['key']
         def build(item,row,kind,squad=None):
-            definition={'group':'squad_groups_block','squad':'squads_block_struct','cell':'cell_block_struct','point':'spawn_points_block_struct'}[kind]
-            node=template(item,kind,squad)
-            if node is None:node=from_tag(o.layout,row,definition)
+            nonlocal frame_table
+            from .sapien_ai import DEFINITIONS, live_spawn_frame
+            definition = DEFINITIONS[kind]
+            source_key = template_key(item,kind,squad)
+            original = self.origins.get(source_key)
+            node = deepcopy(original) if original is not None else from_tag(o.layout,row,definition)
             names={'group':('name','parent','initial objective'),'squad':(*edits.SQUAD_FIELDS,'parent'),
-                   'cell':edits.CELL_FIELDS,'point':(*edits.POINT_FIELDS,'cell','position','facing (yaw, pitch)','roll')}[kind]
-            if kind in {'point','cell'}:
-                script='placement script' if kind=='point' else 'Placement script'
-                previous=o.value_by_key(item['key'])
+                   'cell':edits.CELL_FIELDS,'point':(*edits.POINT_FIELDS,'cell','position','facing (yaw, pitch)','roll'),
+                   'formation': edits.FORMATION_FIELDS}[kind]
+            if kind in {'point','cell','formation'}:
+                script='Placement script' if kind=='cell' else 'placement script'
+                previous=previous_rows.get(item['key'])
                 if previous is None:
-                    original=template(item,kind,squad)
                     # Duplicates preserve compiled bindings; fresh entries have
                     # no compiled script. Changing scripts remains explicit.
                     if original is None and item['fields'][script]:raise PendingEdit('Save and compile placement scripts separately')
@@ -171,20 +195,68 @@ class Staging:
                         if self.strings.get(item['fields'][script])!=struct.unpack_from('<I',original.raw,at)[0]:
                             raise PendingEdit('Save and compile placement scripts separately')
                 elif previous[script]!=item['fields'][script]:raise PendingEdit('Save and compile placement scripts separately')
-            if kind=='point' and struct.unpack_from('<h',node.raw,32)[0]>=0:
-                previous=o.value_by_key(item['key'])
-                if previous is None or not edits.equal(previous['position'],item['position']) or not edits.rotation_equal(previous['rotation'],item['rotation']):
-                    raise PendingEdit('Local reference-frame starting points require Save and Reload')
+            if kind in {'point','formation'}:
+                offsets = {name: at for name, at, _, _ in o.layout.fields(definition)}
+                frame, = struct.unpack_from('<h', node.raw, offsets['reference frame'])
+                desired_frame = edits.spawn_frame(item) if 'frame' in item else edits.value(row, 'reference frame', -1)
+                old_index, old_binding = self.origin_frames.get(source_key, (desired_frame, item.get('pose_frame')))
+                if old_index != desired_frame or frame != desired_frame or previous is None and desired_frame >= 0:
+                    from .sapien_reference_frames import read_table
+                    if frame_table is None:
+                        frame_table, _, frame_guards = read_table(o)
+                        guards.extend(frame_guards)
+                    if original is not None:
+                        if old_index >= 0 and not old_binding or frame != (live_spawn_frame(frame_table, old_binding) if old_binding else -1):
+                            raise PendingEdit('The spawn reference frame differs from the loaded tag. Reload before editing its squad.')
+                    binding = item.get('pose_frame')
+                    if desired_frame >= 0 and (not binding or binding[0] != desired_frame):
+                        raise PendingEdit('The target spawn reference frame is unresolved.')
+                    frame = live_spawn_frame(frame_plan.layout if frame_plan else frame_table, binding) if desired_frame >= 0 else -1
+                    struct.pack_into('<h', node.raw, offsets['reference frame'], frame)
+            if kind == 'point' and frame >= 0:
+                names = [name for name, value in item['fields'].items()
+                         if name != 'structure bsp' and (previous is None or value != previous[name])]
+                assigned = next((i for i, cell in enumerate(squad['cells']) if cell['key'] == item['cell']), -1)
+                if previous is None or assigned != previous['cell']:
+                    names.append('cell')
+            if kind == 'formation':
+                names = [name for name in edits.FORMATION_FIELDS if previous is None or previous[name] != item['fields'][name]]
+                if previous is None or previous['conditions'] != item['conditions']:
+                    start = offsets['place on']
+                    conditions = bytes(tag_struct(row, 'place on').raw)
+                    if edits.condition_template(node.raw[start:start+len(conditions)]) != edits.condition_template(conditions):
+                        raise PendingEdit('The formation spawn conditions differ from the loaded tag. Reload before editing its squad.')
+                    node.raw[start:start+len(conditions)] = conditions
+            if kind == 'formation' or kind == 'point' and frame >= 0:
+                bsp, = struct.unpack_from('<h', node.raw, offsets['structure bsp'])
+                # A restored row can have no accepted model. Its preserved
+                # template then supplies the last position and orientation.
+                pose_fields = []
+                for key, name in (('position', 'position'), ('rotation', 'facing (yaw, pitch)')):
+                    old = (previous[key] if previous is not None else
+                           list(struct.unpack_from('<3f', node.raw, offsets[name])))
+                    if old != item[key]:
+                        pose_fields.append(name)
+                        if key == 'rotation':
+                            pose_fields.append('roll')
+                if (frame >= 0 or pose_fields) and bsp != edits.value(row, 'structure bsp', -1):
+                    raise PendingEdit('The spawn BSP differs from the loaded tag. Reload before moving it.')
+                if frame >= 0 and pose_fields:
+                    binding = item.get('pose_frame')
+                    if frame_plan and edits.spawn_frame(item) >= edits.DRAFT_FRAME:
+                        planned = edits.pose_binding(frame_plan.layout, frame, bsp)
+                        if not binding or not planned or planned[1:] != binding[1:]:
+                            raise PendingEdit('The new spawn frame or its BSP changed before publishing.')
+                    else:
+                        pose_bindings.append((frame, bsp, binding))
+                names.extend(pose_fields)
             set_fields(o.layout,node,row,names)
             if kind=='cell':
-                for name,(_,fieldname) in edits.CHOICES.items():
-                    old=node.children[(name,)]
+                for name in edits.CHOICES:
                     spec=next(spec for path,_,_,spec in fields(o.layout,definition) if path==(name,))
-                    values=[]
-                    for i,r in enumerate(block(row,name)):
-                        child=deepcopy(old[i]) if i<len(old) else from_tag(o.layout,r,o.layout.child(spec))
-                        set_fields(o.layout,child,r,(fieldname,'chance'));values.append(child)
-                    node.children[(name,)]=values
+                    # Weighted choice rows contain only inline spawn conditions,
+                    # a palette index and a weight. Use the staged tag's exact row.
+                    node.children[(name,)] = [from_tag(o.layout, r, o.layout.child(spec)) for r in block(row, name)]
             if palette_paths is not None and kind in {'cell', 'point'}:
                 from . import sapien_ai_palettes as refs
                 offsets = {name: at for name, at, _, _ in o.layout.fields(definition)}
@@ -211,24 +283,23 @@ class Staging:
                 zi=o.objectives.navigation.squad_zone(item['key'],item['fields']['initial zone'],desired['zones'])
                 struct.pack_into('<h',node.raw,40,zi)
             node.children[('spawn points',)]=[build(p,r,'point',item) for p,r in zip(item['points'],block(row,'spawn points'))]
+            if 'formations' in item:
+                formations = block(row, 'spawn formations')
+                if len(formations) != len(item['formations']):
+                    raise PendingEdit('Review the formation list before syncing this squad.')
+                node.children[('spawn formations',)] = [build(f,r,'formation',item) for f,r in zip(item['formations'],formations)]
             if item['branch']=='designer':
                 node.children[('designer','cells')]=[build(c,r,'cell',item) for c,r in zip(item['cells'],block(tag_struct(row,'designer'),'cells'))]
             squads.append(node)
+        from .sapien_ai import local_pose_guards
+        guards.extend(local_pose_guards(o, pose_bindings))
         return groups,squads,list(dict(guards).items())
 
     def operations(self, operations, deadline):
         return self.owner.objectives.tree.operations(operations,deadline)
 
     def intern(self, names, deadline):
-        o=self.owner;p=o.process;scratch=p.sapien_sync_callback+native.SCRATCH+0x800
-        pending=list(dict.fromkeys(n for n in names if n not in self.strings))
-        for start in range(0,len(pending),12):
-            batch=pending[start:start+12]
-            for i,name in enumerate(batch):
-                if len(name)>127 or not name.isascii():raise PendingEdit('AI string IDs require at most 127 ASCII characters')
-                p.write(scratch+i*128,name.encode('ascii')+b'\0')
-            values=self.operations([(4,scratch+i*128,0,0,0) for i in range(len(batch))],deadline)
-            self.strings.update(zip(batch,values))
+        intern_strings(self.owner.process, self.strings, names, self.operations, deadline)
 
     def fill(self, jobs, deadline):
         """Allocate/write by depth, avoiding a round trip for every AI row."""
@@ -262,14 +333,14 @@ def canonical(state):
     for i,g in enumerate(result['groups']):g['native']=i;g.pop('template',None)
     for i,s in enumerate(result['squads']):
         s['native']=i;s.pop('template',None)
-        for name in ('cells','points'):
-            for j,r in enumerate(s[name]):r['native']=j;r.pop('template',None)
+        for name in ('cells','points','formations'):
+            for j,r in enumerate(s.get(name, ())):r['native']=j;r.pop('template',None)
     return result
 
 
 def shape(state):
     return ([g['key'] for g in state['groups']],[(s['key'],s['branch'],[c['key'] for c in s['cells']],
-            [p['key'] for p in s['points']]) for s in state['squads']])
+            [p['key'] for p in s['points']], [f['key'] for f in s.get('formations', ())]) for s in state['squads']])
 
 
 def equivalent(a,b):

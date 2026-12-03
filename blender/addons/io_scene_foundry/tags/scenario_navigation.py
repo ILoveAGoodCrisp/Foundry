@@ -61,6 +61,7 @@ class MovingGroundPoint:
     previous_bsp: int
     previous_cluster: int
     exact: bool = False
+    area_bsp: int = -1
 
 
 @dataclass(frozen=True)
@@ -68,6 +69,13 @@ class WorldGroundPoint:
     position: tuple
     bsp: int
     exact: bool = False
+
+
+def moving_ground_request(document, row, target, position, area_bsp):
+    previous = value(row, 'reference frame')
+    same_node = previous >= 0 and target.same_node(at(frames.catalog(document), previous))
+    return MovingGroundPoint(target, position, value(row, 'bsp index') if same_node else -1,
+                             value(row, 'cluster index') if same_node else -1, area_bsp=area_bsp)
 
 
 @dataclass(frozen=True)
@@ -82,6 +90,7 @@ class Saved:
     area_indices: dict = field(default_factory=dict)
     catalog: object = None
     frame_indices: dict = field(default_factory=dict)
+    attachment_counts: tuple[int, int] | None = None
 
     @property
     def count(self):
@@ -453,7 +462,7 @@ def point_snapshot_after(snapshot, change, indices, frame_indices=None):
         entry['reference'] = -1
         if frame := point.get('frame'):
             reference = frame_indices.get(frame['index'], frame['index'])
-            entry.update(reference=reference, bound=True)
+            entry.update(reference=reference, bound=True if point['flags']['ground point'] else None)
             result['frames'][str(reference)] = frame['record']
         result['points'][indices[key]] = entry
     return result
@@ -516,8 +525,9 @@ def update_firing_rows(zone, changes, bound_points):
                 from .scenario_floor_points import attach_point
                 reference, attachment = item
                 row.field('reference frame').set(reference)
-                row.field('structure bsp').set(-1)
-                attach_point(row, attachment)
+                if attachment is not None:
+                    row.field('structure bsp').set(-1)
+                    attach_point(row, attachment)
             row.field('flags').set_flag('automatically generated', point.get('generated', False))
             order.insert(end, (key, area_index))
             end += 1
@@ -537,7 +547,7 @@ def recount_firing_rows(zone):
         area.field('runtime count').set(len(indices))
 
 
-def stage(document, edit, baseline_revision, *, prepared=False, defer_compaction=False, bind_ground=None):
+def stage(document, edit, baseline_revision, *, prepared=False, defer_compaction=False, bind_ground=None, deferred_ground=None):
     if edit is None or not edit.changes:
         return None
     check_revision(document, edit.revision, baseline_revision)
@@ -550,6 +560,18 @@ def stage(document, edit, baseline_revision, *, prepared=False, defer_compaction
     structural = {}
     bound_points = {}
     resolved_frames = {}
+
+    def ground_binding(area_key, point_key, request, error):
+        if deferred_ground is not None:
+            # The offline writer resolves these against the final placement
+            # and pathfinding blocks, after structural edits in the same save.
+            deferred_ground[area_key, point_key] = request
+            return None
+        attachment = bind_ground(document, request)
+        if attachment is None:
+            raise ValueError(error)
+        return attachment
+
     for key, change in edit.changes.items():
         indices = tuple(map(int, key.split(':')))
         zone = at(zones, indices[0])
@@ -613,26 +635,30 @@ def stage(document, edit, baseline_revision, *, prepared=False, defer_compaction
                         or type(point.get('generated', False)) is not bool):
                     raise ValueError('Invalid new firing point.')
                 exact = point.get('generated', False)
-                air = exact and point['flags'].get('ground point') is False and not point.get('frame')
+                air = point['flags'].get('ground point') is False
                 if binding := point.get('frame'):
-                    if point['flags'].get('ground point') is not True:
-                        raise ValueError('A new moving firing point must be placed on a ground surface.')
                     reference = checked_frame(document, binding, resolved_frames)
+                    if reference < 0:
+                        raise ValueError('Choose an object node for the new firing point’s reference frame.')
+                    if air:
+                        # Airborne points have a local pose and a BSP selector,
+                        # with no walkable sector, just like an existing air point.
+                        bound_points.setdefault(indices[0], {})[index, point_key] = reference, None
+                        continue
+                    if point['flags'].get('ground point') is not True:
+                        raise ValueError('Choose ground or airborne for the new frame-attached firing point.')
                     target = at(frames.catalog(document), reference)
-                    if bind_ground is None:
+                    if bind_ground is None and deferred_ground is None:
                         raise ValueError('Open Sapien Live View to verify the new firing point’s moving surface.')
-                    request = MovingGroundPoint(target, tuple(vector(point['position'])), -1, -1, exact=exact)
-                    attachment = bind_ground(document, request)
-                    if attachment is None:
-                        raise ValueError('A new firing point needs a walkable surface on its reference frame.')
+                    request = MovingGroundPoint(target, tuple(vector(point['position'])), -1, -1, exact=exact,
+                                                area_bsp=value(area, 'bsp index'))
+                    attachment = ground_binding(key, point_key, request, 'A new firing point needs a walkable surface on its reference frame.')
                     bound_points.setdefault(indices[0], {})[index, point_key] = reference, attachment
                 elif not air and len(outline_frames) > 1:
-                    if bind_ground is None or point['flags'].get('ground point') is not True:
+                    if (bind_ground is None and deferred_ground is None) or point['flags'].get('ground point') is not True:
                         raise ValueError('New world points in a mixed outline need a ground surface verified in Live View.')
                     request = WorldGroundPoint(tuple(vector(point['position'])), value(area, 'bsp index'), exact=exact)
-                    attachment = bind_ground(document, request)
-                    if attachment is None:
-                        raise ValueError('A new firing point needs a walkable world surface.')
+                    attachment = ground_binding(key, point_key, request, 'A new firing point needs a walkable world surface.')
                     bound_points.setdefault(indices[0], {})[index, point_key] = -1, attachment
                 elif not (air or is_world or was_world and not old['mixed_outline']):
                     raise ValueError('Ground point placement requires a world-space AI area or a verified moving surface.')
@@ -655,22 +681,17 @@ def stage(document, edit, baseline_revision, *, prepared=False, defer_compaction
             ground = flags.get('ground point', original['flags']['ground point'])
             attachment = None
             if ground and 'position' in patch and (reference >= 0 or binding):
-                if bind_ground is None:
+                if bind_ground is None and deferred_ground is None:
                     raise ValueError('Open Sapien Live View to verify this firing point’s surface before changing its reference frame.'
                                      if binding else 'Open Sapien Live View to verify this firing point’s moving surface before relocation.')
                 position = tuple(vector(patch['position']))
                 if reference >= 0:
-                    catalog = frames.catalog(document)
-                    target = at(catalog, reference)
-                    same_node = previous >= 0 and target.same_node(at(catalog, previous))
-                    request = MovingGroundPoint(target, position, value(row, 'bsp index') if same_node else -1,
-                                               value(row, 'cluster index') if same_node else -1)
+                    target = at(frames.catalog(document), reference)
+                    request = moving_ground_request(document, row, target, position, value(area, 'bsp index'))
                 else:
                     request = WorldGroundPoint(position, value(area, 'bsp index'))
-                attachment = bind_ground(document, request)
-                if attachment is None:
-                    surface = ('in the destination frame' if binding else 'on its original reference frame')
-                    raise ValueError(f'{old["name"]}: firing point {point} needs a walkable surface {surface}.')
+                surface = 'in the destination frame' if binding else 'on its original reference frame'
+                attachment = ground_binding(key, point, request, f'{old["name"]}: firing point {point} needs a walkable surface {surface}.')
             patch_firing_point(row, patch)
             if binding:
                 row.field('reference frame').set(reference)

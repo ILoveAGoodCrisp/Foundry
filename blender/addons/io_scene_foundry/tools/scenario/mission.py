@@ -403,10 +403,11 @@ def register():
     for cls in classes:bpy.utils.register_class(cls)
     bpy.types.Scene.nwo_mission_draft=bpy.props.PointerProperty(type=NWO_MissionDraft)
     bpy.types.Object.nwo_mission=bpy.props.PointerProperty(type=NWO_MissionObject)
-    from . import mission_preview, named_locations, performances, scavenger, script_sources, spawn_settings, titles
+    from . import mission_preview, mission_text, named_locations, performances, scavenger, script_sources, spawn_settings, titles
     mission_preview.register()
     scavenger.register()
     titles.register()
+    mission_text.register()
     named_locations.register()
     spawn_settings.register()
     performances.register()
@@ -414,11 +415,12 @@ def register():
 
 
 def unregister():
-    from . import mission_preview, named_locations, performances, scavenger, script_sources, spawn_settings, titles
+    from . import mission_preview, mission_text, named_locations, performances, scavenger, script_sources, spawn_settings, titles
     script_sources.unregister()
     performances.unregister()
     spawn_settings.unregister()
     named_locations.unregister()
+    mission_text.unregister()
     titles.unregister()
     scavenger.unregister()
     mission_preview.unregister()

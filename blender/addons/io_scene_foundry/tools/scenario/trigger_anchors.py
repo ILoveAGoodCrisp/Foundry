@@ -6,12 +6,13 @@ import bpy
 from mathutils import Matrix
 
 from ... import import_transform
+from ...game.object_transform import key
 from ...tags.backend import read_only_tags
 from ...tags.scenario import ScenarioDocument
 from ...tags.scenario_attachment_markers import Catalog
 from ...tags.scenario_object_edits import read_placements
 from ...tags.scenario_trigger_anchors import Anchor
-from . import attachments, objects
+from . import attachments, node_poses, objects
 
 
 IDENTITY = (1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1)
@@ -36,7 +37,7 @@ def frame_of(ob, evaluated=None):
     return unpack_matrix(props.anchor_frame)
 
 
-def local_matrix(ob, evaluated=None):
+def local_matrix(ob, evaluated=None, *, world=None):
     target = ob if evaluated is None else evaluated
     frame = frame_of(ob, target)
     check_frame(frame)
@@ -44,7 +45,8 @@ def local_matrix(ob, evaluated=None):
         return target.matrix_basis.copy()
     initial = unpack_matrix(ob.nwo_trigger_box.anchor_local)
     preview = frame @ initial
-    world = target.matrix_world
+    if world is None:
+        world = target.matrix_world
     inverse = frame.to_3x3().inverted()
     # Apply the small world-space displacement to the imported local pose.
     # Inverting a distant world translation would round even untouched shapes.
@@ -68,11 +70,15 @@ def marker_candidates(scene, path, root):
             and ob.nwo.scenario_object_source_scenario and matches(ob.nwo.scenario_object_source_scenario)}
 
 
-def model_frame(scene, data, node):
+def model_frame(scene, data, node, pose=None):
     names = data['node_names']
     if names.count(node) != 1:
         raise ValueError(f'Choose an unambiguous model node. {node!r} could not be resolved.')
-    matrix = attachments.node_matrix(data, names.index(node))
+    # Reach uses the model defaults when a stored override names a different
+    # skeleton size, as does the geometry importer.
+    if pose is not None and pose.node_count != len(names):
+        pose = None
+    matrix = attachments.node_matrix(data, names.index(node), pose)
     matrix.translation *= 100
     return import_transform.marker_matrix(matrix, scene.nwo)
 
@@ -105,7 +111,15 @@ def import_frames(context, path, root, shapes):
                 point, parent = points[anchor.identifier]
                 owner = markers.get(anchor.identifier)
                 world = owner.matrix_world if owner is not None else objects.object_import_matrix(point, parent, named, 'reach')
-                local = model_frame(scene, catalog.get(point.definition), anchor.node)
+                definition, pose = point.definition, point.node_orientations
+                if owner is not None:
+                    definition = node_poses.definition(owner.nwo)
+                    if key(definition) != key(point.definition):
+                        pose = None
+                    staged = node_poses.staged(owner.nwo)
+                    if staged is not None:
+                        pose = staged if staged.node_count else None
+                local = model_frame(scene, catalog.get(definition), anchor.node, pose)
                 frame = world @ local
                 check_frame(frame)
                 result[anchor] = (owner, local, frame, point.name)
@@ -130,8 +144,8 @@ def set_binding(ob, anchor, matrix, owner=None, local=None, frame=None, label=''
     props.anchor_local = tuple(value for row in matrix for value in row) if anchor is not None else IDENTITY
 
 
-def replacement_previews(context, path, owner, definition):
-    """Prepare every editable trigger cage before changing its parent's tag."""
+def node_previews(context, path, owner, definition, pose=None):
+    """Resolve the bound cages before applying a new model or placement pose."""
     from .trigger_volumes import volume_objects
 
     identity = owner.nwo.scenario_object_identifier
@@ -143,12 +157,12 @@ def replacement_previews(context, path, owner, definition):
     result = []
     for ob, anchor in bindings:
         try:
-            joint = model_frame(context.scene, data, anchor.node)
+            joint = model_frame(context.scene, data, anchor.node, pose)
             frame = owner.matrix_world @ joint
             check_frame(frame)
             result.append((ob, anchor, local_matrix(ob), owner, joint, frame))
         except ValueError as exc:
-            raise ValueError(f'{ob.name}: {exc} Detach or retarget the trigger before replacing the object.') from exc
+            raise ValueError(f'{ob.name}: {exc} Detach or retarget the trigger before changing its anchor.') from exc
     return result
 
 
@@ -233,7 +247,7 @@ class NWO_OT_TriggerAnchor(bpy.types.Operator):
                 node = self.node or next(iter(data['node_names']), '')
                 new = Anchor(owner.nwo.scenario_object_identifier, node)
                 new.validate()
-                joint = model_frame(context.scene, data, node)
+                joint = model_frame(context.scene, data, node, node_poses.stored_pose(context.scene, owner))
                 frame = owner.matrix_world @ joint
                 check_frame(frame)
                 previous = frame_of(ob) if old else None

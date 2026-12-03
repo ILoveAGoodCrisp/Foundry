@@ -1,4 +1,5 @@
 """Reach scenario mission dialogue references and compiled line validation."""
+from collections import Counter
 from dataclasses import dataclass
 import json
 from pathlib import Path, PureWindowsPath
@@ -95,14 +96,42 @@ def line_names_preserved(needed, desired):
         raise ValueError(f'Compiled scripts still use mission dialogue line {name}. Choose a tag that includes it or update and compile the scripts separately.')
 
 
-def validate(document, edit, current=None):
+def dialogue_actions(performance):
+    for i, line in enumerate(block(performance, 'Lines')):
+        for j, action in enumerate(block(line, 'Dialog lines')):
+            if name := value(action, 'dialog'):
+                yield i, j, name
+
+
+def performance_lines(performance):
+    return tuple(name for _, _, name in dialogue_actions(performance))
+
+
+def performance_uses(document):
+    return Counter(name for row in block(document.tag.root(), 'thespian') for name in performance_lines(row))
+
+
+class MissingPerformanceLine(ValueError):
+    pass
+
+
+def require_performance_lines(needed, available):
+    missing = set(needed).difference(available)
+    if missing:
+        raise MissingPerformanceLine(f'Performance dialogue line "{min(missing)}" is missing from the mission dialogue tag. '
+                                     'Choose a bank containing the line or change the performance dialogue action.')
+
+
+def validate(document, edit, current=None, *, uses=None, added=()):
     if catalog(document) != edit.before:
         raise ValueError('Mission dialogue changed on disk. Reload the Mission Editing workspace.')
     if edit.after.path != relative(edit.after.path) or (edit.after.path and not edit.after.present):
         raise ValueError('Invalid mission dialogue reference.')
     names = lines(document.tags_root, edit.after.path, verify_sounds=True) if edit.after.path else ()
     existing = set(current if current is not None else lines(document.tags_root, edit.before.path))
-    if existing.issubset(names):
+    require_performance_lines(added, names)
+    removed = existing.difference(names)
+    if not removed:
         return names
     # AI line literals store string IDs. The tag's source string supplies
     # the stable name when available. With a stripped/unresolved literal,
@@ -123,13 +152,19 @@ def validate(document, edit, current=None):
             break
         needed.add(name)
     line_names_preserved(needed, names)
+    used = performance_uses(document) if uses is None else uses
+    require_performance_lines(removed.intersection(used), names)
     return names
 
 
-def stage(document, edit):
+def stage(document, edit, *, previous_uses=None):
+    uses = performance_uses(document) if previous_uses is not None else None
+    added = uses - previous_uses if uses is not None else ()
     if edit is None or edit.before == edit.after:
+        if added:
+            require_performance_lines(added, lines(document.tags_root, catalog(document).path))
         return None
-    validate(document, edit)
+    validate(document, edit, uses=uses, added=added)
     rows = block(document.tag.root(), BLOCK)
     if edit.after.present:
         row = rows[0] if len(rows) else rows[rows.add()]

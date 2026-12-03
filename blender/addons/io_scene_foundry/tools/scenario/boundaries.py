@@ -73,10 +73,11 @@ class NWO_BoundaryDraft(bpy.types.PropertyGroup):
         ('HUGE_VEHICLE', 'Huge Vehicles', 'Hide acceleration ceilings that ignore huge vehicles')), update=overlay_changed)
     surfaces_enabled: bpy.props.BoolProperty(name='Soft-Surface Thresholds',
         description='Override the default thresholds for this scenario', update=changed)
-    biped: bpy.props.FloatProperty(name=tags.SURFACES[0][1], min=0, max=tags.SURFACES[0][2], precision=4, update=changed)
-    dead_biped: bpy.props.FloatProperty(name=tags.SURFACES[1][1], min=0, max=tags.SURFACES[1][2], precision=4, update=changed)
-    vehicle: bpy.props.FloatProperty(name=tags.SURFACES[2][1], min=0, max=tags.SURFACES[2][2], precision=4, update=changed)
-    debris: bpy.props.FloatProperty(name=tags.SURFACES[3][1], min=0, max=tags.SURFACES[3][2], precision=4, update=changed)
+    unclamped_thresholds: bpy.props.BoolProperty(options={'HIDDEN'})
+    biped: bpy.props.FloatProperty(name=tags.SURFACES[0][1], soft_min=0, soft_max=tags.SURFACES[0][2], precision=4, update=changed)
+    dead_biped: bpy.props.FloatProperty(name=tags.SURFACES[1][1], soft_min=0, soft_max=tags.SURFACES[1][2], precision=4, update=changed)
+    vehicle: bpy.props.FloatProperty(name=tags.SURFACES[2][1], soft_min=0, soft_max=tags.SURFACES[2][2], precision=4, update=changed)
+    debris: bpy.props.FloatProperty(name=tags.SURFACES[3][1], soft_min=0, soft_max=tags.SURFACES[3][2], precision=4, update=changed)
 
 
 SURFACE_PROPERTIES = ('biped', 'dead_biped', 'vehicle', 'debris')
@@ -94,6 +95,20 @@ def append_ceiling(draft, ceiling, *, saved=False):
         setattr(row, attr, bool(ceiling.flags & (1 << bit)))
 
 
+def threshold_inputs(draft, previous):
+    values = tuple(getattr(draft, prop) for prop in SURFACE_PROPERTIES)
+    if previous is None or draft.unclamped_thresholds:
+        return values
+    # Older .blend files stored the slider's clipped display value. Recover
+    # each untouched class independently, preserving edits to the other three.
+    clipped = tags.surface_values(tuple(min(limit, max(0., v)) for v, (_, _, limit) in zip(previous, tags.SURFACES)))
+    return tuple(old if v == clip else v for old, v, clip in zip(previous, values, clipped))
+
+
+def surface_override(draft, saved):
+    return tags.surface_values(threshold_inputs(draft, saved), saved) if draft.surfaces_enabled else None
+
+
 def read_draft(draft):
     before = tags.Settings.decode(draft.baseline)
     rows = []
@@ -103,15 +118,7 @@ def read_draft(draft):
             rows.append(tags.Ceiling(row.boundary, row.kind, flags))
     ceilings = dict(zip(tags.keys(rows), rows))
     authored = tuple(ceilings.pop(key) for key in tags.keys(before.ceilings))
-    values = tuple(getattr(draft, attr) for attr in SURFACE_PROPERTIES)
-    if before.surfaces is not None and any(not 0 <= v <= max_value for v, (_, _, max_value) in zip(before.surfaces, tags.SURFACES)):
-        displayed = tuple(min(limit, max(0., value)) for value, (_, _, limit) in zip(before.surfaces, tags.SURFACES))
-        # Preserve shipped values outside the authoring slider ranges until
-        # the user actually chooses a different threshold.
-        if tags.surface_values(values) == tags.surface_values(displayed):
-            values = before.surfaces
-    surfaces = (values if values == before.surfaces else tags.surface_values(values)) if draft.surfaces_enabled else None
-    return before, tags.Settings((*authored, *ceilings.values()), surfaces)
+    return before, tags.Settings((*authored, *ceilings.values()), surface_override(draft, before.surfaces))
 
 
 def preview_settings(draft):
@@ -220,6 +227,11 @@ def load(context, path, root, *, reload=False, discard=False):
     path, root = str(path), str(root)
     identity = root, path
     current = draft.root, draft.source
+    if draft.baseline and not draft.unclamped_thresholds:
+        values = threshold_inputs(draft, tags.Settings.decode(draft.baseline).surfaces)
+        for attr, value in zip(SURFACE_PROPERTIES, values):
+            setattr(draft, attr, value)
+        draft.unclamped_thresholds = True
     if not reload and draft.baseline and identity == current and identity in _geometry:
         return
     pending = draft.baseline and edit_for(context.scene, draft.source, draft.root)
@@ -240,6 +252,7 @@ def load(context, path, root, *, reload=False, discard=False):
     for index, ceiling in enumerate((*settings.ceilings, *additional)):
         append_ceiling(draft, ceiling, saved=index < len(settings.ceilings))
     draft.surfaces_enabled = settings.surfaces is not None
+    draft.unclamped_thresholds = True
     for attr, value in zip(SURFACE_PROPERTIES, settings.surfaces or (0.,) * 4):
         setattr(draft, attr, value)
     draft.index = 0
@@ -253,6 +266,48 @@ class NWO_UL_Boundaries(bpy.types.UIList):
             row.label(text=tags.KINDS[item.kind])
 
 
+def boundary_outlines(draft):
+    return _preview_geometry.get(draft.geometry_preview, _geometry.get((draft.root, draft.source), {}))
+
+
+class NWO_OT_FrameScenarioBoundary(bpy.types.Operator):
+    bl_idname = 'nwo.frame_scenario_boundary'
+    bl_label = 'Frame Boundary'
+    bl_description = 'Fit the editor view to the selected boundary outline across structure designs'
+
+    @classmethod
+    def poll(cls, context):
+        from .. import game_view, game_view_play
+        from . import workspaces
+
+        draft = context.scene.nwo_boundary_draft
+        if (workspaces.mode(context.workspace) != 'BSP' or not 0 <= draft.index < len(draft.ceilings)
+                or not context.screen or not any(area.type == 'VIEW_3D' for area in context.screen.areas)):
+            return False
+        view = game_view._live
+        if view and view.scene == context.scene and (view.camera_source != 'BLENDER' or game_view_play.active(view)):
+            cls.poll_message_set('Switch to Editor View to frame a boundary.')
+            return False
+        row = draft.ceilings[draft.index]
+        if not boundary_outlines(draft).get((row.boundary, row.kind)):
+            cls.poll_message_set('This boundary has no surface outline to frame.')
+            return False
+        return True
+
+    def execute(self, context):
+        from .objectives import frame_points
+
+        draft = context.scene.nwo_boundary_draft
+        row = draft.ceilings[draft.index]
+        coordinates = CoordinateSystem.from_scene(context.scene.nwo)
+        triangles = boundary_outlines(draft).get((row.boundary, row.kind), ())
+        vertices = {point for tri in triangles for point in tri}
+        points = [coordinates.position(point, world_units=True) for point in vertices]
+        if frame_points(context.screen, points, coordinates.distance(2., world_units=True)):
+            return {'FINISHED'}
+        return {'CANCELLED'}
+
+
 def draw_display(layout, draft):
     box = layout.box()
     box.prop(draft, 'overlays_expanded', emboss=False, icon='TRIA_DOWN' if draft.overlays_expanded else 'TRIA_RIGHT')
@@ -263,6 +318,30 @@ def draw_display(layout, draft):
     if draft.show_acceleration:
         box.prop(draft, 'overlay_class')
     box.prop(draft, 'show_face_direction')
+
+
+class NWO_OT_RestoreSoftSurfaceThreshold(bpy.types.Operator):
+    bl_idname = 'nwo.restore_soft_surface_threshold'
+    bl_label = 'Restore Saved Threshold'
+    bl_description = 'Restore this class’s saved soft-surface threshold'
+    bl_options = {'UNDO', 'INTERNAL'}
+
+    kind: bpy.props.EnumProperty(items=tuple(
+        (prop, label, '') for prop, (_, label, _) in zip(SURFACE_PROPERTIES, tags.SURFACES)))
+
+    @classmethod
+    def poll(cls, context):
+        draft = context.scene.nwo_boundary_draft
+        return bool(draft.source and draft.baseline and draft.surfaces_enabled)
+
+    def execute(self, context):
+        draft = context.scene.nwo_boundary_draft
+        saved = tags.Settings.decode(draft.baseline).surfaces
+        index = SURFACE_PROPERTIES.index(self.kind)
+        if saved is None or threshold_inputs(draft, saved)[index] == saved[index]:
+            return {'CANCELLED'}
+        setattr(draft, self.kind, saved[index])
+        return {'FINISHED'}
 
 
 def draw(layout, context, state):
@@ -278,6 +357,7 @@ def draw(layout, context, state):
     if 0 <= draft.index < len(draft.ceilings):
         item = draft.ceilings[draft.index]
         box = layout.box()
+        box.operator('nwo.frame_scenario_boundary', icon='ZOOM_SELECTED')
         for prop in FLAG_PROPERTIES:
             box.prop(item, prop)
         sampler = getattr(getattr(live, 'sapien_sync', None), 'boundaries', None)
@@ -288,8 +368,13 @@ def draw(layout, context, state):
     box = layout.box()
     box.prop(draft, 'surfaces_enabled')
     if draft.surfaces_enabled:
-        for prop in SURFACE_PROPERTIES:
-            box.prop(draft, prop)
+        saved = tags.Settings.decode(draft.baseline).surfaces
+        pending = threshold_inputs(draft, saved)
+        for index, prop in enumerate(SURFACE_PROPERTIES):
+            row = box.row(align=True)
+            row.prop(draft, prop)
+            if saved is not None and pending[index] != saved[index]:
+                row.operator('nwo.restore_soft_surface_threshold', text='', icon='LOOP_BACK').kind = prop
     ceiling_geometry.draw(layout, context)
     draw_display(layout, draft)
 
@@ -330,7 +415,7 @@ def draw_all(draft, outlines, coordinates, visible, *, xray):
 
 def draw_overlay(context, *, xray=False):
     draft = context.scene.nwo_boundary_draft
-    outlines = _preview_geometry.get(draft.geometry_preview, _geometry.get((draft.root, draft.source), {}))
+    outlines = boundary_outlines(draft)
     visible = tuple(getattr(draft, option) for option in OVERLAY_PROPERTIES)
     coordinates = None
     if outlines and any(visible):
@@ -357,7 +442,8 @@ def clear():
     _all_overlay.clear()
 
 
-classes = (NWO_CeilingOverride, NWO_BoundaryDraft, NWO_UL_Boundaries)
+classes = (NWO_CeilingOverride, NWO_BoundaryDraft, NWO_UL_Boundaries, NWO_OT_FrameScenarioBoundary,
+           NWO_OT_RestoreSoftSurfaceThreshold)
 
 
 def register():

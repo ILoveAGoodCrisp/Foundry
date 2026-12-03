@@ -11,9 +11,9 @@ from ...coordinate_system import CoordinateSystem, placement_matrix
 from ...scenario_object_identity import ObjectIdentifier
 from ...tags.backend import read_only_tags
 from ...tags.scenario import ScenarioDocument
-from . import attachments, object_edits, trigger_volumes
+from . import attachments, multiplayer_placements, object_edits, trigger_volumes
 from .object_collections import ObjectCollections, source_key
-from .objects import SCENARIO_OBJECT
+from .objects import SCENARIO_OBJECT, placement_probe_property
 
 
 def matches(ob, source):
@@ -32,6 +32,18 @@ def scenario_path(context):
 def scenario_source(context):
     path, root = scenario_path(context)
     return source_key(path.relative_to(root))
+
+
+def visible_placements(context):
+    from . import workspaces
+
+    path, root = scenario_path(context)
+    source = source_key(path.relative_to(root))
+    area = workspaces.main_view(context.window.screen) if context.window else context.area
+    viewport = area.spaces.active if area and area.type == 'VIEW_3D' else None
+    for ob in object_edits.markers(context.scene, root, candidates=context.view_layer.objects):
+        if matches(ob, source) and not ob.hide_select and ob.visible_get(view_layer=context.view_layer, viewport=viewport):
+            yield ob
 
 
 def bsp_names(path, root):
@@ -238,7 +250,7 @@ class NWO_OT_TransformScenarioPlacements(bpy.types.Operator):
             source = source_key(path.relative_to(root))
             group = self.action not in {'ALIGN', 'PASTE'}
             scope = self.scope if group else 'SELECTED'
-            candidates = context.selected_objects if scope == 'SELECTED' else object_edits.markers(context.scene)
+            candidates = object_edits.markers(context.scene, root, candidates=context.selected_objects if scope == 'SELECTED' else None)
             selected = {ob for ob in candidates if matches(ob, source)}
             if scope != 'SELECTED':
                 selected = {ob for ob in selected if not requires_structure_build(ob)}
@@ -302,10 +314,25 @@ class NWO_OT_TransformScenarioPlacements(bpy.types.Operator):
 class NWO_OT_FindScenarioPlacements(bpy.types.Operator):
     bl_idname = 'nwo.find_scenario_placements'
     bl_label = 'Find Scenario Objects'
-    bl_description = 'Select visible placements by object name, tag path or editor folder'
+    bl_description = 'Select visible placements by name, tag path, editor folder, lighting group, Megalo label or multiplayer team'
     bl_options = {'UNDO'}
 
     query: bpy.props.StringProperty(name='Search', options={'SKIP_SAVE'})
+    use_megalo_label: bpy.props.BoolProperty(name='Match Megalo Label', options={'SKIP_SAVE'})
+    use_airprobe: bpy.props.BoolProperty(name='Match Light Airprobe', options={'SKIP_SAVE'})
+
+    def label_choices(self, context, text):
+        return getattr(self, '_labels', ())
+
+    def probe_choices(self, context, text):
+        return getattr(self, '_probes', ())
+
+    airprobe: bpy.props.StringProperty(name='Light Airprobe', search=probe_choices, options={'SKIP_SAVE'},
+        description='Use the exact lighting group name. Leave empty to find placements using automatic lighting')
+    megalo_label: bpy.props.StringProperty(name='Megalo Label', search=label_choices, options={'SKIP_SAVE'},
+        description='Match the whole label, ignoring letter case. Leave empty to find unlabelled multiplayer placements')
+    owner_team: bpy.props.EnumProperty(name='Owner Team', items=multiplayer_placements.team_items(), default='ANY',
+                                       options={'SKIP_SAVE'})
     extend: bpy.props.BoolProperty(name='Extend Selection', options={'SKIP_SAVE'})
 
     @classmethod
@@ -313,22 +340,47 @@ class NWO_OT_FindScenarioPlacements(bpy.types.Operator):
         return can_edit(context)
 
     def invoke(self, context, event):
+        try:
+            labels = {}
+            probes = set()
+            for ob in visible_placements(context):
+                prop = placement_probe_property('reach', ob.nwo.scenario_object_type)
+                if prop and (group := getattr(ob.nwo, prop)):
+                    probes.add(group)
+                field = multiplayer_placements.fields(ob.nwo.scenario_object_type).get(multiplayer_placements.LABEL)
+                if field and (label := multiplayer_placements.value(ob.nwo, field)):
+                    labels.setdefault(label.casefold(), label)
+            self._labels = [labels[key] for key in sorted(labels)]
+            self._probes = sorted(probes, key=str.casefold)
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.report({'WARNING'}, str(exc))
+            return {'CANCELLED'}
         return context.window_manager.invoke_props_dialog(self)
 
-    def execute(self, context):
-        from . import workspaces
+    def draw(self, context):
+        self.layout.prop(self, 'query', text='Name, Tag or Folder')
+        self.layout.prop(self, 'use_airprobe')
+        if self.use_airprobe:
+            self.layout.prop(self, 'airprobe')
+        self.layout.prop(self, 'use_megalo_label')
+        if self.use_megalo_label:
+            self.layout.prop(self, 'megalo_label')
+        self.layout.prop(self, 'owner_team')
+        self.layout.prop(self, 'extend')
 
+    def execute(self, context):
         try:
-            source = scenario_source(context)
             tokens = self.query.casefold().replace('\\', '/').split()
-            if not tokens:
-                raise ValueError('Enter an object name, tag path or folder')
-            area = workspaces.main_view(context.window.screen) if context.window else context.area
-            viewport = area.spaces.active if area and area.type == 'VIEW_3D' else None
+            label = self.megalo_label if self.use_megalo_label else None
+            if not tokens and label is None and self.owner_team == 'ANY' and not self.use_airprobe:
+                raise ValueError('Enter a search or choose a placement filter.')
             found = []
-            for ob in context.view_layer.objects:
-                if (not matches(ob, source) or ob.hide_select
-                        or not ob.visible_get(view_layer=context.view_layer, viewport=viewport)):
+            for ob in visible_placements(context):
+                if self.use_airprobe:
+                    prop = placement_probe_property('reach', ob.nwo.scenario_object_type)
+                    if not prop or getattr(ob.nwo, prop) != self.airprobe:
+                        continue
+                if not multiplayer_placements.matches(ob.nwo, label, self.owner_team):
                     continue
                 text = ' '.join((ob.name, ob.nwo.marker_game_instance_tag_name, ob.nwo.scenario_editor_folder))
                 text = text.casefold().replace('\\', '/')
@@ -447,4 +499,5 @@ def draw(layout):
 
 
 classes = (NWO_ScenarioPlacementBSP, NWO_OT_CopyScenarioTransform, NWO_OT_TransformScenarioPlacements, NWO_OT_FindScenarioPlacements,
-           NWO_OT_AssignScenarioEditorFolder, NWO_MT_ScenarioPlacementTransforms)
+           NWO_OT_AssignScenarioEditorFolder, NWO_MT_ScenarioPlacementTransforms, multiplayer_placements.NWO_OT_CopyMultiplayerPlacement,
+           multiplayer_placements.NWO_OT_FrameMultiplayerBoundary, multiplayer_placements.NWO_OT_AssignMapVariantParent)

@@ -7,7 +7,8 @@ from pathlib import Path
 import bpy
 from bpy.app.handlers import persistent
 
-from .object_collections import ROOT as OBJECT_ROOT, PATH as OBJECT_PATH, SOURCE as OBJECT_SOURCE, ORDER, source_key
+from .object_collections import (ROOT as OBJECT_ROOT, PATH as OBJECT_PATH, SOURCE as OBJECT_SOURCE, PROJECT as OBJECT_PROJECT,
+                                 ORDER, source_key, legacy_projects, belongs_to_project)
 
 
 WORKSPACE = 'foundry_scenario_editing'
@@ -34,6 +35,8 @@ _visibility = {}
 _origins = {}
 _content_attempts = {}
 _selection = {}
+_families = {}
+_hidden_regions = {}
 
 
 @dataclass
@@ -43,6 +46,7 @@ class SelectionHistory:
     saved: dict = field(default_factory=dict)
     pending: tuple | None = None
     departure: tuple | None = None
+    arrival: tuple | None = None
 
 
 def visibility_changed(self, context):
@@ -53,10 +57,22 @@ def visibility_changed(self, context):
             filter_collections(context, context.window, area, mode(context.workspace))
 
 
+def redraw_views(self, context):
+    for window in context.window_manager.windows:
+        if window.workspace == self.id_data:
+            for area in window.screen.areas:
+                if area.type == 'VIEW_3D':
+                    area.tag_redraw()
+
+
 class NWO_ScenarioObjectVisibility(bpy.types.PropertyGroup):
     __annotations__ = {block.replace(' ', '_'): bpy.props.BoolProperty(
         name=block.title(), description=f'Show {block} in this scenario workspace',
         default=True, update=visibility_changed) for block in ORDER}
+    show_multiplayer_boundary: bpy.props.BoolProperty(name='Preview Boundary',
+        description='Draw the active multiplayer placement boundary in the scenario viewport', default=False, update=redraw_views)
+    multiplayer_boundary_in_front: bpy.props.BoolProperty(name='In Front',
+        description='Show the selected boundary through walls and terrain', default=False, update=redraw_views)
 
 
 def hidden_types(workspace):
@@ -75,14 +91,18 @@ def draw_object_visibility(layout, context):
 def content_present(scene, kind, path, root):
     """Recognise imports from older blends without recreating deleted markers."""
     relative = path.relative_to(root).as_posix()
+    legacy = legacy_projects(scene) if kind == 'OBJECTS' else ()
     for collection in scene.collection.children_recursive:
         if kind == 'TRIGGERS' and collection.get('foundry_trigger_source', '').casefold() == str(path).casefold():
             return True
         if (kind == 'PLACEMENTS' and not collection.get('runtime_ai_generated')
-                and collection.get('scenario_ai_id', '') == 'reach:' + relative.casefold()):
+                and collection.get('scenario_ai_id', '') == 'reach:' + relative.casefold()
+                and collection.get('scenario_ai_tags_root')
+                and Path(collection['scenario_ai_tags_root']) == root):
             return True
         if (kind == 'OBJECTS' and collection.get(OBJECT_ROOT)
-                and collection.get(OBJECT_SOURCE) == source_key(relative)):
+                and collection.get(OBJECT_SOURCE) == source_key(relative)
+                and belongs_to_project(collection, root, legacy)):
             return True
     return False
 
@@ -106,10 +126,11 @@ def load_content(context, kind, source, *, reload=False, discard=False):
         air_hints.load(context, path, root)
         return
     if kind == 'MISSION':
-        from . import mission, mission_dialogue, named_locations, performances, script_points, players, scavenger, spawn_settings, titles, trigger_volumes
+        from . import mission, mission_dialogue, mission_text, named_locations, performances, script_points, players, scavenger, spawn_settings, titles, trigger_volumes
         path, root = trigger_volumes.source_path(source)
         scavenger.load(context, path, root, reload=reload, discard=discard)
         mission_dialogue.load(context, path, root, reload=reload, discard=discard)
+        mission_text.load(context, path, root, reload=reload, discard=discard)
         titles.load(context, path, root, reload=reload, discard=discard)
         named_locations.load(context, path, root, reload=reload, discard=discard)
         spawn_settings.load(context, path, root, reload=reload, discard=discard)
@@ -129,6 +150,8 @@ def load_content(context, kind, source, *, reload=False, discard=False):
         return
     from . import ai, trigger_volumes
     path, root = trigger_volumes.source_path(source)
+    if reload:
+        _families.pop(path, None)
     if kind=='PLACEMENTS':
         from . import cues
         cues.load(context,path,root)
@@ -143,22 +166,28 @@ def load_content(context, kind, source, *, reload=False, discard=False):
         elif kind == 'OBJECTS':
             from . import devices
             devices.begin(context, path, root)
+        remember_family(path, root, kind)
         return
-    if not content_present(context.scene, kind, path, root):
+    if kind == 'PLACEMENTS':
+        from ...tags import scenario_ai
+        relative = path.relative_to(root).as_posix()
+        ai.recover_import_roots(context.scene, scenario_ai.Catalog('reach', relative, (), (), str(root)), (relative,))
+    existing = content_present(context.scene, kind, path, root)
+    if not existing:
         if kind == 'TRIGGERS':
             trigger_volumes.import_volumes(context, path, root)
         elif kind == 'PLACEMENTS':
-            from ...tags import scenario_ai
-            ai.import_catalog(context, scenario_ai.read(root, path.relative_to(root).as_posix(), 'reach'))
+            ai.import_catalog(context, scenario_ai.read(root, relative, 'reach'))
         else:
             from .. import game_view_scene
             game_view_scene.prepare(context, path.relative_to(root).as_posix(), root, 'reach')
-    if kind == 'OBJECTS':
+    if kind == 'OBJECTS' and existing:
         from . import object_edits
         object_edits.begin(context, path, root)
     elif kind == 'PLACEMENTS':
         from . import ai_authoring
         ai_authoring.begin(context, path, root)
+    remember_family(path, root, kind)
     modes.add(kind)
     loaded[key] = ','.join(sorted(modes - {''}))
     context.scene[LOADED] = loaded
@@ -167,6 +196,15 @@ def load_content(context, kind, source, *, reload=False, discard=False):
 
 def mode(workspace):
     return workspace.get(MODE, 'OBJECTIVES') if workspace and workspace.get(WORKSPACE) else None
+
+
+def editing_source(workspace, source, *, children=False):
+    """A retained draft from another map must not draw into this workspace."""
+    opened = workspace.get('foundry_objective_source')
+    if not opened:
+        return True
+    opened = Path(opened)
+    return bool(source and Path(source) in (_families.get(opened, (opened,)) if children else (opened,)))
 
 
 def main_view(screen):
@@ -215,16 +253,28 @@ def observe_workspace(window):
             except ReferenceError:
                 pass
             state.pending = state.saved.get(location[:3], state.saved.get(old[:3]))
+        if state.arrival and state.arrival[:2] == location[:2]:
+            state.pending = state.arrival[2]
+        state.arrival = None
         state.location = location
     state.layer = layer
     return state
 
 
-def switch_workspace(window, workspace, *, departing=None):
+def switch_workspace(window, workspace, *, departing=None, select=None):
     state = observe_workspace(window)
+    state.arrival = None
+    selection = None
+    if select is not None:
+        entry = (select.session_uid, select.name)
+        selection = ((entry,), entry)
     if window.workspace != workspace:
         state.departure = departing if departing is not None else capture_selection(window.view_layer)
+        if selection:
+            state.arrival = (workspace.session_uid, window.scene.session_uid, selection)
         window.workspace = workspace
+    elif selection:
+        state.pending = selection
 
 
 def restore_selection(window, area):
@@ -270,31 +320,70 @@ def draw_choices(layout, source, current):
         operator.mode, operator.scenario = identifier, source
 
 
+def remember_family(path, root, kind):
+    if kind in {'OBJECTS', 'PLACEMENTS'} and path not in _families:
+        from .object_edits import sources
+        note_family(path, sources(path, root))
+
+
+def note_family(path, sources):
+    family = frozenset(sources)
+    if _families.get(path) != family:
+        _families[path] = family
+        _visibility.clear()
+
+
+# Most imports carry the full scenario path. Earlier scene-owned drafts marked
+# their collection with a boolean; resolve those through their owning draft.
+_SCOPES = {
+    'DRESSING': ('foundry_scenario_decals', 'foundry_scenario_decorators', 'foundry_flocks',
+                 'foundry_scenario_neuticles', 'foundry_scenario_lights', 'foundry_scenario_cubemaps'),
+    'MISSION': ('foundry_mission_markers', 'foundry_ai_script_points', 'foundry_player_starts', 'foundry_named_locations'),
+    'BSP': ('foundry_environment_source', 'foundry_scenario_airprobes', 'foundry_ceiling_design'),
+    'OBJECTIVES': ('foundry_task_inspection',),
+    'AI': ('foundry_ai_air_hints', 'foundry_ai_patrols', 'foundry_ai_navigation', 'foundry_ai_jump_hints'),
+    'PLACEMENTS': ('foundry_ai_cues',),
+    'TRIGGERS': ('foundry_trigger_source',),
+}
+_DRAFTS = ('nwo_named_locations', 'nwo_navigation_draft', 'nwo_jump_hint_draft', 'nwo_air_hint_draft',
+           'nwo_patrol_draft', 'nwo_cue_draft')
+
+
 def collection_kind(collection):
-    if (collection.get('foundry_scenario_decals') or collection.get('foundry_scenario_decorators')
-            or collection.get('foundry_flocks') or collection.get('foundry_scenario_neuticles')
-            or collection.get('foundry_scenario_lights') or collection.get('foundry_scenario_cubemaps')):
-        return 'DRESSING'
-    if (collection.get('foundry_mission_markers') or collection.get('foundry_ai_script_points')
-            or collection.get('foundry_player_starts') or collection.get('foundry_named_locations')):
-        return 'MISSION'
-    if collection.get('foundry_environment_source') or collection.get('foundry_ceiling_design') or collection.get('foundry_scenario_airprobes'):
-        return 'BSP'
-    if collection.get('foundry_task_inspection'):
-        return 'OBJECTIVES'
-    if collection.get('foundry_ai_air_hints') or collection.get('foundry_ai_patrols') or collection.get('foundry_ai_navigation') or collection.get('foundry_ai_jump_hints'):
-        return 'AI'
+    for kind, stamps in _SCOPES.items():
+        if any(collection.get(stamp) for stamp in stamps):
+            return kind
     if collection.get('runtime_owner'):
         return 'PLACEMENTS' if collection.get('runtime_ai_parent') else 'OBJECTS'
-    if collection.get('foundry_ai_cues'):
-        return 'PLACEMENTS'
     if collection.get('scenario_ai_id'):
         return 'PLACEMENTS'
-    if collection.get('foundry_trigger_source'):
-        return 'TRIGGERS'
     if collection.get(OBJECT_ROOT) or collection.get(OBJECT_PATH) or collection.get('nwo_scenario_object_placements'):
         return 'OBJECTS'
     return None
+
+
+def matches_source(collection, category, source, root, drafts, legacy):
+    if not source:
+        return True
+    allowed = _families.get(source, {source}) if category in {'OBJECTS', 'PLACEMENTS'} else {source}
+    if collection.get(OBJECT_ROOT):
+        relative = collection.get(OBJECT_SOURCE)
+        owner = Path(collection.get(OBJECT_PROJECT, str(root)))
+        return (relative and owner / (relative + '.scenario') in allowed
+                and belongs_to_project(collection, owner, legacy))
+    if collection.get('scenario_ai_id'):
+        project, relative = collection.get('scenario_ai_tags_root'), collection.get('scenario_ai_source')
+        return bool(project and relative and Path(project, relative) in allowed)
+    if collection.get('runtime_owner'):
+        owner = collection.get('foundry_runtime_scenario')
+        return not owner or Path(owner) in allowed  # Actor subcollections inherit their parent's scope.
+    if collection in drafts:
+        return drafts[collection] in allowed
+    for stamp in _SCOPES.get(category, ()):
+        value = collection.get(stamp)
+        if value:
+            return stamp != 'foundry_ceiling_design' and isinstance(value, str) and Path(value) in allowed
+    return True  # Child object-type and editor folders inherit their parent.
 
 
 def layer_rows(layer):
@@ -312,11 +401,29 @@ def layer_children(children):
 def filter_collections(context, window, area, kind):
     space = area.spaces.active
     show_all = window.workspace.get(SHOW_ALL, False)
+    from ... import utils
+    from . import zone_sets
+    scenario = window.workspace.get('foundry_objective_source')
+    scene = window.scene
+    drafts = {draft.collection: Path(draft.source) for name in _DRAFTS if (draft := getattr(scene, name, None))
+              and draft.collection and draft.source}
+    drafts.update((entry.collection, Path(entry.source)) for entry in getattr(scene, 'nwo_ceiling_geometry', ())
+                  if entry.collection and entry.source)
+    legacy = legacy_projects(scene)
     hidden = hidden_types(window.workspace)
+    browser = context.window_manager.nwo_cluster_browser
+    designer = not show_all and kind == 'BSP' and browser.view == 'DESIGNERS'
+    probes = not show_all and kind == 'BSP' and browser.view == 'PROBES' and browser.probe_kind == 'CUBEMAPS'
+    region_key = (window.as_pointer(), area.as_pointer(), scene.session_uid, window.view_layer.name)
+    hidden_regions = _hidden_regions.setdefault(region_key, set())
     region = next((region for region in area.regions if region.type == 'WINDOW'), None)
     if region is None:
         return False
     with context.temp_override(window=window, area=area, region=region):
+        root = Path(utils.get_tags_path())
+        source = root / scenario if scenario else None
+        preview = (not show_all and kind == 'BSP' and not designer
+                   and (stamp := zone_sets.preview_stamp(scene)) and (not source or Path(stamp[0]) == source))
         space.use_local_collections = True
         # Blender can run out of local collection slots in very large UI layouts.
         # Never call the collection operator if it would change global visibility.
@@ -327,18 +434,27 @@ def filter_collections(context, window, area, kind):
             if layer.exclude or layer.hide_viewport or layer.collection.hide_viewport or layer in parents:
                 parents.update(layer.children)
                 continue
-            category = collection_kind(layer.collection)
-            path = json.loads(layer.collection.get(OBJECT_PATH, '[]'))
-            block = next((label for node, label in path if node == 'TYPE'), None)
-            visible = (show_all or category is None or category == kind or (kind == 'AI' and collection_kind(layer.collection) == 'MISSION' and layer.collection.get('foundry_ai_script_points'))) and block not in hidden
-            if kind == 'BSP' and not show_all:
-                from . import zone_sets
-                browser = context.window_manager.nwo_cluster_browser
-                designers = browser.view == 'DESIGNERS'
-                if designers and category == 'OBJECTS':visible = True
-                if browser.view == 'PROBES' and browser.probe_kind == 'CUBEMAPS' and layer.collection == browser.cubemap_collection:
+            collection = layer.collection
+            category = collection_kind(collection)
+            if category is None:
+                # Respect a user's local eye state, even when Show Other is on.
+                # A zone-set preview only restores a region it actually hid.
+                identity = collection.session_uid
+                visible = layer.visible_get()
+                if preview and not zone_sets.preview_visible(scene, collection):
+                    if visible:
+                        hidden_regions.add(identity)
+                    visible = False
+                elif identity in hidden_regions:
+                    hidden_regions.discard(identity)
                     visible = True
-                visible = visible and (designers or zone_sets.preview_visible(context.scene, layer.collection))
+            else:
+                visible = show_all or (
+                    (category == kind or kind == 'AI' and collection.get('foundry_ai_script_points')
+                     or designer and category == 'OBJECTS' or probes and collection == browser.cubemap_collection)
+                    and matches_source(collection, category, source, root, drafts, legacy))
+                if visible and hidden and (path := collection.get(OBJECT_PATH)):
+                    visible = not any(node == 'TYPE' and label in hidden for node, label in json.loads(path))
             # Restore matching branches as well as hiding the other kinds. All
             # changes stay local to this viewport; Layout and other views keep
             # their own collection visibility.
@@ -356,10 +472,10 @@ def prepare_view(context, window, area):
     if kind and area is not None:
         from .zone_sets import preview_stamp
         browser = context.window_manager.nwo_cluster_browser
-        panel = (browser.view, browser.probe_kind) if kind == 'BSP' else ()
+        panel = (browser.view, browser.probe_kind, browser.cubemap_collection) if kind == 'BSP' else ()
         stamp = (panel, preview_stamp(window.scene) if kind == 'BSP' else (), window.workspace.as_pointer(),
                  area.as_pointer(), window.scene.as_pointer(), window.view_layer.as_pointer(), len(bpy.data.collections),
-                 window.workspace.get(SHOW_ALL, False), hidden_types(window.workspace))
+                 window.workspace.get('foundry_objective_source'), window.workspace.get(SHOW_ALL, False), hidden_types(window.workspace))
         if _visibility.get(key) != stamp:
             if not filter_collections(context, window, area, kind):
                 return
@@ -398,6 +514,9 @@ def update_visibility():
                 with context.temp_override(window=window):
                     from . import objectives, clusters, trigger_volumes
                     path, root = trigger_volumes.source_path(source)
+                    if kind == 'PLACEMENTS':
+                        from . import ai_authoring
+                        ai_authoring.check_scenario_switch(context, path, root)
                     if kind == 'BSP':
                         state = clusters.browser(context)
                         if state is None or Path(state.source) != path:
@@ -414,10 +533,17 @@ def update_visibility():
             from .objectives import configure_workspace
             configure_workspace(window, window.workspace, attempts=0)
             continue
+        if kind == 'OBJECTS' and window.workspace.nwo_scenario_object_visibility.show_multiplayer_boundary:
+            from . import multiplayer_placements
+            with context.temp_override(window=window):
+                multiplayer_placements.prepare_preview(context)
         prepare_view(context, window, main_view(window.screen))
     for records in (_visibility, _origins, _content_attempts, _selection):
         for key in records.keys() - windows:
             del records[key]
+    for key in tuple(_hidden_regions):
+        if key[0] not in windows or not _hidden_regions[key]:
+            del _hidden_regions[key]
     _layout_restore.intersection_update(windows)
     return .5
 
@@ -435,6 +561,7 @@ _layout_restore = set()
 
 @persistent
 def restore_layout(*_):
+    _visibility.clear()
     _layout_restore.update(window.as_pointer() for window in bpy.context.window_manager.windows)
 
 
@@ -467,3 +594,5 @@ def clear():
     _origins.clear()
     _content_attempts.clear()
     _selection.clear()
+    _families.clear()
+    _hidden_regions.clear()

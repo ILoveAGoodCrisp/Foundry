@@ -1,4 +1,5 @@
 """Scene-owned Reach airprobe markers in Halo BSP & Clusters."""
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, replace
 import json
 from pathlib import Path, PureWindowsPath
@@ -11,6 +12,8 @@ from ...coordinate_system import CoordinateSystem, placement_matrix
 from ...tags import scenario_airprobes as tags
 from ...tags.backend import read_only_tags
 from ...tags.scenario import ScenarioDocument
+from ...tags.scenario_save_history import current, transaction
+from . import save_history
 from .navigation_edit import same_position
 
 
@@ -29,6 +32,13 @@ def collection_for(scene, path):
     return next((col for col in scene.collection.children_recursive if col.get(COLLECTION, '').casefold() == key), None)
 
 
+@contextmanager
+def source_document(scene, path, root):
+    scope = nullcontext() if current() else transaction(save_history.floor_reads(scene, path))
+    with scope, read_only_tags(), ScenarioDocument(path, tags_root=root, game='reach', must_exist=True) as document:
+        yield document
+
+
 def decode(text):
     return tuple(tags.Point(p['index'], p['name'], tuple(p['position']), p['bsp_mask'], p['lighting']) for p in json.loads(text))
 
@@ -40,14 +50,27 @@ def encode(points):
 def make_marker(collection, scene, point, *, location=None):
     coordinates = CoordinateSystem.from_scene(scene.nwo)
     ob = bpy.data.objects.new(point.name or 'Airprobe', None)
-    collection.objects.link(ob)
-    ob.empty_display_type = 'SPHERE'
-    ob.empty_display_size = coordinates.distance(.12, world_units=True)
-    ob.nwo.marker_type = tags.MARKER
-    props = ob.nwo_airprobe
-    props.index, props.name, props.bsp_mask, props.lighting = point.index, point.name, point.bsp_mask, point.lighting
-    ob.location = coordinates.position(point.position, world_units=True) if location is None else location
+    try:
+        collection.objects.link(ob)
+        ob.empty_display_type = 'SPHERE'
+        ob.empty_display_size = coordinates.distance(.12, world_units=True)
+        ob.nwo.marker_type = tags.MARKER
+        props = ob.nwo_airprobe
+        props.index, props.name, props.bsp_mask, props.lighting = point.index, point.name, point.bsp_mask, point.lighting
+        ob.location = coordinates.position(point.position, world_units=True) if location is None else location
+    except Exception:
+        bpy.data.objects.remove(ob, do_unlink=True)
+        raise
     return ob
+
+
+def discard_import(collection):
+    # Only used while rolling back a collection created by this operation.
+    for ob in list(collection.objects):
+        collection.objects.unlink(ob)
+        if not ob.users_collection:
+            bpy.data.objects.remove(ob)
+    bpy.data.collections.remove(collection)
 
 
 def to_blender(document, scene, parent, *, transform=None):
@@ -57,7 +80,11 @@ def to_blender(document, scene, parent, *, transform=None):
     collection = bpy.data.collections.new('Airprobes')
     collection[COLLECTION], collection[ROOT], collection[BASELINE] = str(document.system_path), str(document.tags_root), encode(points)
     parent.children.link(collection)
-    return [make_marker(collection, scene, p, location=transform(p.position) if transform else None) for p in points]
+    try:
+        return [make_marker(collection, scene, p, location=transform(p.position) if transform else None) for p in points]
+    except Exception:
+        discard_import(collection)
+        raise
 
 
 def lighting_relative(path, root):
@@ -96,6 +123,14 @@ def collect(context, collection):
     return tags.Edit(before, tuple(points)), objects
 
 
+def require_local(context, collection, objects):
+    shared = any(scene != context.scene and collection.name in scene.collection.children_recursive
+                 for scene in bpy.data.scenes)
+    if (collection.library or collection.override_library or shared
+            or any(ob.library or ob.override_library or len(ob.users_collection) != 1 for ob in objects)):
+        raise ValueError('Use a local airprobe collection and local markers before editing.')
+
+
 def edit_for(context, path):
     collection = collection_for(context.scene, path)
     if collection is None:
@@ -103,12 +138,52 @@ def edit_for(context, path):
     edit, objects = collect(context, collection)
     if edit.before == edit.after:
         return None
-    shared = any(scene != context.scene and collection.name in scene.collection.children_recursive
-                 for scene in bpy.data.scenes)
-    if (collection.library or collection.override_library or shared
-            or any(ob.library or ob.override_library or len(ob.users_collection) != 1 for ob in objects)):
-        raise ValueError('Use a local airprobe collection and local markers before saving.')
+    require_local(context, collection, objects)
     return edit
+
+
+def create_for_placement(context, path, root, ob, field, name):
+    from . import workspaces
+
+    if not name.strip():
+        raise ValueError('Enter a name to assign this airprobe to the placement.')
+    scene = context.scene
+    world = ob.evaluated_get(context.evaluated_depsgraph_get()).matrix_world.copy()
+    coordinates = CoordinateSystem.from_scene(scene.nwo)
+    local = placement_matrix(world, coordinates.to_world_scale, coordinates.to_halo_rotation)
+    point = tags.Point(-1, name, tags.position(local.translation))
+    collection = collection_for(scene, path)
+    importing = collection is None
+    with source_document(scene, path, root) as doc:
+        if collection is None:
+            points = tags.read(doc)
+            edit = tags.Edit(points, points)
+        else:
+            if Path(collection[ROOT]) != root:
+                raise ValueError('The airprobe markers belong to a different project.')
+            edit, markers = collect(context, collection)
+            require_local(context, collection, markers)
+        if any(p.name.casefold() == name.casefold() for p in edit.after):
+            raise ValueError('An airprobe already uses this name. Choose it from the picker or enter a new name.')
+        tags.validate(doc, tags.Edit(edit.before, (*edit.after, point)))
+        if collection is None:
+            to_blender(doc, scene, scene.collection)
+            collection = collection_for(scene, path)
+    probe = None
+    try:
+        probe = make_marker(collection, scene, point, location=world.translation)
+        setattr(ob.nwo, field, name)
+    except Exception:
+        if importing:
+            discard_import(collection)
+        elif probe is not None:
+            bpy.data.objects.remove(probe, do_unlink=True)
+        raise
+    state = context.window_manager.nwo_cluster_browser
+    if state.scene == scene and Path(state.source) == path:
+        state.airprobe_collection = collection
+    workspaces.visibility_changed(None, context)
+    changed(context=context)
 
 
 def accept_saved(context, path, result):
@@ -225,7 +300,7 @@ class NWO_OT_AirprobeEdit(bpy.types.Operator):
         collection = collection_for(context.scene, state.source)
         try:
             if self.action == 'LOAD':
-                with read_only_tags(), ScenarioDocument(state.source, tags_root=state.root, game='reach', must_exist=True) as document:
+                with source_document(context.scene, Path(state.source), state.root) as document:
                     to_blender(document, context.scene, context.scene.collection)
                 state.airprobe_collection = collection_for(context.scene, state.source)
                 workspaces.visibility_changed(None, context)

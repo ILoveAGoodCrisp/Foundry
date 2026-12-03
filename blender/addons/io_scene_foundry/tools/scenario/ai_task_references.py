@@ -21,17 +21,19 @@ def decode(text):
     return json.loads(text)
 
 
-def models(scene, source=None):
+def models(scene, source=None, root=None):
     draft = getattr(scene, 'nwo_ai_authoring', None)
     objective = getattr(scene, 'nwo_objective_draft', None)
-    source = source or (objective.source if objective else '')
-    if not draft or not draft.data or not source or Path(draft.source) != Path(source):
+    if source is None and objective:
+        source, root = objective.source, objective.tags_root
+    if (not draft or not draft.data or not source or Path(draft.source) != Path(source)
+            or root is not None and Path(draft.root) != Path(root)):
         return None
     return decode(draft.baseline), decode(draft.data)
 
 
-def sources(scene, *, baseline=False, source=None):
-    pair = models(scene, source)
+def sources(scene, *, baseline=False, source=None, root=None):
+    pair = models(scene, source, root)
     return tags.keys(pair[0 if baseline else 1]) if pair else None
 
 
@@ -71,17 +73,19 @@ def names(scene, kind, fallback):
     cached=_names.get(key)
     # RNA changes and undo invalidate this cache. Drawing must not copy/decode
     # the whole AI draft merely to display a squad or group label.
-    if cached and draft and objective and cached[0]==draft.source==objective.source:return cached[2]
+    if (cached and draft and objective
+            and cached[:2] == (draft.source, draft.root) == (objective.source, objective.tags_root)):
+        return cached[2]
     pair = models(scene)
     if not pair:
         return tuple(fallback)
     draft=scene.nwo_ai_authoring
-    from .ai_authoring import KEY
-    owners = {c.get(KEY): c for c in scene.collection.children_recursive if c.get(KEY)}
+    from .ai_authoring import KEY, scene_draft_collections
+    owners = {c[KEY]: c for c in scene_draft_collections(scene)}
     result = tuple(owners[row['key']].nwo_ai_group.tag_name if row['key'] in owners else
                  row['name'] if kind == 'group' else row['fields']['name']
                  for row in pair[1]['groups' if kind == 'group' else 'squads'])
-    _names[key]=draft.source,draft.data,result
+    _names[key]=draft.source,draft.root,result
     return result
 
 
@@ -89,8 +93,8 @@ def validation(scene):
     pair = models(scene)
     if not pair:
         return None
-    from .ai_authoring import KEY
-    owners = {c.get(KEY):c for c in scene.collection.children_recursive if c.get(KEY)}
+    from .ai_authoring import KEY, scene_draft_collections
+    owners = {c[KEY]:c for c in scene_draft_collections(scene)}
     squads=[]
     for row in pair[1]['squads']:
         owner=owners.get(row['key'])

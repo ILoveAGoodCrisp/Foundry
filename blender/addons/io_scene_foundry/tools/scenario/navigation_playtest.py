@@ -14,7 +14,7 @@ from . import jump_hints, navigation_edit, navigation_rebuild
 
 SAMPLE_INTERVAL = .8
 PLAYTEST_SECONDS = 45
-PLACEMENT_LABELS = {'SQUAD': 'Squad', 'GROUP': 'Squad Group', 'POINT': 'Starting Point'}
+PLACEMENT_LABELS = {'SQUAD': 'Squad', 'GROUP': 'Squad Group', 'POINT': 'Starting Point', 'FORMATION': 'Formation'}
 _tag_stamp = None
 _run = _report = _placement = None
 
@@ -262,7 +262,7 @@ def placed():
 class NWO_OT_PlaceScenarioAI(bpy.types.Operator):
     bl_idname = 'nwo.place_scenario_ai'
     bl_label = 'Place AI'
-    bl_description = 'Place a named squad, squad group, or starting point in the loaded Reach scenario'
+    bl_description = 'Place a named squad, squad group, starting point or formation in the loaded Reach scenario'
 
     target: bpy.props.StringProperty(name='AI', options={'SKIP_SAVE'})
 
@@ -289,7 +289,7 @@ class NWO_OT_PlaceScenarioAI(bpy.types.Operator):
         try:
             item = state.ai_placement_targets.get(self.target)
             if item is None:
-                raise ValueError('Choose a squad, squad group, or starting point.')
+                raise ValueError('Choose a squad, squad group, starting point or formation.')
             session = haloscript._selected(context)
             root = Path(context.scene.nwo_objective_draft.tags_root)
             if (session.protocol.game != 'reach' or Path(session.project_path, 'tags').resolve() != root

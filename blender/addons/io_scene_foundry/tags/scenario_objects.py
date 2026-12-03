@@ -2,6 +2,8 @@
 from dataclasses import dataclass
 from functools import lru_cache
 from hashlib import sha1
+from math import isfinite
+import struct
 from ..scenario_object_identity import ObjectIdentifier, Halo1PlacementIdentifier
 
 from .scenario_markers import scenario_schema, block_definition, field_name
@@ -109,6 +111,10 @@ def native_field(row, path, *, required=True):
 
 def object_identifier(row):
     field = native_field(row, ('object data', 'object id'), required=False)
+    return read_identifier(field)
+
+
+def read_identifier(field):
     if field is None:
         return None
     owner = field.as_struct()
@@ -211,6 +217,7 @@ class ObjectExport:
     identifier: ObjectIdentifier | None = None
     source_scenario: str = ''
     node_orientations: ScenarioNodeOrientations | None = None
+    map_variant_parent: str | None = None
 
 
 def name_metadata(row, game):
@@ -246,11 +253,60 @@ def object_type_indices(document, blocks):
     return {block: options.index(type_) for block, _, _, type_ in specs if block in blocks}
 
 
+def validate_option(document, name, field, value):
+    label = field.path[-1]
+    if field.kind.endswith('_enum') and not 0 <= value < len(field.options):
+        raise ValueError(f'{name}: invalid {label} option')
+    if field.kind == 'string' and len(value.encode('utf-8')) >= field.string_length:
+        raise ValueError(f'{name}: {label} exceeds the engine string limit')
+    if field.index_block and value != -1 and not 0 <= value < len(context_block(document, field.index_block)):
+        raise ValueError(f'{name}: invalid {label} index')
+    components = value if isinstance(value, tuple) else (value,)
+    if any(isinstance(v, float) and not isfinite(v) for v in components):
+        raise ValueError(f'{name}: invalid {label}')
+
+
+def write_option(row, name, field, value):
+    native = native_field(row, field.path, required=False)
+    if native is None:
+        if value != authored_default(field):
+            raise ValueError(f'{name}: this scenario tag layout does not support {" / ".join(field.path)}')
+        return
+    options = native.options()
+    if options is not None and options.is_flags:
+        for bit, flag, _ in options.flags:
+            native.set_flag(flag, bool(value & (1 << bit)))
+    elif field.kind == 'rgb_color':
+        red, green, blue = (max(0, min(255, round(component * 255))) for component in value)
+        native.set(type(native.value)((red << 16) | (green << 8) | blue))
+    elif isinstance(value, tuple):
+        native.set(type(native.value)(*value))
+    else:
+        native.set(value)
+
+
+def validate_pose(point):
+    try:
+        values = struct.unpack('<7f', struct.pack('<7f', *point.position, *point.rotation, point.scale))
+    except (struct.error, OverflowError) as exc:
+        raise ValueError(f'{point.name}: invalid object transform') from exc
+    if not all(isfinite(value) for value in values) or point.scale <= 0:
+        raise ValueError(f'{point.name}: invalid object transform or scale')
+
+
+def write_pose(row, game, point, *, position=True, rotation=True, scale=True):
+    path = placement_path(game, point.block)
+    for name, enabled in (('position', position), ('rotation', rotation)):
+        if enabled:
+            field = native_field(row, (*path, name))
+            field.set(type(field.value)(*getattr(point, name)))
+    if scale and game != 'halo1':
+        native_field(row, ('object data', 'scale')).set(point.scale)
+
+
 def replace_objects(document, placements, authored_blocks, reserved_ids=None, allocation_ids=(), *, reserved_identifiers=None,
                     preserve_existing=False,preserve_transforms=(),clear_node_poses=()):
     """Replace enabled categories; keep other categories and their name indices intact."""
-    from math import isfinite
-    import struct
     import zlib
     from pathlib import Path
     placements = list(placements)
@@ -266,6 +322,9 @@ def replace_objects(document, placements, authored_blocks, reserved_ids=None, al
         from .halo4_ordnance_templates import capture_ordnance_scenery, rebind_ordnance_scenery
         ordnance_scenery = capture_ordnance_scenery(document)
     root = document.tag.root()
+    if game == 'reach':
+        from . import scenario_map_variant_parents as forge
+        original_forge = forge.snapshot(document)
     retained = {}
     unassigned = {}
     if preserve_existing:
@@ -368,12 +427,7 @@ def replace_objects(document, placements, authored_blocks, reserved_ids=None, al
         # Keep existing references without accepting new mistyped tag paths.
         if not (document.tags_root / path).is_file() and path.as_posix().casefold() not in existing_definitions[point.block]:
             raise FileNotFoundError(document.tags_root / path)
-        try:
-            values = struct.unpack('<7f', struct.pack('<7f', *point.position, *point.rotation, point.scale))
-        except (struct.error, OverflowError) as exc:
-            raise ValueError(f'{point.name}: invalid object transform') from exc
-        if not all(isfinite(value) for value in values) or point.scale <= 0:
-            raise ValueError(f'{point.name}: invalid object transform or scale')
+        validate_pose(point)
         if any(not 0 <= index < bsp_count for index in (*point.manual_bsps, *point.attach_bsps)) or point.origin_bsp != -1 and not 0 <= point.origin_bsp < bsp_count:
             raise ValueError(f'{point.name}: invalid BSP index')
         if game not in {'halo4', 'halo2a'} and any(index >= 16 for index in (*point.manual_bsps, *point.attach_bsps)):
@@ -385,15 +439,7 @@ def replace_objects(document, placements, authored_blocks, reserved_ids=None, al
             field = fields.get(path)
             if field is None:
                 raise ValueError(f'{point.name}: invalid authored field {path}')
-            if field.kind.endswith('_enum') and not 0 <= value < len(field.options):
-                raise ValueError(f'{point.name}: invalid {path[-1]} option')
-            if field.kind == 'string' and len(value.encode('utf-8')) >= field.string_length:
-                raise ValueError(f'{point.name}: {path[-1]} exceeds the engine string limit')
-            if field.index_block and value != -1 and not 0 <= value < len(context_block(document, field.index_block)):
-                raise ValueError(f'{point.name}: invalid {path[-1]} index')
-            components = value if isinstance(value, tuple) else (value,)
-            if any(isinstance(v, float) and not isfinite(v) for v in components):
-                raise ValueError(f'{point.name}: invalid {path[-1]}')
+            validate_option(document, point.name, field, value)
         if point.parent_name and point.parent_name not in named:
             unmodified_parent = any(i in protected_names and str(document.value(row, 'name')) == point.parent_name
                                     for i, row in enumerate(document.block(root, 'object names')))
@@ -469,30 +515,12 @@ def replace_objects(document, placements, authored_blocks, reserved_ids=None, al
             return document.block(document.tag.root(), point.block)[index]
         document._set_value(row(), 'type', palette[key])
         document._set_value(row(), 'name', existing_names[point.name] if point.unique_name else -1)
-        transform_path = placement_path(game, point.block)
         keep_pose=original is not None and identity.key in preserve_transforms
         if not keep_pose:
-            for field_name_, values in (('position', point.position), ('rotation', point.rotation)):
-                field = native_field(row(), (*transform_path, field_name_))
-                field.set(type(field.value)(*values))
+            write_pose(row(), game, point)
         for path, value in point.options.items():
             authored_field = next(f for f in object_fields(game, point.block) if f.path == path)
-            field = native_field(row(), path, required=False)
-            if field is None:
-                if value != authored_default(authored_field):
-                    raise ValueError(f'{point.name}: this scenario tag layout does not support {" / ".join(path)}')
-                continue
-            options = field.options()
-            if options is not None and options.is_flags:
-                for bit, flag, _ in options.flags:
-                    field.set_flag(flag, bool(value & (1 << bit)))
-            elif authored_field.kind == 'rgb_color':
-                red, green, blue = (max(0, min(255, round(component * 255))) for component in value)
-                field.set(type(field.value)((red << 16) | (green << 8) | blue))
-            elif isinstance(value, tuple):
-                field.set(type(field.value)(*value))
-            else:
-                field.set(value)
+            write_option(row(), point.name, authored_field, value)
         if point.unique_name:
             name_row = document.block(root, 'object names')[existing_names[point.name]]
             type_field, index_field = name_metadata(name_row, game)
@@ -506,7 +534,6 @@ def replace_objects(document, placements, authored_blocks, reserved_ids=None, al
             if node_pose is not None or identity.key in clear_node_poses:
                 if read_node_orientations(owner) != node_pose:
                     write_node_orientations(owner, node_pose)
-            if not keep_pose:document._set_value(owner, 'scale', point.scale)
             object_id = owner.field('object id').as_struct()
             document._set_value(object_id, 'unique id', identity.uid if identity.uid < 0x80000000 else identity.uid - 0x100000000)
             document._set_value(object_id, 'type', identity.type)
@@ -555,5 +582,8 @@ def replace_objects(document, placements, authored_blocks, reserved_ids=None, al
             rows.paste(len(rows), snapshot)
     if ordnance_scenery is not None:
         rebind_ordnance_scenery(document, ordnance_scenery)
+    if game == 'reach':
+        forge.reconcile(document, original_forge, {identity.encode(): point.map_variant_parent
+                        for identity, point in zip(identifiers, placements)})
     document.tag_has_changes = bool(authored_blocks)
     return tuple(identifiers)

@@ -575,15 +575,24 @@ class ScenarioDocument(TagDocument):
             self.reference_from_path(path).RelativePathWithExtension.casefold()
             for path in paths
         }
-        block = self.block(self.tag.root(), 'structure bsps')
-        removed = 0
-        for index in range(len(block) - 1, -1, -1):
-            reference = self.reference(block[index], 'structure bsp')
-            if reference is None or reference.RelativePathWithExtension.casefold() not in wanted:
-                block.delete(index)
-                removed += 1
-        if removed:
-            self.tag_has_changes = True
+        root = self.tag.root()
+        bsps = self.block(root, 'structure bsps')
+        retained = {}
+        for index, row in enumerate(bsps):
+            reference = self.reference(row, 'structure bsp')
+            if reference and reference.RelativePathWithExtension.casefold() in wanted:
+                retained[index] = len(retained)
+        removed = len(bsps) - len(retained)
+        if not removed:
+            return 0
+        from .scenario_bsp_slots import remap_references
+
+        remap_references(self, retained, wanted, len(bsps))
+        bsps = self.block(self.tag.root(), 'structure bsps')
+        for index in range(len(bsps) - 1, -1, -1):
+            if index not in retained:
+                bsps.delete(index)
+        self.tag_has_changes = True
         return removed
 
     def set_structure_designs(self, paths: dict[TagPathInput, TagPathInput]) -> None:
@@ -878,7 +887,7 @@ class ScenarioMetadataTag(BlenderTag, ScenarioDocument):
                     self.set_reference(sets[set_index], 'decorator set', reference)
             self.tag_has_changes = True
 
-    def copy_template_globals(self, template):
+    def copy_template_globals(self, template, *, localize_inherited=False):
         root = self.tag.root()
         template_root = template.tag.root()
         for field_name, extension in self.GLOBAL_TAGS:
@@ -886,12 +895,16 @@ class ScenarioMetadataTag(BlenderTag, ScenarioDocument):
                 continue
             source = template.reference(template_root, field_name)
             current = self.reference(root, field_name)
-            if not template.path_exists(source) or self.path_exists(current):
+            if not template.path_exists(source):
                 continue
+            if self.path_exists(current):
+                inherited = current.RelativePathWithExtension.casefold() == source.RelativePathWithExtension.casefold()
+                if not (localize_inherited and inherited):
+                    continue
             destination = self.system_path.with_suffix('.' + extension)
             source_path = Path(source.Filename)
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            if source_path.resolve() != destination.resolve():
+            if not destination.is_file() and source_path.resolve() != destination.resolve():
+                destination.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source_path, destination)
             self.set_reference(root, field_name, destination)
 
@@ -1121,10 +1134,10 @@ class ScenarioMetadataTag(BlenderTag, ScenarioDocument):
         if element.field('structure design zone flags') is not None:
             self._set_value(element, 'structure design zone flags', (1 << design_count) - 1)
 
-    def get_skies_mapping(self):
+    def get_skies_mapping(self, *, keep_empty=False):
         root = self.tag.root()
-        return [name for element in self.block(root, 'skies')
-                if (name := self._sky_name(element)) is not None]
+        names = (self._sky_name(element) for element in self.block(root, 'skies'))
+        return [name or '' for name in names if keep_empty or name is not None]
 
     def get_sky_paths(self):
         root = self.tag.root()
@@ -1688,6 +1701,11 @@ class ScenarioMetadataTag(BlenderTag, ScenarioDocument):
 
     def set_skies(self, paths):
         """Replace skies, retaining empty/invalid slots so sky indices stay stable."""
+        if self.game == 'reach':
+            from . import scenario_skies
+            if scenario_skies.stage_asset_paths(self, scenario_skies.AssetPaths.from_paths(paths)) is not None:
+                self.tag_has_changes = True
+            return
         sky_paths = []
         sky_extension = '.sky' if self.game in {'halo1', 'halo2'} else '.scenery'
         for path in paths:

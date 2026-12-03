@@ -39,8 +39,9 @@ def changed(self, context):
     if state is not None and state.scene == scene:
         objectives.refresh_objective_choices(context)
         objectives.redraw(state, context)
-    from . import performances
+    from . import cues, performances
     performances.objectives_changed(scene)
+    cues.objectives_changed(scene)
 
 
 def reference_changed(kind, field, key_field):
@@ -106,6 +107,8 @@ class NWO_ObjectiveAreaDraft(bpy.types.PropertyGroup):
 
 
 class NWO_ObjectiveTaskDraft(bpy.types.PropertyGroup):
+    directions: bpy.props.StringProperty(default='null', options=set(), update=changed)
+    direction_index: bpy.props.IntProperty(default=0, min=0, options=set())
     conditions_loaded: bpy.props.BoolProperty(default=False)
     conditions: bpy.props.StringProperty(default='[]', options=set(), update=changed)
     behaviour_loaded: bpy.props.BoolProperty(default=False)
@@ -178,6 +181,8 @@ def snapshot(scene):
                 tasks[-1]['behaviour']['follow_squad'] = resolve('squad',task.behaviour.follow_squad,task.behaviour.follow_squad_key)
             if task.conditions_loaded:
                 tasks[-1]['conditions'] = json.loads(task.conditions)
+            if task.is_property_set('directions'):
+                tasks[-1]['directions'] = json.loads(task.directions)
             if task.deleted:
                 tasks[-1]['deleted'] = True
         result.append(dict(name=row.name, first=row.first, tasks=tasks))
@@ -249,6 +254,7 @@ def populate(scene, data, *, ai_sources=None, ids=None):
                 task.behaviour_loaded = True
                 task.conditions_loaded = True
                 task.conditions = tags.encode(item_task['conditions'])
+                task.directions = tags.encode(item_task['directions'])
                 for key, val in item_task['behaviour'].items():
                     setattr(task.behaviour, key, set(val) if key in behaviour.MASKS else val)
                 for key in tags.LINKS:
@@ -268,7 +274,7 @@ def populate(scene, data, *, ai_sources=None, ids=None):
 def initialize(scene, path, root, catalog):
     from . import ai_task_references
     draft = scene.nwo_objective_draft
-    sources = ai_task_references.sources(scene,baseline=True,source=path)
+    sources = ai_task_references.sources(scene,baseline=True,source=path,root=root)
     if sources is None:
         sources = dict(group=[f'g:{i}' for i in range(len(catalog.squad_groups))],
                        squad=[f's:{i}' for i in range(len(catalog.squads))])
@@ -289,7 +295,7 @@ def initialize(scene, path, root, catalog):
 def upgrade(scene, catalog):
     draft = scene.nwo_objective_draft
     baseline = json.loads(draft.baseline)
-    if all('settings' in o and all('behaviour' in t and 'conditions' in t for t in o['tasks']) for o in baseline):
+    if all('settings' in o and all('behaviour' in t and 'conditions' in t and 'directions' in t for t in o['tasks']) for o in baseline):
         return
     if draft.revision != catalog.revision:
         raise ValueError('The tag changed since this older objective draft was saved. Keep a copy of the blend before reloading.')
@@ -327,6 +333,19 @@ def accept_saved(scene, saved):
         return rollback_revision
     previous = (snapshot(scene), draft.revision, draft.baseline, draft.pending, draft.selected_objective, draft.selected_task,
                 draft.base_target_ids, draft.target_ids)
+    objective_index, task_index = draft.selected_objective, draft.selected_task
+    selected_direction = None
+    if 0 <= objective_index < len(draft.objectives):
+        tasks = draft.objectives[objective_index].tasks
+        if 0 <= task_index < len(tasks):
+            selected_direction = tasks[task_index].direction_index
+
+    def restore_direction(oi, ti, data):
+        if selected_direction is None or not 0 <= oi < len(data) or not 0 <= ti < len(data[oi]['tasks']):
+            return
+        directions = data[oi]['tasks'][ti].get('directions') or ()
+        draft.objectives[oi].tasks[ti].direction_index = min(selected_direction, max(0, len(directions) - 1))
+
     ids = target_ids(draft)
     if saved.objective_indices is not None:
         oi, ti = draft.selected_objective, draft.selected_task
@@ -334,7 +353,9 @@ def accept_saved(scene, saved):
         draft.selected_task = saved.task_indices.get(oi, {}).get(ti, -1)
         ids = tuple((oid, tuple(pid for ti, pid in enumerate(tasks) if saved.task_indices[i][ti] >= 0))
                      for i, (oid, tasks) in enumerate(ids) if saved.objective_indices[i] >= 0)
-    populate(scene, json.loads(saved.data), ids=ids)
+    saved_data = json.loads(saved.data)
+    populate(scene, saved_data, ids=ids)
+    restore_direction(draft.selected_objective, draft.selected_task, saved_data)
     draft.base_target_ids = draft.target_ids
     from . import objectives
     objectives._objective_cache.clear()
@@ -344,6 +365,7 @@ def accept_saved(scene, saved):
         data, revision, baseline, pending, oi, ti, base_ids, old_ids = previous
         ids = tuple((oid, tuple(tids)) for oid, tids in json.loads(old_ids)) if old_ids else None
         populate(scene, data, ids=ids)
+        restore_direction(oi, ti, data)
         draft.base_target_ids, draft.target_ids = base_ids, old_ids
         objectives._objective_cache.clear()
         draft.revision, draft.baseline, draft.pending = revision, baseline, pending

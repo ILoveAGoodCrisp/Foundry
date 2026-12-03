@@ -19,32 +19,53 @@ class Locations:
     world_space: bool = True
 
 
-def locate_sapien(session,expected,handles,*,authoring=None):
-    """Explicit selected-task query; never enumerate all runtime objects."""
+def actor_handles(request, argument):
+    """Read the actors belonging to one already-quoted HaloScript selection."""
+    result = request(f'(list_count (ai_actors {argument}))')
+    if result.type_id not in (7, 8) or type(result.value) is not int or result.value < 0:
+        raise ValueError('Reach could not count actors for this selection.')
+    count = result.value
+    handles = set()
+    for index in range(min(count, MAX_ACTORS)):
+        result = request(f'(list_get (ai_actors {argument}) {index})')
+        if result.type_id == 71 and result.raw_value != 0xffffffff:
+            handles.add(result.raw_value)
+    return handles, count
+
+
+def world_locations(session, expected, handles, deadline):
+    """Read selected actor world poses on the session worker."""
     from . import sapien_sync_native as native
-    from .sapien_inspection import check
     from .runtime_objects import Object
     from .dropped_object_sync import Pose
     handles=tuple(sorted(set(handles)))[:MAX_ACTORS]
-    def run(client,deadline):
-        if binding(session)!=expected:raise ConnectionError('The game changed before locating actors.')
-        check(authoring);native.require_ready(session.process)
-        p=session.process;root=expected[1][2]
-        at=p.sapien_sync_callback+native.CUE_DATA+0x2000
-        results=native.exchange(session,expected,[(root+0x734,p.read(root+0x734,12))],[],deadline,
-            operations=[(12,handle,at+i*64,1,0) for i,handle in enumerate(handles)]) if handles else []
-        raw=p.read(at,len(handles)*64) if handles else b'';objects=[]
-        for i,(handle,valid) in enumerate(zip(handles,results)):
-            if not valid:continue
-            values=struct.unpack_from('<14fII',raw,i*64)
-            if values[14]!=handle:raise ValueError('Actor handle changed while locating task actors.')
-            pose=Pose(values[10:13],values[1:4],values[7:10],values[0]*values[13])
-            pose.validate()
-            objects.append(Object(handle,0xffffffff,values[15],'CHARACTER','Task actor',pose,bytes(8)))
+    if binding(session)!=expected:raise ConnectionError('The game changed before locating actors.')
+    native.require_ready(session.process)
+    p=session.process;root=expected[1][2]
+    at=p.sapien_sync_callback+native.CUE_DATA+0x2000
+    results=native.exchange(session,expected,[(root+0x734,p.read(root+0x734,12))],[],deadline,
+        operations=[(12,handle,at+i*64,1,0) for i,handle in enumerate(handles)]) if handles else []
+    raw=p.read(at,len(handles)*64) if handles else b'';objects=[]
+    for i,(handle,valid) in enumerate(zip(handles,results)):
+        if not valid:continue
+        values=struct.unpack_from('<14fII',raw,i*64)
+        if values[14]!=handle:raise ValueError('Actor handle changed while locating task actors.')
+        pose=Pose(values[10:13],values[1:4],values[7:10],values[0]*values[13])
+        pose.validate()
+        objects.append(Object(handle,0xffffffff,values[15],'CHARACTER','Task actor',pose,bytes(8)))
+    if binding(session)!=expected:raise ConnectionError('The game changed while locating actors.')
+    return Locations(expected,tuple(objects))
+
+
+def locate_sapien(session,expected,handles,*,authoring=None):
+    from .sapien_inspection import check
+    handles = tuple(handles)
+    def run(client, deadline):
         check(authoring)
-        if binding(session)!=expected:raise ConnectionError('The game changed while locating actors.')
-        return Locations(expected,tuple(objects))
-    return session._submit_operation(run,timeout=8)
+        result = world_locations(session, expected, handles, deadline)
+        check(authoring)
+        return result
+    return session._submit_operation(run, timeout=8)
 
 
 def submit(session, expected, tasks=(), *, states=None, action='', target='', squad='', authoring=None):
@@ -90,12 +111,7 @@ def submit(session, expected, tasks=(), *, states=None, action='', target='', sq
             check()
             return f'{squad} assigned to {task}.'
         if action == 'ACTORS':
-            count = integer(f'(list_count (ai_actors {quote(target)}))')
-            handles = set()
-            for index in range(min(count, MAX_ACTORS)):
-                result = request(f'(list_get (ai_actors {quote(target)}) {index})')
-                if result.type_id == 71 and result.raw_value != 0xffffffff:
-                    handles.add(result.raw_value)
+            handles, count = actor_handles(request, quote(target))
             check()
             return handles, count
         labels = dict(states) if states is not None else {

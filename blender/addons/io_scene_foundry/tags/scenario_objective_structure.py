@@ -21,7 +21,8 @@ def new_task(name, *, gate=False):
     fields.update({key: edits.options(edits.FIELDS[key])[0] for key in ('movement', 'attitude', 'unit_filter')})
     fields.update({key: False for key in edits.FLAGS})
     fields['gate'] = gate
-    return dict(fields=fields, areas=[], parent=-1, first_child=-1, next_sibling=-1, priority=100, behaviour=defaults(), conditions=[])
+    return dict(fields=fields, areas=[], directions=None, parent=-1, first_child=-1, next_sibling=-1, priority=100,
+                behaviour=defaults(), conditions=[])
 
 
 def children(objective, parent):
@@ -133,9 +134,12 @@ def remap_scripts(document, objective_map, task_maps):
             node.field('data').set(newer - 0x100000000)
 
 
-def compact(document, after, saved):
+def compact(document, after, saved, *, cue_edit=None):
     """Run after squad authoring, while references still use draft slot indices."""
     objective_map, task_maps = maps(after)
+    if cue_edit is None:
+        from .scenario_cues import check_retired_tasks
+        check_retired_tasks(document, objective_map, task_maps)
     remap_scripts(document, objective_map, task_maps)
     schema = scenario_schema('reach')
     root = document.tag.root()

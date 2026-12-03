@@ -20,6 +20,30 @@ from . import decorators,workspaces,decal_brush
 _active_stroke = None
 
 
+class _AwaitBrushCamera(Exception):
+    """Keep the pending mouse sample until capture matches the viewport."""
+
+
+def stroke_in_progress(view):
+    owner = _active_stroke
+    return bool(owner and owner.view is view and (owner.dragging or owner.released))
+
+
+def live_sampler(context):
+    from .. import game_view
+    view = game_view._live
+    controller = getattr(view, 'sapien_sync', None)
+    if controller and not controller.closed and view.scene == context.scene and view.window == context.window:
+        return controller.decorators
+
+
+def update_schedule(settings, context):
+    if settings.live_updates == 'STROKE':
+        sampler = live_sampler(context)
+        if sampler:
+            sampler.flush_strokes()
+
+
 def calculate_async(action, name, *args, **options):
     future, cancel = Future(), Event()
 
@@ -58,6 +82,11 @@ class NWO_DecoratorBrush(bpy.types.PropertyGroup):
                      for (name,label),default in zip(bindings.SLOTS,bindings.DEFAULTS)}
     mappings_expanded:bpy.props.BoolProperty(name='Mouse Bindings',default=False)
     source:bpy.props.EnumProperty(name='Paint With',items=(('SET','Selected Set','Use the selected decorator set'),('PALETTE','Brush Palette','Choose sets using the selected brush palette weights')))
+    live_updates: bpy.props.EnumProperty(
+        name='Update Sapien',
+        items=(('STROKE','After Each Stroke','Publish each finished brush stroke'),
+               ('PAUSE','After a Painting Pause','Publish the latest Blender draft after a 1.25-second pause between strokes')),
+        default='STROKE', update=update_schedule)
     style:bpy.props.EnumProperty(name='Stroke',items=(('POINT','Line','Precisely spaced points along the cursor path'),('AIRBRUSH','Airbrush','Scatter over the captured surface within the brush radius')))
     kind:bpy.props.EnumProperty(name='Type',items=type_choices)
     expanded:bpy.props.BoolProperty(name='Brush Settings',default=False)
@@ -125,6 +154,7 @@ class NWO_OT_ScenarioDecoratorBrush(bpy.types.Operator):
         from .. import game_view
         self.owns=False;self.future=None;self.timer=None;self.project_future=None;self.projection_status=None;self.preview=None
         self.calculation_cancel=None
+        self.camera_wait_started = None
         self.finished = False
         try:
             from .decorator_brush_tool import active, suspend
@@ -136,7 +166,8 @@ class NWO_OT_ScenarioDecoratorBrush(bpy.types.Operator):
             if info.state != 'connected' or info.connections != self.view.connections:
                 raise ValueError('Wait for Sapien to reconnect before painting.')
             self.map_token = info.connections, self.view.map
-            self.before=decorators.collect(context,d).after
+            self.snapshot=decorators.StrokeSnapshot()
+            self.before=decorators.collect(context,d,snapshot=self.snapshot).after
             props=context.scene.nwo_decorator_brush;self.weights={}
             self.bindings=tuple(getattr(props,'binding_'+name) for name,label in bindings.SLOTS)
             self.command='';self.precise=False;self.precision_done=False;self.precision_pixel=None
@@ -207,6 +238,8 @@ class NWO_OT_ScenarioDecoratorBrush(bpy.types.Operator):
             return {'CANCELLED'}
         try:
             return self.handle_event(context, event)
+        except _AwaitBrushCamera:
+            return {'RUNNING_MODAL'}
         except (OSError, ValueError, RuntimeError, ReferenceError, CancelledError) as exc:
             self.finish(context)
             if str(exc): self.report({'WARNING'}, str(exc))
@@ -269,6 +302,7 @@ class NWO_OT_ScenarioDecoratorBrush(bpy.types.Operator):
         if self.finished:
             return
         self.finished = True
+        self.snapshot = None
         if self.preview is not None:
             try: self.preview.close()
             except (ReferenceError, RuntimeError, ValueError): pass
@@ -344,6 +378,21 @@ class NWO_OT_ScenarioDecoratorBrush(bpy.types.Operator):
             self.pending = self.air_pixel if self.attempts else None
 
     def sample_path(self, context, surfaces, frame, start, end):
+        from .. import game_view_placement as placement
+        from ...game.game_view_display import display_rect
+        # Test the camera before consuming clicks, airbrush attempts or timed samples.
+        left, bottom, right, top = display_rect(context.area, context.region, context.window_manager)
+        try:
+            placement.surface_uv(context, frame, ((left + right) / 2, (bottom + top) / 2))
+        except placement.SurfaceCameraPending:
+            now = time.monotonic()
+            if self.camera_wait_started is None:
+                self.camera_wait_started = now
+                self.workspace.status_text_set('Waiting for the game camera to match the brush')
+            if now - self.camera_wait_started >= 1.5:
+                raise ValueError('The game camera did not settle. Wait for it to stop moving and repeat this stroke.') from None
+            raise _AwaitBrushCamera from None
+        self.camera_wait_started = None
         if self.timed:
             for pixel, reverse, count in self.stroke.take():
                 try:
@@ -506,7 +555,23 @@ class NWO_OT_ScenarioDecoratorBrush(bpy.types.Operator):
             group[34]=(group[34]&~8)|(8 if self.global_up else 0)
             struct.pack_into('<f',group,64,self.floor_offset)
         after=replace(after, group=bytes(group), current_set=self.selected_set, current_palette=self.selected_palette)
-        decorators.commit(context,after,selected,expected=self.before)
+        decorators.commit(context,after,selected,expected=self.before,snapshot=self.snapshot,brush_stroke=True)
+
+
+class NWO_OT_ApplyDecoratorStrokes(bpy.types.Operator):
+    bl_idname = 'nwo.apply_decorator_strokes'
+    bl_label = 'Update Decorators Now'
+    bl_description = 'Submit all finished Blender strokes to Sapien immediately'
+    bl_options = {'INTERNAL'}
+
+    @classmethod
+    def poll(cls, context):
+        sampler = live_sampler(context)
+        return bool(sampler and sampler.queued_strokes)
+
+    def execute(self, context):
+        live_sampler(context).flush_strokes()
+        return {'FINISHED'}
 
 
 def draw(layout,context):
@@ -517,10 +582,17 @@ def draw(layout,context):
     row.operator('nwo.scenario_decorator_brush',text='Paint',icon='BRUSH_DATA')
     row.operator('nwo.scenario_decorator_brush',text='Erase',icon='BRUSH_DATA').erase=True
     if context.mode!='OBJECT':box.label(text='Exit Edit Mode to paint surface strokes.')
+    if p.live_updates == 'PAUSE':
+        sampler = live_sampler(context)
+        if sampler and sampler.queued_strokes:
+            count = sampler.queued_strokes
+            box.operator('nwo.apply_decorator_strokes', text=f"Update Now · {count} {'Stroke' if count == 1 else 'Strokes'}",
+                         icon='FILE_REFRESH')
     box.prop(p,'source')
     if p.source=='SET':box.prop(p,'kind')
     box.prop(p,'expanded',icon='TRIA_DOWN' if p.expanded else 'TRIA_RIGHT',emboss=False)
     if p.expanded:
+        box.prop(p,'live_updates')
         box.prop(p,'style');box.prop(p,'spacing');box.prop(p,'size');box.prop(p,'radius')
         box.prop(p,'shape');box.prop(p,'feather')
         if p.shape=='FLOATING':box.prop(p,'floating_depth')
@@ -578,6 +650,7 @@ def register():
     from .decorator_projection import NWO_OT_ProjectSelectedDecorators
     bpy.utils.register_class(NWO_DecoratorBrush);bpy.utils.register_class(NWO_OT_ScenarioDecoratorBrush)
     bpy.utils.register_class(NWO_OT_ProjectSelectedDecorators)
+    bpy.utils.register_class(NWO_OT_ApplyDecoratorStrokes)
     bpy.types.Scene.nwo_decorator_brush=bpy.props.PointerProperty(type=NWO_DecoratorBrush)
     bpy.utils.register_class(NWO_OT_DecoratorBindingsApply)
     for handlers in (bpy.app.handlers.load_pre,bpy.app.handlers.undo_pre,bpy.app.handlers.redo_pre):
@@ -595,6 +668,7 @@ def unregister():
     decorator_brush_tool.unregister()
     bpy.utils.unregister_class(NWO_OT_DecoratorBindingsApply)
     del bpy.types.Scene.nwo_decorator_brush
+    bpy.utils.unregister_class(NWO_OT_ApplyDecoratorStrokes)
     bpy.utils.unregister_class(NWO_OT_ProjectSelectedDecorators)
     bpy.utils.unregister_class(NWO_OT_ScenarioDecoratorBrush);bpy.utils.unregister_class(NWO_DecoratorBrush)
     type_items.cache_clear()

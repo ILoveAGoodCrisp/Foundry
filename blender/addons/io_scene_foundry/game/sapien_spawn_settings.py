@@ -1,15 +1,16 @@
 """Guarded publication of Reach scenario settings in the running editor."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import struct
 
 from ..tags import scenario_spawn_settings as tags
 from . import sapien_sync_native as native
 from .object_transform import key
+from .sapien_ai_tree import intern_strings
 from .sapien_authoring import Memory, root_layout
 from .sapien_campaign_scoring import CampaignScoring
 from .sapien_chapter_text import pointer as data_pointer
 from .sapien_forge import ForgeCatalogue
-from .sapien_objective_tree import PendingEdit
+from .sapien_objective_tree import Layout, PendingEdit
 from .sapien_player_representations import PlayerRepresentations
 from .sapien_requisition_palette import RequisitionPalette
 from .sapien_spawn_objects import ObjectInfluences
@@ -18,9 +19,23 @@ from .sapien_staging import Arena
 
 HEIGHT = (0x5e4, 4)
 WORLD_OFFSET = 0x20
+IDENTIFIER_LAYOUT = ((0x0c, '<i'), (0x10, '<i'), (0x14, '<I'), (0x18, '<h'))
+IDENTIFIERS = struct.Struct('<iiIh')
+VEHICLE_SET_OFFSET = 0x3c
 PLAYER_LAYOUT = tuple((0x2f0 + 12 * i, 32) for i in range(len(tags.PLAYERS)))
 FALLOFF_OFFSET = 8
 FALLOFF_SIZE = 20
+
+
+def verified_vehicle_set_layout(document):
+    # Sapien loads old disk layouts into the current native scenario struct.
+    # The serialized offset differs between shipped m70_bonus and m10.
+    layout = Layout()
+    root = layout.schema['blocks'][layout.schema['block']]['struct']
+    field = document.tag.root().field(tags.DEFAULT_VEHICLE_SET)
+    return (field is not None and (field.type_name, field.wire_width) == ('string id', 4)
+            and any((at, size, spec['type']) == (VEHICLE_SET_OFFSET, 4, 'string_id')
+                    for name, at, size, spec in layout.fields(root) if name == tags.DEFAULT_VEHICLE_SET))
 
 
 @dataclass
@@ -44,6 +59,9 @@ class SpawnSettings(Memory):
             raise PendingEdit('Unverified Reach spawn settings layout.')
         if tuple(schema[name] for name in tags.WORLD_FIELDS) != tuple((WORLD_OFFSET + 4 * i, 4) for i in range(3)):
             raise PendingEdit('Unverified Reach world settings layout.')
+        if any(schema[name] != (offset, struct.calcsize(fmt))
+               for name, (offset, fmt) in zip(tags.IDENTIFIER_FIELDS, IDENTIFIER_LAYOUT)):
+            raise PendingEdit('Unverified Reach map identifier layout.')
         self.layouts = layouts
         self.staging = self
         self.accepted = baseline
@@ -56,6 +74,10 @@ class SpawnSettings(Memory):
         self.forge = ForgeCatalogue(self, schema)
         self.original_forge = self.current_forge = baseline.forge
         self.original_world = self.current_world = baseline.world
+        self.original_identifiers = self.current_identifiers = baseline.identifiers
+        self.original_vehicle_set = self.current_vehicle_set = baseline.default_vehicle_set
+        self.vehicle_set_verified = verified_vehicle_set_layout(self.document)
+        self.identifier_strings = {'': 0}
         self.scoring = CampaignScoring(self, schema)
         self.original_scoring = self.current_scoring = baseline.campaign_scoring
         self.player_representations = PlayerRepresentations(self, palettes)
@@ -98,14 +120,37 @@ class SpawnSettings(Memory):
             blocks.append(Block(header, stride, guards, address, raw, value))
         return blocks
 
+    def identifier_write(self, previous, desired, deadline):
+        if previous == desired:
+            return None
+        intern_strings(self.process, self.identifier_strings, (previous.name, desired.name), self.operations, deadline)
+        address = self.root + IDENTIFIER_LAYOUT[0][0]
+        raw = self.process.read(address, IDENTIFIERS.size)
+        before = (previous.campaign, previous.map_id, self.identifier_strings[previous.name], previous.sound_mission)
+        for field, expected, actual in zip(tags.IDENTIFIER_FIELDS, before, IDENTIFIERS.unpack(raw)):
+            if expected != actual:
+                raise PendingEdit(f'The loaded {field} differs from Blender. Reload Live View.')
+        return address, raw, IDENTIFIERS.pack(desired.campaign, desired.map_id,
+                                              self.identifier_strings[desired.name], desired.sound_mission)
+
+    def vehicle_set_write(self, previous, desired, deadline):
+        if previous == desired:
+            return None
+        if previous is None or desired is None or not self.vehicle_set_verified:
+            raise PendingEdit('Unverified Reach default vehicle set layout. Reload the scenario.')
+        intern_strings(self.process, self.identifier_strings, (previous,), self.operations, deadline)
+        address = self.root + VEHICLE_SET_OFFSET
+        before = self.process.read(address, 4)
+        if before != struct.pack('<I', self.identifier_strings[previous]):
+            raise PendingEdit('The loaded default vehicle set differs from Blender. Reload Live View.')
+        intern_strings(self.process, self.identifier_strings, (desired,), self.operations, deadline)
+        return address, before, struct.pack('<I', self.identifier_strings[desired])
+
     def apply(self, edit, deadline, *, client=None):
         self.check()
         desired = tags.validate(edit)
         blocks = self.read()
-        current = tags.Settings(blocks[0].value, tuple(item.value for item in blocks[1:]),
-                                self.accepted.objects, self.accepted.requisitions,
-                                self.accepted.forge, self.accepted.world, self.accepted.campaign_scoring,
-                                self.accepted.player_representations)
+        current = replace(self.accepted, reset_height=blocks[0].value, players=tuple(item.value for item in blocks[1:]))
         if current != self.accepted:
             raise PendingEdit('The loaded spawn settings differ from the Blender baseline. Reload Live View.')
         original_objects = self.original_objects if self.original_objects is not None else edit.before.objects
@@ -131,6 +176,13 @@ class SpawnSettings(Memory):
         original_world = self.original_world if self.original_world is not None else edit.before.world
         target_world = desired.world if desired.world is not None else original_world
         expected_world = self.current_world if self.current_world is not None else original_world
+        original_ids = self.original_identifiers or edit.before.identifiers
+        target_ids = desired.identifiers or original_ids
+        identifier_write = self.identifier_write(self.current_identifiers or original_ids, target_ids, deadline)
+        original_set = self.original_vehicle_set if self.original_vehicle_set is not None else edit.before.default_vehicle_set
+        target_set = desired.default_vehicle_set if desired.default_vehicle_set is not None else original_set
+        current_set = self.current_vehicle_set if self.current_vehicle_set is not None else original_set
+        vehicle_set_write = self.vehicle_set_write(current_set, target_set, deadline)
         world_write = None
         if target_world is not None:
             at = self.root + WORLD_OFFSET
@@ -149,11 +201,13 @@ class SpawnSettings(Memory):
         expected_players = self.current_representations if self.current_representations is not None else original_players
         representation_edit = self.player_representations.prepare(expected_players, target_players, deadline)
         if (current == desired and not object_changes and not requisition_edit and not forge_edit
-                and not world_write and scoring_edit is None and representation_edit is None):
+                and not world_write and not identifier_write and not vehicle_set_write and scoring_edit is None and representation_edit is None):
             self.original_objects, self.current_objects = original_objects, target_objects
             self.original_requisitions, self.current_requisitions = original_requisitions, target_requisitions
             self.original_forge, self.current_forge = original_forge, target_forge
             self.original_world, self.current_world = original_world, target_world
+            self.original_identifiers, self.current_identifiers = original_ids, target_ids
+            self.original_vehicle_set, self.current_vehicle_set = original_set, target_set
             self.original_scoring, self.current_scoring = original_scoring, target_scoring
             self.original_representations, self.current_representations = original_players, target_players
             return ''
@@ -161,6 +215,10 @@ class SpawnSettings(Memory):
         edits = [(block, value) for block, value in zip(blocks, (desired.reset_height, *desired.players))
                  if block.value != value]
         writes, published, swaps, parked = [], [], [], self.parked.copy()
+        if identifier_write is not None:
+            writes.append(identifier_write)
+        if vehicle_set_write is not None:
+            writes.append(vehicle_set_write)
         if world_write is not None:
             writes.append(world_write)
         arena = (Arena(self, capacity=max(Arena.CAPACITY, forge_edit.allocations + 64))
@@ -231,6 +289,8 @@ class SpawnSettings(Memory):
         self.original_requisitions, self.current_requisitions = original_requisitions, target_requisitions
         self.original_forge, self.current_forge = original_forge, target_forge
         self.original_world, self.current_world = original_world, target_world
+        self.original_identifiers, self.current_identifiers = original_ids, target_ids
+        self.original_vehicle_set, self.current_vehicle_set = original_set, target_set
         self.original_scoring, self.current_scoring = original_scoring, target_scoring
         self.original_representations, self.current_representations = original_players, target_players
         self.accepted = desired

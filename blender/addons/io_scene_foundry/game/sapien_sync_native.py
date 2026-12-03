@@ -25,7 +25,7 @@ STRUCTURE = POSE + 0x1000
 STRUCTURE_CODE_SIZE = 0x2000
 OPERATIONS = STRUCTURE + STRUCTURE_CODE_SIZE
 SCRATCH = OPERATIONS + 0x1000
-VERSION = 71
+VERSION = 73
 REFRESH_ACTIVE_ZONE = 58
 ACTIVE_CEILING_DESIGN = 64
 # Keep the three small helpers in the tail of the executable allocation.
@@ -100,6 +100,7 @@ REFERENCE_FRAME_REQUEST = REFERENCE_FRAME_DATA + 0xb00
 COVER_QUERY = REFERENCE_FRAME_DATA + 0x1000
 COVER_DATA = COVER_QUERY + 0x1000
 SKY_CODE = COVER_DATA + 0x1000
+SKY_REKEY = SKY_CODE + 0x200
 SKY_LOOKUP = SKY_CODE + 0x800
 SKY_REQUEST = SKY_CODE + 0x1000
 NAME_EXPORT_CODE = SKY_REQUEST + 0x1000
@@ -453,6 +454,7 @@ def structure_callback(base, memory):
                      (18, 'activate_zone'), (19, 'active_bsps'), (20, 'active_designers'), (21, 'patrol_pool'),
                      (22, 'spline_lengths'), (23, 'spline_intersections'), (24, 'volume_counts'), (25, 'volume_area'), (26, 'cue_ground'), (27, 'cue_query'),
                      (sapien_sky_native.REPLACE, 'replace_skies'), (sapien_sky_native.LOOKUP, 'lookup_sky'),
+                     (sapien_sky_native.REKEY, 'rekey_skies'),
                      (28, 'decal_find'), (29, 'decal_create'), (30, 'decal_destroy'), (31, 'decal_retire'), (32, 'decal_bake'), (33,'copy_struct'), (34,'init_struct'), (35,'decal_candidate'), (36,'decal_source'), (37,'dispose_struct'), (38,'decorator_candidate'), (39,'world_collision'), (40,'player_control'), (41,'script_control'), (42,'decorator_floor'), (43,'flock_query'), (44,'flock_location'), (45,'flock_retire'), (46,'flock_absent'), (47,'publish_lights'), (48,'light_lookup'), (49,'performance_stop'), (50,'reference_frame_node'), (51,'world_location'), (52,'cover_query'), (53,'named_location'), (54,'object_below_reset'), (55,'spawn_influence')):
         c.emit(b'\x83\xf8' + bytes([op])); c.jump(b'\x0f\x84', name)
     c.jump(b'\xe9', 'bad')
@@ -480,9 +482,10 @@ def structure_callback(base, memory):
                           ('object_below_reset',base+0x5e8620), ('spawn_influence',base+0x828ed0),
                           ('lookup_sky', memory+SKY_LOOKUP), ('wetness_texture', base+0x52d970)):
         c.label(name);c.call(address);c.jump(b'\xe9','result')
-    c.label('replace_skies'); c.call(memory + SKY_CODE)
-    c.emit(bytes.fromhex('89 43 04 83 f8 01')); c.jump(b'\x0f\x85', 'done')
-    c.jump(b'\xe9', 'advance')
+    for name, address in (('replace_skies', memory + SKY_CODE), ('rekey_skies', memory + SKY_REKEY)):
+        c.label(name); c.call(address)
+        c.emit(bytes.fromhex('89 43 04 83 f8 01')); c.jump(b'\x0f\x85', 'done')
+        c.jump(b'\xe9', 'advance')
     # Match Sapien's source attachment and loaded-cluster eligibility tests.
     # Result is the packed BSP/cluster in AX and eligibility in bit 16.
     c.label('flock_location');c.call(base+0x2ebec0)
@@ -1219,14 +1222,17 @@ def install(process):
     process.protect(start, 0x1000, 0x20)
     process.check(process.k.FlushInstructionCache(process.h, start, 0x1000))
     sky_start, sky_lookup = memory + SKY_CODE, memory + SKY_LOOKUP
-    for address, body, info in (
+    sky_rekey = memory + SKY_REKEY
+    for address, body, info, limit in (
         (sky_start, sapien_sky_native.replace_callback(process.base, sky_start, sky_lookup),
-         sapien_sky_native.REPLACE_UNWIND),
+         sapien_sky_native.REPLACE_UNWIND, sky_rekey),
+        (sky_rekey, sapien_sky_native.rekey_callback(process.base, sky_rekey, sky_lookup),
+         sapien_sky_native.REKEY_UNWIND, sky_start + 0x400),
         (sky_lookup, sapien_sky_native.lookup_callback(process.base, sky_lookup),
-         sapien_sky_native.LOOKUP_UNWIND),
+         sapien_sky_native.LOOKUP_UNWIND, sky_lookup + 0x400),
     ):
         unwind = address + 0x400
-        if len(body) >= 0x400:
+        if address + len(body) > limit:
             raise ValueError('Sapien sky callback exceeds its allocation')
         process.write(address, body)
         process.write(unwind, info)
@@ -1376,7 +1382,8 @@ def exchange(session, expected, guards, writes, deadline, *, pose=None, operatio
         if status == 2:
             with session.current_connection(expected[0]):
                 raise ReloadRequired('Sapien changed maps or restarted its editing session before applying the edit. Reopen Live View.')
-        if status == 9 and not cue_updates and operations and all(op == 1 and count > 0 for op, _, count, _, _ in operations):
+        if (status == 9 and not cue_updates and operations
+                and all(op == 2 or (op == 1 and count > 0) for op, _, count, _, _ in operations)):
             raise PendingEdit('Sapien could not allocate the staged editor update. Retry the change in Live View.')
         raise ValueError({4: 'Sapien rejected an invalid authoring transaction',
                           5: 'This placement has no active object in Sapien',

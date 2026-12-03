@@ -13,11 +13,16 @@ from ...coordinate_system import CoordinateSystem, axis_rotation
 from ...game.remote_quick import scenario_tag
 from ...game.sapien_edit_status import Phase
 from ...tags import scenario_volumes as tags
+from ...tags.backend import read_only_tags
+from ...tags.scenario import ScenarioDocument
+from ...tags.scenario_volume_templates import Template
+from ...tags.scenario_markers import editor_folder_table, folder_chain, folder_options
 from . import sectors, sector_preview, trigger_anchors
 
 LEDGER = 'foundry_trigger_draft'
 LEDGERS = 'foundry_trigger_drafts'
 _saved = {}
+_legacy_folders = {}
 
 
 def changed(self=None, context=None):
@@ -87,14 +92,17 @@ def live_edit(context, path, objects=None, graph=None):
     if not saved:check_baseline(objects, draft['revision'])
     entries = dict(draft['entries'])
     pairs = []
+    seen = set()
     for ob in objects:
         props = ob.nwo_trigger_box
-        if not props.identity or props.identity in {k for k, _ in pairs}:
-            raise ValueError('Duplicate trigger identity; use Add Box or Add Sector for new volumes')
+        if not props.identity or props.identity in seen:
+            raise ValueError('Two Blender objects share a trigger identity. Remove the extra copy and use Duplicate Trigger Volume.')
+        seen.add(props.identity)
         entries.setdefault(props.identity, -1)
         from .zone_sets import transition_name
         shape = sample_volume(ob, convention(), graph)
         pairs.append((props.identity, replace(shape, index=entries[props.identity],
+            folder=trigger_folder(context.scene, props),
             name=transition_name(context, path, shape.name, uid=props.zone_set_uid))))
     return Edit(draft['revision'], tuple(sorted(entries.items())), tuple(pairs))
 
@@ -180,6 +188,12 @@ def volume_objects(scene, path):
     return [ob for ob in scene.objects if ob.nwo_trigger_box.source.casefold() == source]
 
 
+def trigger_folder(scene, props):
+    if props.editor_folder:
+        return tags.templates.decode_folder(props.editor_folder)
+    return _legacy_folders.get((scene.session_uid, props.source, props.identity))
+
+
 def volume_collection(scene, path):
     for collection in scene.collection.children_recursive:
         if collection.get('foundry_trigger_source', '').casefold() == str(path).casefold():
@@ -231,10 +245,19 @@ def sample_box(ob, coordinates, graph=None, *, matrix=None, anchor=None):
 
 def sample_volume(ob, coordinates, graph=None):
     anchor = trigger_anchors.anchor_of(ob)
+    authored_world = None
+    if graph is not None and graph.objects.get(ob.name) is None:
+        # Excluded collections have no evaluated world transform after undo.
+        # Imported world volumes and parentless anchor previews store it in their basis.
+        graph = None
+        if ob.parent is None and not ob.constraints:
+            authored_world = ob.matrix_basis
     evaluated = ob.evaluated_get(graph) if anchor is not None and graph is not None else None
-    matrix = trigger_anchors.local_matrix(ob, evaluated) if anchor is not None else None
+    matrix = trigger_anchors.local_matrix(ob, evaluated, world=authored_world) if anchor is not None else authored_world
     sample = sectors.sample if ob.nwo_trigger_box.kind == 'SECTOR' else sample_box
-    return sample(ob, coordinates, graph, matrix=matrix, anchor=anchor)
+    shape = sample(ob, coordinates, graph, matrix=matrix, anchor=anchor)
+    metadata = ob.nwo_trigger_box.copy_metadata
+    return replace(shape, template=Template.decode(metadata)) if metadata else shape
 
 
 def sector_changed(self, context):
@@ -285,7 +308,7 @@ def refresh_zones(context, path, root):
 
 def import_volumes(context, path, root, *, reload=False):
     refresh_zones(context, path, root)
-    boxes, _, baseline, restriction, skipped = tags.read_volumes(path, root, include_anchors=True)
+    boxes, _, baseline, restriction, skipped = tags.read_volumes(path, root, include_anchors=True, include_folders=True)
     existing = volume_objects(context.scene, path)
     legacy = any(not ob.nwo_trigger_box.baseline.startswith('vol1:') for ob in existing)
     accepted = {baseline, tags.fingerprint(path)} if legacy else {baseline}
@@ -319,18 +342,25 @@ def import_volumes(context, path, root, *, reload=False):
             bpy.data.objects.remove(ob, do_unlink=True)
         existing = ()
         _saved.pop((context.scene.session_uid, str(path)), None)
+        for key in tuple(_legacy_folders):
+            if key[:2] == (context.scene.session_uid, str(path)):
+                del _legacy_folders[key]
         store_ledger(context.scene, path, dict(revision=baseline, entries={}))
     for box, matrix, reason, binding in pending:
         if isinstance(box, tags.TriggerSector):
             ob = sectors.new(context.scene, volume_collection(context.scene, path), path, box, baseline, coordinates, reason)
         else:
             ob = new_box(context.scene, path, box.name, box.index, baseline, matrix, reason)
+        if box.folder is not None:
+            ob.nwo_trigger_box.editor_folder = json.dumps(box.folder)
         if binding is not None:
             trigger_anchors.set_binding(ob, box.anchor, ob.matrix_world.copy(), *binding)
     for ob in existing:
         props = ob.nwo_trigger_box
         reason = restriction
         native = next((box for box in boxes if box.index == props.index), None)
+        if not props.editor_folder and native is not None and native.folder is not None:
+            props.editor_folder = json.dumps(native.folder)
         if isinstance(native, tags.TriggerSector):
             try:
                 tags.validate(native)
@@ -374,6 +404,8 @@ def get_requisition_team(props):
 
 class NWO_TriggerBoxProperties(bpy.types.PropertyGroup):
     identity: bpy.props.StringProperty(options={'HIDDEN'})
+    copy_metadata: bpy.props.StringProperty(options={'HIDDEN'})
+    editor_folder: bpy.props.StringProperty(options={'HIDDEN'})
     source: bpy.props.StringProperty(options={'HIDDEN'})
     baseline: bpy.props.StringProperty(options={'HIDDEN'})
     index: bpy.props.IntProperty(default=-1, options={'HIDDEN'})
@@ -476,6 +508,7 @@ class _AddTriggerVolume:
                 ob = sectors.new(context.scene, volume_collection(context.scene, path), path, shape, baseline, coordinates)
             else:
                 ob = new_box(context.scene, path, f'trigger_volume_{index:03d}', -1, baseline, matrix)
+            ob.nwo_trigger_box.editor_folder = '[]'
             track(context.scene, path, baseline, [ob])
             context.view_layer.update()
             if ob.name in context.view_layer.objects:
@@ -506,6 +539,176 @@ class NWO_OT_AddTriggerSector(_AddTriggerVolume, bpy.types.Operator):
     bl_options = {'UNDO'}
     scenario: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
     sector = True
+
+
+def duplicate_collection(context, original, path):
+    sources = set(original.users_collection)
+    def local(collection):
+        return not (collection.library or collection.override_library or any(
+            collection == child for scene in bpy.data.scenes if scene != context.scene for child in scene.collection.children_recursive))
+    def visible_source(layer):
+        collection = layer.collection
+        if layer.exclude or layer.hide_viewport or collection.hide_viewport or collection.hide_select:
+            return None
+        if collection in sources and local(collection):
+            return collection
+        return next((found for child in layer.children if (found := visible_source(child)) is not None), None)
+    preferred = visible_source(context.view_layer.layer_collection)
+    if preferred is not None:
+        return preferred
+    default = volume_collection(context.scene, path)
+    return default if local(default) else context.scene.collection
+
+
+class NWO_OT_TriggerEditorFolder(bpy.types.Operator):
+    bl_idname = 'nwo.trigger_editor_folder'
+    bl_label = 'Choose Trigger Editor Folder'
+    bl_options = {'UNDO'}
+    bl_property = 'folder'
+
+    @classmethod
+    def poll(cls, context):
+        ob = context.object
+        return bool(ob and context.mode == 'OBJECT' and ob.nwo_trigger_box.source and not ob.nwo_trigger_box.restriction)
+
+    def items(self, context):
+        return folder_options(getattr(self, 'folders', ()))
+
+    folder: bpy.props.EnumProperty(name='Editor Folder', items=items, options={'SKIP_SAVE'})
+
+    def invoke(self, context, event):
+        ob = context.object
+        props = ob.nwo_trigger_box
+        try:
+            path, root = source_path(props.source)
+            with read_only_tags(), ScenarioDocument(path, tags_root=root, game='reach', must_exist=True) as doc:
+                resource, _ = tags.trigger_resource(doc)
+                tags.verify_resource(doc, resource)
+                if resource is not None:
+                    tags.templates.verify_split_folders(doc, resource)
+                self.folders = editor_folder_table(doc)
+                if not props.editor_folder:
+                    # Remember pre-folder .blend assignments outside Blender's undo stack.
+                    # Undoing the first selection can then restore the original after a tag save.
+                    _, draft = ledger(context.scene, path)
+                    baseline = _saved.get((context.scene.session_uid, str(path)), draft)
+                    if baseline.get('revision') != tags.volume_revision(doc, resource):
+                        raise ValueError('The trigger volumes changed on disk. Reload them before editing folders.')
+                    index = baseline.get('entries', {}).get(props.identity, -1)
+                    try:
+                        old = (tags.templates.saved_folder(self.folders, doc.block(doc.tag.root(), tags.BLOCK)[index])
+                               if index >= 0 else ())
+                    except ValueError:
+                        old = None
+                    if old is not None:
+                        _legacy_folders.setdefault((context.scene.session_uid, props.source, props.identity), old)
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        self.owner = context.scene.session_uid, ob.session_uid, props.source, props.identity
+        context.window_manager.invoke_search_popup(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        ob = context.object
+        props = ob.nwo_trigger_box
+        if getattr(self, 'owner', None) != (context.scene.session_uid, ob.session_uid, props.source, props.identity):
+            self.report({'ERROR'}, 'The selected trigger volume changed. Choose its editor folder again.')
+            return {'CANCELLED'}
+        try:
+            props.editor_folder = json.dumps(folder_chain(self.folders, int(self.folder)))
+        except ValueError as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        changed()
+        return {'FINISHED'}
+
+
+class NWO_OT_DuplicateTriggerVolume(bpy.types.Operator):
+    bl_idname = 'nwo.duplicate_trigger_volume'
+    bl_label = 'Duplicate Trigger Volume'
+    bl_description = 'Copy the selected trigger at its current position with an independent shape and scenario identity'
+    bl_options = {'UNDO'}
+    scenario: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    @classmethod
+    def poll(cls, context):
+        ob = context.object
+        return bool(ob and context.mode == 'OBJECT' and ob.nwo_trigger_box.source and not ob.nwo_trigger_box.restriction)
+
+    def execute(self, context):
+        from .zone_sets import transition_name
+        original = context.object
+        props = original.nwo_trigger_box
+        try:
+            path, root = source_path(self.scenario or props.source)
+            if Path(props.source) != path:
+                raise ValueError('Select a trigger volume belonging to this scenario.')
+            shapes = volume_objects(context.scene, path)
+            edit = live_edit(context, path, [ob for ob in shapes if not ob.nwo_trigger_box.restriction],
+                             context.evaluated_depsgraph_get())
+            if edit is None or props.identity not in dict(edit.volumes):
+                raise ValueError('Import the trigger volumes before duplicating this shape.')
+            index = dict(edit.entries)[props.identity]
+            names = {shape.name.casefold() for _, shape in edit.volumes}
+            with read_only_tags(), ScenarioDocument(path, tags_root=root, game='reach', must_exist=True) as document:
+                resource, _ = tags.trigger_resource(document)
+                tags.verify_resource(document, resource)
+                if resource is not None:
+                    from ...tags.scenario_trigger_resource_merge import guard_paired_save
+                    guard_paired_save(document, document.tag.root(), resource.tag.root(), {tags.BLOCK})
+                    tags.templates.verify_split_folders(document, resource)
+                baseline = tags.volume_revision(document, resource)
+                if baseline != edit.revision:
+                    raise ValueError('The trigger volumes changed on disk. Reload them before duplicating.')
+                rows = document.block(document.tag.root(), tags.BLOCK)
+                pending, removed = edit.pending_changes()
+                if len(rows) - len(removed) + sum(s.index == -1 for s in pending) >= tags.block_definition('reach', tags.BLOCK)['max_count']:
+                    raise ValueError('The scenario has reached its trigger volume limit.')
+                names.update(document.value(row, 'name').casefold() for row in rows)
+                template = (Template(tags.templates.capture(document, index),
+                                     tags.templates.capture(resource, index) if resource else None)
+                            if index >= 0 else Template.decode(props.copy_metadata))
+            target_name = transition_name(context, path, props.tag_name, uid=props.zone_set_uid)
+            name = tags.behaviour.duplicate_name(target_name, names, [item[1] for item in zone_choices(props, context)[1:]])
+        except (ValueError, OSError, RuntimeError, KeyError, IndexError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+
+        duplicate = original.copy()
+        curve = None
+        try:
+            if props.kind == 'SECTOR':
+                curve = original.data.copy()
+                duplicate.data = curve
+                curve.name = name
+            duplicate.name = name
+            copy = duplicate.nwo_trigger_box
+            copy.index, copy.identity, copy.baseline = -1, 'new:' + uuid4().hex, baseline
+            copy.copy_metadata = template.encode() if template else ''
+            if not copy.editor_folder:
+                copy.editor_folder = json.dumps(template.main.folder if template else ())
+            copy.tag_name = name
+            if props.zone_set_uid:
+                copy.zone_set_uid = props.zone_set_uid
+            duplicate_collection(context, original, path).objects.link(duplicate)
+            track(context.scene, path, baseline, (duplicate,))
+        except (ValueError, RuntimeError) as exc:
+            bpy.data.objects.remove(duplicate, do_unlink=True)
+            if curve is not None and not curve.users:
+                bpy.data.curves.remove(curve)
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        context.view_layer.update()
+        if duplicate in (context.selectable_objects or ()):
+            duplicate.select_set(True)
+            context.view_layer.objects.active = duplicate
+            for ob in context.selected_objects:
+                if ob != duplicate:
+                    ob.select_set(False)
+        sector_preview.changed()
+        refresh_picker(context)
+        return {'FINISHED'}
 
 
 class NWO_OT_ApplyTriggerBoxes(bpy.types.Operator):
@@ -573,6 +776,13 @@ def draw_properties(layout, context, ob, *, save=True):
         layout.label(text='Read-only reference', icon='LOCKED')
         layout.label(text=props.restriction)
         return
+    folder = trigger_folder(context.scene, props)
+    label = '/'.join(row[1] for _, row in folder) if folder else 'No Editor Folder'
+    if folder is None and props.index >= 0:
+        label = 'Choose Editor Folder'
+    row = layout.row()
+    row.operator_context = 'INVOKE_DEFAULT'
+    row.operator('nwo.trigger_editor_folder', text=label, icon='FILE_FOLDER')
     behaviour = layout.box()
     behaviour.label(text='Behaviour', icon='MOD_PHYSICS')
     behaviour.prop(props, 'behaviour', text='')
@@ -612,6 +822,7 @@ def draw_properties(layout, context, ob, *, save=True):
     if NWO_OT_RetryTriggerSync.poll(context):
         layout.operator('nwo.retry_trigger_sync', icon='FILE_REFRESH')
     if save:
+        layout.operator('nwo.duplicate_trigger_volume', icon='DUPLICATE').scenario = props.source
         layout.operator('nwo.save_scenario_tag', icon='FILE_TICK').scenario = props.source
 
 
@@ -631,6 +842,7 @@ def draw(layout, context, source, game):
     props = ob.nwo_trigger_box if ob is not None else None
     row.operator('nwo.add_trigger_box', icon='ADD').scenario = source
     row.operator('nwo.add_trigger_sector', icon='ADD').scenario = source
+    box.operator('nwo.duplicate_trigger_volume', icon='DUPLICATE').scenario = source
     if NWO_OT_RetryTriggerSync.poll(context):
         box.operator('nwo.retry_trigger_sync', icon='FILE_REFRESH')
     if props and props.source:
@@ -640,7 +852,8 @@ def draw(layout, context, source, game):
 
 
 classes = (NWO_TriggerBoxProperties, NWO_OT_ImportTriggerBoxes, NWO_OT_AddTriggerBox, NWO_OT_AddTriggerSector,
-           NWO_OT_ApplyTriggerBoxes, NWO_OT_RetryTriggerSync, trigger_anchors.NWO_OT_TriggerAnchor, NWO_PT_TriggerBox)
+           NWO_OT_DuplicateTriggerVolume, NWO_OT_TriggerEditorFolder, NWO_OT_ApplyTriggerBoxes, NWO_OT_RetryTriggerSync,
+           trigger_anchors.NWO_OT_TriggerAnchor, NWO_PT_TriggerBox)
 
 
 def register():
@@ -652,6 +865,7 @@ def register():
 
 def unregister():
     _saved.clear()
+    _legacy_folders.clear()
     zone_items.cache_clear()
     sector_preview.unregister()
     del bpy.types.Object.nwo_trigger_box

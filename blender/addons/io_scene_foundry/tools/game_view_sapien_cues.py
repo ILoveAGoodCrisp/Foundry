@@ -14,6 +14,21 @@ class Sampler:
     def restore(self):
         self.dirty=True;self.due=0.;self.sent=self.signature=None;self.error='';self.sampling=False
         self.preview.clear()
+        self.frame_due = 0.
+        self.frame_offset = 0
+        self.frames = ()
+        self.local_poses = {}
+
+    @staticmethod
+    def local_pose(ob):
+        return (ob.parent.session_uid if ob.parent else None, ob.parent_type,
+                ob.matrix_parent_inverse.copy().freeze(), ob.matrix_basis.copy().freeze())
+
+    def transformed(self, ob):
+        # Moving a sampled owner updates its children in the dependency graph.
+        # Only a change to the cue itself belongs in an authoring transaction.
+        return (ob.nwo_cue.frame < 0 or ob.constraints or ob.animation_data
+                or self.local_poses.get(ob.session_uid) != self.local_pose(ob))
     def tick(self,context):
         from .scenario import cues as ui
         d=ui.draft_for(context.scene);c=self.controller
@@ -28,9 +43,58 @@ class Sampler:
         except (ValueError,RuntimeError,ReferenceError) as exc:self.error=str(exc);return
         finally:self.sampling=False
         self.error=''
+        self.local_poses = {ob.session_uid: self.local_pose(ob) for ob in d.collection.all_objects
+                            if ui.ROW in ob and ob.nwo_cue.frame >= 0}
         if edit!=self.sent:
             self.sent=edit
+            from ..tags import scenario_cues as tags
+            frames = []
+            for index in sorted({r.frame for r in edit.after.rows if r.frame >= 0}):
+                try:
+                    frames.append((index, tags.frame_identity(edit.after, index, edit.after.frames)))
+                except ValueError:
+                    continue
+            self.frames = tuple(frames)
             return edit
+
+    def frame_request(self, context, now):
+        if not self.frames or now < self.frame_due:
+            return None
+        self.frame_due = now + .25
+        from .scenario import cues, workspaces
+        from ..game.sapien_reference_frames import MAX_QUERIES
+        draft = cues.draft_for(context.scene)
+        if (workspaces.mode(context.workspace) != 'PLACEMENTS' or context.scene != self.controller.view.scene
+                or not draft or not draft.collection or Path(draft.source) != self.controller.root / self.controller.source
+                or self.dirty or self.error or 'cues' not in self.controller.state
+                or context.window and any(op.bl_idname.startswith('TRANSFORM_OT_') for op in context.window.modal_operators)):
+            return None
+        self.frame_offset %= len(self.frames)
+        batch = self.frames[self.frame_offset:self.frame_offset + MAX_QUERIES]
+        self.frame_offset += len(batch)
+        return draft.collection.session_uid, batch
+
+    def inspect_frames(self, request, deadline):
+        from ..game.sapien_cues import sample_frames
+        uid, batch = request
+        try:
+            result = sample_frames(self.controller.state['cues'], batch, deadline)
+        except (OSError, RuntimeError, ValueError):
+            result = {}
+        return uid, batch, result
+
+    def consume_frames(self, context, payload):
+        from .scenario import cue_frames, cues
+        uid, batch, transforms = payload
+        draft = cues.draft_for(context.scene)
+        if (not cue_frames.owned(draft) or draft.collection.session_uid != uid or self.dirty
+                or context.window and any(op.bl_idname.startswith('TRANSFORM_OT_') for op in context.window.modal_operators)):
+            return
+        by_anchor = {frame.pack().hex(): frame for _, frame in batch}
+        for ob in draft.collection.objects:
+            frame = by_anchor.get(ob.get(cue_frames.IDENTITY))
+            if frame and cue_frames.HELPER in ob and cues.editable_marker(draft, ob):
+                cue_frames.display(context.scene, ob, transforms.get(frame))
 
 
 class Preview:

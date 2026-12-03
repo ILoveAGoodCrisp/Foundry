@@ -11,6 +11,7 @@ from .scenario_resources import _fingerprint
 from . import scenario_objective_structure as structure
 from . import scenario_objective_behaviour as behaviour
 from . import scenario_conditions as conditions
+from . import scenario_reference_frames, scenario_task_directions
 
 
 FIELDS = {
@@ -48,6 +49,7 @@ def revision(document):
 
 def snapshot(document):
     objectives = []
+    frames = scenario_reference_frames.catalog(document)
     for objective in block(document.tag.root(), 'ai objectives'):
         tasks = []
         for row in block(objective, 'tasks'):
@@ -59,7 +61,8 @@ def snapshot(document):
             areas = [dict(index=i, zone=value(link, 'zone'), area=value(link, 'area'),
                           role=value(link, 'area type'), goal=link.field('flags').get_flag('goal'))
                      for i, link in enumerate(block(row, 'areas'))]
-            tasks.append(dict(fields=fields, areas=areas, behaviour=behaviour.task_snapshot(row), conditions=conditions.snapshot(row),
+            tasks.append(dict(fields=fields, areas=areas, directions=scenario_task_directions.read(row, frames),
+                              behaviour=behaviour.task_snapshot(row), conditions=conditions.snapshot(row),
                               **{key: value(row, key) for key in LINKS}))
         objectives.append(dict(name=value(objective, 'name'), first=value(objective, 'first task index'),
                                tasks=tasks, settings=behaviour.objective_snapshot(objective)))
@@ -175,7 +178,8 @@ def validate_area_zones(document, edit, saved=None):
                 raise ValueError(f'{value(row, "name")}: assign areas from one AI zone per task. Remove the other zone’s assignments first.')
 
 
-def stage(document, edit, *, baseline_revision=None, defer_area_validation=False, defer_compaction=False, ai_counts=None):
+def stage(document, edit, *, baseline_revision=None, defer_area_validation=False, defer_compaction=False,
+          ai_counts=None, deferred_directions=None):
     """Validate everything before the shared scenario transaction writes any file."""
     if edit is None:
         return None
@@ -276,6 +280,11 @@ def stage(document, edit, *, baseline_revision=None, defer_area_validation=False
             for key in LINKS:
                 if created or new[key] != old[key]:
                     row.field(key).set(new[key])
+            if new['directions'] != old['directions']:
+                if deferred_directions is not None:
+                    deferred_directions.append((oi, ti, new['directions']))
+                else:
+                    scenario_task_directions.patch(document, row, new['directions'])
             if new['areas'] != old['areas']:
                 areas = block(row, 'areas')
                 retained = {link['index']: areas.snapshot(link['index'])

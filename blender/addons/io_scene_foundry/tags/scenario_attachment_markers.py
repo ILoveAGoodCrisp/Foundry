@@ -28,13 +28,16 @@ class Catalog:
         def read(path):
             p = self.root / path
             paths.append((p, stamp(p)))
-            return self.api.TagFile.read(p)
+            try:
+                return self.api.TagFile.read(p)
+            except self.api.BlamTagsError as exc:
+                raise ValueError(f'Could not read model markers from {path}: {exc}') from exc
         def reference(row, name, extension):
             f = field(row, name)
             return f.value[1] + '.' + extension if f is not None and f.value and f.value[1] else ''
-        result = dict(nodes=[], node_names=[], markers={})
         tag = read(definition)
         model_path = reference(tag.root(), 'model', 'model')
+        result = dict(nodes=[], node_names=[], markers={}, model=model_path)
         if model_path:
             model = read(model_path)
             render_path = reference(model.root(), 'render model', 'render_model')

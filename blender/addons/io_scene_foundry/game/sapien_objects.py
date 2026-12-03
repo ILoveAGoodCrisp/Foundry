@@ -18,6 +18,7 @@ from . import sapien_ai_tree as tree, sapien_sync_native as native
 from .object_transform import Transform, key
 from . import sapien_attachments as attachments
 from ..tags import scenario_object_edits as edits, scenario_objects as tags
+from ..tags import scenario_map_variant_parents as forge
 from ..tags.scenario_ai import block
 from ..tags.scenario_markers import block_definition, editor_folder_name
 from ..tags.scenario_resources import _fingerprint
@@ -168,7 +169,8 @@ class Placements(Memory):
         if edit == self.accepted: return ''
         if any(p.identifier is None for p in edit.placements): raise PendingEdit('Assign an identity before syncing a new placement')
         doc = self.baseline(edit)
-        try: edits.stage(doc, edit, check_trigger_anchors=False, remap_scenery_actions=False)
+        try: edits.stage(doc, edit, check_trigger_anchors=False, check_frame_anchors=False,
+                         remap_scenery_actions=False)
         except (ValueError, KeyError, IndexError, FileNotFoundError) as exc: raise PendingEdit(str(exc)) from exc
         for name, (palette, baseline) in self.held_baselines.items():
             if placement_snapshot(doc, name, palette) != baseline:
@@ -189,6 +191,13 @@ class Placements(Memory):
                                                 struct.pack('<7f', *previous.position, *previous.rotation, previous.scale))):
                     raise PendingEdit(f'{point.name} uses its compiled BSP pose. {BSP_POSE}')
         changed, folder_keys = placement_changes(self.model, desired)
+        from . import sapien_reference_frames
+        try:
+            frame_guards = sapien_reference_frames.placement_guards(self, desired, changed)
+        except sapien_reference_frames.PlacementAnchorPending:
+            raise
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise PendingEdit(str(exc)) from exc
         state = getattr(self.session, 'sapien_authoring_state', {})
         scenery_writes, scenery_guards = (), ()
         if any(self.model[k].block == 'scenery' for k in changed & self.model.keys()):
@@ -249,6 +258,14 @@ class Placements(Memory):
                 if i not in owned and memory.text(struct.unpack_from('<I',node.raw)[0]).casefold() in wanted_names:
                     raise PendingEdit('A live light volume or another placement already uses this scenario name.')
         slots, name_slots, folders = self.slots.copy(), self.name_slots.copy(), self.folders.copy()
+        # Forge references may point forward across categories. Reserve every
+        # named placement before translating either kind of parent reference.
+        for k in create_order:
+            if desired[k].unique_name and k not in name_slots:
+                if len(nodes['object names']) >= 2048:
+                    raise PendingEdit('Live object name slots are full; save and reload')
+                name_slots[k] = len(nodes['object names'])
+                nodes['object names'].append(tree.Node(self.definitions['object names'], bytearray(8)))
         staged_rows = {}
         for name in {desired[k].block for k in create_order}:
             for row in block(doc.tag.root(), name):
@@ -310,16 +327,20 @@ class Placements(Memory):
                     if spec['type'] == 'string_id': node.strings[at] = tree.tag_field(staged_rows[k], path).value or ''
                     else: node.raw[at:at+size] = authored.raw[at:at+size]
                 struct.pack_into('<h', node.raw, 0, palette_indices[name][key(point.definition)])
-                if point.unique_name and k not in name_slots:
-                    if len(nodes['object names']) >= 2048: raise PendingEdit('Live object name slots are full; save and reload')
-                    name_slots[k] = len(nodes['object names'])
-                    nodes['object names'].append(tree.Node(self.definitions['object names'], bytearray(8)))
                 struct.pack_into('<h', node.raw, 2, name_slots[k] if point.unique_name else -1)
                 for path, at, size, _ in tree.fields(self.layout, node.definition):
                     if path == ('object data', 'editor folder'): struct.pack_into('<h', node.raw, at, folders.get(point.editor_folder, -1))
                     if path == (*attachments.PARENT, 'parent object'):
                         parent = next((key for key, p in desired.items() if p.unique_name and p.name == point.parent_name), None)
                         struct.pack_into('<h', node.raw, at, name_slots[parent] if parent is not None else -1)
+                    if path == forge.PATH:
+                        ref = point.map_variant_parent
+                        if not ref:
+                            struct.pack_into('<h', node.raw, at, -1)
+                        elif ref in desired and desired[ref].unique_name and ref in name_slots:
+                            struct.pack_into('<h', node.raw, at, name_slots[ref])
+                        elif k not in self.model or self.model[k].map_variant_parent != ref:
+                            raise PendingEdit(f'{point.name}: the Map Variant Parent is outside the live placement set. Save Scenario Tag and reload.')
                     if any(f.path == path and f.index_block == 'device groups' for f in tags.object_fields('reach', name)):
                         struct.pack_into('<h', node.raw, at, point.options.get(path, -1))
                     if path[-1] == 'runtimeObjectHandle': node.raw[at:at+size] = b'\xff'*size
@@ -332,7 +353,7 @@ class Placements(Memory):
                                  index if point and point.unique_name else -1)
                 touched.add('object names')
         # Capture current native hidden state, keeping unaffected instances.
-        guards, jobs, requests = [*device_plan.guards, *trigger_guards, *scenery_guards], [], []
+        guards, jobs, requests = [*device_plan.guards, *trigger_guards, *scenery_guards, *frame_guards], [], []
         if 'object names' in touched:
             guards.extend(name_guards)
         p = self.process

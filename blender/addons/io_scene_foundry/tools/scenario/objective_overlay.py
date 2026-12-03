@@ -49,7 +49,7 @@ class Overlay:
         if self.key != key:
             if self.shader is None:
                 self.shader = gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR')
-            self.batches = tuple(batch_for_shader(self.shader, 'LINES', {'pos': points}) if points else None
+            self.batches = tuple(batch_for_shader(self.shader, 'LINES', {'pos': points}) if len(points) else None
                                  for points in vertices())
             self.key = key
         if not any(self.batches):

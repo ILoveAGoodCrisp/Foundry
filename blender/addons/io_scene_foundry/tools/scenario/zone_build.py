@@ -16,7 +16,7 @@ from ...game import sapien_zone_build
 from ...game.reach_remote_patch import resolve_tool
 from ...tags import scenario_zone_build as builds
 from ...tags.scenario_zone_sets import Zone
-from . import save_history, trigger_volumes
+from . import save_history, skies, trigger_volumes
 
 
 DRAFT = 'foundry_zone_visibility_builds'
@@ -75,6 +75,7 @@ class NWO_OT_BuildZoneVisibility(bpy.types.Operator):
     ), options={'SKIP_SAVE'})
     action: bpy.props.EnumProperty(items=(('BUILD', 'Build', ''), ('CANCEL', 'Cancel', ''), ('DISCARD', 'Discard', '')),
                                    options={'HIDDEN', 'SKIP_SAVE'})
+    source: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
 
     @classmethod
     def poll(cls, context):
@@ -94,13 +95,15 @@ class NWO_OT_BuildZoneVisibility(bpy.types.Operator):
         global _job, _executor
         from . import clusters, zone_sets
 
-        if self.action == 'CANCEL':
-            if _job is not None:
-                _job.cancelled.set()
-            return {'CANCELLED'}
         try:
             draft = zone_sets.draft_for(context.scene)
             path, root = trigger_volumes.source_path(draft.source)
+            if self.source and Path(self.source) != path:
+                raise ValueError('The scenario changed. Open its visibility build again.')
+            if self.action == 'CANCEL':
+                if _job is not None and _job.scene == context.scene and _job.path == path:
+                    _job.cancelled.set()
+                return {'CANCELLED'}
             pending = str(path) in records(context.scene.get(DRAFT, '{}'))
             if self.action == 'DISCARD':
                 if not pending:
@@ -118,10 +121,11 @@ class NWO_OT_BuildZoneVisibility(bpy.types.Operator):
             if (project / 'tags').resolve() != root:
                 raise ValueError('Sapien must load the same tags folder as the active project.')
             executable = resolve_tool(project, 'sapien')
-            self.scene, self.path = context.scene, path
+            self.scene, self.path, self.root = context.scene, path, root
             self.reads = save_history.floor_reads(self.scene, path)
             before = zone_sets.decode(draft.baseline) if self.reads else None
             self.edit = zone_sets.live_edit(context, draft, before=before)
+            self.sky_edit = skies.edit_for(context, path, root)
             self.cancelled = Event()
             self.progress = SimpleNamespace(text='Preparing zone sets…')
             if _executor is None:
@@ -130,7 +134,7 @@ class NWO_OT_BuildZoneVisibility(bpy.types.Operator):
                 _executor, 'Visibility and Audibility', path, root, self.cancelled,
                 sapien_zone_build.build, executable, project, root, path, self.edit,
                 selection.uid if self.scope == 'SELECTED' else '', self.reads,
-                self.cancelled, scenario_build_logs.progress_callback(self.progress))
+                self.cancelled, scenario_build_logs.progress_callback(self.progress), sky_edit=self.sky_edit)
             self.timer = context.window_manager.event_timer_add(.15, window=context.window)
             context.window_manager.modal_handler_add(self)
             _job = self
@@ -157,9 +161,10 @@ class NWO_OT_BuildZoneVisibility(bpy.types.Operator):
             current_reads = save_history.floor_reads(self.scene, self.path)
             draft = zone_sets.draft_for(self.scene)
             before = zone_sets.decode(draft.baseline) if current_reads else None
-            if (draft.source != str(self.path) or self.reads != current_reads
-                    or self.edit != zone_sets.live_edit(context, draft, before=before)):
-                raise ValueError('The zone definitions changed during the build. Build again from the current edits.')
+            if ((draft.source, draft.tags_root) != (str(self.path), str(self.root)) or self.reads != current_reads
+                    or self.edit != zone_sets.live_edit(context, draft, before=before)
+                    or self.sky_edit != skies.edit_for(context, self.path, self.root)):
+                raise ValueError('The zone sets or skies changed during the build. Build again from the current edits.')
             stage_in_scene(self.scene, self.path, result)
             self.report({'INFO'}, f'Built visibility and audibility for {len(result.zones)} zone set(s). Save Scenario Tag to apply.')
             return {'FINISHED'}
@@ -186,17 +191,24 @@ class NWO_OT_BuildZoneVisibility(bpy.types.Operator):
             self.finish(context)
 
 
-def draw(layout, context, draft):
+def draw(layout, context, draft, *, from_skies=False):
     if _job is not None:
+        if _job.scene != context.scene or _job.path != Path(draft.source):
+            layout.label(text='Another scenario is building visibility and audibility.')
+            return
         layout.label(text='Cancelling build…' if _job.cancelled.is_set() else _job.progress.text)
-        layout.operator('nwo.build_zone_visibility', text='Cancel Build', icon='X').action = 'CANCEL'
+        op = layout.operator('nwo.build_zone_visibility', text='Cancel Build', icon='X')
+        op.action, op.source = 'CANCEL', draft.source
     elif draft.source in records(context.scene.get(DRAFT, '{}')):
         layout.label(text='Visibility and audibility staged for save', icon='DOT')
-        layout.operator('nwo.build_zone_visibility', text='Discard Build', icon='LOOP_BACK').action = 'DISCARD'
+        op = layout.operator('nwo.build_zone_visibility', text='Discard Build', icon='LOOP_BACK')
+        op.action, op.source = 'DISCARD', draft.source
     else:
         row = layout.row()
         row.operator_context = 'INVOKE_DEFAULT'
-        row.operator('nwo.build_zone_visibility', icon='MOD_BUILD')
+        op = row.operator('nwo.build_zone_visibility', icon='MOD_BUILD')
+        op.source = draft.source
+        op.scope = 'ALL' if from_skies else 'SELECTED'
 
 
 def shutdown():

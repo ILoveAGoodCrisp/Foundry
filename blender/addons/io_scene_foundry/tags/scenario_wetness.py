@@ -1,5 +1,9 @@
 """Resolve a Reach wetness atlas through the saved lightmap's BSP binding."""
+from __future__ import annotations
+
+from collections import Counter
 from dataclasses import dataclass
+from functools import cached_property
 from hashlib import sha256
 from pathlib import Path, PureWindowsPath
 
@@ -9,7 +13,7 @@ from ..mcc_texture import decode_texture
 from .backend import read_only_tags
 from .scenario import ScenarioDocument
 from .scenario_clusters import block, key, read_value
-from .scenario_save_history import current, read_bytes
+from .scenario_save_history import current, disk_revision, read_bytes
 
 
 @dataclass(frozen=True)
@@ -30,6 +34,7 @@ class Mask:
     probe_stamp: str
     probes: bytes
     instance_offsets: tuple[tuple[int, bool], ...]
+    airprobes: AirprobeLayout | None = None
 
     def pixels(self):
         # Reach rounds its two interpolated RGB endpoints. Floor rounding can
@@ -47,6 +52,13 @@ class Edit:
     samples: tuple[tuple[int, bool], ...]
     probes: tuple[tuple[int, int], ...] = ()
     probe_stamp: str = ''
+    airprobes: tuple[tuple[int, bool], ...] = ()
+    airprobe_layout: str = ''
+    airprobes_enabled: bool | None = None
+
+    @property
+    def edits_airprobes(self):
+        return bool(self.airprobes) or self.airprobes_enabled is not None
 
 
 @dataclass(frozen=True)
@@ -54,6 +66,7 @@ class Update:
     path: Path
     data: bytes
     stamp: str | None
+    lighting_checks: tuple[tuple[Path, Path, str | None], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -74,6 +87,82 @@ class Instance:
     probe: int | None
     center: tuple[float, float, float]
     bounds: tuple
+
+
+@dataclass(frozen=True)
+class AirprobeExposure:
+    name: str
+    position: tuple[float, float, float]
+    exposed: bool | None
+    index: int = -1
+
+
+@dataclass(frozen=True)
+class AirprobeLayout:
+    lighting: str
+    offset: int
+    rows: tuple[AirprobeExposure, ...]
+    words: tuple[int, ...]
+    word_count: int
+
+    @cached_property
+    def stamp(self):
+        rows = tuple((row.name, row.position) for row in self.rows)
+        return sha256(repr((self.lighting, self.offset, rows, self.word_count)).encode()).hexdigest()
+
+
+def baked_airprobe(row, index, exposed):
+    position = tuple(row.field('airprobe position').value.to_array())
+    if not np.isfinite(position).all():
+        raise ValueError(f'Baked airprobe {index} has an invalid position.')
+    return AirprobeExposure(read_value(row, 'airprobe name') or '', position, exposed, index)
+
+
+def airprobe_exposure(lighting, data):
+    rows = block(lighting, 'airprobes')
+    if not len(rows):
+        return ()
+    # The stored prefix starts at zero even in shipped masks with the channel
+    # disabled (-1). Confirm ownership before editing or enabling that prefix.
+    words = block(data, 'wetness')
+    scalars = block(data, 'wetness in bytes')
+    if (read_value(data, 'air_probe offset') not in (-1, 0) or len(scalars) < len(rows)
+            or len(words) * 32 < len(rows)
+            or any(read_value(entry, 'single probe') and read_value(entry, 'cluster offset') < len(rows)
+                   for entry in block(data, 'instance_offset'))):
+        raise ValueError('The saved wetness layout does not match the baked airprobes. Rebuild Wetness for this BSP.')
+    result = []
+    for i, row in enumerate(rows):
+        bit = (read_value(words[i // 32], 'bits') >> (i % 32)) & 1
+        if (read_value(scalars[i], 'bytes') & 0xff) != bit:
+            raise ValueError(f'Airprobe {i} has conflicting wetness samples. Rebuild Wetness for this BSP.')
+        result.append(baked_airprobe(row, i, bool(bit)))
+    return tuple(result)
+
+
+def read_airprobes(path, root, bsp, *, allow_unbound=False, with_mask=False):
+    with read_only_tags(), ScenarioDocument(path, tags_root=root, game='reach', must_exist=True) as document:
+        binding = bound_lighting(document, bsp)
+        index, _, row, lighting = binding
+        wetness = reference(document, row, 'wetness bsp reference', '.scenario_wetness_bsp_data')
+        if not wetness or not exists(document.tags_root / wetness):
+            if allow_unbound:
+                rows = tuple(baked_airprobe(point, i, None) for i, point in enumerate(block(lighting, 'airprobes')))
+                return (rows, None) if with_mask else rows
+            raise ValueError('The selected BSP has no saved wetness mask. Generate Wetness Data first.')
+        if with_mask:
+            try:
+                mask, *_ = read_bound(document, bsp, with_airprobes=True, binding=binding)
+            except ValueError:
+                if not allow_unbound:
+                    raise
+                # Keep the baked probes inspectable if the vertex atlas is damaged.
+            else:
+                return mask.airprobes.rows, mask
+        data = open_root(document, wetness)
+        validate_wetness_geometry(index, open_root(document, bsp), lighting, data)
+        rows = airprobe_exposure(lighting, data)
+        return (rows, None) if with_mask else rows
 
 
 def exposure_samples(red, first, count):
@@ -180,7 +269,7 @@ def reference(document, row, name, extension):
         return ''
     path = PureWindowsPath(ref.RelativePathWithExtension)
     if path.is_absolute() or path.drive or '..' in path.parts or path.suffix.casefold() != extension:
-        raise ValueError(f'Invalid {name} reference in the saved wetness data.')
+        raise ValueError(f'Invalid {name} reference while reading lighting for {document.path}.')
     return path.as_posix()
 
 
@@ -225,7 +314,7 @@ def bsp_binding(document, lightmap, index):
     raise ValueError('The selected BSP has no available saved lightmap data.')
 
 
-def read_bound(document, bsp):
+def bound_lighting(document, bsp):
     scenario = document.tag.root()
     indices = [i for i, row in enumerate(block(scenario, 'structure bsps'))
                if key(reference(document, row, 'structure bsp', '.scenario_structure_bsp')) == key(bsp)]
@@ -236,12 +325,10 @@ def read_bound(document, bsp):
     if not lightmap:
         raise ValueError('This scenario has no saved lightmap.')
     row, lightmap_bsp = bsp_binding(document, open_root(document, lightmap), index)
-    wetness = reference(document, row, 'wetness bsp reference', '.scenario_wetness_bsp_data')
-    if not wetness or not exists(document.tags_root / wetness):
-        raise ValueError('The selected BSP has no saved wetness mask. Generate Wetness Data first.')
-    wetness_tag, probe_stamp = bound_tag(document, wetness)
-    data = wetness_tag.root()
-    structure = open_root(document, bsp)
+    return index, lightmap, row, lightmap_bsp
+
+
+def validate_wetness_geometry(index, structure, lightmap_bsp, data):
     expected = read_value(structure, 'import info checksum')
     lightmap_checksum = read_value(lightmap_bsp, 'structure BSP import checksum')
     if (expected is None or lightmap_checksum is None or read_value(data, 'bsp reference index', -1) not in (-1, index)
@@ -251,9 +338,10 @@ def read_bound(document, bsp):
     if (len(block(data, 'cluster_offset')) != len(block(structure, 'clusters'))
             or len(block(data, 'instance_offset')) != len(block(structure, 'instanced geometry instances'))):
         raise ValueError('The wetness mask does not match the BSP cluster and instance counts.')
-    bitmap = reference(document, data, 'wetness pervertrex texture reference', '.bitmap')
-    if not bitmap:
-        raise ValueError('The wetness data has no packed vertex texture.')
+    return expected, lightmap_checksum
+
+
+def read_atlas(document, bitmap):
     bitmap_tag, stamp = bound_tag(document, bitmap)
     texture = bitmap_tag.root()
     entries = block(texture, 'bitmaps')
@@ -269,6 +357,25 @@ def read_bound(document, bsp):
     if (width <= 0 or height <= 0 or read_value(entry, 'depth') != 1
             or not 0 <= offset <= len(pixels) - size):
         raise ValueError('The wetness mask has invalid dimensions or pixel data.')
+    return width, height, pixels[offset:offset + size], format_name, stamp, bitmap_tag
+
+
+def read_bound(document, bsp, *, with_airprobes=False, binding=None):
+    index, lightmap, row, lightmap_bsp = binding or bound_lighting(document, bsp)
+    wetness = reference(document, row, 'wetness bsp reference', '.scenario_wetness_bsp_data')
+    if not wetness or not exists(document.tags_root / wetness):
+        raise ValueError('The selected BSP has no saved wetness mask. Generate Wetness Data first.')
+    wetness_tag, probe_stamp = bound_tag(document, wetness)
+    data = wetness_tag.root()
+    structure = open_root(document, bsp)
+    expected, lightmap_checksum = validate_wetness_geometry(index, structure, lightmap_bsp, data)
+    bitmap = reference(document, data, 'wetness pervertrex texture reference', '.bitmap')
+    if bitmap:
+        width, height, payload, format_name, stamp, bitmap_tag = read_atlas(document, bitmap)
+    elif with_airprobes:
+        width, height, payload, format_name, stamp, bitmap_tag = 0, 0, b'', '', '', None
+    else:
+        raise ValueError('The wetness data has no packed vertex texture.')
     from .scenario_resources import _fingerprint
     layout = sha256(repr((lightmap, wetness, bitmap, index, expected, lightmap_checksum, width, height)).encode())
     for name in ('cluster_offset', 'instance_offset'):
@@ -276,9 +383,16 @@ def read_bound(document, bsp):
     probes = bytes(read_value(entry, 'bytes') & 0xff for entry in block(data, 'wetness in bytes'))
     instance_offsets = tuple((read_value(entry, 'cluster offset'), bool(read_value(entry, 'single probe')))
                              for entry in block(data, 'instance_offset'))
-    mask = Mask(bsp, lightmap, wetness, bitmap, width, height, pixels[offset:offset + size],
+    airprobes = None
+    if with_airprobes:
+        air = airprobe_exposure(lightmap_bsp, data)
+        words = block(data, 'wetness')
+        prefix = tuple(read_value(words[i], 'bits') & 0xffffffff for i in range((len(air) + 31) // 32))
+        lighting = reference(document, row, 'lightmap bsp data reference', '.scenario_lightmap_bsp_data')
+        airprobes = AirprobeLayout(lighting, read_value(data, 'air_probe offset'), air, prefix, len(words))
+    mask = Mask(bsp, lightmap, wetness, bitmap, width, height, payload,
                 format_name, stamp, layout.hexdigest(), index, expected, lightmap_checksum,
-                probe_stamp, probes, instance_offsets)
+                probe_stamp, probes, instance_offsets, airprobes)
     return mask, structure, lightmap_bsp, data, bitmap_tag
 
 
@@ -320,22 +434,49 @@ def apply_samples(pixels, samples):
 
 
 def validate_edit(mask, edit):
-    if ((mask.bitmap, mask.layout) != (edit.bitmap, edit.layout) or edit.samples and mask.stamp != edit.stamp
-            or edit.probes and mask.probe_stamp != edit.probe_stamp):
+    if ((mask.bitmap, mask.layout) != (edit.bitmap, edit.layout) or edit.samples and (not mask.bitmap or mask.stamp != edit.stamp)
+            or (edit.probes or edit.edits_airprobes) and mask.probe_stamp != edit.probe_stamp
+            or edit.edits_airprobes and (mask.airprobes is None or not mask.airprobes.rows
+                                       or mask.airprobes.stamp != edit.airprobe_layout)):
         raise ValueError(f'{Path(edit.bsp).stem}: the wetness data changed since painting. Reopen the mask before saving.')
+
+
+def airprobe_offset(layout, enabled):
+    if enabled is None:
+        return layout.offset if layout is not None else None
+    if type(enabled) != bool or layout is None or not layout.rows:
+        raise ValueError('Use Baked Exposure needs a verified baked airprobe range.')
+    return 0 if enabled else -1
 
 
 def desired_probes(mask, changes):
     if not changes:
         return mask.probes
-    offsets = {offset for offset, single in mask.instance_offsets if single}
+    owners = Counter(offset for offset, single in mask.instance_offsets if single)
     result = bytearray(mask.probes)
     for index, value in changes:
-        if (type(index) != int or not 0 <= index < len(result) or index not in offsets
+        if (type(index) != int or not 0 <= index < len(result) or owners[index] != 1
                 or type(value) != int or not 0 <= value <= 127):
             raise ValueError('A wetness probe edit has an invalid instance binding or exposure.')
         result[index] = value
     return bytes(result)
+
+
+def probe_targets(mask, edit):
+    probes = desired_probes(mask, edit.probes if edit else ())
+    words = mask.airprobes.words if mask.airprobes is not None else ()
+    if edit is None or not edit.airprobes:
+        return probes, words
+    if mask.airprobes is None:
+        raise ValueError('The selected wetness data has no validated baked airprobe layout.')
+    probes, words = bytearray(probes), list(words)
+    for index, exposed in edit.airprobes:
+        if type(index) != int or not 0 <= index < len(mask.airprobes.rows) or type(exposed) != bool:
+            raise ValueError('An airprobe exposure edit has an invalid baked sample or exposure.')
+        probes[index] = int(exposed)
+        word, bit = divmod(index, 32)
+        words[word] = words[word] | (1 << bit) if exposed else words[word] & ~(1 << bit)
+    return bytes(probes), tuple(words)
 
 
 def paint_bitmap(mask, tag, samples):
@@ -362,27 +503,51 @@ def paint_bitmap(mask, tag, samples):
 def stage(document, edits):
     updates = {}
 
-    def stage_tag(reference, tag, stamp):
+    def stage_tag(reference, tag, stamp, lighting_checks=()):
         path = (document.tags_root / reference).resolve()
         if path in updates:
             raise ValueError('Multiple wetness drafts use the same tag.')
         if path.parent != document.system_path.parent:
             raise ValueError('Give this scenario its own wetness tags in its scenario folder before editing.')
-        updates[path] = Update(path, tag.write_to_bytes(), stamp)
+        updates[path] = Update(path, tag.write_to_bytes(), stamp, lighting_checks)
 
     for edit in edits:
-        mask, _, _, _, tag = read_bound(document, edit.bsp)
+        lighting_checks = ()
+        if edit.edits_airprobes:
+            _, lightmap, row, _ = bound_lighting(document, edit.bsp)
+            lighting = reference(document, row, 'lightmap bsp data reference', '.scenario_lightmap_bsp_data')
+            # Watch physical files even when this edit uses a private staged bake or undo snapshot.
+            checks = []
+            for name in (lightmap, lighting):
+                path = document.tags_root / name
+                real = path.resolve()
+                checks.append((path, real, disk_revision(real)))
+            lighting_checks = tuple(checks)
+        mask, _, _, _, tag = read_bound(document, edit.bsp, with_airprobes=edit.edits_airprobes)
         validate_edit(mask, edit)
         if edit.samples:
             paint_bitmap(mask, tag, edit.samples)
             stage_tag(mask.bitmap, tag, mask.stamp)
-        if edit.probes:
-            desired = desired_probes(mask, edit.probes)
+        if edit.probes or edit.edits_airprobes:
+            desired, words = probe_targets(mask, edit)
             data, stamp = bound_tag(document, mask.data)
             if stamp != mask.probe_stamp:
                 raise ValueError('The wetness probe tag changed while staging the save.')
             rows = block(data.root(), 'wetness in bytes')
-            for index, _ in edit.probes:
+            for index, _ in (*edit.probes, *edit.airprobes):
                 rows[index].field('bytes').set(desired[index])
-            stage_tag(mask.data, data, stamp)
+            if edit.airprobes:
+                rows = block(data.root(), 'wetness')
+                for i, (before, after) in enumerate(zip(mask.airprobes.words, words, strict=True)):
+                    if before != after:
+                        rows[i].field('bits').set(after if after < (1 << 31) else after - (1 << 32))
+            if edit.airprobes_enabled is not None:
+                data.root().field('air_probe offset').set(airprobe_offset(mask.airprobes, edit.airprobes_enabled))
+            stage_tag(mask.data, data, stamp, lighting_checks)
     return tuple(updates.values())
+
+
+def verify_lighting(checks):
+    for path, real, stamp in checks:
+        if path.resolve() != real or disk_revision(real) != stamp:
+            raise ValueError(f'{path.name} changed while saving airprobe exposure. Reopen the wetness editor.')

@@ -39,6 +39,21 @@ class Arena:
     def allocate(self,count,stride,definition,deadline,*,limit):
         return self.allocate_many(((count,stride,definition,limit),),deadline)[0]
 
+    def clone(self, source, count, stride, definition, deadline, *, limit):
+        """Copy a block with native-owned children before resizing it."""
+        if not 0 <= count <= limit:
+            raise ValueError('Invalid detached tag-block size')
+        guard_index = len(self.guards)
+        item = self.allocate(0, stride, definition, deadline, limit=limit)
+        self.owner.staging.operations([(2, source, item.slot, 0, 0)], deadline)
+        self.owner.staging.operations([(1, item.slot, count, 0, 0)], deadline)
+        item.address, actual, guards = self.owner.block_data(item.slot, stride, limit)
+        item.header = guards[0][1]
+        self.guards[guard_index:] = guards
+        if actual != count:
+            raise PendingEdit('The native allocator returned an incomplete detached block.')
+        return item
+
     def allocate_many(self,requests,deadline,*,headers=None):
         requests=tuple(requests)
         if len(self.allocations)+len(requests)>self.capacity:raise PendingEdit('Too many detached tag blocks in this update.')

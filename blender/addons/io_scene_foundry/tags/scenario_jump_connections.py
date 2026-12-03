@@ -85,6 +85,8 @@ def projected(hint, interval, hits):
 
 def vertex_indices(row):
     kind = struct.unpack_from('<h', row)[0]
+    if kind == 8:  # A giant rail link stores its target sector before the endpoint vertex.
+        return struct.unpack_from('<H', row, 6)
     if kind == 5: return struct.unpack_from('<3H', row, 6)
     return struct.unpack_from('<4H', row, 4) if 1 <= kind <= 6 else ()
 

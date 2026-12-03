@@ -60,6 +60,26 @@ def baked_rows(tag):
     return tags.block(tag.root(), 'airprobes')
 
 
+def apply_samples(data, sample):
+    fields = baked_rows(data)
+    if sample.baked is None:
+        updates = sample.updates
+    else:
+        fields.clear()
+        for probe in sample.baked:
+            entry = fields[fields.add()]
+            position = entry.field('airprobe position')
+            position.set(type(position.value)(*probe.position))
+            if probe.name:
+                entry.field('airprobe name').set(probe.name)
+            entry.field('manual bsp flags').set(probe.bsp_mask)
+            entry.field('analytical light index').set(probe.analytical_light)
+        updates = ((i, probe.coefficients) for i, probe in enumerate(sample.baked))
+    for index, values in updates:
+        for part, value in zip(fields[index].field('vmf terms').as_array(), values, strict=True):
+            part.field('dual vmf coefficient').set(value)
+
+
 def terms(row):
     return tuple(part.field('dual vmf coefficient').value for part in row.field('vmf terms').as_array())
 
@@ -234,24 +254,7 @@ def stage(document, plan, *, lightmap_update=None):
         if tags.reference(document, row, 'lightmap bsp data reference', LIGHTMAP_BSP) != sample.source:
             raise ValueError('A baked BSP binding changed. Run the build again.')
         data, _ = tags.bound_tag(document, sample.source)
-        fields = baked_rows(data)
-        if sample.baked is not None:
-            fields.clear()
-            for probe in sample.baked:
-                fields.add()
-                entry = fields[len(fields) - 1]
-                position = entry.field('airprobe position')
-                position.set(type(position.value)(*probe.position))
-                if probe.name:
-                    entry.field('airprobe name').set(probe.name)
-                entry.field('manual bsp flags').set(probe.bsp_mask)
-                entry.field('analytical light index').set(probe.analytical_light)
-            updates = ((i, probe.coefficients) for i, probe in enumerate(sample.baked))
-        else:
-            updates = sample.updates
-        for index, values in updates:
-            for part, value in zip(fields[index].field('vmf terms').as_array(), values, strict=True):
-                part.field('dual vmf coefficient').set(value)
+        apply_samples(data, sample)
         output(sample.destination, data, LIGHTMAP_BSP)
         assign(row.field('lightmap bsp data reference'), sample.destination)
     if plan.destination != expected_lightmap:

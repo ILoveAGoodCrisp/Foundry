@@ -9,6 +9,7 @@ from .scenario_ai import block
 
 BLOCK = 'reference frames'
 MAX_FRAMES = 150
+DRAFT_FRAME = 1 << 16
 ANCHOR_TYPES = {7, 10, 12}
 # Reach 1fd6d0 converts authored projected coordinates to model-node axes.
 PROJECTIONS = ((2, 1, 0), (2, 0, 1), (0, 2, 1), (1, 2, 0), (1, 0, 2), (0, 1, 2))
@@ -50,8 +51,87 @@ class Frame:
         return PROJECTIONS[2 * self.axis + self.sign]
 
 
+def draft_selector(frame):
+    """Identify an unsaved frame by its complete node record, outside tag index range."""
+    return DRAFT_FRAME + int.from_bytes(frame.pack(), 'little')
+
+
+def for_node(owner, node, axes, known):
+    if axes == 'AUTO':
+        matching = {f for f in known if f.object_id.key == owner.key and f.node == node}
+        if len(matching) == 1:
+            return matching.pop()
+    axis, sign = divmod(5 if axes == 'AUTO' else int(axes), 2)
+    return Frame(owner, node, axis, bool(sign))
+
+
+def draft_frame(index):
+    if type(index) is not int or index < DRAFT_FRAME:
+        return None
+    raw = index - DRAFT_FRAME
+    if raw.bit_length() > 128:
+        raise ValueError('Invalid draft object-node reference frame.')
+    frame = Frame.decode(raw.to_bytes(16, 'little'))
+    frame.validate_new()
+    if draft_selector(frame) != index:
+        raise ValueError('Invalid draft object-node reference frame.')
+    return frame
+
+
 def catalog(document):
     return tuple(Frame.decode(row.raw) for row in block(document.tag.root(), BLOCK))
+
+
+def identity(table, selector):
+    """Stable binding for a stored frame selector, or empty for world/unavailable."""
+    if not 0 <= selector < len(table) or table[selector] is None:
+        return ''
+    try:
+        return table[selector].pack().hex()
+    except ValueError:
+        return ''
+
+
+def placement_anchors(document, wanted=None):
+    from pathlib import PureWindowsPath
+    from .scenario_objects import object_identifier, object_types
+    root = document.tag.root()
+    names = document.block(root, 'object names')
+    anchors = {}
+    for category, palette, *_ in object_types('reach'):
+        if category not in {'crates', 'giants', 'machines'}:
+            continue
+        entries = document.block(root, palette)
+        for index, row in enumerate(document.block(root, category)):
+            identity = object_identifier(row)
+            if identity is None or identity.source != 1 or wanted is not None and identity.key not in wanted:
+                continue
+            slot = document.value(row, 'type')
+            ref = document.reference(entries[slot], 'name') if 0 <= slot < len(entries) else None
+            if ref is None or identity.key in anchors:
+                anchors[identity.key] = None
+                continue
+            path = ref.RelativePathWithExtension
+            name = document.value(row, 'name')
+            label = document.value(names[name], 'name') if 0 <= name < len(names) else ''
+            anchors[identity.key] = identity, row, path, label or f'{PureWindowsPath(path).stem}:{index}'
+    return {key: value for key, value in anchors.items() if value is not None}
+
+
+def validate_placement_nodes(document, frames):
+    from .scenario_attachment_markers import Catalog
+    anchors = placement_anchors(document, {f.object_id.key for f in frames})
+    models = Catalog(document)
+    for frame in frames:
+        anchor = anchors.get(frame.object_id.key)
+        if anchor is None:
+            raise ValueError('The anchor object is missing. Choose its reference frame again.')
+        try:
+            nodes = models.get(anchor[2])['node_names']
+        except (OSError, document.api.BlamTagsError) as exc:
+            raise ValueError(f'The model for anchor {anchor[3]} could not be read.') from exc
+        if not 0 <= frame.node < len(nodes):
+            raise ValueError('The anchor’s model node is missing. Choose its reference frame again.')
 
 
 def validate_tail(before, after):

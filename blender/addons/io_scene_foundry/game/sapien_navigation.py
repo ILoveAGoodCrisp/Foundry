@@ -6,7 +6,7 @@ are retained across saves so Blender undo can restore deleted definitions.
 """
 from contextlib import ExitStack, nullcontext
 from copy import copy, deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from functools import partial
 from itertools import islice
 from pathlib import Path
@@ -20,6 +20,7 @@ from .sapien_reference_frames import FramePublication, MAX_QUERIES, read_table, 
 from .sapien_staging import Arena
 from . import sapien_ai_tree as tree, sapien_sync_native as native
 from ..tags import scenario_navigation as edits, scenario_floor_points as floors
+from ..tags.scenario_floor_points import FiringPlacement
 from ..tags.scenario_ai import block, value
 from ..tags.scenario_markers import block_definition
 from ..tags.scenario_resources import _copy_field
@@ -60,18 +61,6 @@ def identities(document, revision):
     return [dict(key=f'{revision}:z:{zi}', areas=[f'{revision}:z:{zi}:a:{i}' for i in range(len(block(z, 'areas')))],
                  points=[f'{revision}:z:{zi}:p:{i}' for i in range(len(block(z, 'firing positions')))])
             for zi, z in enumerate(block(document.tag.root(), 'zones'))]
-
-
-@dataclass(frozen=True)
-class FiringPlacement:
-    position: tuple
-    normal: tuple
-    heading: float
-    frame: frames.Frame | None = None
-    transform: frames.Transform | None = None
-    ground: bool = True
-    flags: tuple[str, ...] | None = None
-    cover_edge: bool = False
 
 
 class GroundBindings:
@@ -672,6 +661,12 @@ class Navigation(Memory):
                     struct.pack_into('<h', node.raw, offset, frame_slots[index])
 
         originals = {}; tags = {}
+        # The flying-route writer owns these children after binding. A
+        # navigation edit must carry its latest links forward by area identity.
+        live_flights = {}
+        if 'air_hints' in getattr(self.session, 'sapien_authoring_state', {}):
+            live_flights = {key: area.children[('flight_hints',)] for identity, zone in zip(self.live_ids, self.nodes)
+                            for key, area in zip(identity['areas'], zone.children[('areas',)])}
         for z, n, row in zip(base_ids, original, block(before.tag.root(), 'zones')):
             originals[z['key']] = n; tags[z['key']] = row
             for name, keys in (('areas', z['areas']), ('firing positions', z['points'])):
@@ -691,6 +686,8 @@ class Navigation(Memory):
                         struct.pack_into('<h', child.raw, 20, value(tag, 'area'))
                         remap_frame(child, tag, 'reference frame', 12)
                     if name == 'areas':
+                        if key in live_flights:
+                            child.children[('flight_hints',)] = deepcopy(live_flights[key])
                         remap_frame(child, tag, 'manual reference frame', 60)
                         # Outline vertices can change count. Preserve all hidden
                         # fields for untouched outlines and flight hints.

@@ -1,7 +1,7 @@
 """Coalesce Blender airprobe edits before publishing them to Reach."""
 import time
 
-from .scenario import airprobes
+from .scenario import airprobes, save_history
 
 
 def changed(scene):
@@ -16,6 +16,9 @@ def changed(scene):
 class Sampler:
     def __init__(self, controller):
         self.path = (controller.root / controller.source).resolve()
+        self.root = controller.root
+        self.baseline = None
+        self.epoch = None
         self.restore()
 
     def restore(self):
@@ -29,12 +32,21 @@ class Sampler:
             return None
         self.dirty = False
         collection = airprobes.collection_for(context.scene, self.path)
-        if collection is None:
-            self.error, self.sent = '', None
+        if collection is None and self.baseline is None:
             return None
         try:
-            edit, _ = airprobes.collect(context, collection)
-        except (ValueError, RuntimeError, ReferenceError) as exc:
+            epoch = save_history.epoch(context.scene, self.path)
+            if collection is not None:
+                edit, _ = airprobes.collect(context, collection)
+                self.baseline = edit.before
+            else:
+                # Undoing the first placement probe also removes its imported collection.
+                if epoch != self.epoch:
+                    with airprobes.source_document(context.scene, self.path, self.root) as doc:
+                        self.baseline = airprobes.tags.read(doc)
+                edit = airprobes.tags.Edit(self.baseline, self.baseline)
+            self.epoch = epoch
+        except (OSError, ValueError, RuntimeError, ReferenceError) as exc:
             self.error = f'Airprobes pending: {exc}'
             self.sent = None
             return None

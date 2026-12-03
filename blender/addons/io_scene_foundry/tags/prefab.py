@@ -917,14 +917,7 @@ class ScenarioStructureBspMetadataTag(BlenderTag, TagDocument):
         definitions = self._instance_definition_block()
         records = []
         for index, element in enumerate(definitions):
-            collision_field = element.field('collision info')
-            collision_struct = (None if collision_field is None
-                                else collision_field.as_struct())
-            collision = None
-            if collision_struct is not None and len(self.block(collision_struct, 'surfaces')):
-                collision = self._collision_bsp(
-                    collision_struct, large=False,
-                    label=f'instance definition {index} collision')
+            collision = self.instance_collision(element, index)
 
             mapping_surfaces_field = element.field('surfaces')
             mapping_values_field = element.field('surface to triangle mapping')
@@ -1026,6 +1019,12 @@ class ScenarioStructureBspMetadataTag(BlenderTag, TagDocument):
                 physics=tuple(physics),
             ))
         return records
+
+    def instance_collision(self, element, index):
+        field = element.field('collision info')
+        struct = field.as_struct() if field is not None else None
+        if struct is not None and len(self.block(struct, 'surfaces')):
+            return self._collision_bsp(struct, large=False, label=f'instance definition {index} collision')
 
     def decode_render_meshes(self, definitions=None):
         """Read renderer-ready arrays without materializing instance collision."""
@@ -1301,3 +1300,11 @@ class ScenarioStructureBspMetadataTag(BlenderTag, TagDocument):
                     override_flags.set_flag(name, True)
                     flags_mask.set_flag(name, True)
         self.tag_has_changes = True
+
+
+class ReachGeometryDocument(ScenarioStructureBspMetadataTag):
+    """Read saved geometry on a worker with an explicit project path."""
+    corinth = False
+
+    def __init__(self, path, tags_root):
+        TagDocument.__init__(self, path, tags_root=tags_root, game='reach', must_exist=True)

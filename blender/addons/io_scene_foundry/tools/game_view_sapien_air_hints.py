@@ -17,7 +17,7 @@ class Sampler:
         from .scenario import air_hints as ui
         d=ui.draft_for(context.scene);c=self.controller
         if not d or not d.baseline or Path(d.source).resolve()!=(c.root/c.source).resolve():self.dirty=False;return
-        signature=d.source,d.baseline
+        signature=d.source,d.baseline,ui.flight_navigation(context.scene, d)
         if signature!=self.signature:self.signature=signature;self.dirty=True
         if not self.dirty or time.monotonic()<self.due:return
         if context.window and any(op.bl_idname.startswith('TRANSFORM_OT_') for op in context.window.modal_operators):return

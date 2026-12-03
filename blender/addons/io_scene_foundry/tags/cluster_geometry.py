@@ -5,15 +5,10 @@ from pathlib import Path
 
 import numpy as np
 
-from .backend import TagDocument, read_only_tags
-from .prefab import ScenarioStructureBspMetadataTag
+from .backend import read_only_tags
+from .prefab import ReachGeometryDocument
 from .scenario_volumes import fingerprint
-
-
-class _BspDocument(ScenarioStructureBspMetadataTag):
-    # The geometry worker has a fixed project and never reads Blender context.
-    def __init__(self, path, tags_root):
-        TagDocument.__init__(self, path, tags_root=tags_root, game='reach', must_exist=True)
+from .terrain_surfaces import material_slots
 
 
 @dataclass(frozen=True)
@@ -32,6 +27,7 @@ class Geometry:
     portals: tuple
     surface_error: str
     checksum: int | None = None
+    terrain_materials: tuple = ()
 
 
 def triangle_mesh(mesh):
@@ -52,7 +48,7 @@ def read(tags_root, relative_path):
     if not path.is_relative_to(root) or path.suffix.lower() != '.scenario_structure_bsp':
         raise ValueError('Choose a structure BSP in the current tags folder.')
     stamp = fingerprint(path)
-    with read_only_tags(), _BspDocument(path, root) as document:
+    with read_only_tags(), ReachGeometryDocument(path, root) as document:
         rows = document.block(document.tag.root(), 'clusters')
         mesh_indices = document.cluster_mesh_indices()
         meshes = {}
@@ -78,6 +74,7 @@ def read(tags_root, relative_path):
                                     *meshes.get(mesh_index, (None, None))))
         portals = tuple(document.portals())
         checksum = document.value(document.tag.root(), 'import info checksum')
+        terrain = tuple(sorted(set(material_slots(document).values()), key=str.casefold))
     if fingerprint(path) != stamp:
         raise ValueError('The BSP changed while loading. Reload Cluster Data.')
-    return Geometry(relative_path, stamp, tuple(clusters), portals, error, checksum)
+    return Geometry(relative_path, stamp, tuple(clusters), portals, error, checksum, terrain)

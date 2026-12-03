@@ -72,14 +72,14 @@ def relative_text(path):
     return candidate.as_posix().casefold()
 
 
-def private_path(scenario, root, relative):
-    """Recognize only local copies owned by this scenario's chapter editor."""
+def private_path(scenario, root, relative, *, purpose='chapter'):
+    """Recognize only local string lists owned by this scenario and editor."""
     if not relative:
         return None
     root = Path(root).resolve()
     scenario = Path(scenario).resolve()
     path = root / relative_text(relative)
-    expected = re.escape(scenario.stem.casefold()) + r'_chapter_[0-9a-f]{8}' + re.escape(EXTENSION)
+    expected = re.escape(f'{scenario.stem.casefold()}_{purpose}_') + r'[0-9a-f]{8}' + re.escape(EXTENSION)
     if (path.parent == scenario.parent and re.fullmatch(expected, path.name.casefold())
             and scenario.is_relative_to(root) and path.resolve() == path):
         return path
@@ -175,6 +175,23 @@ def project(edit):
     return Contents(tuple((name, tuple(offsets)) for name, offsets in rows), bytes(blob))
 
 
+def write_contents(tag, before, after):
+    """Retain unchanged string slots and all data outside the translation table."""
+    tag.root().field('string data utf8').set(after.pool)
+    rows = tag.root().field('string references').as_block()
+    for i, (name, offsets) in enumerate(after.rows):
+        if i == len(rows):
+            row = rows[rows.add()]
+            row.field('string id').set(name)
+            previous = (None,) * len(LANGUAGES)
+        else:
+            row = rows[i]
+            previous = before.rows[i][1]
+        for field, old, new in zip(OFFSETS, previous, offsets):
+            if old != new:
+                row.field(field).set(new)
+
+
 def stage(scenario, root, relative, edit):
     if edit is None or not edit.changes:
         return None
@@ -193,18 +210,6 @@ def stage(scenario, root, relative, edit):
         after = project(edit)
         if after == before:
             return None
-        tag.root().field('string data utf8').set(after.pool)
-        rows = tag.root().field('string references').as_block()
-        for i, (name, offsets) in enumerate(after.rows):
-            if i == len(rows):
-                row = rows[rows.add()]
-                row.field('string id').set(name)
-                previous = (None,) * len(LANGUAGES)
-            else:
-                row = rows[i]
-                previous = before.rows[i][1]
-            for field, old, new in zip(OFFSETS, previous, offsets):
-                if old != new:
-                    row.field(field).set(new)
+        write_contents(tag, before, after)
         data = tag.write_to_bytes()
     return Saved(path, stamp, data, Snapshot(sha256(data).hexdigest(), after))

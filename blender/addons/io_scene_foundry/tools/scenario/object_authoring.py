@@ -65,7 +65,7 @@ def create(context, c, point):
     ob.empty_display_type = 'ARROWS'
     objects.apply_object_properties(ob.nwo, point, 'reach')
     object_edits.new_identity(context, ob, c.source)
-    ObjectCollections(context.scene, source=c.source).place(ob, point.block, '')
+    ObjectCollections(context.scene, source=c.source, tags_root=c.root).place(ob, point.block, '')
     ob.location = context.scene.cursor.location
     for selected in context.selected_objects: selected.select_set(False)
     ob.select_set(True); context.view_layer.objects.active = ob
@@ -116,7 +116,7 @@ class NWO_OT_BrowseScenarioPlacement(bpy.types.Operator, ImportHelper):
             if not path.is_file(): raise ValueError('The selected object tag does not exist')
             if self.replace_selected:
                 ob = context.scene.objects.get(self.target) if self.target else context.object
-                if ob is None or ob.type != 'EMPTY' or ob.nwo.marker_type != objects.SCENARIO_OBJECT or ob.nwo.get('runtime_read_only'):
+                if ob is None or not object_edits.markers(context.scene, c.root, candidates=(ob,)):
                     raise ValueError('Select an authored scenario placement to replace')
                 if ob.nwo.scenario_object_type != block: raise ValueError('Choose a tag with the same object type as this placement')
                 if ob.nwo.scenario_object_source_scenario.replace('\\','/').casefold() != c.source.casefold():
@@ -124,7 +124,7 @@ class NWO_OT_BrowseScenarioPlacement(bpy.types.Operator, ImportHelper):
                 from ...game.object_transform import key
                 preview = ob.instance_collection
                 replacing = key(relative) != key(ob.nwo.marker_game_instance_tag_name)
-                bindings = trigger_anchors.replacement_previews(context, (c.root/c.source).resolve(), ob, relative) if replacing else ()
+                bindings = trigger_anchors.node_previews(context, (c.root/c.source).resolve(), ob, relative) if replacing else ()
                 if replacing and preview is not None and key(preview.nwo.game_object_path) == key(ob.nwo.marker_game_instance_tag_name):
                     # Detach only Foundry's old preview; retain its shared data
                     # and other instances. Undo restores the collection link.
@@ -172,24 +172,41 @@ class NWO_OT_DuplicateScenarioPlacement(bpy.types.Operator):
 
     def execute(self, context):
         c = controller(context); copies = []
+        copied_ids = {}
         from ..game_view_sapien_objects import changed
-        for ob in list(context.selected_objects):
-            if ob.type != 'EMPTY' or ob.nwo.marker_type != objects.SCENARIO_OBJECT or ob.nwo.get('runtime_read_only'): continue
+        for ob in object_edits.markers(context.scene, c.root, candidates=context.selected_objects):
             if ob.nwo.scenario_object_source_scenario.replace('\\', '/').casefold() != c.source.casefold(): continue
             duplicate = ob.copy()
             for collection in ob.users_collection: collection.objects.link(duplicate)
-            object_edits.new_identity(context, duplicate, c.source)
+            identity = object_edits.new_identity(context, duplicate, c.source)
+            copied_ids[ob.nwo.scenario_object_identifier] = identity.encode()
             ob.select_set(False); duplicate.select_set(True); copies.append(duplicate)
         if not copies: return {'CANCELLED'}
+        for duplicate in copies:
+            parent = duplicate.nwo.scenario_map_variant_parent
+            if parent and parent in copied_ids:
+                duplicate.nwo.scenario_map_variant_parent = copied_ids[parent]
         context.view_layer.objects.active = copies[-1]
         changed()
         return {'FINISHED'}
 
 
 def draw(layout, context):
-    from . import node_poses
+    from ... import utils
+    from ...game.object_transform import key
+    from . import frame_uses, node_poses
     node_poses.draw(layout, context)
     c = controller(context)
+    selected = frame_uses.selected_anchor(context) if utils.get_game() == 'reach' else None
+    if selected:
+        source, identifier, _ = selected
+        row = layout.row(align=True)
+        inspect = row.operator('nwo.inspect_reference_frame_uses', icon='LINKED')
+        inspect.scenario, inspect.anchor = source, identifier
+        matching = c and key(str(c.root / source)) == key(str(c.root / c.source))
+        if matching:
+            saved = row.operator('nwo.inspect_reference_frame_uses', text='', icon='FILE_BLEND')
+            saved.scenario, saved.anchor, saved.saved_only = source, identifier, True
     if c is None: return
     row = layout.row(align=True)
     row.operator('nwo.browse_scenario_placement', text='Add Object Tag', icon='ADD')
@@ -205,6 +222,10 @@ def draw(layout, context):
         attachments.draw(layout, context, ob)
     if c.placements.error:
         layout.operator('nwo.retry_scenario_placements', icon='FILE_REFRESH')
+        anchor = getattr(c.placements.error, 'reference_anchor', '')
+        if anchor and (not selected or anchor != selected[1]):
+            inspect = layout.operator('nwo.inspect_reference_frame_uses', text='Inspect Blocking Frame Uses', icon='LINKED')
+            inspect.scenario, inspect.anchor = c.source, anchor
 
 
 class NWO_OT_AttachScenarioObjects(bpy.types.Operator):
@@ -221,8 +242,11 @@ class NWO_OT_AttachScenarioObjects(bpy.types.Operator):
         from ...game.object_transform import key
         from . import attachments
         parent = context.object
-        selected = [o for o in context.selected_objects if o.type == 'EMPTY' and o.nwo.marker_type == objects.SCENARIO_OBJECT
-                    and not o.nwo.get('runtime_read_only')]
+        c = controller(context)
+        selected = object_edits.markers(context.scene, candidates=context.selected_objects)
+        if not selected or len(object_edits.markers(context.scene, c.root, candidates=selected)) != len(selected):
+            self.report({'ERROR'}, 'Choose placements from the project open in Sapien.')
+            return {'CANCELLED'}
         if not self.detach:
             if parent not in selected or len(selected) < 2:
                 self.report({'ERROR'}, 'Select child placements, then select their parent last'); return {'CANCELLED'}
@@ -257,8 +281,9 @@ class NWO_OT_AttachScenarioObjects(bpy.types.Operator):
 
 
 from .attachments import NWO_OT_PickAttachmentMarker
+from .frame_uses import classes as frame_use_classes
 from .placement_tools import classes as placement_classes
 
 classes = (NWO_OT_AddScenarioPlacement, NWO_OT_BrowseScenarioPlacement, NWO_OT_RetryScenarioPlacements,
            NWO_OT_DuplicateScenarioPlacement, NWO_OT_AttachScenarioObjects, NWO_OT_PickAttachmentMarker,
-           *placement_classes)
+           *placement_classes, *frame_use_classes)

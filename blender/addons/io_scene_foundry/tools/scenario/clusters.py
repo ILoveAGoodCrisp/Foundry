@@ -1,6 +1,6 @@
 """Reach BSP selection, cluster display and scene-owned assignment drafts."""
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from textwrap import wrap
 
@@ -12,7 +12,8 @@ from ...tags import cluster_geometry, scenario_clusters as tags
 from . import workspaces
 from . import environment
 from . import environment_assignments
-from . import environment_volumes, acoustics, airprobes, boundaries, cubemap_build, cubemaps, seam_build, skies, structure_inspection, wetness
+from . import terrain_painter
+from . import environment_volumes, acoustics, airprobes, boundaries, cubemap_build, cubemaps, object_probes, seam_build, skies, structure_inspection, wetness
 from .wetness_brush import NWO_OT_WetnessBrush
 from .cluster_overlay import ClusterOverlay
 from .navigation import box_lines
@@ -71,6 +72,9 @@ def invalidate_geometry(state):
     _overlay.clear()
     wetness.clear_preview()
     wetness.clear_instances(state)
+    object_probes.clear(state)
+    state.terrain_materials.clear()
+    state.terrain_material = ''
     state.clusters.clear()
     state.cluster = -1
     state.portals.clear()
@@ -111,6 +115,10 @@ def finish_geometry():
             _bsp_stamps.setdefault(draft_key(state.scene.nwo_cluster_draft), {})[tags.key(bsp.path)] = _geometry.stamp
         for index in range(len(_geometry.clusters)):
             state.clusters.add().name = f'Cluster {index}'
+        for shader in _geometry.terrain_materials:
+            state.terrain_materials.add().name = shader
+        if state.terrain_materials:
+            state.terrain_material = state.terrain_materials[0].name
         state.status = _geometry.surface_error
         state.cluster = 0 if state.clusters else -1
         environment_assignments.finish_navigation(state, _geometry)
@@ -121,8 +129,8 @@ def finish_geometry():
 def portal_scope_changed(state, context):
     global _visible_portals
     _visible_portals = ()
+    previous = state.portal
     state.portals.clear()
-    state.portal = ''
     if _geometry is not None:
         _visible_portals = tuple(portal for portal in _geometry.portals if state.all_portals
                                  or state.cluster >= 0 and state.cluster in (portal.front_cluster, portal.back_cluster))
@@ -130,6 +138,7 @@ def portal_scope_changed(state, context):
             row = state.portals.add()
             row.index = portal.index
             row.name = f'{portal.index} · {portal.back_cluster} ↔ {portal.front_cluster}'
+    state.portal = previous if previous and previous in state.portals else ''
     redraw()
 
 
@@ -153,6 +162,12 @@ class NWO_BspListRow(bpy.types.PropertyGroup):
 
 
 class NWO_ClusterBrowser(bpy.types.PropertyGroup):
+    terrain_use_bsp: bpy.props.BoolProperty(name='Choose from BSP', description='Paint a saved BSP material independently of the active mesh')
+    terrain_materials: bpy.props.CollectionProperty(type=NWO_BspListRow, options={'SKIP_SAVE'})
+    terrain_material: bpy.props.StringProperty(name='Terrain Material', options={'SKIP_SAVE'})
+    terrain_editor: bpy.props.EnumProperty(name='Paint In', items=(
+        ('SURFACE', '3D Viewport', 'Paint directly on faces using the active terrain material'),
+        ('IMAGE', 'Image Editor', 'Paint the flat blend map')), default='SURFACE')
     scene: bpy.props.PointerProperty(type=bpy.types.Scene)
     source: bpy.props.StringProperty()
     root: bpy.props.StringProperty()
@@ -163,6 +178,8 @@ class NWO_ClusterBrowser(bpy.types.PropertyGroup):
     cluster: bpy.props.IntProperty(default=-1, update=portal_scope_changed)
     portals: bpy.props.CollectionProperty(type=NWO_BspListRow)
     portal: bpy.props.StringProperty(name='Portal', update=display_changed)
+    portal_field: bpy.props.EnumProperty(name='Preset', items=tuple(
+        (key, label, '') for key, (label, _) in tags.ASSIGNMENTS.items()))
     seams: bpy.props.CollectionProperty(type=NWO_BspListRow)
     seam: bpy.props.StringProperty(name='Seam', update=display_changed)
     seam_bsp: bpy.props.StringProperty(name='BSP Filter', update=structure_inspection.populate_seams)
@@ -170,15 +187,20 @@ class NWO_ClusterBrowser(bpy.types.PropertyGroup):
     seam_preview: bpy.props.BoolProperty(name='Show Compiled Preview', update=structure_inspection.populate_seams)
     seam_issues: bpy.props.CollectionProperty(type=NWO_BspListRow)
     seam_issue: bpy.props.StringProperty(name='Placement', update=display_changed)
+    structure_issues: bpy.props.CollectionProperty(type=NWO_BspListRow, options={'SKIP_SAVE'})
+    structure_issue: bpy.props.StringProperty(name='Structure Issue', options={'SKIP_SAVE'})
     probes: bpy.props.CollectionProperty(type=NWO_BspListRow)
     probe: bpy.props.StringProperty(name='Probe', update=display_changed)
+    object_probes: bpy.props.CollectionProperty(type=NWO_BspListRow, options={'SKIP_SAVE'})
+    object_probe: bpy.props.IntProperty(min=0, update=display_changed, options={'SKIP_SAVE'})
     airprobe_collection: bpy.props.PointerProperty(type=bpy.types.Collection)
     airprobe_object: bpy.props.StringProperty(name='Airprobe', update=airprobes.select_from_browser)
     cubemap_collection: bpy.props.PointerProperty(type=bpy.types.Collection)
     cubemap_object: bpy.props.StringProperty(name='Cubemap', update=cubemaps.select_from_browser)
     probe_kind: bpy.props.EnumProperty(name='Probe Type', items=(
         ('AIRPROBES', 'Airprobes', 'Inspect scenario lighting samples'),
-        ('CUBEMAPS', 'Cubemaps', 'Inspect scenario reflection capture points')),
+        ('CUBEMAPS', 'Cubemaps', 'Inspect scenario reflection capture points'),
+        ('OBJECTS', 'Object Probes', 'Inspect baked scenery and machine lighting by BSP')),
         update=structure_inspection.populate_probes)
     zones: bpy.props.CollectionProperty(type=NWO_BspListRow)
     zone: bpy.props.StringProperty(name='Zone Set', update=display_changed)
@@ -190,16 +212,20 @@ class NWO_ClusterBrowser(bpy.types.PropertyGroup):
         ('WETNESS', 'Wetness', 'Inspect and paint BSP wetness exposure'),
         ('PORTALS', 'Portals & Visibility', 'Inspect compiled portals and their adjacent clusters'),
         ('SEAMS', 'BSP Seams', 'Inspect compiled seam geometry and the BSP clusters it connects'),
-        ('PROBES', 'Lighting Probes', 'Inspect scenario airprobes and cubemap points'),
+        ('PROBES', 'Lighting Probes', 'Inspect airprobes, cubemap points and baked object probes'),
         ('DESIGNERS', 'Designer Zones', 'Edit palette membership and streaming definitions'),
-        ('ZONES', 'Zone Sets', 'Inspect BSP membership by zone set')), default='CLUSTERS', update=display_changed)
+        ('ZONES', 'Zone Sets', 'Inspect BSP membership by zone set'),
+        ('TERRAIN', 'Structure Painter', 'Paint terrain blend maps from a mesh or a saved structure BSP')), default='CLUSTERS', update=display_changed)
     show_surface: bpy.props.BoolProperty(name='Cluster Surface', default=True, update=display_changed)
     wetness_radius: bpy.props.FloatProperty(name='Radius (World Units)', default=1., min=.01, soft_max=10.)
-    wetness_target: bpy.props.EnumProperty(name='Surface', items=(
+    wetness_target: bpy.props.EnumProperty(name='Wetness Target', items=(
         ('CLUSTER', 'Clusters', 'Paint the vertices of a BSP cluster'),
-        ('INSTANCE', 'Instances', 'Paint a BSP instance or set its single-probe exposure')), update=display_changed)
+        ('INSTANCE', 'Instances', 'Paint a BSP instance or set its single-probe exposure'),
+        ('AIR', 'Airprobes', 'Inspect baked exposure and edit its scenario airprobe')), update=display_changed)
     wetness_instances: bpy.props.CollectionProperty(type=NWO_BspListRow)
     wetness_instance: bpy.props.IntProperty(default=0, update=display_changed)
+    wetness_airprobes: bpy.props.CollectionProperty(type=NWO_BspListRow)
+    wetness_airprobe: bpy.props.IntProperty(default=0, update=display_changed)
     show_bounds: bpy.props.BoolProperty(name='Bounds', description='Show the compiled bounds as a framing aid', update=display_changed)
     show_portals: bpy.props.BoolProperty(name='Portals', default=True, update=display_changed)
     all_portals: bpy.props.BoolProperty(name='All BSP Portals', update=portal_scope_changed)
@@ -495,7 +521,8 @@ def draw_overlay():
     if workspaces.mode(context.workspace) != 'BSP' or not context.space_data.overlay.show_overlays:
         return
     state = browser(context)
-    if state is None or state.view in {'ZONES', 'DESIGNERS', 'PRESETS'}:
+    if (state is None or not workspaces.editing_source(context.workspace, state.source)
+            or state.view in {'ZONES', 'DESIGNERS', 'PRESETS', 'TERRAIN'}):
         return
     if state.view in structure_inspection.VIEWS:
         structure_inspection.draw_overlay(context, state)
@@ -541,15 +568,151 @@ class NWO_OT_FrameCluster(bpy.types.Operator):
         return {'FINISHED'} if frame_points(context.screen, points, coordinates.distance(2, world_units=True)) else {'CANCELLED'}
 
 
+def selected_portal(state):
+    if state and state.view == 'PORTALS' and _geometry is not None:
+        row = state.portals.get(state.portal)
+        if row and 0 <= row.index < len(_geometry.portals):
+            return _geometry.portals[row.index]
+
+
+class NWO_OT_InspectClusterPortal(bpy.types.Operator):
+    bl_idname = 'nwo.inspect_cluster_portal'
+    bl_label = 'Inspect Cluster Portal'
+    bl_options = {'INTERNAL'}
+    action: bpy.props.EnumProperty(items=(
+        ('FRAME', 'Frame Portal', 'Fit the portal outline in the viewport'),
+        ('BACK', 'Edit Back Cluster', 'Open the back cluster’s assignments at the current camera position'),
+        ('FRONT', 'Edit Front Cluster', 'Open the front cluster’s assignments at the current camera position')))
+
+    @classmethod
+    def poll(cls, context):
+        state = browser(context)
+        return bool(workspaces.mode(context.workspace) == 'BSP' and selected_portal(state)
+                    and workspaces.editing_source(context.workspace, state.source))
+
+    def execute(self, context):
+        from .objectives import frame_points
+        from .. import game_view
+        state = browser(context)
+        portal = selected_portal(state)
+        if portal is None:
+            return {'CANCELLED'}
+        if self.action == 'FRAME':
+            coordinates = CoordinateSystem.from_scene(context.scene.nwo)
+            points = tuple(coordinates.position(p, world_units=True) for p in portal.vertices)
+            if not frame_points(context.screen, points, coordinates.distance(.25, world_units=True)):
+                return {'CANCELLED'}
+            live = game_view._live
+            if live and live.window == context.window and live.camera_source == 'GAME':
+                live.set_camera_source('BLENDER')
+        else:
+            index = portal.back_cluster if self.action == 'BACK' else portal.front_cluster
+            if not 0 <= index < len(_geometry.clusters):
+                return {'CANCELLED'}
+            state.cluster = index
+            state.view = 'CLUSTERS'
+        return {'FINISHED'}
+
+
+@dataclass(frozen=True)
+class PortalAssignment:
+    cluster: int
+    baseline: int
+    value: int
+    label: str
+
+
+def portal_assignments(state, draft, bsp, portal):
+    """Read both sides against the same compiled geometry and the current Blender draft."""
+    count = len(_geometry.clusters)
+    sides = portal.back_cluster, portal.front_cluster
+    if sides[0] == sides[1] or not all(0 <= i < count for i in sides):
+        raise ValueError('Copying a preset requires two distinct clusters.')
+    if draft.revision != _catalog.revision or stale_geometry(draft, bsp):
+        raise ValueError('Reload Cluster Data before copying a preset.')
+    record = _catalog.main.get(tags.key(bsp.path))
+    if record is None or record.checksum != _geometry.checksum:
+        raise ValueError('Reconcile the cluster records with this BSP before copying a preset.')
+    field = state.portal_field
+    choices = dict(tags.choices(_catalog, field))
+    values = []
+    for cluster in sides:
+        base, restriction = tags.read_assignment(_catalog, bsp.path, count, cluster, field)
+        if restriction:
+            raise ValueError(restriction)
+        pending = draft.changes.get(change_id(bsp, cluster, field))
+        value = pending.value if pending else base
+        if value not in choices:
+            raise ValueError('Choose a valid cluster preset before copying it.')
+        values.append(PortalAssignment(cluster, base, value, choices[value]))
+    return values
+
+
+def portal_selection(state, draft, bsp, portal):
+    return repr((state.scene.session_uid, state.root, state.source, bsp.path, _geometry.stamp,
+                 portal.index, draft.revision, draft.token, state.portal_field))
+
+
+class NWO_OT_CopyPortalPreset(bpy.types.Operator):
+    bl_idname = 'nwo.copy_portal_preset'
+    bl_label = 'Copy Preset Across Portal'
+    bl_description = 'Stage the source cluster’s selected preset on the opposite side of this portal'
+    bl_options = {'UNDO', 'INTERNAL'}
+    from_front: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    selection: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    @classmethod
+    def poll(cls, context):
+        return NWO_OT_InspectClusterPortal.poll(context) and environment.editable(context)
+
+    def execute(self, context):
+        state = browser(context)
+        portal = selected_portal(state)
+        if portal is None or not environment.editable(context):
+            return {'CANCELLED'}
+        draft = context.scene.nwo_cluster_draft
+        bsp = selected_bsp(state)
+        if bsp is None:
+            return {'CANCELLED'}
+        try:
+            if self.selection and self.selection != portal_selection(state, draft, bsp, portal):
+                raise ValueError('The cluster selection or draft changed. Choose the copy direction again.')
+            back, front = portal_assignments(state, draft, bsp, portal)
+            source, target = (front, back) if self.from_front else (back, front)
+            if source.value == target.value:
+                self.report({'INFO'}, 'Both clusters already use this preset.')
+                return {'CANCELLED'}
+            stage_row(draft, bsp, _geometry.stamp, target.cluster, state.portal_field, source.value, target.baseline)
+        except ValueError as exc:
+            self.report({'WARNING'}, str(exc))
+            return {'CANCELLED'}
+        redraw()
+        return {'FINISHED'}
+
+
 class NWO_OT_PickCluster(bpy.types.Operator):
     bl_idname = 'nwo.pick_bsp_cluster'
     bl_label = 'Pick Cluster'
     bl_description = 'Click a compiled BSP surface in the main viewport to select its cluster'
+    portal: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    @classmethod
+    def description(cls, context, properties):
+        if properties.portal:
+            return 'Click inside a portal outline. Enable Show Through Geometry to pick through compiled cluster surfaces'
+        return cls.bl_description
 
     def invoke(self, context, event):
         self.viewport = workspaces.main_view(context.screen)
-        if (self.viewport is None or _geometry is None
-                or not any(cluster.triangles is not None for cluster in _geometry.clusters)):
+        state = browser(context)
+        if self.viewport is None or _geometry is None or state is None:
+            return {'CANCELLED'}
+        if self.portal:
+            if (state.view != 'PORTALS' or not state.show_portals or not _visible_portals
+                    or not self.viewport.spaces.active.overlay.show_overlays):
+                return {'CANCELLED'}
+            self.scope = _visible_portals
+        elif not any(cluster.triangles is not None for cluster in _geometry.clusters):
             return {'CANCELLED'}
         self.geometry = _geometry
         self.workspace = context.workspace
@@ -561,6 +724,11 @@ class NWO_OT_PickCluster(bpy.types.Operator):
     def modal(self, context, event):
         if (context.workspace != self.workspace or context.scene != self.scene or self.geometry is not _geometry
                 or self.viewport not in tuple(context.screen.areas) or event.type in {'ESC', 'RIGHTMOUSE'}):
+            self.cancel(context)
+            return {'CANCELLED'}
+        state = browser(context)
+        if state is None or (self.portal and (self.scope is not _visible_portals or state.view != 'PORTALS'
+                             or not state.show_portals or not self.viewport.spaces.active.overlay.show_overlays)):
             self.cancel(context)
             return {'CANCELLED'}
         if event.type != 'LEFTMOUSE' or event.value != 'PRESS':
@@ -578,9 +746,16 @@ class NWO_OT_PickCluster(bpy.types.Operator):
         rotation = axis_rotation(coordinates.to_halo_rotation).to_3x3()
         origin = rotation @ view3d_utils.region_2d_to_origin_3d(region, rv, xy) * coordinates.to_world_scale
         direction = rotation @ view3d_utils.region_2d_to_vector_3d(region, rv, xy)
+        if self.portal:
+            index = _overlay.pick_portal(self.geometry, self.scope, origin, direction, xray=state.xray)
+            row = next((r for r in state.portals if r.index == index), None)
+            if row is None:
+                self.report({'INFO'}, 'No visible portal under the cursor.')
+                return {'CANCELLED'}
+            state.portal = row.name
+            return {'FINISHED'}
         index = _overlay.pick(self.geometry, origin, direction)
-        state = browser(context)
-        if index is None or state is None:
+        if index is None:
             self.report({'INFO'}, 'No compiled surface from this BSP under the cursor.')
             return {'CANCELLED'}
         state.cluster = index
@@ -597,6 +772,7 @@ def draw(layout, context, workspace_source):
     source = state.source if state is not None else draft.source or workspace_source
     if state is None:
         layout.operator('nwo.scenario_editing', text='Load Cluster Data', icon='FILE_REFRESH').scenario = source
+        structure_inspection.draw_structure_check(layout, context, source)
         return
     row = layout.row(align=True)
     row.label(text=Path(source).name, icon='FILE_BLEND')
@@ -606,6 +782,10 @@ def draw(layout, context, workspace_source):
     if environment.pending(draft):
         layout.label(text='Environment changes staged', icon='DOT')
     layout.prop(state, 'view')
+    structure_inspection.draw_structure_check(layout, context, source)
+    if state.view == 'TERRAIN':
+        terrain_painter.draw(layout, context)
+        return
     if state.view == 'PRESETS':
         environment.draw_list(layout, context)
         return
@@ -647,7 +827,12 @@ def draw(layout, context, workspace_source):
     pick.operator('nwo.pick_bsp_cluster', icon='EYEDROPPER')
     if state.view == 'PORTALS':
         layout.prop(state, 'all_portals')
-        layout.prop_search(state, 'portal', state, 'portals')
+        row = layout.row(align=True)
+        row.prop_search(state, 'portal', state, 'portals')
+        pick = row.row(align=True)
+        pick.enabled = state.show_portals and bool(_visible_portals)
+        pick.operator_context = 'INVOKE_DEFAULT'
+        pick.operator('nwo.pick_bsp_cluster', text='', icon='EYEDROPPER').portal = True
     for field in ('show_surface', 'show_bounds', 'show_portals', 'xray'):
         layout.prop(state, field)
     if state.status:
@@ -706,7 +891,7 @@ class NWO_PT_ClusterInspector(bpy.types.Panel):
     @classmethod
     def poll(cls, context):
         state = context.window_manager.nwo_cluster_browser
-        return workspaces.mode(context.workspace) == 'BSP' and (state.scene != context.scene or state.view != 'WETNESS')
+        return workspaces.mode(context.workspace) == 'BSP' and (state.scene != context.scene or state.view not in {'WETNESS', 'TERRAIN'})
 
     def draw(self, context):
         layout = self.layout
@@ -746,8 +931,9 @@ class NWO_PT_ClusterInspector(bpy.types.Panel):
             return
         layout.label(text=bsp.name, icon='MESH_DATA')
         if state.view == 'PORTALS':
-            self.draw_portal(layout, state)
+            self.draw_portal(layout, context, state, bsp)
             self.draw_live_visibility(layout, context, state)
+            self.draw_error(layout, context)
             return
         record = _catalog.main.get(tags.key(bsp.path))
         if record is not None and (record.checksum != _geometry.checksum or len(record.fields['acoustics']) != len(_geometry.clusters)):
@@ -789,19 +975,29 @@ class NWO_PT_ClusterInspector(bpy.types.Panel):
                 layout.label(text=line, icon='ERROR')
 
     @staticmethod
-    def draw_portal(layout, state):
-        choice = state.portals.get(state.portal)
-        if choice is None:
+    def draw_portal(layout, context, state, bsp):
+        portal = selected_portal(state)
+        if portal is None:
+            if not _visible_portals:
+                layout.label(text='No portals touch this cluster.' if _geometry.portals else 'This BSP has no compiled portals.')
+                return
             neighbours = {i for p in _geometry.portals if state.cluster in (p.back_cluster, p.front_cluster)
                           for i in (p.back_cluster, p.front_cluster) if 0 <= i < len(_geometry.clusters) and i != state.cluster}
             layout.label(text=f'{len(_visible_portals)} portal records in view')
             if neighbours:
                 layout.label(text='Adjacent clusters: ' + ', '.join(map(str, sorted(neighbours))))
-            layout.label(text='Select a portal to inspect its flags.')
             return
-        portal = _geometry.portals[choice.index]
-        layout.label(text=f'Portal {portal.index} · Compiled', icon='LOCKED')
-        layout.label(text=f'Back cluster {portal.back_cluster} · Front cluster {portal.front_cluster}')
+        row = layout.row(align=True)
+        row.label(text=f'Portal {portal.index} · Compiled', icon='LOCKED')
+        frame = row.row(align=True)
+        frame.enabled = bool(portal.vertices)
+        frame.operator('nwo.inspect_cluster_portal', text='Frame', icon='VIEWZOOM').action = 'FRAME'
+        row = layout.row(align=True)
+        for side, index in (('BACK', portal.back_cluster), ('FRONT', portal.front_cluster)):
+            item = row.row(align=True)
+            item.enabled = 0 <= index < len(_geometry.clusters)
+            text = f'{side.title()} · Cluster {index}' if item.enabled else f'{side.title()} · No cluster'
+            item.operator('nwo.inspect_cluster_portal', text=text, icon='FORWARD').action = side
         labels = ('One-way', 'No-way', 'AI deafening', 'Blocks sound', 'Door')
         flags = (portal.one_way, portal.no_way, portal.ai_deafening, portal.blocks_sounds, portal.is_door)
         for label, flag in zip(labels, flags):
@@ -809,6 +1005,29 @@ class NWO_PT_ClusterInspector(bpy.types.Panel):
                 layout.label(text=label, icon='CHECKMARK')
         if not any(flags):
             layout.label(text='No special portal flags')
+        if not environment.editable(context):
+            return
+        box = layout.box()
+        box.prop(state, 'portal_field')
+        draft = context.scene.nwo_cluster_draft
+        try:
+            back, front = portal_assignments(state, draft, bsp, portal)
+        except ValueError as exc:
+            for line in wrap(str(exc), width=55):
+                box.label(text=line, icon='INFO')
+            record = _catalog.main.get(tags.key(bsp.path))
+            if record is not None and record.checksum != _geometry.checksum:
+                box.operator_context = 'INVOKE_DEFAULT'
+                box.operator('nwo.reconcile_clusters', icon='FILE_REFRESH')
+            return
+        box.label(text=f'Back · {back.label}')
+        box.label(text=f'Front · {front.label}')
+        row = box.row(align=True)
+        row.enabled = back.value != front.value
+        selection = portal_selection(state, draft, bsp, portal)
+        for reverse, text in ((False, 'Copy Back to Front'), (True, 'Copy Front to Back')):
+            op = row.operator('nwo.copy_portal_preset', text=text)
+            op.from_front, op.selection = reverse, selection
 
     @staticmethod
     def draw_live_visibility(layout, context, state, controls=(('VISIBLE_CLUSTERS', 'Visible Clusters'),
@@ -836,6 +1055,7 @@ def clear():
     wetness.wetness_build.shutdown()
     wetness.clear_preview()
     wetness.clear_instances()
+    object_probes.clear()
     _display_key = None
     environment._cache.clear()
     environment._pending_cache.clear()
@@ -852,13 +1072,20 @@ def clear():
 
 
 classes = (*environment.classes, *environment_assignments.classes, NWO_BspListRow, NWO_ClusterBrowser, NWO_ClusterChange, NWO_ClusterDraft,
-           NWO_OT_ClusterAssignment, NWO_OT_FrameCluster, NWO_OT_PickCluster, NWO_PT_ClusterInspector,
+           NWO_OT_ClusterAssignment, NWO_OT_FrameCluster, NWO_OT_InspectClusterPortal, NWO_OT_CopyPortalPreset,
+           NWO_OT_PickCluster, NWO_PT_ClusterInspector,
            structure_inspection.NWO_OT_FrameBspInspection, structure_inspection.NWO_OT_CursorToReviewedFloor,
+           structure_inspection.NWO_OT_CheckStructureTags, structure_inspection.NWO_OT_FrameStructureLight,
+           object_probes.NWO_OT_LoadBspObjectProbes,
            cubemap_build.NWO_OT_BuildScenarioCubemaps,
            seam_build.NWO_OT_CompileSeamPreview,
            cubemaps.NWO_OT_EditScenarioCubemaps,
-           wetness.NWO_OT_InspectWetnessMask, wetness.NWO_OT_PreviewClusterWetness,
+           terrain_painter.NWO_OT_TerrainBlendChannel, terrain_painter.NWO_OT_SaveTerrainBlendChannel,
+           terrain_painter.NWO_OT_ReloadTerrainBlendChannel, terrain_painter.NWO_OT_ReimportTerrainBitmap,
+           terrain_painter.NWO_OT_FinishTerrainSurface,
+           wetness.NWO_OT_InspectWetnessMask, wetness.NWO_OT_PreviewClusterWetness, wetness.NWO_OT_SetSurfaceWetness,
            wetness.NWO_OT_LoadWetnessInstances, wetness.NWO_OT_SetWetnessProbe, wetness.NWO_OT_FrameWetnessInstance,
+           wetness.NWO_OT_LoadWetnessAirprobes, wetness.NWO_OT_EditWetnessAirprobe, wetness.NWO_OT_SetWetnessAirprobe,
            wetness.NWO_OT_DiscardWetnessEdits, wetness.NWO_OT_RetryLiveWetness, NWO_OT_WetnessBrush)
 
 
@@ -880,6 +1107,9 @@ def register():
     bpy.app.handlers.redo_post.append(cubemaps.restore_browser)
     skies.register()
     wetness.register_history()
+    bpy.types.IMAGE_HT_header.append(terrain_painter.image_header)
+    bpy.types.VIEW3D_HT_header.append(terrain_painter.surface_header)
+    bpy.app.handlers.save_pre.append(terrain_painter.pack_canvases)
     if not bpy.app.background:
         _draw_handle = bpy.types.SpaceView3D.draw_handler_add(draw_overlay, (), 'WINDOW', 'POST_VIEW')
 
@@ -897,6 +1127,9 @@ def unregister():
     acoustics.unregister()
     skies.unregister()
     wetness.unregister_history()
+    bpy.types.IMAGE_HT_header.remove(terrain_painter.image_header)
+    bpy.types.VIEW3D_HT_header.remove(terrain_painter.surface_header)
+    bpy.app.handlers.save_pre.remove(terrain_painter.pack_canvases)
     boundaries.unregister()
     airprobes.unregister()
     bpy.app.handlers.undo_post.remove(cubemaps.restore_browser)

@@ -29,7 +29,7 @@ PREVIOUS_SLOT = 'foundry:previous-active-zone'
 
 
 class ZoneSets(Memory):
-    def __init__(self, session, root, source, deadline, triggers=None):
+    def __init__(self, session, root, source, deadline, triggers=None, *, sky_slots=None):
         super().__init__(session);native.require_ready(self.process)
         self.root_path, self.source, self.layout = Path(root), source, Layout()
         self.staging = object.__new__(Staging);self.staging.owner = self;self.staging.strings = {'': 0}
@@ -37,6 +37,7 @@ class ZoneSets(Memory):
         self.current = tags.catalog(self.document);self.baselines = {self.current.revision: self.current}
         self.documents = {self.current.revision: self.document.tag.write_to_bytes()}
         self.slots = [r.uid for r in self.current.sets];self.accepted = None;self.generated = {}
+        self.sky_slots, self.generated_sky_slots = sky_slots, {}
         self.audibility_preview = False
         self.activation_history=[]
         self.triggers = triggers
@@ -118,6 +119,20 @@ class ZoneSets(Memory):
         rows, _ = self.block(self.root+0xa0, 100, 49)
         audio = tree.read(self, rows[index], 'game_audibility_block', guards) if 0 <= index < len(rows) else None
         self.generated[mask] = (mask, pvs, zone.children[('planar fog visibility',)], audio)
+        if self.sky_slots is not None:
+            self.generated_sky_slots[mask] = self.sky_slots()
+
+    def visibility_for_save(self, edit, target_slots, initial_slots):
+        from ..tags.scenario_zone_visibility import with_sky_slots
+
+        old = {row.uid: row.bsps for row in edit.before.sets}
+        needed = {row.bsps for row in edit.after.sets if row.bsps != old.get(row.uid, old.get(row.template))}
+        result = {}
+        for mask in needed.intersection(self.generated):
+            sources = self.generated_sky_slots.get(mask)
+            result[mask] = with_sky_slots(self.generated[mask], initial_slots if sources is None else sources,
+                                          target_slots)
+        return result
 
     def preview_audibility(self, client, deadline):
         self.check();self.query()

@@ -1,5 +1,5 @@
 """Read-only Blender followers for transient characters and vehicles."""
-from pathlib import PureWindowsPath
+from pathlib import Path, PureWindowsPath
 from dataclasses import dataclass, field
 import time
 
@@ -84,6 +84,9 @@ class Tracker:
         if not collection_alive(self.collection):
             self.collection=bpy.data.collections.new('Runtime Objects')
             self.collection['runtime_owner']=str(self.session.pid)
+            if self.binding and self.binding[1] and getattr(self.session, 'project_path', ''):
+                source = Path(self.binding[1][0]).with_suffix('.scenario')
+                self.collection['foundry_runtime_scenario'] = str(Path(self.session.project_path, 'tags', source))
             self.scene.collection.children.link(self.collection)
         elif self.collection.name not in self.scene.collection.children:
             self.scene.collection.children.link(self.collection)

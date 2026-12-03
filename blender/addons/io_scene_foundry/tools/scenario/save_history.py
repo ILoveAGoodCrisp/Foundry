@@ -73,6 +73,38 @@ def floor_reads(scene,path):
     return history.prepare(epoch(scene,path))[0] if history else {}
 
 
+def restore_pending(scene, path):
+    history = _histories.get(key(scene, path))
+    return history is not None and epoch(scene, path) != history.disk
+
+
+@contextmanager
+def record_asset_save(scene, path, *, editor_open=False):
+    """Journal a normal asset export alongside prior explicit scenario saves."""
+    identity = key(scene, path)
+    history = _histories.get(identity)
+    if (history is None and not editor_open) or tags.current() is not None:
+        yield
+        return
+    if restore_pending(scene, path):
+        raise ValueError('Use Save Scenario Tag to publish the restored Blender state before updating the asset skies.')
+    if history is None:
+        history = tags.History(epoch(scene, path), path, cache_snapshot(path, scene.session_uid))
+    with tags.transaction(file_backed=history.file_backed) as scope:
+        yield
+        if not scope.committed:
+            return
+        # An independent edit still requires the editor's ordinary reload. Its
+        # bytes cannot be replaced by a checkpoint that predates that edit.
+        if any(p in history.expected and tags.revision(previous) != history.expected[p]
+               for p, (previous, _) in scope.committed.items()):
+            return
+        checkpoints = json.loads(scene.get(EPOCH, '{}'))
+        checkpoints[str(path)] = history.accept(scope, cache_snapshot(path, scene.session_uid))
+        scene[EPOCH] = json.dumps(checkpoints, sort_keys=True)
+        _histories[identity] = history
+
+
 def forget_external(scene,path):
     identity=key(scene,path);history=_histories.get(identity)
     if history and any(tags.disk_revision(p)!=stamp for p,stamp in history.expected.items()):

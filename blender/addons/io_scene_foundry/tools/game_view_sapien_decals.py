@@ -25,6 +25,11 @@ class Sampler:
         self.cache = {}; self.objects = set(); self.full = True
         self.next_watch=0.
 
+    def retry(self):
+        self.sent = None
+        self.full = self.dirty = True
+        self.due = 0.
+
     def watch(self):
         # One generation/busy-count read on the serialized worker, twice a second.
         # There is no object scan, tag parsing or native renderer call at idle.

@@ -4,6 +4,7 @@ from math import isclose, isfinite, pi
 import struct
 
 from .scenario_trigger_anchors import Anchor
+from .scenario_volume_templates import Template
 
 
 @dataclass(frozen=True)
@@ -17,6 +18,8 @@ class TriggerSector:
     height: float
     z_sink: float
     anchor: Anchor | None = None
+    template: Template | None = None
+    folder: tuple | None = None
 
 
 def read(document, row, index):

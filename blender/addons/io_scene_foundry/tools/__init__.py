@@ -72,7 +72,9 @@ from .import_mesh import NWO_OT_MakeMeshesEditable
 from .wrinkle_tension import NWO_OT_SetupWrinkleTension
 from .physics_preview import NWO_OT_PreviewPhysics, NWO_OT_ClearPhysicsPreview
 from .mesh_to_marker import NWO_MeshToMarker
-from .set_sky_permutation_index import NWO_ScenarioSkyAdd, NWO_ScenarioSkyMove, NWO_ScenarioSkyRemove, NWO_ScenarioSkiesUpdate, NWO_SetDefaultSky, NWO_SetSky, NWO_UL_ScenarioSkies
+from .set_sky_permutation_index import (NWO_ScenarioSkyAdd, NWO_ScenarioSkyImport, NWO_ScenarioSkyMove,
+                                        NWO_ScenarioSkyRemove, NWO_ScenarioSkyRemoveImported, NWO_ScenarioSkiesUpdate,
+                                        NWO_SetDefaultSky, NWO_SetSky, NWO_UL_ScenarioSkies)
 from .sets_manager import NWO_BSPContextMenu, NWO_BSPInfo, NWO_BSPSetLightmapRes, NWO_FaceRegionAdd, NWO_FaceRegionAssignSingle, NWO_MaterialRegionAssignSingle, NWO_ModelVariantViewerNameItem, NWO_ModelVariantViewerRegion, NWO_OT_HideObjectType, NWO_OT_ModelVariantViewer, NWO_PermutationAdd, NWO_PermutationAssign, NWO_PermutationAssignSingle, NWO_PermutationHide, NWO_PermutationHideSelect, NWO_PermutationMove, NWO_PermutationRemove, NWO_PermutationRename, NWO_PermutationSelect, NWO_RegionAdd, NWO_RegionAssign, NWO_RegionAssignSingle, NWO_RegionHide, NWO_RegionHideSelect, NWO_RegionMove, NWO_RegionRemove, NWO_RegionRename, NWO_RegionSelect, NWO_SeamAssignSingle, NWO_UpdateSets
 from .shader_farm import NWO_FarmShaders
 from .shader_finder import NWO_ShaderFinder_Find, NWO_ShaderFinder_FindSingle
@@ -229,6 +231,8 @@ classes = (
     NWO_ScenarioSkyAdd,
     NWO_ScenarioSkyRemove,
     NWO_ScenarioSkyMove,
+    NWO_ScenarioSkyImport,
+    NWO_ScenarioSkyRemoveImported,
     NWO_ScenarioSkiesUpdate,
     NWO_BSPContextMenu,
     NWO_BSPInfo,

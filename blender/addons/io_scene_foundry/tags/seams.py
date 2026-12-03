@@ -49,28 +49,29 @@ class StructureSeamsDocument(TagDocument):
         return seam_surface(triangles) == seam_surface(compiled, original_points)
 
     def read_geometry(self, *, topology=False):
-        result = []
-        for index, element in enumerate(self.block(self.tag.root(), 'seams')):
-            final = self.required_field(element, 'final').as_struct()
-            vertices = tuple(tuple(self.value(p, 'final point').to_array())
-                             for p in self.block(final, 'points'))
-            triangles = tuple(tuple(self.value(t, f'final point{i}') for i in range(3))
-                              for t in self.block(final, 'triangles'))
-            if any(not isfinite(v) for point in vertices for v in point):
-                raise ValueError(f'Seam {index} has non-finite coordinates')
-            if any(v < 0 or v >= len(vertices) for triangle in triangles for v in triangle):
-                raise ValueError(f'Seam {index} has an invalid triangle point index')
-            if any(len(set(triangle)) != 3 for triangle in triangles):
-                raise ValueError(f'Seam {index} has a degenerate triangle')
-            identifier, edges = (), ()
-            if topology:
-                identifier = seam_identifier(self, element, 'identifier')
-                edges = tuple(tuple(self.value(e, f'final point{i}') for i in range(2))
-                              for e in self.block(final, 'edges'))
-                if any(v < 0 or v >= len(vertices) for edge in edges for v in edge):
-                    raise ValueError(f'Seam {index} has an invalid edge point index')
-            result.append(SeamGeometry(index, vertices, triangles, identifier, edges))
-        return result
+        return [read_seam(self, index, row, topology=topology)
+                for index, row in enumerate(self.block(self.tag.root(), 'seams'))]
+
+
+def read_seam(document, index, row, *, topology):
+    final = document.required_field(row, 'final').as_struct()
+    vertices = tuple(tuple(document.value(p, 'final point').to_array()) for p in document.block(final, 'points'))
+    triangles = tuple(tuple(document.value(t, f'final point{i}') for i in range(3))
+                      for t in document.block(final, 'triangles'))
+    if any(not isfinite(v) for point in vertices for v in point):
+        raise ValueError(f'Seam {index} has non-finite coordinates')
+    if any(v < 0 or v >= len(vertices) for triangle in triangles for v in triangle):
+        raise ValueError(f'Seam {index} has an invalid triangle point index')
+    if any(len(set(triangle)) != 3 for triangle in triangles):
+        raise ValueError(f'Seam {index} has a degenerate triangle')
+    identifier, edges = (), ()
+    if topology:
+        identifier = seam_identifier(document, row, 'identifier')
+        edges = tuple(tuple(document.value(e, f'final point{i}') for i in range(2))
+                      for e in document.block(final, 'edges'))
+        if any(v < 0 or v >= len(vertices) for edge in edges for v in edge):
+            raise ValueError(f'Seam {index} has an invalid edge point index')
+    return SeamGeometry(index, vertices, triangles, identifier, edges)
 
 
 def seam_identifier(document, row, field):

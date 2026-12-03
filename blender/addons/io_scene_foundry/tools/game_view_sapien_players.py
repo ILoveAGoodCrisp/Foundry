@@ -19,11 +19,15 @@ class Sampler:
         self.restore()
 
     def restore(self):
+        self.signature = None
+        self.sampling = False
+        self.retry()
+
+    def retry(self):
         self.dirty = True
         self.due = 0.
-        self.signature = self.sent = None
+        self.sent = None
         self.error = ''
-        self.sampling = False
 
     def tick(self, context):
         from .scenario import players as ui

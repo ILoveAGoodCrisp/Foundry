@@ -72,22 +72,27 @@ class Sampler:
 
     def consume_preview(self, context, payload):
         from .scenario import script_points as ui
+        from .scenario.script_point_frames import owns_helpers
+        from mathutils import Matrix
         uid, encoded, requests, transforms = payload
         draft = ui.draft_for(context.scene)
-        if not draft or not draft.collection or draft.collection.session_uid != uid or ui.working_frame_layout(draft) != encoded:
+        if (not owns_helpers(draft) or draft.collection.session_uid != uid or ui.working_frame_layout(draft) != encoded
+                or context.window and any(op.bl_idname.startswith('TRANSFORM_OT_') for op in context.window.modal_operators)):
             return
         if self.preview_binding != (uid, encoded):
             self.preview_binding = uid, encoded
             self.previewed.clear()
         self.previewed.difference_update(index for index, _ in requests)
-        by_index = {index: transforms[frame] for index, frame in requests if frame in transforms}
+        by_index = {index: transforms.get(frame) for index, frame in requests}
         for ob in draft.collection.objects:
             index = ob.get(ui.FRAME)
-            if index not in by_index:
+            if (index not in by_index or not ob.is_editable or ob.override_library
+                    or len(ob.users_collection) != 1 or len(ob.users_scene) != 1):
                 continue
-            self.previewed.add(index)
             frame = by_index[index]
-            target = ui.frame_matrix(context.scene, frame)
+            if frame is not None:
+                self.previewed.add(index)
+            target = ui.frame_matrix(context.scene, frame) if frame is not None else Matrix.Diagonal((0., 0., 0., 1.))
             if any(abs(a-b) > 1e-6 for old, new in zip(ob.matrix_world, target) for a, b in zip(old, new)):
                 ob.matrix_world = target
 

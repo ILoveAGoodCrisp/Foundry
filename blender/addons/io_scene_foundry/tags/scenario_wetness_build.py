@@ -1,7 +1,9 @@
 """Isolate explicit Reach wet-mask builds and stage their verified outputs."""
 from dataclasses import dataclass, replace
+from hashlib import sha256
 from pathlib import Path, PureWindowsPath
 from shutil import rmtree
+from struct import pack
 
 from .backend import read_only_tags
 from .scenario import ScenarioDocument
@@ -25,6 +27,7 @@ class Source:
     lightmap: str
     wetness: str
     bitmap: str
+    airprobe_layout: str = ''
 
     @property
     def scratch_name(self):
@@ -159,7 +162,31 @@ def schedule(path, root, selection):
     return Build(path, root, new_lightmap, tuple(sources), tuple(checks.items()))
 
 
-def compile_masks(build, relative, run, cancelled, reads):
+def lighting_input(document, src, airprobe_build, *, materialize=False):
+    """Identify the baked sample positions used by the wetness compiler."""
+    if airprobe_build is None:
+        return None, ''
+    sample = next((s for s in airprobe_build.samples if s.row == src.row and s.baked is not None), None)
+    if sample is None:
+        return None, ''
+    if tags.key(sample.source) != tags.key(src.lightmap):
+        raise ValueError('The staged airprobe bake belongs to different lightmap data.')
+    from . import scenario_airprobe_build as lighting
+    data, _ = tags.bound_tag(document, src.lightmap)
+    saved = tuple(tuple(r.field('airprobe position').value.to_array()) for r in lighting.baked_rows(data))
+    positions = tuple(p.position for p in sample.baked)
+    stamp = '' if saved == positions else sha256(b''.join(pack('<3f', *p) for p in positions)).hexdigest()
+    if materialize:
+        lighting.apply_samples(data, sample)
+    return data, stamp
+
+
+def check_airprobe_layout(src, stamp):
+    if src.airprobe_layout != stamp:
+        raise ValueError(f'{Path(src.bsp).stem}: baked airprobe positions changed. Rebuild Wetness with the current airprobe bake.')
+
+
+def compile_masks(build, relative, run, cancelled, reads, airprobe_build=None):
     scratch = build.root / relative
     if scratch.parent != build.root or scratch.resolve() != scratch:
         raise ValueError('Invalid private wetness build directory.')
@@ -179,6 +206,7 @@ def compile_masks(build, relative, run, cancelled, reads):
             assign(scenario.root().field('new lightmaps'), temporary_lightmap)
             scratch_rows = tags.block(scenario.root(), 'structure bsps')
             rows = tags.block(lightmap.root(), 'lightmap BSP references')
+            sources = []
             for src in build.sources:
                 structure = relative / (src.scratch_name + BSP)
                 lighting = relative / (src.scratch_name + LIGHTMAP_BSP)
@@ -186,12 +214,29 @@ def compile_masks(build, relative, run, cancelled, reads):
                 assign(rows[src.row].field('lightmap bsp data reference'), lighting)
                 rows[src.row].field('wetness bsp reference').set(None)
                 (build.root / structure).write_bytes(read_bytes(build.root / src.bsp))
-                (build.root / lighting).write_bytes(read_bytes(build.root / src.lightmap))
+                data, stamp = lighting_input(document, src, airprobe_build, materialize=True)
+                sources.append(replace(src, airprobe_layout=stamp))
+                if data is None:
+                    (build.root / lighting).write_bytes(read_bytes(build.root / src.lightmap))
+                else:
+                    data.write_atomic(build.root / lighting)
             scenario.write_atomic(build.root / temporary_scenario)
             lightmap.write_atomic(build.root / temporary_lightmap)
             for src in build.sources:
                 run(src.scratch_name)
                 mask = relative / (src.scratch_name + WETNESS)
+                if src.index:
+                    # Reach Tool emits slot zero even for a named nonzero BSP.
+                    # Rebind only the isolated output. read_bound below checks
+                    # both source checksums and the cluster and instance counts.
+                    generated_path = build.root / mask
+                    if generated_path.resolve() != generated_path:
+                        raise ValueError('The generated wetness tag is outside the private build directory.')
+                    generated, _ = tags.bound_tag(document, mask)
+                    index = generated.root().field('bsp reference index')
+                    if index.value == 0:
+                        index.set(src.index)
+                        generated.write_atomic(generated_path)
                 assign(rows[src.row].field('wetness bsp reference'), mask, 0x7765746e)
             if cancelled.is_set():
                 raise RuntimeError('Wetness build cancelled.')
@@ -212,14 +257,26 @@ def compile_masks(build, relative, run, cancelled, reads):
             output[build.root / build.lightmap] = target_lightmap.write_to_bytes()
             check_inputs(build)
             expected = dict(build.checks)
-            return replace(build, updates=tuple(tags.Update(path, data, expected[path]) for path, data in output.items()))
+            return replace(build, sources=tuple(sources), updates=tuple(tags.Update(path, data, expected[path]) for path, data in output.items()))
         finally:
             if scratch.resolve() == scratch:
                 rmtree(scratch)
 
 
-def stage(document, build, edits):
+def stage(document, build, edits, *, airprobe_build=None):
     if build is None:
+        if airprobe_build is not None and airprobe_build.automatic:
+            by_source = {tags.key(sample.source): sample.baked for sample in airprobe_build.samples if sample.baked is not None}
+            for edit in edits:
+                if not edit.edits_airprobes:
+                    continue
+                _, _, row, lighting = tags.bound_lighting(document, edit.bsp)
+                source = tags.reference(document, row, 'lightmap bsp data reference', LIGHTMAP_BSP)
+                if (baked := by_source.get(tags.key(source))) is not None:
+                    old = tuple((point.name, point.position) for point in (tags.baked_airprobe(p, i, None)
+                                for i, p in enumerate(tags.block(lighting, 'airprobes'))))
+                    if old != tuple((p.name, p.position) for p in baked):
+                        raise ValueError('Build Wetness with the staged airprobe bake before saving its exposure edits.')
         return tags.stage(document, edits)
     if document.system_path != build.path or document.tags_root != build.root or not build.updates:
         raise ValueError('The staged wetness build belongs to another scenario or project.')
@@ -228,12 +285,17 @@ def stage(document, build, edits):
             or any(path.parent != build.path.parent or path.resolve() != path for path in targets)):
         raise ValueError('A staged wetness output is outside this scenario folder.')
     check_inputs(build)
+    for src in build.sources:
+        _, stamp = lighting_input(document, src, airprobe_build)
+        check_airprobe_layout(src, stamp)
     assign(document.tag.root().field('new lightmaps'), build.lightmap)
     result = {update.path: update for update in build.updates}
     if edits:
         existing = current()
         reads = dict(existing.reads) if existing is not None else {}
         reads.update((item.path, item.data) for item in result.values())
+        if airprobe_build is not None and any(edit.edits_airprobes for edit in edits):
+            reads = preview_reads(build, existing.reads if existing else {}, airprobe_build=airprobe_build)
         with transaction(reads):
             for update in tags.stage(document, edits):
                 before = result.get(update.path)
@@ -241,11 +303,16 @@ def stage(document, build, edits):
     return tuple(result.values())
 
 
-def preview_reads(build, reads):
+def preview_reads(build, reads, *, airprobe_build=None):
     if build is None:
         return reads
     assets = {update.path: update.data for update in build.updates}
     with transaction(reads), read_only_tags(), ScenarioDocument(build.path, tags_root=build.root, game='reach', must_exist=True) as doc:
+        for src in build.sources:
+            data, stamp = lighting_input(doc, src, airprobe_build, materialize=True)
+            check_airprobe_layout(src, stamp)
+            if data is not None:
+                assets[(build.root / src.lightmap).resolve()] = data.write_to_bytes()
         root = doc.tag.root()
         if tags.reference(doc, root, 'new lightmaps', LIGHTMAP) != build.lightmap:
             assign(root.field('new lightmaps'), build.lightmap)

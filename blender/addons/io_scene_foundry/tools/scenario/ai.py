@@ -11,6 +11,42 @@ from ...game.remote_quick import scenario_tag
 from ...tags import scenario_ai
 
 
+def from_catalog(owner, catalog):
+    return (owner.get('scenario_ai_game') == catalog.game
+            and Path(owner.get('scenario_ai_tags_root', '')) == Path(catalog.tags_root))
+
+
+def recover_import_roots(scene, catalog, sources):
+    """Recover the project of older hierarchies from their authored markers or their scene draft."""
+    if not catalog.tags_root:
+        return
+    source_ids = {catalog.game + ':' + source.replace('\\', '/').casefold(): source for source in sources}
+    draft = getattr(scene, 'nwo_ai_authoring', None)
+    for root in scene.collection.children_recursive:
+        source = source_ids.get(root.get('scenario_ai_id'))
+        if not source or root.get('scenario_ai_tags_root') or not root.is_editable:
+            continue
+        source_path = Path(source)
+        groups = [c for c in root.children_recursive
+                  if c.get('scenario_ai_game') == catalog.game and Path(c.get('scenario_ai_source', '')) == source_path]
+        markers = [ob.nwo for ob in root.all_objects if ob.nwo.get('scenario_ai_game') == catalog.game
+                   and Path(ob.nwo.get('scenario_ai_source', '')) == source_path and ob.is_editable]
+        owners = {Path(row['scenario_ai_tags_root']) for row in (*groups, *markers) if row.get('scenario_ai_tags_root')}
+        if len(owners) > 1:
+            continue
+        if owners:
+            project = str(owners.pop())
+        elif draft and draft.root and Path(draft.root, source) == Path(draft.source) and catalog.game == 'reach':
+            project = draft.root
+        else:
+            project = catalog.tags_root
+        root['scenario_ai_source'] = source
+        root['scenario_ai_tags_root'] = project
+        for row in (*groups, *markers):
+            if not row.get('scenario_ai_tags_root') and row.id_data.is_editable:
+                row['scenario_ai_tags_root'] = project
+
+
 def ensure_collections(context,catalog,parent=None,*,group_ids=None,runtime=False):
     """Reuse authored identities; runtime tracking creates only required ancestors."""
     parent=parent or context.scene.collection
@@ -25,11 +61,13 @@ def ensure_collections(context,catalog,parent=None,*,group_ids=None,runtime=Fals
             visited.add(identity);selected.add(identity)
             identity=groups[identity].parent
     rows=[g for g in catalog.groups if g.id in selected]
+    source_names = dict.fromkeys(g.source for g in rows)
+    recover_import_roots(context.scene, catalog, source_names)
     existing_groups={c.get('scenario_ai_id'):c for c in context.scene.collection.children_recursive
-                     if c.get('scenario_ai_id') and c.get('scenario_ai_game')==catalog.game}
+                     if c.get('scenario_ai_id') and c.is_editable and from_catalog(c, catalog)}
     new_collections=[]
     try:
-        for source in dict.fromkeys([g.source for g in rows]):
+        for source in source_names:
             source_id=catalog.game+':'+source.replace('\\','/').casefold()
             root=existing_groups.get(source_id)
             if root is None:
@@ -37,6 +75,7 @@ def ensure_collections(context,catalog,parent=None,*,group_ids=None,runtime=Fals
                 parent.children.link(root);new_collections.append(root)
                 root['scenario_ai_id']=source_id;root['scenario_ai_game']=catalog.game
                 if runtime:root['runtime_ai_generated']=True
+            root['scenario_ai_tags_root'], root['scenario_ai_source'] = catalog.tags_root, source
             if not runtime:root.pop('runtime_ai_generated',None)
             sources[source]=root
         for g in rows:
@@ -48,6 +87,7 @@ def ensure_collections(context,catalog,parent=None,*,group_ids=None,runtime=Fals
             if not runtime:collection.pop('runtime_ai_generated',None)
             collection['scenario_ai_id']=g.id;collection['scenario_ai_game']=catalog.game
             collection['scenario_ai_kind']=g.kind;collection['scenario_ai_source']=g.source
+            collection['scenario_ai_tags_root'] = catalog.tags_root
             collection['scenario_ai_parent']=g.parent;collection['scenario_ai_metadata']=json.dumps(g.metadata)
             collections[g.id]=collection
         for g in rows:
@@ -55,7 +95,7 @@ def ensure_collections(context,catalog,parent=None,*,group_ids=None,runtime=Fals
             owner=collections.get(g.parent,sources[g.source])
             if collection.name not in owner.children:owner.children.link(collection)
             for previous in (*existing_groups.values(),*sources.values()):
-                if previous is not owner and collection.name in previous.children:
+                if previous != owner and previous.get('scenario_ai_source') == g.source and collection.name in previous.children:
                     previous.children.unlink(collection)
         return collections,new_collections,sources
     except Exception:
@@ -63,12 +103,41 @@ def ensure_collections(context,catalog,parent=None,*,group_ids=None,runtime=Fals
         raise
 
 
+def has_placement_draft(scene, root, source):
+    draft = getattr(scene, 'nwo_ai_authoring', None)
+    return (draft is not None and bool(draft.data) and Path(draft.root) == Path(root)
+            and Path(draft.source) == Path(root, source))
+
+
+def set_frame_visibility(context, marker, attached):
+    in_layer = context.view_layer.objects.get(marker.name) == marker
+    if attached:
+        marker.nwo['scenario_ai_local_frame'] = True
+        if in_layer and not marker.hide_get():
+            marker.nwo['scenario_ai_unhide_after_frame'] = True
+            marker.hide_set(True)
+        elif not in_layer and not marker.hide_viewport:
+            marker.nwo['scenario_ai_frame_hid_viewport'] = True
+            marker.hide_viewport = True
+    else:
+        marker.nwo.pop('scenario_ai_local_frame', None)
+        if marker.nwo.pop('scenario_ai_frame_hid_viewport', False):
+            marker.hide_viewport = False
+        if in_layer and marker.nwo.pop('scenario_ai_unhide_after_frame', False):
+            marker.hide_set(False)
+
+
 def import_catalog(context,catalog,parent=None):
+    # A fresh call from Live View must keep unsaved reparenting, frame changes
+    # and intentional deletions. Explicit Reload clears the draft first.
+    if parent is None and catalog.game == 'reach' and has_placement_draft(context.scene, catalog.tags_root, catalog.source):
+        return []
     created=[];new_collections=[]
+    frame_visibility = []
     try:
         collections,new_collections,sources=ensure_collections(context,catalog,parent)
         existing_points={ob.nwo.get('scenario_ai_id'):ob for ob in context.scene.objects
-                         if ob.nwo.get('scenario_ai_id') and ob.nwo.get('scenario_ai_game')==catalog.game}
+                         if ob.nwo.get('scenario_ai_id') and ob.is_editable and from_catalog(ob.nwo, catalog)}
         for p in catalog.spawns:
             ob=existing_points.get(p.id)
             owner=collections.get(p.group,sources[p.source])
@@ -83,19 +152,27 @@ def import_catalog(context,catalog,parent=None):
             # or removing collections the user added themselves.
             if ob.name not in owner.objects:owner.objects.link(ob)
             for previous in tuple(ob.users_collection):
-                if previous is not owner and previous.get('scenario_ai_game')==catalog.game and previous.get('scenario_ai_id'):
+                if (previous != owner and previous.get('scenario_ai_id') and from_catalog(previous, catalog)
+                        and previous.get('scenario_ai_source') == p.source):
                     previous.objects.unlink(ob)
             ob.nwo['scenario_ai_id']=p.id;ob.nwo['scenario_ai_game']=catalog.game
             ob.nwo['scenario_ai_kind']=p.kind;ob.nwo['scenario_ai_source']=p.source
+            ob.nwo['scenario_ai_tags_root'] = catalog.tags_root
             ob.nwo['scenario_ai_group']=p.group;ob.nwo['scenario_ai_native_path']=json.dumps(p.path)
             ob.nwo['scenario_ai_metadata']=json.dumps(p.metadata)
             # Keep local reference-frame coordinates explicitly labelled and
             # hidden until their object/bone frame is resolved. Rendering them
             # as world positions would silently put the spawn in the wrong spot.
-            if p.metadata.get('reference frame',-1)>=0:
-                ob.nwo['scenario_ai_local_frame']=True
-                ob.hide_set(True)
+            local_frame = p.metadata.get('reference frame', -1) >= 0
+            was_local = bool(ob.nwo.get('scenario_ai_local_frame'))
+            if was_local != local_frame:
+                ob.matrix_world = spawn_matrix(p, context.scene.nwo)
+                set_spawn_baseline(ob, p, catalog.tags_root)
+            if local_frame or was_local:
+                frame_visibility.append((ob, local_frame))
         context.view_layer.update()
+        for marker, attached in frame_visibility:
+            set_frame_visibility(context, marker, attached)
         return created
     except Exception:
         for ob in created:bpy.data.objects.remove(ob,do_unlink=True)
@@ -189,10 +266,12 @@ class NWO_OT_ImportAISpawns(bpy.types.Operator):
     def execute(self, context):
         try:
             root, source = reach_source(self.scenario)
+            from . import ai_authoring
+            path = (root / source).resolve()
+            ai_authoring.check_scenario_switch(context, path, root)
             catalog = scenario_ai.read(root, source, 'reach')
             created = import_catalog(context, catalog)
-            from . import ai_authoring
-            ai_authoring.begin(context, (root / source).resolve(), root, catalog)
+            ai_authoring.begin(context, path, root, catalog)
         except (OSError, ValueError, RuntimeError) as exc:
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
@@ -214,6 +293,9 @@ class NWO_OT_ApplyAISpawn(bpy.types.Operator):
         ob = context.object
         from . import ai_authoring
         if ob.nwo.get(ai_authoring.KEY):
+            if not ai_authoring.belongs_to_draft(ob.nwo, context.scene.nwo_ai_authoring):
+                self.report({'ERROR'}, 'Open this starting point’s scenario in Halo AI Placements.')
+                return {'CANCELLED'}
             return bpy.ops.nwo.save_scenario_tag(scenario=context.scene.nwo_ai_authoring.source)
         props = ob.nwo
         template = props.get('scenario_ai_template')
@@ -221,7 +303,8 @@ class NWO_OT_ApplyAISpawn(bpy.types.Operator):
             root, source = spawn_source(ob)
             spawn_id = template or props['scenario_ai_id']
             if not template and any(other != ob and other.nwo.get('scenario_ai_id') == spawn_id
-                                    and other.nwo.get('scenario_ai_game') == 'reach' for other in context.scene.objects):
+                                    and other.nwo.get('scenario_ai_game') == 'reach'
+                                    and Path(other.nwo.get('scenario_ai_tags_root', '')) == root for other in context.scene.objects):
                 raise ValueError('Multiple markers refer to this spawn. Use Duplicate Spawn at Cursor for a new spawn.')
             from ...tags.scenario_edits import save
             [(point, changed)] = save(source, root, spawns=(spawn_edit(ob, context),)).spawns
@@ -275,11 +358,31 @@ class NWO_OT_DuplicateAISpawn(bpy.types.Operator):
         source = context.object
         from . import ai_authoring
         if source.nwo.get(ai_authoring.KEY):
-            return bpy.ops.nwo.ai_point_duplicate(name=source.nwo_ai_point.tag_name[:26] + '_copy')
+            if not ai_authoring.belongs_to_draft(source.nwo, context.scene.nwo_ai_authoring):
+                self.report({'ERROR'}, 'Open this starting point’s scenario in Halo AI Placements.')
+                return {'CANCELLED'}
+            return bpy.ops.nwo.ai_point_duplicate()
         owner = next((collection for collection in source.users_collection
                       if collection.get('scenario_ai_id') == source.nwo.get('scenario_ai_group')), None)
         if owner is None:
             self.report({'ERROR'}, 'Keep the source spawn in its AI Outliner collection.')
+            return {'CANCELLED'}
+        from . import spawn_formations
+        try:
+            root, relative = spawn_source(source)
+            catalog = scenario_ai.read(root, relative, 'reach')
+            marker = next((p for p in catalog.spawns if p.id == source.nwo['scenario_ai_id']), None)
+            if not marker:
+                raise ValueError('The starting point changed on disk. Reload it before duplicating.')
+            squad_index = marker.path[0][1]
+            used = {p.name.casefold() for p in catalog.spawns if p.source == marker.source and p.path[0][1] == squad_index}
+            used.update(ob.nwo_ai_spawn_name.casefold() for ob in context.scene.objects
+                        if ob.nwo.get('scenario_ai_template') and from_catalog(ob.nwo, catalog)
+                        and ob.nwo.get('scenario_ai_source') == marker.source
+                        and json.loads(ob.nwo.get('scenario_ai_metadata','{}')).get('squad_index') == squad_index)
+            name = spawn_formations.available_name(marker.name[:26] + '_copy', used)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
         ob = bpy.data.objects.new('New AI Spawn', None)
         ob.empty_display_type = 'ARROWS'
@@ -291,7 +394,7 @@ class NWO_OT_DuplicateAISpawn(bpy.types.Operator):
         for key in ('game', 'kind', 'source', 'group', 'tags_root', 'revision', 'rotation', 'metadata'):
             ob.nwo[f'scenario_ai_{key}'] = source.nwo[f'scenario_ai_{key}']
         ob.nwo['scenario_ai_template'] = source.nwo['scenario_ai_id']
-        ob.nwo_ai_spawn_name = 'new_spawn'
+        ob.nwo_ai_spawn_name = name
         owner.objects.link(ob)
         context.view_layer.update()
         if ob.name in context.view_layer.objects:
@@ -319,6 +422,9 @@ class NWO_PT_AISpawn(bpy.types.Panel):
         if ai_authoring.draw_point(self.layout, ob):
             return
         draw_details(self.layout, context, ob)
+        if ob.nwo.get(ai_authoring.KEY) and not ai_authoring.belongs_to_draft(ob.nwo, context.scene.nwo_ai_authoring):
+            self.layout.label(text='Open this scenario in Halo AI Placements to edit it.', icon='INFO')
+            return
         restriction = json.loads(ob.nwo.get('scenario_ai_metadata', '{}')).get('authoring_issue')
         if restriction:
             self.layout.label(text=restriction, icon='LOCKED')
@@ -351,7 +457,10 @@ def draw_details(box, context, ob):
     box.label(text=ob.nwo.get('scenario_ai_kind','').replace('_',' ').title())
     box.label(text=ob.nwo.get('scenario_ai_source',''))
     owner=next((c for c in ob.users_collection if c.get('scenario_ai_id')==ob.nwo.get('scenario_ai_group')),None)
-    groups={c.get('scenario_ai_id'):c for c in context.scene.collection.children_recursive if c.get('scenario_ai_id')}
+    root = Path(ob.nwo.get('scenario_ai_tags_root', ''))
+    groups={c.get('scenario_ai_id'):c for c in context.scene.collection.children_recursive
+            if c.get('scenario_ai_id') and Path(c.get('scenario_ai_tags_root', '')) == root
+            and c.get('scenario_ai_game') == ob.nwo.get('scenario_ai_game')}
     chain=[]
     seen=set()
     while owner is not None and owner.name not in seen:

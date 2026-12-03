@@ -6,13 +6,14 @@ import struct
 import time
 from typing import Callable
 
-from .sapien_authoring import Memory, root_layout
+from .sapien_authoring import Memory, root_layout, editor_folder_guards
 from .sapien_objective_tree import Layout, PendingEdit
 from .sapien_staging import Arena
 from . import sapien_ai_tree as tree, sapien_sync_native as native
 from ..tags import scenario_volumes as tags
 from ..tags import scenario_trigger_anchors as anchors
 from ..tags.scenario_ai import block
+from ..tags.scenario_markers import editor_folder_table, folder_chain
 
 DEFINITION = 'scenario_trigger_volume_struct'
 DERIVED = {'trigger volumes', 'zone set switch trigger volumes', 'scenario kill triggers',
@@ -46,6 +47,44 @@ class ZonePublication:
 
 class AnchorPending(PendingEdit):
     """A placement or trigger change needs its counterpart first."""
+
+
+def live_folder_slots(owner, document, requested):
+    """Resolve saved folders in Sapien's potentially compacted split-resource namespace."""
+    if not requested:
+        return {}, []
+    folders = editor_folder_table(document)
+    try:
+        return {slot: slot for slot in requested}, editor_folder_guards(owner, document, folders, requested)
+    except PendingEdit:
+        offset, stride = root_layout()['editor folders']
+        if stride != 260:
+            raise
+    addresses, guards = owner.block(owner.root + offset, stride, 32767)
+    raw = owner.process.read(addresses[0], stride * len(addresses)) if addresses else b''
+    names = {}
+    for i in range(len(addresses)):
+        at = i * stride
+        parent = struct.unpack_from('<i', raw, at)[0]
+        name = raw[at+4:at+stride].split(b'\0', 1)[0]
+        names.setdefault((parent, name), []).append(i)
+    saved = block(document.tag.root(), 'editor folders')
+    slots, guarded = {}, set()
+    for slot in requested:
+        parent = -1
+        for index, _ in folder_chain(folders, slot):
+            name = bytes(saved[index].raw[4:]).split(b'\0', 1)[0]
+            choices = names.get((parent, name), ())
+            if len(choices) != 1:
+                raise PendingEdit('The trigger editor folder is missing or ambiguous in Sapien. Reload Live View.')
+            parent = choices[0]
+            if parent not in guarded:
+                length = min(stride, 5 + len(name))
+                data = raw[parent*stride:parent*stride+length]
+                guards.extend((addresses[parent]+i, data[i:i+64]) for i in range(0, len(data), 64))
+                guarded.add(parent)
+        slots[slot] = parent
+    return slots, guards
 
 
 def read_volume_node(owner, address, guards):
@@ -107,6 +146,9 @@ class Triggers(Memory):
                      if tags.is_world_volume(self.document, row) and authored(a) != authored(b)]
         if different or len(loaded) != len(self.nodes):
             raise ValueError(f'Loaded Sapien trigger geometry differs from the tag at rows {different}; reload Live View')
+        self.original_folders = {key: (struct.unpack_from('<h', saved.raw, 122)[0],
+                                       struct.unpack_from('<h', live.raw, 122)[0])
+                                 for key, saved, live in zip(self.live_ids, loaded, self.nodes)}
         self.staging = object.__new__(tree.Staging)
         self.staging.owner, self.staging.strings = self, {'': 0}
         self.names = [self.document.value(r, 'name') for r in block(self.document.tag.root(), tags.BLOCK)]
@@ -254,6 +296,16 @@ class Triggers(Memory):
         missing = {i for i, k in enumerate(ids) if k in managed and k not in desired}
         shapes = [replace(shape, index=ids.index(k) if k in ids else -1) for k, shape in pairs]
         try:
+            # Object editing may have saved new editor folders since the trigger baseline.
+            requested = {shape.folder for shape in shapes if shape.folder}
+            if requested:
+                folders = editor_folder_table(doc)
+                if any(chain[-1][0] >= len(folders) or folder_chain(folders, chain[-1][0]) != chain for chain in requested):
+                    from ..tags.scenario import ScenarioDocument
+                    from ..tags.backend import read_only_tags
+                    with read_only_tags(), ScenarioDocument(self.document.system_path, tags_root=self.document.tags_root,
+                                                            game='reach', must_exist=True) as saved:
+                        block(doc.tag.root(), 'editor folders').copy_from(block(saved.tag.root(), 'editor folders'))
             if zone_update is not None:
                 zones = tuple(row.name for row in zone_update.catalog.sets)
                 for key, shape in pairs:
@@ -270,6 +322,7 @@ class Triggers(Memory):
         nodes = []
         names = [doc.value(r, 'name') for r in block(doc.tag.root(), tags.BLOCK)]
         anchor_nodes = []
+        folder_targets, original_slots = [], {}
         old_anchors = dict(zip(self.live_ids, self.anchor_nodes))
         for key, row in zip(keys, block(doc.tag.root(), tags.BLOCK)):
             old = self.origins.get(key)
@@ -278,10 +331,32 @@ class Triggers(Memory):
                 tree.set_fields(self.layout, node, row, ('name', 'type', 'forward', 'up', 'position', 'extents', 'z sink',
                                                          'object name', 'runtime node index', 'node name'))
                 if old: node.children[('sector points',)] = [tree.from_tag(self.layout, r, 'trigger_volume_point_block') for r in block(row, 'sector points')]
+                target = doc.value(row, 'editor folder')
+                original = self.original_folders.get(key)
+                selection = desired[key].folder
+                if original and (selection is None or target == original[0]):
+                    target = original[1]
+                    if original[0] >= 0 and old and struct.unpack_from('<h', old.raw, 122)[0] != target:
+                        original_slots[key] = original
+                else:
+                    if original and original[0] != original[1]:
+                        if min(original) < 0:
+                            raise PendingEdit('The trigger’s original editor folder differs in Sapien. Merge Trigger Volumes and reopen Live View.')
+                        original_slots[key] = original
+                    if target >= 0:
+                        folder_targets.append((node, target))
+                struct.pack_into('<h', node.raw, 122, target)
             elif zone_update is not None and key in zone_update.renamed:
                 node.strings[0] = zone_update.renamed[key]
             anchor_nodes.append(node.strings.get(8, old_anchors.get(key, '')))
             nodes.append(node)
+        requested = {slot for _, slot in folder_targets} | {slot for slot, _ in original_slots.values()}
+        slots, guards = live_folder_slots(self, doc, requested)
+        if any(slots[slot] != native_slot for slot, native_slot in original_slots.values()):
+            raise PendingEdit('The trigger’s original editor folder differs in Sapien. Merge Trigger Volumes and reopen Live View.')
+        for node, slot in folder_targets:
+            struct.pack_into('<h', node.raw, 122, slots[slot])
+        anchor_guards.extend(guards)
         if zone_update is not None:
             names = [zone_update.renamed.get(key, name) if key not in desired else name for key, name in zip(keys, names)]
             for name in names:
@@ -290,11 +365,36 @@ class Triggers(Memory):
                     raise PendingEdit(f'Trigger {name} still uses the removed zone set.')
         if (keys == self.live_ids and names == self.names and anchor_nodes == self.anchor_nodes
                 and all(authored(a) == authored(b) for a, b in zip(self.nodes, nodes))):
+            changed_folders = [i for i, (a, b) in enumerate(zip(self.nodes, nodes)) if a.raw[122:124] != b.raw[122:124]]
+            folders = [(self.nodes[i].address+122, bytes(self.nodes[i].raw[122:124]), bytes(nodes[i].raw[122:124]))
+                       for i in changed_folders]
+            if folders or zone_update is not None:
+                if zone_update is not None:
+                    guards = self.guards + anchor_guards + zone_update.guards
+                else:
+                    # A folder edit only needs the volume block, selected rows and folder ancestry.
+                    addresses, guards = self.block(self.root + 0x280, 124, 1024)
+                    guards.extend(anchor_guards)
+                    for i in changed_folders:
+                        before = self.nodes[i]
+                        if i >= len(addresses) or before.address != addresses[i]:
+                            raise PendingEdit('Sapien changed the trigger volume table. Recheck Trigger Sync.')
+                        guards.extend(((before.address, bytes(before.raw[:64])),
+                                       (before.address+64, bytes(before.raw[64:80]))))
+                writes = folders + (zone_update.writes if zone_update else [])
+                native.exchange(self.session, self.expected, guards, writes, deadline, refresh_triggers=zone_update is not None,
+                                refresh_designers=zone_update is not None and zone_update.refresh_designers,
+                                activate_zone=zone_update.activate_zone if zone_update else None)
             if zone_update is not None:
-                native.exchange(self.session, self.expected, [*self.guards, *zone_update.guards], zone_update.writes,
-                                deadline, refresh_triggers=True, refresh_designers=zone_update.refresh_designers,
-                                activate_zone=zone_update.activate_zone)
                 zone_update.committed()
+            if folders:
+                # The next edit must guard the bytes just published.
+                prior = dict(self.guards)
+                for address, _, data in folders:
+                    prior[address] = data
+                self.guards = list(prior.items())
+                for i in changed_folders:
+                    self.nodes[i].raw[122:124] = self.origins[keys[i]].raw[122:124] = nodes[i].raw[122:124]
             self.aliases.update(keys_for)
             self.accepted = edit
             return ''

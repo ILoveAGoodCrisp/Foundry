@@ -151,14 +151,26 @@ _audio_debug = (
     ('AUDIO_ACOUSTICS', 'Acoustic Diagnostics', 'debug_acoustics'),
     ('AUDIO_DEBUG', 'Sound Diagnostics', 'debug_sound'),
     ('AUDIO_CHANNELS', 'Sound Channels', 'debug_sound_channels'),
+    ('AUDIO_CHANNEL_FADEOUT', 'Channel Fadeouts', 'debug_sound_channels_fadeout'),
     ('AUDIO_LOOPING', 'Looping Sounds', 'debug_looping_sound'),
     ('AUDIO_SPATIALIZED', 'Spatialized Sounds', 'debug_sound_spatialized'),
+    ('AUDIO_SPATIALIZED_FADEOUT', 'Spatialized Fadeouts', 'debug_sound_spatialized_fadeout'),
     ('AUDIO_LISTENERS', 'Sound Listeners', 'debug_sound_listeners'),
     ('AUDIO_REVERB', 'Reverb', 'debug_sound_reverb'),
     ('AUDIO_ENVIRONMENT', 'Sound Environment Parameters', 'debug_sound_environment_parameters'),
 )
 AUDIO_DIAGNOSTICS = tuple(action for action, _, _ in _audio_debug)
-for _key, _label, _variable in _audio_debug:
+_audio_mix_debug = (
+    ('AUDIO_PLATFORM_CHANNELS', 'Platform Sound Channels', 'debug_platform_sound_channels'),
+    ('AUDIO_OUTPUT_PEAK', 'Speaker Peak Levels', 'debug_speaker_output_peak'),
+    ('AUDIO_OUTPUT_RMS', 'Speaker RMS Levels', 'debug_speaker_output_rms'),
+    ('AUDIO_SOURCE_STATES', 'Sound Source States', 'debug_display_sources_data_state'),
+    ('AUDIO_MIX_DATA', 'Mix Parameters', 'debug_display_mix_data'),
+    ('AUDIO_REVERB_DATA', 'Reverb Mix Parameters', 'debug_display_reverb_data'),
+    ('AUDIO_CHANNEL_OVERFLOW', 'Channel Overflow', 'debug_sound_channel_overflow'),
+)
+AUDIO_MIX_DIAGNOSTICS = tuple(action for action, _, _ in _audio_mix_debug)
+for _key, _label, _variable in (*_audio_debug, *_audio_mix_debug):
     _toggle(_key, _label, _variable, games=frozenset({'reach'}))
 
 # Tokens match substrings in Reach's native sound channel display.

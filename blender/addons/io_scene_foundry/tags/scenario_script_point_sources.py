@@ -108,7 +108,8 @@ def declarations(trees):
     return functions, variables
 
 
-def rewrite(data, changes, functions=None, variables=None, *, reference_type='point_reference', positions=None):
+def rewrite(data, changes, functions=None, variables=None, *, reference_type='point_reference', positions=None,
+            reject_unverified=False):
     from .scenario_mission_signatures import POSITIONS as mission_positions
     from .scenario_players import POSITIONS as profile_positions
     from .scenario_trigger_behaviour import POSITIONS as trigger_positions
@@ -140,7 +141,7 @@ def rewrite(data, changes, functions=None, variables=None, *, reference_type='po
                 edits.append((start,end,replacement))
             elif reference_type == 'trigger_volume' and expected == 'string_id':
                 raise ValueError(f'{name} is used as a script string ID. Update that reference and compile scripts separately before renaming this trigger.')
-            elif not expected:
+            elif not expected or reject_unverified and expected != 'string':
                 raise ValueError(f'Cannot verify the script reference {name}. Update its source and compile separately before changing it.')
             return
         if not node: return
@@ -206,9 +207,11 @@ def stage(document, before, after, mapping):
     return stage_renames(document, changes(before,after,mapping))
 
 
-def stage_renames(document, renames, *, reference_type='point_reference', positions=None, read_dependencies=None):
+def stage_renames(document, renames, *, reference_type='point_reference', positions=None, read_dependencies=None,
+                  reject_unverified=False, validate_only=False):
     if not renames: return ()
-    def rewrite_source(data): return rewrite(data,renames,functions,variables,reference_type=reference_type,positions=positions)
+    def rewrite_source(data): return rewrite(data,renames,functions,variables,reference_type=reference_type,positions=positions,
+                                            reject_unverified=reject_unverified)
     rows = block(document.tag.root(),'source files')
     sources = [(value(row,'name'), row.field('source').value) for row in rows]
     functions,variables = declarations([parse(data) for _,data in sources])
@@ -240,6 +243,7 @@ def stage_renames(document, renames, *, reference_type='point_reference', positi
         if not data_root.resolve().is_relative_to(document.tags_root.parent.resolve()) or not path.resolve().is_relative_to(data_root.resolve()):
             raise ValueError(f'{path.name} is linked outside this project. Update that script separately before renaming its point references.')
         files[path] = (updated,stamp)
-    for row,updated in zip(rows,replacements): row.field('source').set(updated)
-    document._scenario_source_updates = files
+    if not validate_only:
+        for row,updated in zip(rows,replacements): row.field('source').set(updated)
+        document._scenario_source_updates = files
     return tuple((path,data,stamp) for path,(data,stamp) in files.items())

@@ -12,6 +12,7 @@ from .scenario_ai import block, value
 from .scenario_resources import _fingerprint
 from .scenario_navigation import f32, vector, set_position
 from .scenario_mission import remap
+from .scenario_markers import editor_folder_table, folder_chain
 from . import scenario_script_point_sources as sources
 
 STARTS = 'player starting locations'
@@ -61,6 +62,7 @@ class Catalog:
     revision: str
     starts: tuple
     profiles: tuple
+    folders: tuple | None = None
 
 
 @dataclass(frozen=True)
@@ -83,7 +85,8 @@ def encode(cat):
 def decode(encoded):
     data = json.loads(encoded)
     return Catalog(data['revision'], tuple(Start(**dict(r, position=tuple(r['position']), rotation=tuple(r['rotation']))) for r in data['starts']),
-                   tuple(Profile(**r) for r in data['profiles']))
+                   tuple(Profile(**r) for r in data['profiles']),
+                   tuple(map(tuple, data['folders'])) if data.get('folders') is not None else None)
 
 
 def values(cat):
@@ -103,7 +106,13 @@ def catalog(doc, identities=None):
         refs = {key: str(PureWindowsPath(ref.RelativePathWithExtension)).lower() if (ref := doc.reference(row, field)) else ''
                 for key, (field, _, _) in REFERENCES.items()}
         profiles.append(Profile(uid, value(row, 'name'), **{k: value(row, f) for k, f in SCALARS.items()}, **refs))
-    return Catalog(stamp, tuple(starts), tuple(profiles))
+    return Catalog(stamp, tuple(starts), tuple(profiles), editor_folder_table(doc))
+
+
+def assigned_folders(before, after):
+    previous = {r.uid: r.folder for r in (*before.starts, *before.profiles)}
+    return {r.folder for r in (*after.starts, *after.profiles)
+            if r.folder >= 0 and r.folder != previous.get(r.uid)}
 
 
 def read(path, root):
@@ -167,6 +176,10 @@ def stage(doc, edit):
     if edit is None:return None
     before = catalog(doc, edit.before)
     validate(edit, before)
+    for slot in assigned_folders(edit.before, edit.after):
+        current = folder_chain(before.folders, slot)
+        if edit.after.folders is not None and folder_chain(edit.after.folders, slot) != current:
+            raise ValueError('The selected player editor folder changed on disk. Choose its current folder before saving.')
     if values(edit.before) == values(edit.after) and edit.before.starts == edit.after.starts and edit.before.profiles == edit.after.profiles:
         return Saved(before, 0)
     # Preserve shipped references, but do not save a new missing or wrongly typed tag.

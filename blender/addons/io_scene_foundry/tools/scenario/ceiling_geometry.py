@@ -1,6 +1,7 @@
 """Editable Blender meshes and explicit collision builds for Reach ceilings."""
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from math import atan2, degrees, hypot
 from pathlib import Path
 from threading import Event
 from uuid import uuid4
@@ -8,6 +9,7 @@ from uuid import uuid4
 import bpy
 from bpy.app.handlers import persistent
 from mathutils import Vector
+from mathutils.geometry import closest_point_on_tri
 
 from ... import scenario_build_logs, utils
 from ...coordinate_system import CoordinateSystem, axis_rotation
@@ -27,6 +29,7 @@ _built = {}
 _status = ''
 _outline = Overlay()
 _outline_owner = None
+_last_cursor = None
 
 
 @dataclass
@@ -100,11 +103,23 @@ def mesh_object(entry, row, coordinates):
     return ob
 
 
-def select(context, ob):
+def select(context, ob, others=()):
     for selected in context.selected_objects:
         selected.select_set(False)
     ob.select_set(True)
+    for other in others:
+        other.select_set(True)
     context.view_layer.objects.active = ob
+
+
+def new_boundary_name(scene, state, kind):
+    from .script_points import unique_name
+
+    names = {row.boundary for row in state.ceilings}
+    for entry in scene.nwo_ceiling_geometry:
+        if (entry.source, entry.root) == (state.source, state.root) and entry.collection:
+            names.update(ob.nwo_ceiling_name for ob in entry.collection.objects)
+    return unique_name(kind.lower(), names)
 
 
 def sample(context, entry):
@@ -138,7 +153,7 @@ def sample(context, entry):
     return values
 
 
-def import_geometry(context, draft, path):
+def import_geometry(context, draft, path, *, select_first=True):
     with read_only_tags(), TagDocument(path, tags_root=draft.root, game='reach', must_exist=True) as document:
         rows = tags.read(document)
         baseline = tags.signature(document)
@@ -156,7 +171,7 @@ def import_geometry(context, draft, path):
     objects = [mesh_object(entry, row, cs) for row in rows]
     context.view_layer.update()
     entry.saved_source = tags.source_hash(sample(context, entry))
-    if objects:
+    if select_first and objects:
         select(context, objects[0])
     workspaces._visibility.clear()
     return entry
@@ -290,7 +305,18 @@ class NWO_OT_CeilingGeometry(bpy.types.Operator):
     bl_label = 'Edit Ceiling Geometry'
     bl_options = {'UNDO', 'INTERNAL'}
 
-    action: bpy.props.EnumProperty(items=tuple((key, key.title(), '') for key in ('EDIT', 'ADD', 'BUILD', 'CANCEL')))
+    action: bpy.props.EnumProperty(items=tuple((key, key.title(), '')
+        for key in ('EDIT', 'ADD', 'BUILD', 'CANCEL', 'SELECT')))
+
+    @classmethod
+    def description(cls, context, properties):
+        return {
+            'EDIT': 'Load the chosen structure design as editable boundary meshes',
+            'ADD': 'Create an acceleration ceiling at the 3D cursor',
+            'BUILD': 'Build collision for the current boundary meshes',
+            'CANCEL': 'Cancel the current collision build',
+            'SELECT': 'Select meshes in this design matching the listed boundary name and type',
+        }.get(properties.action, cls.bl_label)
 
     @classmethod
     def poll(cls, context):
@@ -307,8 +333,8 @@ class NWO_OT_CeilingGeometry(bpy.types.Operator):
                 return {'FINISHED'}
             if _job is not None:
                 raise ValueError('Wait for the current ceiling collision build.')
-            if self.action in {'EDIT', 'ADD'} and context.mode != 'OBJECT':
-                raise ValueError('Use Object Mode to load or add a ceiling mesh.')
+            if self.action in {'EDIT', 'ADD', 'SELECT'} and context.mode != 'OBJECT':
+                raise ValueError('Use Object Mode to load, add or select boundary meshes.')
             if self.action == 'EDIT':
                 if entry is None:
                     import_geometry(context, state, path)
@@ -318,17 +344,246 @@ class NWO_OT_CeilingGeometry(bpy.types.Operator):
                 center = axis_rotation(cs.to_halo_rotation).to_3x3() @ context.scene.cursor.location * cs.to_world_scale
                 corners = tuple(tuple(center + Vector(offset)) for offset in
                                 ((-1, -1, 0), (-1, 1, 0), (1, 1, 0), (1, -1, 0)))
-                from .script_points import unique_name
-                name = unique_name('soft_ceiling', (ob.nwo_ceiling_name for ob in entry.collection.objects))
+                name = new_boundary_name(context.scene, state, 'SOFT_CEILING')
                 ob = mesh_object(entry, tags.Ceiling(name, 0, (corners[:3], (corners[0], corners[2], corners[3]))), cs)
                 context.view_layer.update()
                 select(context, ob)
             elif self.action == 'BUILD' and entry is not None:
                 build(context, entry)
+            elif self.action == 'SELECT' and entry and entry.collection and 0 <= state.index < len(state.ceilings):
+                row = state.ceilings[state.index]
+                selectable = set(context.selectable_objects)
+                matches = [ob for ob in entry.collection.objects
+                           if ob in selectable and ob.type == 'MESH' and ob.nwo_ceiling_name == row.boundary
+                           and row.kind in range(len(KINDS)) and ob.data.nwo.boundary_surface_type == KINDS[row.kind]]
+                if not matches:
+                    raise ValueError('No selectable mesh matches this boundary in the chosen structure design.')
+                active = context.view_layer.objects.active
+                select(context, active if active in matches else matches[0], matches)
             else:
                 return {'CANCELLED'}
         except (OSError, ValueError, RuntimeError) as exc:
             self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+def selected_face_triangles(context, coordinates, reverse):
+    rotate = axis_rotation(coordinates.to_halo_rotation).to_3x3()
+    triangles = []
+    graph = context.evaluated_depsgraph_get()
+    for ob in context.objects_in_mode:
+        if ob.type != 'MESH':
+            continue
+        ob.update_from_editmode()
+        mesh = ob.data
+        mesh.calc_loop_triangles()
+        matrix = ob.evaluated_get(graph).matrix_world
+        flip = reverse != (matrix.to_3x3().determinant() < 0)
+        positions = {}
+        for face in mesh.loop_triangles:
+            polygon = mesh.polygons[face.polygon_index]
+            if not polygon.select or polygon.hide:
+                continue
+            indices = tuple(face.vertices)
+            for index in indices:
+                if index not in positions:
+                    position = matrix @ mesh.vertices[index].co
+                    positions[index] = tuple((rotate @ position) * coordinates.to_world_scale)
+            triangles.append(tuple(positions[i] for i in (reversed(indices) if flip else indices)))
+    return tuple(triangles)
+
+
+class NWO_OT_CeilingFromFaces(bpy.types.Operator):
+    bl_idname = 'nwo.ceiling_from_faces'
+    bl_label = 'Boundary from Selected Faces'
+    bl_description = 'Copy selected edit-mesh faces into the chosen structure design as an independent boundary'
+    bl_options = {'UNDO'}
+
+    kind: bpy.props.EnumProperty(name='Boundary Type', items=(
+        ('SOFT_CEILING', 'Acceleration Ceiling', ''), ('SOFT_KILL', 'Soft Kill', ''),
+        ('SLIP_SURFACE', 'Slip Surface', '')))
+    reverse: bpy.props.BoolProperty(name='Reverse Face Direction',
+        description='Point the boundary faces opposite the source face normals')
+
+    @classmethod
+    def poll(cls, context):
+        if workspaces.mode(context.workspace) != 'BSP' or context.mode != 'EDIT_MESH':
+            cls.poll_message_set('Select mesh faces in Edit Mode in Halo BSP & Clusters.')
+            return False
+        return chosen(context.scene)[1] is not None and _job is None
+
+    def invoke(self, context, event):
+        state, path, _ = chosen(context.scene)
+        self.destination = state.source, state.root, path
+        return context.window_manager.invoke_props_dialog(self, confirm_text='Create Boundary')
+
+    def execute(self, context):
+        state, path, entry = chosen(context.scene)
+        try:
+            destination = (state.source, state.root, path)
+            if path is None or getattr(self, 'destination', destination) != destination:
+                raise ValueError('The selected structure design changed. Choose the boundary again.')
+            cs = CoordinateSystem.from_scene(context.scene.nwo)
+            triangles = selected_face_triangles(context, cs, self.reverse)
+            if not triangles:
+                raise ValueError('Select one or more visible mesh faces to copy.')
+            surface = tags.Ceiling(self.kind.lower(), KINDS.index(self.kind), triangles)
+            tags.validate_source((surface,))
+            if entry:
+                if (entry.scale, entry.forward) != (cs.scale, cs.forward):
+                    raise ValueError('Restore the scene units and forward axis used to import the ceilings.')
+                if (not entry.collection or entry.collection.library or entry.collection.override_library
+                        or entry.collection not in tuple(context.scene.collection.children) or entry.collection.users > 2):
+                    raise ValueError('Keep the editable ceiling collection local to this scene.')
+            else:
+                entry = import_geometry(context, state, path, select_first=False)
+            name = new_boundary_name(context.scene, state, self.kind)
+            if bpy.ops.object.mode_set(mode='OBJECT') != {'FINISHED'}:
+                raise ValueError('Blender could not leave mesh Edit Mode to select the new boundary.')
+            boundary = mesh_object(entry, tags.Ceiling(name, surface.kind, surface.triangles), cs)
+            context.view_layer.update()
+            if boundary in context.selectable_objects:
+                select(context, boundary)
+        except (ValueError, RuntimeError, OSError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        self.report({'INFO'}, f'Created {name} from {len(triangles)} triangles. Build Ceiling Collision to preview it.')
+        return {'FINISHED'}
+
+
+@dataclass(frozen=True)
+class SlipContact:
+    name: str
+    face: int
+    point: Vector
+    distance: float
+    normal_offset: float
+    slope: float
+
+
+def slip_contact(surfaces, position):
+    """Measure against the finite design triangles, in Reach world units."""
+    best = None
+    for surface in surfaces:
+        if surface.kind != KINDS.index('SLIP_SURFACE'):
+            continue
+        for index, triangle in enumerate(surface.triangles):
+            a, b, c = map(Vector, triangle)
+            normal = (b - a).cross(c - a)
+            if not normal.length_squared:
+                continue
+            point = closest_point_on_tri(position, a, b, c)
+            delta = position - point
+            distance = delta.length
+            if best is None or distance < best.distance:
+                normal.normalize()
+                slope = degrees(atan2(hypot(normal.x, normal.y), abs(normal.z)))
+                best = SlipContact(surface.name, index, point, distance, delta.dot(normal), slope)
+    if best is None:
+        raise ValueError('This structure design has no slip-surface triangles to measure.')
+    return best
+
+
+def inspect_slip(context):
+    draft, path, entry = chosen(context.scene)
+    if path is None:
+        raise ValueError('Choose a structure design to inspect.')
+    if entry is None:
+        with read_only_tags(), TagDocument(path, tags_root=draft.root, game='reach', must_exist=True) as design:
+            surfaces = tags.read(design)
+    else:
+        surfaces = sample(context, entry)
+    coordinates = CoordinateSystem.from_scene(context.scene.nwo)
+    position = axis_rotation(coordinates.to_halo_rotation).to_3x3() @ context.scene.cursor.location * coordinates.to_world_scale
+    return (draft.source, draft.root, path), slip_contact(surfaces, position)
+
+
+def can_restore_cursor(scene):
+    return _last_cursor is not None and (scene.session_uid, tuple(scene.cursor.location)) == _last_cursor[:2]
+
+
+class NWO_OT_InspectSlipSurface(bpy.types.Operator):
+    bl_idname = 'nwo.inspect_slip_surface'
+    bl_label = 'Inspect Slip Surface at Cursor'
+    bl_description = 'Measure the nearest slip-surface triangle in the selected design and optionally snap the 3D cursor to it'
+
+    snap: bpy.props.BoolProperty(name='Move Cursor to Nearest Point', options={'SKIP_SAVE'})
+    restore: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    @classmethod
+    def poll(cls, context):
+        return workspaces.mode(context.workspace) == 'BSP' and chosen(context.scene)[1] is not None
+
+    def invoke(self, context, event):
+        if self.restore:
+            return self.execute(context)
+        try:
+            self.destination, self.contact = inspect_slip(context)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.report({'WARNING'}, str(exc))
+            return {'CANCELLED'}
+        return context.window_manager.invoke_props_dialog(self, width=420, confirm_text='Done')
+
+    def draw(self, context):
+        from ...tags.scenario_boundaries import Settings, SURFACES
+        from .boundaries import surface_override
+
+        hit = self.contact
+        layout = self.layout
+        layout.label(text=f'{hit.name or "Unnamed Slip Surface"} · Triangle {hit.face + 1}')
+        layout.label(text=f'Distance from cursor: {hit.distance:.4f} WU')
+        layout.label(text=f'Offset along face normal: {hit.normal_offset:+.4f} WU')
+        layout.label(text=f'Slope from horizontal: {hit.slope:.1f}°')
+        draft, path, _ = chosen(context.scene)
+        if (draft.source, draft.root, path) == self.destination and draft.baseline:
+            box = layout.box()
+            box.label(text='Scenario Soft-Surface Thresholds')
+            try:
+                saved = Settings.decode(draft.baseline).surfaces
+                pending = surface_override(draft, saved)
+            except ValueError as exc:
+                box.label(text=str(exc), icon='ERROR')
+            else:
+                if pending is None:
+                    box.label(text='Uses engine defaults')
+                for index, (_, label, _) in enumerate(SURFACES):
+                    current = pending[index] if pending else None
+                    previous = saved[index] if saved else None
+                    if current is None and previous is None:
+                        continue
+                    row = box.split(factor=.5)
+                    row.label(text=label)
+                    value = f'{current:.4g}' if current is not None else 'Default'
+                    if current != previous:
+                        baseline = f'{previous:.4g}' if previous is not None else 'default'
+                        value += f'  ·  Saved {baseline}'
+                    row.label(text=value)
+        layout.prop(self, 'snap')
+
+    def execute(self, context):
+        global _last_cursor
+        scene = context.scene
+        if self.restore:
+            if not can_restore_cursor(scene):
+                return {'CANCELLED'}
+            scene.cursor.location = _last_cursor[2]
+            _last_cursor = None
+            return {'FINISHED'}
+        if not self.snap:
+            return {'FINISHED'}
+        try:
+            destination, hit = inspect_slip(context)
+            if destination != getattr(self, 'destination', destination):
+                raise ValueError('The structure design changed. Inspect the new selection.')
+            coordinates = CoordinateSystem.from_scene(scene.nwo)
+            original = tuple(scene.cursor.location)
+            scene.cursor.location = coordinates.position(hit.point, world_units=True)
+            snapped = tuple(scene.cursor.location)
+            if original != snapped:
+                _last_cursor = scene.session_uid, snapped, original
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.report({'WARNING'}, str(exc))
             return {'CANCELLED'}
         return {'FINISHED'}
 
@@ -339,10 +594,23 @@ def draw(layout, context):
         return
     box = layout.box()
     box.prop_search(state, 'design', state, 'designs', text='Structure Design')
+    inspect = box.row()
+    inspect.operator_context = 'INVOKE_DEFAULT'
+    inspect.operator('nwo.inspect_slip_surface', icon='DRIVER_DISTANCE')
+    if can_restore_cursor(context.scene):
+        box.operator('nwo.inspect_slip_surface', text='Restore Cursor Position', icon='LOOP_BACK').restore = True
+    if context.mode == 'EDIT_MESH':
+        faces = box.row()
+        faces.operator_context = 'INVOKE_DEFAULT'
+        faces.operator('nwo.ceiling_from_faces', icon='FACESEL')
     row = box.row(align=True)
     if entry is None:
         row.operator('nwo.ceiling_geometry', text='Edit Ceiling Geometry', icon='MESH_PLANE').action = 'EDIT'
     else:
+        if 0 <= state.index < len(state.ceilings):
+            lookup = box.row()
+            lookup.enabled = context.mode == 'OBJECT' and _job is None
+            lookup.operator('nwo.ceiling_geometry', text='Select Boundary Meshes', icon='RESTRICT_SELECT_OFF').action = 'SELECT'
         row.operator('nwo.ceiling_geometry', text='Add Ceiling', icon='ADD').action = 'ADD'
         if _job is not None:
             row.operator('nwo.ceiling_geometry', text='Cancel Build', icon='CANCEL').action = 'CANCEL'
@@ -397,14 +665,15 @@ def draw_overlay(context, *, xray):
 
 @persistent
 def close_before_loading(*_):
-    global _outline_owner, _status
+    global _outline_owner, _status, _last_cursor
     if _job is not None:
         _job.cancelled.set()
-    _outline_owner, _status = None, ''
+    _outline_owner, _status, _last_cursor = None, '', None
     _outline.clear()
 
 
-classes = (NWO_CeilingDesignChoice, NWO_CeilingGeometryDraft, NWO_OT_CeilingGeometry)
+classes = (NWO_CeilingDesignChoice, NWO_CeilingGeometryDraft, NWO_OT_CeilingGeometry, NWO_OT_CeilingFromFaces,
+           NWO_OT_InspectSlipSurface)
 
 
 def register():
@@ -417,7 +686,8 @@ def register():
 
 
 def unregister():
-    global _executor, _job
+    global _executor, _job, _last_cursor
+    _last_cursor = None
     if _job is not None:
         _job.cancelled.set()
         _job = None

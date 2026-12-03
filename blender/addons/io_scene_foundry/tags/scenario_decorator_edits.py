@@ -34,6 +34,14 @@ def keys(data):return tuple(v for v, in struct.iter_unpack('<I',data))
 @lru_cache(maxsize=8)
 def valid_ids(data):
     if len(data)%4:return False
+    if len(data)>=4096:
+        try:
+            import numpy as np
+        except ModuleNotFoundError:pass
+        else:
+            values=np.frombuffer(data,dtype='<u4')
+            if values.min()==0 or values.max()>=0x80000000:return False
+            return bool(np.all(values[1:]>values[:-1]) or np.unique(values).size==values.size)
     values=keys(data)
     return all(0<v<0x80000000 for v in values) and len(set(values))==len(values)
 
@@ -70,7 +78,9 @@ def changed_points(before, after):
     count = len(after.ids) // 4
     if before is None or not before.ids:
         return range(count)
-    if before.ids == after.ids and before.rows == after.rows:
+    if after.ids.startswith(before.ids) and after.rows.startswith(before.rows):
+        return range(len(before.ids) // 4, count)
+    if before.ids.startswith(after.ids) and before.rows.startswith(after.rows):
         return ()
     if count >= 1024:
         try:
@@ -78,6 +88,16 @@ def changed_points(before, after):
         except ModuleNotFoundError:
             pass
         else:
+            if before.ids == after.ids:
+                # Most point-property strokes touch only a handful of rows.
+                # Inspect their authored fields and ignore the final cache indices.
+                wire = np.dtype([('placement', 'V72'), ('cache', 'V8')])
+                old = np.frombuffer(before.rows, dtype=wire)['placement']
+                new = np.frombuffer(after.rows, dtype=wire)['placement']
+                candidates = np.flatnonzero(old != new)
+                if len(candidates) <= 128:
+                    return [i for i in candidates if not same_source(
+                        before.rows[i*STRIDE:(i+1)*STRIDE], after.rows[i*STRIDE:(i+1)*STRIDE])]
             old_pose = np.frombuffer(authored_buffer(before.rows), dtype=np.uint8).reshape(-1, 48)
             new_pose = np.frombuffer(authored_buffer(after.rows), dtype=np.uint8).reshape(-1, 48)
             old_surface = np.frombuffer(before.rows, dtype=np.uint8).reshape(-1, STRIDE)[:, 48:72]
@@ -144,9 +164,7 @@ class Set:
 
     @cached_property
     def ids_valid(self):
-        if len(self.ids)%4:return False
-        values=self.key_list
-        return all(0<v<0x80000000 for v in values) and len(set(values))==len(values)
+        return valid_ids(self.ids)
 
     @cached_property
     def positions(self):return {key:i for i,key in enumerate(self.key_list)}
@@ -249,10 +267,28 @@ def catalog(doc,identities=None, *, source=None):
                    selected(palette,struct.unpack_from('<i',raw,36)[0]),bsps)
 
 
-def values(cat):
-    if not cat.present:return (),(),b'','','',False
+def _settings(cat):
+    if not cat.present:return (),b'','','',False
     group=bytearray(cat.group);group[36:44]=bytes(8);group[72:80]=bytes(8)
-    return (tuple((s.uid,s.path,s.ids,s.signature,s.surface_signature) for s in cat.sets),cat.palette,bytes(group),cat.current_set,cat.current_palette,cat.present)
+    return cat.palette,bytes(group),cat.current_set,cat.current_palette,cat.present
+
+
+def values(cat):
+    sets = tuple((s.uid,s.path,s.ids,s.signature,s.surface_signature) for s in cat.sets) if cat.present else ()
+    return (sets, *_settings(cat))
+
+
+def same_values(left, right):
+    """Compare authored state without hashing identical clouds or newly added IDs."""
+    if left is right:return True
+    if _settings(left)!=_settings(right):return False
+    if not left.present:return True
+    if len(left.sets)!=len(right.sets):return False
+    for a,b in zip(left.sets,right.sets):
+        if a is b:continue
+        if (a.uid,a.path,a.ids)!=(b.uid,b.path,b.ids):return False
+        if a.rows!=b.rows and (a.signature!=b.signature or a.surface_signature!=b.surface_signature):return False
+    return True
 
 
 def render_values(cat):
@@ -281,7 +317,7 @@ def tag_path(name):
 
 
 def validate(edit,actual,root=None):
-    if edit.before.revision!=actual.revision or values(edit.before)!=values(actual):
+    if edit.before.revision!=actual.revision or not same_values(edit.before,actual):
         raise ValueError('Decorator sources changed outside Blender. Reload Set Dressing.')
     after=edit.after
     if after.bsps!=actual.bsps:raise ValueError('Decorator BSP references changed. Reload Set Dressing.')
@@ -399,7 +435,7 @@ def change_count(before,after):
         result+=int(len(item.rows)==len(source.rows) and target==source.positions.keys())
     surviving={e.uid for e in after.sets}
     result+=sum(len(s.rows)//80+1 for s in before.sets if s.uid not in surviving)
-    result+=int(values(replace(before,sets=after.sets,palette=after.palette))!=values(after))
+    result+=int(not same_values(replace(before,sets=after.sets,palette=after.palette),after))
     return result
 
 
@@ -447,14 +483,14 @@ def reconcile_points(target,source,before,after):
 def stage(doc,edit,baseline=None):
     if edit is None:return None
     actual=baseline or catalog(doc,edit.before);validate(edit,actual,doc.tags_root)
-    if values(actual)==values(edit.after):return Saved(actual,0)
+    if same_values(actual,edit.after):return Saved(actual,0)
     after=edit.after;groups=block(doc.tag.root(),'decorators')
     linked = linked_source(doc)
     resource = scratch = None
     if linked is not None:
         source, resource = linked
         stored = catalog(doc, actual, source=source.root())
-        if stored.present and values(stored) != values(actual):
+        if stored.present and not same_values(stored,actual):
             raise ValueError(LINKED)
         if not resource[0].is_relative_to(doc.tags_root):
             raise ValueError('Prepare a Resource Copy or merge the linked Decorators resource before saving to another tag folder.')

@@ -186,12 +186,20 @@ def collision(root, bsp, stamp):
     return tree
 
 
+def cluster_bindings(model):
+    # Opening a BSP records a validation stamp. Only these authored fields
+    # affect the BSP/cluster lookup or the acoustic preset it returns.
+    return {path: (record['checksum'], record['centroids'], record['default'], record['fields']['acoustics'])
+            for path, record in model['clusters'].items()}
+
+
 def rebuild(model, root, before=None):
     """Resolve against the Blender draft; never use stale loaded sector rows."""
     if 'acoustics' not in model: return
     if before and (model['acoustics'] == before.get('acoustics') and
                    model['references'][SECTORS] == before['references'][SECTORS] and
-                   model['clusters'] == before['clusters']): return
+                   model.get('acoustic_bsps') == before.get('acoustic_bsps') and
+                   cluster_bindings(model) == cluster_bindings(before)): return
     from . import scenario_cluster_reconcile as reconcile
     bindings = {}
     def locate(point):

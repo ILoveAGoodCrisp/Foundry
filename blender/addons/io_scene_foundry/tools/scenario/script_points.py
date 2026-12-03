@@ -2,10 +2,11 @@
 from dataclasses import asdict, replace
 from functools import lru_cache
 import json
-from math import remainder, tau
+from math import atan2, pi, remainder, tau
 from pathlib import Path
 
 import bpy
+from bpy.app.handlers import persistent
 from mathutils import Euler, Matrix, Vector
 
 from ...coordinate_system import CoordinateSystem
@@ -129,11 +130,21 @@ def sample(context, ob, point):
     cs = CoordinateSystem.from_scene(context.scene.nwo)
     axes = import_transform.rotation_matrix(context.scene.nwo).to_3x3()
     order = ob.get(FACING_ORDER, 'ZYX')
-    rotation = (axes.transposed() @ basis @ axes).to_euler(order, Euler((0., -before.facing[1], before.facing[0]), order))
-    if abs(rotation.x) > 1e-4:
-        raise ValueError(f'{ob.name}: script points store yaw and pitch; remove roll.')
-    position = tuple((axes.transposed() @ matrix.translation)*cs.to_world_scale)
+    orientation = axes.transposed() @ basis @ axes
+    rotation = orientation.to_euler(order, Euler((0., -before.facing[1], before.facing[0]), order))
     facing = (rotation.z, -rotation.y)
+    if abs(rotation.x) > 1e-4:
+        # At a vertical pitch Blender can return heading as roll. Recover
+        # the two stored angles and verify that they reproduce the full basis.
+        if order == 'XYZ':
+            facing = atan2(-orientation[0][1], orientation[1][1]), atan2(orientation[2][0], orientation[2][2])
+        elif order == 'ZYX':
+            facing = atan2(orientation[1][0], orientation[1][1]), atan2(-orientation[0][2], orientation[2][2])
+        restored = Euler((0., -facing[1], facing[0]), order).to_matrix()
+        if (abs(abs(facing[1]) - pi / 2) > 1e-4
+                or any(abs(a-b) > 1e-5 for row, expected in zip(orientation, restored) for a,b in zip(row, expected))):
+            raise ValueError(f'{ob.name}: script points store yaw and pitch; remove roll.')
+    position = tuple((axes.transposed() @ matrix.translation)*cs.to_world_scale)
     if navigation_edit.same_position(position, before.position):
         position = before.position
     if all(abs(remainder(a-b, tau)) < 1e-5 for a, b in zip(facing, before.facing)):
@@ -205,6 +216,13 @@ def edit_for(context, path, root):
     # interpret missing set metadata as a request to remove the saved sets.
     sets = desired.sets if draft.original_sets and desired.sets != saved.sets else None
     return tags.Edit(saved.revision, changes, sets) if changes or sets is not None else None
+
+
+def observed_catalog(scene, path, root):
+    draft = draft_for(scene)
+    if not draft or not draft.collection or (draft.source, draft.tags_root) != (str(path), str(root)):
+        return None
+    return _saved.get(draft.source) or baseline(draft)
 
 
 def live_edit(context, draft):
@@ -313,6 +331,9 @@ def load(context, path, root):
             frame_helper(draft, item.frame)
     for key, point in catalog.points.items():
         if not point.restriction: add_marker(context, groups[int(key.split(':')[0])], point)
+    from . import script_point_frames
+    if script_point_frames.offline(context):
+        script_point_frames.restore_saved(draft)
     context.view_layer.update()
     workspaces._visibility.clear()
     changed(context=context)
@@ -327,9 +348,40 @@ def add_collection(draft, index, name):
     return child
 
 
+def open_use(context, path, root, set_name, point_name):
+    """Select a named reference in the current draft without reloading edits."""
+    from . import script_point_editing
+
+    draft = draft_for(context.scene)
+    identity = str(path), str(root)
+    if not draft.collection or (draft.source, draft.tags_root) != identity:
+        if protects(context, path, root, reload=False):
+            raise ValueError('Save the script-point edits before opening another scenario.')
+        load(context, path, root)
+        draft = draft_for(context.scene)
+    catalog = script_point_editing.current(context, draft)
+    sets = [i for i, item in enumerate(catalog.sets) if item.name.casefold() == set_name.casefold()]
+    if len(sets) != 1:
+        raise ValueError('The script point set was renamed or removed in Blender. Inspect its current frame uses again.')
+    index, = sets
+    if point_name:
+        keys = [key for key, point in catalog.points.items() if key.startswith(f'{index}:')
+                and point.name.casefold() == point_name.casefold()]
+        if len(keys) != 1:
+            raise ValueError('The script point was renamed or removed in Blender. Inspect its current frame uses again.')
+        key, = keys
+    else:
+        key = f'{index}:0'
+    draft.active_set = str(index)
+    return next((ob for ob in draft.collection.all_objects if ob.get(ROW) == key), None)
+
+
 def frame_helper(draft, reference):
     for helper in draft.collection.objects:
         if helper.get(FRAME) == reference:
+            if (not helper.is_editable or helper.override_library or len(helper.users_scene) != 1
+                    or len(helper.users_collection) != 1):
+                raise ValueError('Use the script points’ original, local reference-frame helper.')
             return helper
     helper = bpy.data.objects.new(f'Reference Frame {reference}', None)
     helper[FRAME] = reference
@@ -337,6 +389,7 @@ def frame_helper(draft, reference):
     helper.hide_render = helper.hide_select = True
     helper.empty_display_size = 0.
     draft.collection.objects.link(helper)
+    helper.matrix_world = Matrix.Diagonal((0., 0., 0., 1.))
     return helper
 
 
@@ -432,12 +485,12 @@ def unique_name(name, names):
     return candidate
 
 
-def cursor_pose(context, bsp, frame=None):
+def cursor_pose(context, bsp, anchor_matrix=None):
     cs = CoordinateSystem.from_scene(context.scene.nwo)
     axes = import_transform.rotation_matrix(context.scene.nwo).to_3x3()
     position = context.scene.cursor.location
-    if frame is not None:
-        position = frame.matrix_world.inverted() @ position
+    if anchor_matrix is not None:
+        position = anchor_matrix.inverted() @ position
     return tags.validated(tags.Pose(tuple((axes.transposed() @ position)*cs.to_world_scale), (0., 0.), bsp),
                           len(json.loads(draft_for(context.scene).bsps)))
 
@@ -528,18 +581,27 @@ class NWO_OT_AddScriptPoint(bpy.types.Operator):
             item = entries[si]; pi = len(item['ids'])
             if pi >= tags.MAX_POINTS: raise ValueError('Reach supports at most 32 points per set.')
             reference = item['set']['frame']
-            parent = None
+            anchor_matrix = preview = None
             if reference >= 0:
                 from ..game_view_sapien_script_points import preview_ready
-                parent = next((helper for helper in draft.collection.objects if helper.get(FRAME) == reference), None)
-                if parent is None or not preview_ready(context, reference):
-                    raise ValueError('The reference frame must be visible in Sapien Live View to place a point at the cursor.')
+                from . import script_point_frames
+                if script_point_frames.offline(context):
+                    target = before.frames[reference]
+                    transform = script_point_frames.saved_poses(draft, (target,)).get(target)
+                    if transform is None:
+                        raise ValueError('The saved anchor pose is unavailable. Open Sapien Live View to place a point at the cursor.')
+                    anchor_matrix, preview = frame_matrix(context.scene, transform), (reference, transform)
+                else:
+                    parent = next((helper for helper in draft.collection.objects if helper.get(FRAME) == reference), None)
+                    if parent is None or not preview_ready(context, reference):
+                        raise ValueError('Wait for Sapien to resolve the reference frame before placing a point at the cursor.')
+                    anchor_matrix = parent.matrix_world
             name = unique_name(f'p{pi}', item['set']['names'])
-            pose = cursor_pose(context, item['set']['bsp'], parent)
+            pose = cursor_pose(context, item['set']['bsp'], anchor_matrix)
             item['set']['names'].append(name); item['poses'].append(asdict(pose))
             item['ids'].append(uuid4().hex); item['restrictions'].append('')
             item['references'].append(reference)
-            editing.commit(context, draft, before, editing.decode(json.dumps(entries), before), si)
+            editing.commit(context, draft, before, editing.decode(json.dumps(entries), before), si, frame_preview=preview)
         except (ValueError, RuntimeError) as exc:
             self.report({'ERROR'}, str(exc)); return {'CANCELLED'}
         return {'FINISHED'}
@@ -678,8 +740,12 @@ def draw(layout, context):
                 row.operator('nwo.edit_script_point_frame', text='Detach Frame', icon='UNLINKED').detach = True
     if point.reference >= 0:
         from ..game_view_sapien_script_points import preview_ready
+        from .script_point_frames import offline
         layout.label(text=f'Reference Frame {point.reference}', icon='LINKED')
-        if not preview_ready(context, point.reference):
+        if offline(context):
+            ready = ob.parent and abs(ob.parent.matrix_world.to_3x3().determinant()) > 1e-12
+            layout.label(text='Saved anchor pose' if ready else 'Saved anchor pose unavailable', icon='INFO')
+        elif not preview_ready(context, point.reference):
             layout.label(text='Live frame preview unavailable', icon='INFO')
         layout.prop(ob, 'location', text='Local Position')
     else:
@@ -701,13 +767,23 @@ classes = (NWO_OT_EditScriptPoint, NWO_OT_ScriptPointFrame, NWO_ScriptPointDraft
            NWO_OT_LoadScriptPoints, NWO_OT_RetryScriptPointSync, NWO_OT_CreateScriptPointSet, NWO_OT_AddScriptPoint)
 
 
+@persistent
+def restore_saved_frames(_):
+    from .script_point_frames import restore_saved
+    _saved.clear()
+    for scene in bpy.data.scenes:
+        restore_saved(draft_for(scene))
+
+
 def register():
     for cls in classes: bpy.utils.register_class(cls)
     bpy.types.Scene.nwo_script_point_draft = bpy.props.PointerProperty(type=NWO_ScriptPointDraft)
     bpy.types.Object.nwo_script_point = bpy.props.PointerProperty(type=NWO_ScriptPoint)
+    bpy.app.handlers.load_post.append(restore_saved_frames)
 
 
 def unregister():
+    bpy.app.handlers.load_post.remove(restore_saved_frames)
     del bpy.types.Object.nwo_script_point
     del bpy.types.Scene.nwo_script_point_draft
     for cls in reversed(classes): bpy.utils.unregister_class(cls)

@@ -1,5 +1,6 @@
 """Guarded flying-AI hint swaps, with native compilation on detached blocks."""
 from copy import copy
+from dataclasses import replace
 from pathlib import Path
 import struct
 
@@ -24,6 +25,55 @@ def flight_rows(doc):
     return result
 
 
+def route_shapes(catalog):
+    from .sapien_hint_state import persisted
+    return persisted(tags.values(replace(catalog, rows=tuple(replace(h, areas=()) for h in catalog.rows))))
+
+
+def source_layout(catalog):
+    return catalog.revision, catalog.areas, catalog.layout, catalog.flight_slots
+
+
+def saved_area_identities(layout, zone_ids):
+    occurrences = {}
+    result = {}
+    for zi, (zone_name, areas) in enumerate(layout):
+        for ai, (area_name, _) in enumerate(areas):
+            pair = zone_name, area_name
+            occurrence = occurrences.get(pair, 0)
+            occurrences[pair] = occurrence + 1
+            result[(*pair, occurrence)] = zone_ids[zi]['areas'][ai]
+    return result
+
+
+def active_area_identities(navigation):
+    result = []
+    for zone in navigation.live_ids:
+        if zone.get('active', True):
+            active = set(zone.get('active_areas', zone['areas']))
+            result.extend(uid for uid in zone['areas'] if uid in active)
+    return result
+
+
+def compact_volume_areas(rows, navigation):
+    """Generated avoidance assignments use retained live slots; tags use compact slots."""
+    zones = {zone['key']: i for i, zone in enumerate(navigation.file_ids)}
+    areas = {uid: (zi, ai) for zi, zone in enumerate(navigation.file_ids) for ai, uid in enumerate(zone['areas'])}
+    result = []
+    for count, zi, ai in rows:
+        if not 0 <= zi < len(navigation.live_ids):
+            result.append((count, -1, -1))
+            continue
+        zone = navigation.live_ids[zi]
+        if ai < 0:
+            result.append((count, zones.get(zone['key'], -1), -1))
+        elif ai < len(zone['areas']):
+            result.append((count, *areas.get(zone['areas'][ai], (-1, -1))))
+        else:
+            result.append((count, -1, -1))
+    return result
+
+
 class AirHints(Memory):
     def __init__(self, session, root, source):
         super().__init__(session); native.require_ready(self.process)
@@ -33,10 +83,12 @@ class AirHints(Memory):
         self.current = tags.catalog(self.document); self.accepted = self.prepared = None
         from .sapien_hint_state import Identities
         self.identities=Identities(self.current)
-        self.documents = {self.current.revision: self.document.tag.write_to_bytes()}
+        self.documents = {source_layout(self.current): self.document.tag.write_to_bytes()}
+        self.area_space = self.current.areas
         self.initial = True
         self.capture()
         self.flight_rows = flight_rows(self.document)
+        self.flight_by_identity = None
 
     def capture(self):
         groups, guards = self.block(self.root+0x404, 132, 1)
@@ -82,27 +134,122 @@ class AirHints(Memory):
             for node, row in zip(self.nodes[kind], rows): check(node, row)
         self.initial = False
 
-    def document_for(self, revision):
-        if revision not in self.documents:
+    def document_for(self, catalog):
+        space = source_layout(catalog)
+        if space not in self.documents:
             with read_only_tags(), ScenarioDocument(self.document.system_path, tags_root=self.document.tags_root, game='reach', must_exist=True) as doc:
-                if tags.catalog(doc).revision != revision: raise PendingEdit('Flying-AI hints changed on disk. Reload the editor.')
-                self.documents[revision] = doc.tag.write_to_bytes()
-        doc = copy(self.document); doc._tag = doc.api.TagFile.read_from_bytes(self.documents[revision]); return doc
+                actual = tags.catalog(doc)
+                if source_layout(actual) != space:
+                    raise PendingEdit('Flying-AI hints or their area references changed on disk. Reload the editor.')
+                self.documents[space] = doc.tag.write_to_bytes()
+        doc = copy(self.document); doc._tag = doc.api.TagFile.read_from_bytes(self.documents[space]); return doc
+
+    def area_headers(self):
+        zones, guards = self.block(self.root+0x3a4, 64, 65536)
+        navigation = getattr(self.session, 'sapien_authoring_state', {}).get('navigation')
+        if navigation and len(navigation.live_ids) != len(zones):
+            raise PendingEdit('Wait for the AI zone table to finish syncing.')
+        headers, occurrences = {}, {}
+        for zi, address in enumerate(zones):
+            identity = navigation.live_ids[zi] if navigation else None
+            if identity and not identity.get('active', True):
+                continue
+            name = self.process.read(address, 32)
+            guards.append((address, name))
+            areas, more = self.block(address+48, 168, 65536)
+            guards.extend(more)
+            if identity and len(identity['areas']) != len(areas):
+                raise PendingEdit('Wait for the AI area table to finish syncing.')
+            active = set(identity.get('active_areas', identity['areas'])) if identity else None
+            for ai, address in enumerate(areas):
+                if active is not None and identity['areas'][ai] not in active:
+                    continue
+                label = self.process.read(address, 32)
+                guards.append((address, label))
+                pair = name.split(b'\0')[0].decode(), label.split(b'\0')[0].decode()
+                index = occurrences.get(pair, 0)
+                occurrences[pair] = index + 1
+                headers[(*pair, index)] = address + 96
+        return headers, guards
+
+    def rebind_saved_areas(self, before):
+        from .sapien_hint_state import token
+        if route_shapes(self.current) != route_shapes(before):
+            raise PendingEdit('Finish syncing flight route changes before refreshing their saved AI areas.')
+        expected = flight_rows(self.document_for(before))
+        headers, _ = self.area_headers()
+        if headers.keys() != expected.keys():
+            raise PendingEdit('Wait for the saved AI area layout to finish syncing.')
+        for key, header in headers.items():
+            addresses, _ = self.block(header, 8, 10)
+            if tuple(self.process.read(at, 8) for at in addresses) != expected[key]:
+                raise PendingEdit('Flight-area references differ between Sapien and the saved area layout. Reload Live View.')
+        self.flight_rows = expected
+        self.identities.spaces[token(before)] = dict(zip((h.uid for h in before.rows), self.identities.keys, strict=True))
+        self.current = self.identities.current = before
+        self.area_space = before.areas
+        self.prepared = None
 
     def apply(self, edit, deadline):
         self.check()
         native.require_ready(self.process)
         if edit == self.accepted: return ''
         if self.initial: self.verify_initial(deadline)
+        if self.area_space != edit.before.areas:
+            from .sapien_hint_state import token
+            navigation = getattr(self.session, 'sapien_authoring_state', {}).get('navigation')
+            if navigation and self.flight_by_identity is not None and token(edit.before) in self.identities.spaces:
+                # Undo across Save can return to a known source whose current
+                # Blender projection differs from both disk and live area names.
+                self.document_for(edit.before)
+                self.area_space = edit.before.areas
+            else:
+                self.rebind_saved_areas(edit.before)
         planned,spline_map=self.identities.plan(edit.before,edit.after)
         from .sapien_hint_state import persisted
-        if persisted(tags.values(edit.after)) == persisted(tags.values(self.current)) and planned.keys==self.identities.keys:
+        if (edit.after.areas == self.current.areas
+                and persisted(tags.values(edit.after)) == persisted(tags.values(self.current)) and planned.keys==self.identities.keys):
             self.accepted = edit
             self.current=edit.after;self.identities=planned
             if self.prepared is not None:self.prepared=dict(self.prepared,values=tags.values(edit.after))
             return ''
-        doc = self.document_for(edit.before.revision)
-        try: tags.stage(doc, edit, preparing=True)
+        navigation = getattr(self.session, 'sapien_authoring_state', {}).get('navigation')
+        retired = navigation and any(not zone.get('active', True) or zone.get('active_areas', zone['areas']) != zone['areas']
+                                     for zone in navigation.live_ids)
+        if retired and (route_shapes(self.current) != route_shapes(edit.after) or planned.keys != self.identities.keys):
+            # Retired areas still own links to physical flight indices for Undo.
+            raise PendingEdit('Reopen the compact saved navigation before changing route geometry or order. Area assignments can still be edited.')
+        area_headers, zone_guards = self.area_headers()
+        live_areas = tuple(key[:2] for key in area_headers)
+        doc = self.document_for(edit.before)
+        stage_edit = edit
+        if edit.navigation:
+            if not navigation:
+                raise PendingEdit('Wait for the Blender navigation draft to finish syncing.')
+            try:
+                tags.project_document(doc, edit.navigation)
+                stage_edit = tags.after_navigation(doc, edit)
+            except (IndexError, ValueError) as exc:
+                raise PendingEdit(str(exc)) from exc
+        expected_rows = self.flight_rows
+        live_keys = None
+        if navigation:
+            if self.flight_by_identity is None:
+                ids = saved_area_identities(edit.before.layout, navigation.spaces[navigation.source_revision])
+                if ids.keys() != self.flight_rows.keys():
+                    raise PendingEdit('Wait for the original AI area assignments to finish syncing.')
+                self.flight_by_identity = {uid: self.flight_rows[key] for key, uid in ids.items()}
+            live_keys = dict(zip(area_headers, active_area_identities(navigation), strict=True))
+            expected_rows = {key: self.flight_by_identity.get(uid, ()) for key, uid in live_keys.items()}
+        if live_areas != stage_edit.before.areas:
+            # An assignment to a retained area can accompany unrelated new or
+            # renamed areas. Geometry compilation and moved references need the
+            # saved namespace. Empty new areas have no links to displace.
+            if (edit.navigation or not navigation or tuple(h.uid for h in edit.before.rows) != tuple(h.uid for h in edit.after.rows)
+                    or route_shapes(edit.before) != route_shapes(edit.after)
+                    or any(rows and key not in area_headers for key, rows in self.flight_rows.items())):
+                raise PendingEdit('Save the AI zone and area changes before editing flight routes.')
+        try: tags.stage(doc, stage_edit, preparing=True)
         except ValueError as exc: raise PendingEdit(str(exc)) from exc
         for address, expected in self.guards:
             if self.process.read(address, len(expected)) != expected: raise PendingEdit('Flying-AI hints changed in Sapien. Reload before editing.')
@@ -147,16 +294,8 @@ class AirHints(Memory):
                 compiled[kind] = [tree.read(self, a, definition, []) for a in addresses]
             # Explicit area assignments are remapped in the same transaction
             # as flight indices. Do not replace zones or their firing points.
-            zones, zone_guards = self.block(self.root+0x3a4, 64, 65536)
-            area_headers = {}; occurrences = {}; next_flights = {}
-            for zi, z in enumerate(zones):
-                zone_name = self.process.read(z,32); zone_guards.append((z,zone_name))
-                areas, more = self.block(z+48, 168, 65536); zone_guards.extend(more)
-                for ai, a in enumerate(areas):
-                    area_name = self.process.read(a,32); zone_guards.append((a,area_name))
-                    key=(zone_name.split(b'\0')[0].decode('utf-8'),area_name.split(b'\0')[0].decode('utf-8'))
-                    index = occurrences.get(key, 0); occurrences[key] = index + 1
-                    area_headers[(*key, index)] = a+96
+            occurrences = {key[:2] for key in area_headers}
+            next_flights = {}
             flights = [h for h in edit.after.rows if h.kind=='FLIGHT']
             if any(pair not in occurrences for h in flights for pair in h.areas): raise PendingEdit('An assigned AI area was renamed or deleted. Update flight assignments.')
             desired_refs = flight_rows(doc)
@@ -165,7 +304,7 @@ class AirHints(Memory):
                 rows = desired_refs.get(key, ())
                 addresses, more = self.block(header, 8, 10); zone_guards.extend(more)
                 current = tuple(self.process.read(a, 8) for a in addresses)
-                if current != self.flight_rows.get(key, ()):
+                if current != expected_rows.get(key, ()):
                     raise PendingEdit('Flight-area assignments changed outside this editor. Reload navigation.')
                 next_flights[key] = tuple(rows)
                 if rows == current: continue
@@ -192,11 +331,15 @@ class AirHints(Memory):
             self.check()
             self.guards = []; self.capture()
             self.flight_rows = next_flights
-            self.prepared = dict(values=tags.values(edit.after),
+            if live_keys is not None:
+                self.flight_by_identity.update((uid, next_flights[key]) for key, uid in live_keys.items())
+            self.prepared = dict(values=tags.values(edit.after), area_layout=live_areas,
                 volumes=[struct.unpack_from('<3h', n.raw, 38) for n in compiled['AVOIDANCE']],
                 splines=[(tuple(struct.unpack_from('<f', p.raw, 28)[0] for p in n.children[('control points',)]),
                           tuple((struct.unpack_from('<h', p.raw)[0], struct.unpack_from('<3f', p.raw, 4), struct.unpack_from('<3f', p.raw, 16))
                                 for p in n.children[('volume intersect points',)])) for n in compiled['SPLINE']])
+            if retired:
+                self.prepared['volumes'] = compact_volume_areas(self.prepared['volumes'], navigation)
             state = getattr(self.session, 'sapien_authoring_state', {})
             objectives = state.get('objectives')
             if objectives: objectives.rebind(); objectives.tree.capture()

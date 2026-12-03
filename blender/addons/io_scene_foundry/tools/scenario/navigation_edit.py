@@ -617,6 +617,13 @@ def place_point(context, draft, position, normal, heading, *, generated=False, s
     return ob
 
 
+def cursor_anchor(context, draft):
+    ob = context.active_object
+    if (ob and ob.parent and FRAME in ob.parent and draft.collection.objects.get(ob.name) == ob
+            and draft.collection.objects.get(ob.parent.name) == ob.parent):
+        return ob.parent
+
+
 class NWO_OT_PlaceAINavigationPoint(bpy.types.Operator):
     bl_idname = 'nwo.place_ai_navigation_point'
     bl_label = 'Place Firing Point'
@@ -628,18 +635,20 @@ class NWO_OT_PlaceAINavigationPoint(bpy.types.Operator):
     @classmethod
     def description(cls, context, properties):
         if properties.from_cursor:
-            return 'Place a firing point at the 3D cursor using Sapien’s active navigation'
+            return 'Snap the 3D cursor to a walkable floor. Offline, select an attached marker to use its model node'
         return cls.bl_description
 
     @classmethod
     def poll(cls, context):
         from .navigation_frames import controller
+        from .script_point_frames import offline
         draft = active_editor(context)
-        return bool(draft and (can_place_on_world(draft) or controller(context, draft)))
+        return bool(draft and (can_place_on_world(draft) or controller(context, draft)
+                               or offline(context) and (cursor_anchor(context, draft) or can_place_on_world(draft, allow_mixed=True))))
 
     def invoke(self, context, _event):
         from .. import game_view, game_view_placement
-        from . import navigation_frames, workspaces
+        from . import navigation_frames, script_point_frames, workspaces
         self.area = workspaces.main_view(context.screen)
         if self.area is None:
             return {'CANCELLED'}
@@ -652,6 +661,7 @@ class NWO_OT_PlaceAINavigationPoint(bpy.types.Operator):
         self.view = self.future = self.timer = None
         self.sapien = None
         self.verifying = False
+        self.saved_cursor = self.from_cursor and script_point_frames.offline(context)
         view = game_view._live
         if view is not None and view.window == self.window and view.area == self.area:
             self.sapien = navigation_frames.controller(context, draft)
@@ -672,7 +682,10 @@ class NWO_OT_PlaceAINavigationPoint(bpy.types.Operator):
                 return {'CANCELLED'}
             self.view = view
             self.token = view.map, view.connections
-        if (self.from_cursor or not can_place_on_world(draft)) and self.sapien is None:
+        if self.saved_cursor and not cursor_anchor(context, draft) and not can_place_on_world(draft, allow_mixed=True):
+            self.report({'WARNING'}, 'Select an attached area marker to place on its saved model node.')
+            return {'CANCELLED'}
+        if not self.saved_cursor and (self.from_cursor or not can_place_on_world(draft)) and self.sapien is None:
             self.report({'WARNING'}, 'Open this scenario in Sapien Live View to place a moving firing point.')
             return {'CANCELLED'}
         if self.view:
@@ -683,7 +696,11 @@ class NWO_OT_PlaceAINavigationPoint(bpy.types.Operator):
                     coordinates = CoordinateSystem.from_scene(context.scene.nwo)
                     axes = axis_rotation(coordinates.to_halo_rotation).to_3x3()
                     self.heading = self.view_heading(context, axes)
-                    self.query(draft, (axes @ context.scene.cursor.location) * coordinates.to_world_scale)
+                    position = (axes @ context.scene.cursor.location) * coordinates.to_world_scale
+                    if self.saved_cursor:
+                        self.query_saved(context, draft, position)
+                    else:
+                        self.query(draft, position)
                 self.timer = context.window_manager.event_timer_add(.04, window=self.window)
                 context.workspace.status_text_set('Checking the firing point surface · Esc to cancel')
             except (ValueError, RuntimeError, OSError, ReferenceError) as exc:
@@ -716,11 +733,36 @@ class NWO_OT_PlaceAINavigationPoint(bpy.types.Operator):
         self.verifying = True
         self.started = time.monotonic()
 
+    def query_saved(self, context, draft, position):
+        from . import ai_frame_preview, saved_floor, save_history
+        parent = cursor_anchor(context, draft)
+        self.saved_parent = parent.session_uid if parent else None
+        frame = None
+        if parent:
+            record = parent.get(FRAME_RECORD) or preview_frame_records(draft).get(str(parent[FRAME]))
+            if not record:
+                raise ValueError('The selected marker’s reference frame is unresolved.')
+            frame = tags.frames.Frame.decode(bytes.fromhex(record))
+        path = Path(draft.source)
+        self.saved_stamp = ai_frame_preview.source_stamp(context.scene, path)
+        self.request = draft.baseline, draft.changes
+        self.future = saved_floor.submit(saved_floor.cursor_placement, path, Path(draft.tags_root),
+            save_history.floor_reads(context.scene, path), frame, tuple(position), self.heading, display_data(draft.baseline)['bsp'],
+            ai_frame_preview.pose_overrides(context.scene, path, Path(draft.tags_root), (frame,)) if frame is not None else None)
+        self.verifying = True
+        self.started = time.monotonic()
+
     def apply_query(self, context, draft):
         from ..game_view_sapien_navigation import changed
         from .navigation_frames import controller, index_for, frame_choices
         if controller(context, draft) is not self.sapien or self.request != (draft.baseline, draft.changes):
             raise ValueError('The area edit changed during surface verification.')
+        if self.saved_cursor:
+            from . import ai_frame_preview, script_point_frames
+            parent = cursor_anchor(context, draft)
+            if (not script_point_frames.offline(context) or self.saved_parent != (parent.session_uid if parent else None)
+                    or self.saved_stamp != ai_frame_preview.source_stamp(context.scene, Path(draft.source))):
+                raise ValueError('The selected frame or scenario changed. Place the point again.')
         hit = self.future.result()
         if hit is None:
             raise ValueError('Choose a walkable surface with a verified navigation sector.')
@@ -797,7 +839,7 @@ class NWO_OT_PlaceAINavigationPoint(bpy.types.Operator):
                         place_point(context, draft, tuple(map(float, hit.position)), Vector(hit.normal), self.heading)
                         self.finish(context)
                         return {'FINISHED'}
-                    if time.monotonic() - self.started > (8 if self.verifying else 5):
+                    if not self.saved_cursor and time.monotonic() - self.started > (8 if self.verifying else 5):
                         raise ValueError('The game surface query timed out.')
             return {'RUNNING_MODAL'} if self.future is not None else {'PASS_THROUGH'}
         except (ValueError, RuntimeError, OSError, ReferenceError) as exc:
@@ -807,6 +849,58 @@ class NWO_OT_PlaceAINavigationPoint(bpy.types.Operator):
 
     def cancel(self, context):
         self.finish(context)
+
+
+class NWO_OT_CopyFiringPointSettings(bpy.types.Operator):
+    bl_idname = 'nwo.copy_firing_point_settings'
+    bl_label = 'Copy Firing Point Settings'
+    bl_description = 'Copy settings from the active firing point to other selected points in this area, preserving their placement and ground bindings'
+    bl_options = {'UNDO'}
+
+    settings: bpy.props.EnumProperty(items=(
+        ('ALL', 'Cover and Posture', 'Copy cover and posture flags'),
+        ('COVER', 'Cover Only', 'Copy cover flags'),
+        ('POSTURE', 'Posture Only', 'Copy posture flags')))
+
+    @classmethod
+    def poll(cls, context):
+        draft = active_editor(context)
+        ob = context.active_object
+        return bool(draft and ob and ob.type == 'EMPTY' and is_firing_point(ob.get(ROW))
+                    and ob.name in draft.collection.objects and ob.select_get())
+
+    def execute(self, context):
+        draft = active_editor(context)
+        source = context.active_object
+        targets = [ob for ob in context.selected_objects if ob != source and ob.type == 'EMPTY'
+                   and ob.name in draft.collection.objects and is_firing_point(ob.get(ROW))]
+        if not targets:
+            self.report({'INFO'}, 'Select another firing point in the area, with the source point active.')
+            return {'CANCELLED'}
+        for ob in targets:
+            if (ob.library or ob.override_library or ob.constraints or ob.animation_data
+                    or len(ob.users_collection) != 1 or len(ob.users_scene) != 1):
+                self.report({'ERROR'}, f'{ob.name} must be a local, unshared firing point without constraints or animation.')
+                return {'CANCELLED'}
+        fields = []
+        if self.settings in {'COVER', 'ALL'}:
+            fields.extend(name for name in tags.POINT_FLAGS if name != 'ground point')
+        if self.settings in {'POSTURE', 'ALL'}:
+            fields.extend(tags.POSTURES)
+        values = {prop_name(name): getattr(source.nwo_navigation_point, prop_name(name)) for name in fields}
+        count = 0
+        for ob in targets:
+            props = ob.nwo_navigation_point
+            changes = {name: value for name, value in values.items() if getattr(props, name) != value}
+            for name, value in changes.items():
+                setattr(props, name, value)
+            if changes:
+                count += 1
+        if not count:
+            self.report({'INFO'}, 'Selected firing points already have these settings.')
+            return {'CANCELLED'}
+        self.report({'INFO'}, f'Updated {count} firing point{"s" if count != 1 else ""}.')
+        return {'FINISHED'}
 
 
 class NWO_OT_DeleteAINavigationPoints(bpy.types.Operator):
@@ -900,7 +994,7 @@ def place_outline(ob, collection, coordinates, positions, reference, record=None
 
 
 def open_area(context, key, baseline):
-    from . import navigation_outline
+    from . import navigation_frames, navigation_outline, script_point_frames
     draft = draft_for(context.scene)
     if draft.collection and draft.collection.users > 2:
         raise ValueError('Use a single scene for this AI area edit collection.')
@@ -952,6 +1046,8 @@ def open_area(context, key, baseline):
         if index not in change.get('removed', ()):
             record = snapshot['frames'].get(str(point.get('reference', -1)))
             objects.append(point_object(collection, coordinates, index, point, marker_size, record))
+    if script_point_frames.offline(context):
+        navigation_frames.restore_saved(context, draft)
     if first := next((ob for ob in objects if not ob.hide_get()), None):
         select_object(context, first)
 
@@ -1237,13 +1333,18 @@ def draw(layout, context, catalog):
         row = box.row(align=True)
         row.operator('nwo.finish_ai_navigation_area', icon='CHECKMARK')
         row.operator('nwo.finish_ai_navigation_area', text='', icon='X').discard = True
-        from . import navigation_frames
+        from . import navigation_frames, script_point_frames
         placement = box.row(align=True)
         placement.operator_context = 'INVOKE_DEFAULT'
-        placement.operator('nwo.place_ai_navigation_point', icon='ADD')
+        connected = navigation_frames.controller(context, draft) is not None
+        pick = placement.row(align=True)
+        pick.enabled = connected or can_place_on_world(draft)
+        pick.operator('nwo.place_ai_navigation_point', icon='ADD')
         cursor = placement.row(align=True)
-        cursor.enabled = navigation_frames.controller(context, draft) is not None
-        cursor.operator('nwo.place_ai_navigation_point', text='At Cursor', icon='PIVOT_CURSOR').from_cursor = True
+        parent = cursor_anchor(context, draft)
+        cursor.enabled = connected or script_point_frames.offline(context) and (parent is not None or can_place_on_world(draft, allow_mixed=True))
+        label = 'At Cursor on Node' if parent and not connected else 'At Cursor'
+        cursor.operator('nwo.place_ai_navigation_point', text=label, icon='PIVOT_CURSOR').from_cursor = True
         deletion = box.row(align=True)
         deletion.operator('nwo.delete_ai_navigation_points', icon='TRASH')
         deletion.operator_menu_enum('nwo.clear_ai_navigation_points', 'kind', text='', icon='DOWNARROW_HLT')
@@ -1253,8 +1354,7 @@ def draw(layout, context, catalog):
         box.operator('nwo.generate_ai_firing_points', text=label, icon='PARTICLES')
         navigation_frames.draw(box, context)
         ob = context.active_object
-        if (ob and ob.type == 'EMPTY' and draft.collection and ob.name in draft.collection.objects and ob.get(ROW)
-                and navigation_outline.ordinal(ob.get(ROW)) is None):
+        if ob and ob.type == 'EMPTY' and draft.collection and ob.name in draft.collection.objects and is_firing_point(ob.get(ROW)):
             point = layout.box()
             point.label(text=ob.name, icon='EMPTY_AXIS')
             if ob.rotation_mode == 'XYZ':
@@ -1274,6 +1374,7 @@ def draw(layout, context, catalog):
                         row.prop(ob.nwo_navigation_point, prop_name(name))
                     else:
                         grid.prop(ob.nwo_navigation_point, prop_name(name))
+            point.operator_menu_enum('nwo.copy_firing_point_settings', 'settings', text='Copy to Selected', icon='COPYDOWN')
     elif not area:
         layout.label(text='Choose an area to edit its outline and firing points.')
     if changes:
@@ -1282,7 +1383,7 @@ def draw(layout, context, catalog):
 
 classes = (NWO_AINavigationPoint, NWO_AINavigationDraft, NWO_OT_EditAINavigationArea,
            NWO_OT_FinishAINavigationArea, NWO_OT_ToggleAIGiantsZone, NWO_OT_ApplyAIGenerationPreset,
-           NWO_OT_PlaceAINavigationPoint, NWO_OT_DeleteAINavigationPoints, NWO_OT_ClearAINavigationPoints,
+           NWO_OT_PlaceAINavigationPoint, NWO_OT_CopyFiringPointSettings, NWO_OT_DeleteAINavigationPoints, NWO_OT_ClearAINavigationPoints,
            NWO_OT_RetryAINavigationSync)
 
 
@@ -1294,14 +1395,16 @@ def register():
     from . import navigation_authoring, navigation_outline
     navigation_authoring.register()
     navigation_outline.register()
-    from .navigation_frames import NWO_OT_AINavigationFrame
+    from .navigation_frames import NWO_OT_AINavigationFrame, restore_loaded_frames
     bpy.utils.register_class(NWO_OT_AINavigationFrame)
+    bpy.app.handlers.load_post.append(restore_loaded_frames)
 
 
 def unregister():
     from . import navigation_outline
     navigation_outline.unregister()
-    from .navigation_frames import NWO_OT_AINavigationFrame
+    from .navigation_frames import NWO_OT_AINavigationFrame, restore_loaded_frames
+    bpy.app.handlers.load_post.remove(restore_loaded_frames)
     bpy.utils.unregister_class(NWO_OT_AINavigationFrame)
     from . import navigation_authoring
     navigation_authoring.unregister()

@@ -9,13 +9,15 @@ import bpy
 from ...tags import scenario_devices as tags
 from ...tags.backend import read_only_tags
 from ...tags.scenario import ScenarioDocument
+from ...tags.scenario_markers import editor_folder_table, folder_chain, folder_options
 from ...tags.scenario_objects import object_fields
 from ..game_view_sapien_objects import changed
 
 
 def rows(draft):
     return [dict(key=r.key, native=r.native, name=r.name, initial=r.initial,
-                 flags=(r.flags & ~1) | int(r.once), folder=r.folder, deleted=r.deleted) for r in draft.groups]
+                 flags=(r.flags & ~1) | int(r.once), folder=r.folder, deleted=r.deleted,
+                 **({'folder_path': r.folder_path} if r.folder_path else {})) for r in draft.groups]
 
 
 def matching(scene, path):
@@ -39,6 +41,7 @@ def load_snapshot(draft, path, root, data, revision):
     for row in data:
         item = draft.groups.add()
         for name in ('key','native','name','initial','flags','folder','deleted'): setattr(item, name, row[name])
+        item.folder_path = row.get('folder_path', '')
         item.once = bool(row['flags'] & 1)
     draft.source, draft.root = str(path), str(root)
     draft.revision, draft.baseline = revision, tags.encode(data)
@@ -66,22 +69,54 @@ def accept(scene, path, saved):
     return restore
 
 
-def members(context):
-    from .object_edits import markers
-    from . import lights
-    from ...game.object_transform import key
+def members(context, channel='BOTH', selection=None):
+    from . import lights, placement_tools
+    from .object_collections import source_key
     draft = context.scene.nwo_device_groups
-    source = Path(draft.source).relative_to(Path(draft.root)).as_posix()
-    for ob in markers(context.scene):
-        if key(ob.nwo.scenario_object_source_scenario) != key(source): continue
+    source = source_key(Path(draft.source).relative_to(Path(draft.root)))
+    for ob in context.scene.objects if selection is None else selection:
+        if not placement_tools.matches(ob, source):
+            continue
         for field in object_fields('reach', ob.nwo.scenario_object_type):
-            if field.index_block == 'device groups': yield ob, ob.nwo, field.property_name()
+            if field.index_block == 'device groups' and (channel == 'BOTH' or field.path[-1] == channel + ' group'):
+                yield ob, ob.nwo, field.property_name()
     light_draft = lights.draft_for(context.scene)
     if light_draft and light_draft.collection and Path(light_draft.source) == Path(draft.source):
-        for ob in light_draft.collection.all_objects:
-            if lights.ROW in ob:
+        lights_in_draft = light_draft.collection.all_objects
+        for ob in lights_in_draft if selection is None else selection:
+            if lights.ROW in ob and (selection is None or ob.name in lights_in_draft):
                 for field in lights.tags.DEVICE_LINKS:
-                    yield ob, ob.nwo_scenario_light, field
+                    if channel == 'BOTH' or field == channel + '_group':
+                        yield ob, ob.nwo_scenario_light, field
+
+
+def set_membership(links, target):
+    changes = [(ob, props, field, old) for ob, props, field in links if (old := getattr(props, field)) != target]
+    for ob, props, field, _ in changes:
+        if ob.library or ob.override_library or len(ob.users_scene) > 1 or props.is_property_readonly(field):
+            raise ValueError(f'{ob.name} must be editable and belong to this scene alone to change its device group.')
+    applied = []
+    try:
+        for change in changes:
+            _, props, field, _ = change
+            setattr(props, field, target)
+            applied.append(change)
+    except (RuntimeError, TypeError, ValueError):
+        for _, props, field, value in reversed(applied):
+            setattr(props, field, value)
+        raise
+    return len(changes)
+
+
+def copy_name(label, names):
+    stem = label if label.isascii() and not any(c in label for c in '\0\r\n"') else 'device_group'
+    serial = 1
+    while True:
+        suffix = '_copy' if serial == 1 else f'_copy_{serial}'
+        name = stem[:31 - len(suffix)] + suffix
+        if name.casefold() not in names:
+            return name
+        serial += 1
 
 
 class NWO_DeviceGroup(bpy.types.PropertyGroup):
@@ -92,6 +127,7 @@ class NWO_DeviceGroup(bpy.types.PropertyGroup):
     flags: bpy.props.IntProperty()
     once: bpy.props.BoolProperty(name='Can Change Only Once', update=changed)
     folder: bpy.props.IntProperty(default=-1)
+    folder_path: bpy.props.StringProperty(options={'HIDDEN'})
     deleted: bpy.props.BoolProperty(update=changed)
 
 
@@ -102,6 +138,10 @@ class NWO_DeviceGroupDraft(bpy.types.PropertyGroup):
     baseline: bpy.props.StringProperty()
     groups: bpy.props.CollectionProperty(type=NWO_DeviceGroup)
     active: bpy.props.IntProperty()
+    channel: bpy.props.EnumProperty(name='Membership', items=(
+        ('BOTH', 'Power & Position', 'Work with both group assignments'),
+        ('power', 'Power', 'Work with power group assignments'),
+        ('position', 'Position', 'Work with position group assignments')))
 
 
 class NWO_UL_DeviceGroups(bpy.types.UIList):
@@ -131,36 +171,69 @@ class NWO_OT_EditDeviceGroups(bpy.types.Operator):
     bl_idname = 'nwo.edit_device_groups'
     bl_label = 'Edit Device Groups'
     bl_options = {'REGISTER', 'UNDO'}
-    action: bpy.props.EnumProperty(items=[('ADD','Add Group',''),('DELETE','Delete Group',''),('SELECT','Select Members','')])
+    action: bpy.props.EnumProperty(items=[
+        ('ADD', 'Add Group', ''), ('DELETE', 'Delete Group', ''), ('SELECT', 'Select Members', ''),
+        ('DUPLICATE', 'Duplicate Group', 'Copy the group defaults into a new group'),
+        ('ASSIGN', 'Assign Selection', 'Set the selected devices and lights to this group'),
+        ('REMOVE', 'Remove Selection', 'Clear matching assignments to this group on selected devices and lights')])
 
     def execute(self, context):
         draft = context.scene.nwo_device_groups
         if not draft.source: return {'CANCELLED'}
-        if self.action == 'ADD':
+        index = draft.active
+        if self.action != 'ADD' and (not 0 <= index < len(draft.groups) or draft.groups[index].deleted):
+            return {'CANCELLED'}
+        if self.action in {'ADD', 'DUPLICATE'}:
             if len(draft.groups) >= 128:
                 self.report({'ERROR'}, 'All 128 device-group slots are in use, including reserved deleted slots'); return {'CANCELLED'}
             names = {r.name.casefold() for r in draft.groups if not r.deleted}
-            index = 1
-            while f'device_group_{index}' in names: index += 1
-            row = draft.groups.add(); row.key = uuid4().hex; row.name = f'device_group_{index}'
+            row = draft.groups.add()
+            row.key = uuid4().hex
+            if self.action == 'DUPLICATE':
+                original = draft.groups[index]
+                row.name = copy_name(original.name, names)
+                row.initial, row.flags, row.once, row.folder = original.initial, original.flags, original.once, original.folder
+                row.folder_path = original.folder_path
+            else:
+                serial = 1
+                while f'device_group_{serial}' in names: serial += 1
+                row.name = f'device_group_{serial}'
             draft.active = len(draft.groups)-1
-        elif not 0 <= draft.active < len(draft.groups) or draft.groups[draft.active].deleted:
-            return {'CANCELLED'}
         elif self.action == 'DELETE':
-            draft.groups[draft.active].deleted = True
-            count = 0
-            for _, props, field in members(context):
-                if getattr(props, field) == draft.active:
-                    setattr(props, field, -1); count += 1
+            assigned = (link for link in members(context) if getattr(link[1], link[2]) == index)
+            try:
+                count = set_membership(assigned, -1)
+            except (ValueError, TypeError, RuntimeError) as exc:
+                self.report({'ERROR'}, str(exc))
+                return {'CANCELLED'}
+            draft.groups[index].deleted = True
             draft.active = next((i for i, r in enumerate(draft.groups) if not r.deleted), 0)
             self.report({'INFO'}, f'Deleted group and cleared {count} Blender assignments; tag references are cleared on sync/save')
-        else:
+        elif self.action == 'SELECT':
+            selectable = set(context.selectable_objects)
+            selected = {ob for ob, props, field in members(context, draft.channel)
+                        if ob in selectable and getattr(props, field) == index}
+            if not selected:
+                self.report({'INFO'}, 'No visible members for this assignment.')
+                return {'CANCELLED'}
             for ob in context.selected_objects: ob.select_set(False)
-            selected = {ob for ob, props, field in members(context) if getattr(props, field) == draft.active
-                        and ob.name in context.view_layer.objects and ob.visible_get()}
             for ob in selected:
-                if ob.name in context.view_layer.objects: ob.select_set(True)
-            if selected: context.view_layer.objects.active = next(iter(selected))
+                ob.select_set(True)
+            context.view_layer.objects.active = min(selected, key=lambda ob: ob.name)
+            return {'FINISHED'}
+        else:
+            links = members(context, draft.channel, set(context.selected_objects))
+            clearing = self.action == 'REMOVE'
+            try:
+                count = set_membership((link for link in links if not clearing or getattr(link[1], link[2]) == index),
+                                       -1 if clearing else index)
+            except (ValueError, TypeError, RuntimeError) as exc:
+                self.report({'ERROR'}, str(exc))
+                return {'CANCELLED'}
+            if not count:
+                self.report({'INFO'}, 'No matching assignments to change on the selected devices or lights.')
+                return {'CANCELLED'}
+            self.report({'INFO'}, f'Updated {count} device group assignments.')
         changed()
         return {'FINISHED'}
 
@@ -179,30 +252,73 @@ class NWO_OT_AssignDeviceGroup(bpy.types.Operator):
         return _items
     group: bpy.props.EnumProperty(name='Group', items=items)
     def invoke(self, context, event):
+        draft = context.scene.nwo_device_groups
+        self.assignment_context = (draft.source, context.object.session_uid if context.object else None,
+                                   tuple(row.key for row in draft.groups))
         context.window_manager.invoke_search_popup(self); return {'RUNNING_MODAL'}
     def execute(self, context):
-        from . import lights
-        from ...game.object_transform import key
         ob = context.object
         draft = context.scene.nwo_device_groups
         if not ob or not draft.source:
             return {'CANCELLED'}
-        if lights.ROW in ob:
-            light_draft = lights.draft_for(context.scene)
-            if (self.field not in lights.tags.DEVICE_LINKS or not light_draft or not light_draft.collection
-                    or Path(light_draft.source) != Path(draft.source) or ob.name not in light_draft.collection.all_objects):
-                return {'CANCELLED'}
-            props = ob.nwo_scenario_light
-        else:
-            valid = {field.property_name() for field in object_fields('reach', ob.nwo.scenario_object_type)
-                     if field.index_block == 'device groups'}
-            source = Path(draft.source).relative_to(Path(draft.root)).as_posix()
-            if self.field not in valid or key(ob.nwo.scenario_object_source_scenario) != key(source):
-                return {'CANCELLED'}
-            props = ob.nwo
+        if (hasattr(self, 'assignment_context') and self.assignment_context !=
+                (draft.source, ob.session_uid, tuple(row.key for row in draft.groups))):
+            self.report({'ERROR'}, 'The placement or device groups changed. Choose the assignment again.')
+            return {'CANCELLED'}
         index = int(self.group); groups = draft.groups
         if index != -1 and (not 0 <= index < len(groups) or groups[index].deleted): return {'CANCELLED'}
-        setattr(props, self.field, index)
+        links = [link for link in members(context, selection=(ob,)) if link[2] == self.field]
+        if not links:
+            return {'CANCELLED'}
+        try:
+            set_membership(links, index)
+        except (ValueError, TypeError, RuntimeError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+class NWO_OT_DeviceGroupFolder(bpy.types.Operator):
+    bl_idname = 'nwo.device_group_editor_folder'
+    bl_label = 'Choose Device Group Editor Folder'
+    bl_options = {'UNDO'}
+    bl_property = 'folder'
+
+    def items(self, context):
+        return folder_options(getattr(self, 'folders', ()))
+
+    folder: bpy.props.EnumProperty(name='Editor Folder', items=items, options={'SKIP_SAVE'})
+
+    def invoke(self, context, event):
+        draft = context.scene.nwo_device_groups
+        if not draft.source or not 0 <= draft.active < len(draft.groups) or draft.groups[draft.active].deleted:
+            return {'CANCELLED'}
+        try:
+            with read_only_tags(), ScenarioDocument(draft.source, tags_root=draft.root, game='reach', must_exist=True) as doc:
+                self.folders = editor_folder_table(doc)
+        except (ValueError, RuntimeError, OSError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        self.owner = draft.source, draft.groups[draft.active].key
+        context.window_manager.invoke_search_popup(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        draft = context.scene.nwo_device_groups
+        if not 0 <= draft.active < len(draft.groups):
+            return {'CANCELLED'}
+        group = draft.groups[draft.active]
+        if group.deleted or getattr(self, 'owner', None) != (draft.source, group.key):
+            self.report({'ERROR'}, 'The selected device group changed. Choose its editor folder again.')
+            return {'CANCELLED'}
+        try:
+            slot = int(self.folder)
+            path = tags.encode(folder_chain(self.folders, slot)) if slot != -1 else ''
+        except ValueError as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        group.folder, group.folder_path = slot, path
+        changed()
         return {'FINISHED'}
 
 
@@ -210,8 +326,24 @@ class NWO_OT_PreviewDeviceGroup(bpy.types.Operator):
     bl_idname = 'nwo.preview_device_group'
     bl_label = 'Preview Device Group'
     bl_description = 'Set a temporary live group value without changing its saved initial value'
-    value: bpy.props.FloatProperty(min=0, max=1)
-    reset: bpy.props.BoolProperty(default=False)
+    value: bpy.props.FloatProperty(name='Preview Value', min=0, max=1, options={'SKIP_SAVE'})
+    reset: bpy.props.BoolProperty(default=False, options={'SKIP_SAVE'})
+    custom: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    def invoke(self, context, event):
+        if not self.custom:
+            return self.execute(context)
+        draft = context.scene.nwo_device_groups
+        if not 0 <= draft.active < len(draft.groups) or draft.groups[draft.active].deleted:
+            return {'CANCELLED'}
+        row = draft.groups[draft.active]
+        self.group_identity = draft.source, row.key
+        self.value = row.initial
+        return context.window_manager.invoke_props_dialog(self, title='Preview Device Group', confirm_text='Apply')
+
+    def draw(self, context):
+        self.layout.prop(self, 'value', slider=True)
+
     def execute(self, context):
         from .object_authoring import controller
         from ...game import remote_device
@@ -220,6 +352,9 @@ class NWO_OT_PreviewDeviceGroup(bpy.types.Operator):
             self.report({'ERROR'}, 'Wait for device-group edits to sync before previewing'); return {'CANCELLED'}
         if not 0 <= draft.active < len(draft.groups): return {'CANCELLED'}
         row = draft.groups[draft.active]
+        if self.custom and getattr(self, 'group_identity', None) != (draft.source, row.key):
+            self.report({'ERROR'}, 'The selected device group changed. Open its preview again.')
+            return {'CANCELLED'}
         writer = c.state.get('placements')
         if row.deleted or not writer or row.key not in writer.devices.values:
             self.report({'ERROR'}, 'Sync this device group before previewing'); return {'CANCELLED'}
@@ -241,9 +376,9 @@ def draw_assignment(layout, context, nwo, field):
     draft = context.scene.nwo_device_groups
     ob = context.object
     if not draft.source or not ob: return False
-    source = Path(draft.source).relative_to(Path(draft.root)).as_posix()
-    from ...game.object_transform import key
-    if key(nwo.scenario_object_source_scenario) != key(source): return False
+    from . import placement_tools
+    from .object_collections import source_key
+    if not placement_tools.matches(ob, source_key(Path(draft.source).relative_to(draft.root))): return False
     name = field.property_name()
     draw_group_picker(layout, draft, getattr(nwo, name), field.path[-1].title(), name)
     return True
@@ -253,7 +388,9 @@ def draw_group_picker(layout, draft, index, label, field):
     name = ('None' if index == -1 else draft.groups[index].name
             if 0 <= index < len(draft.groups) and not draft.groups[index].deleted else 'Missing Group')
     layout.label(text=label)
-    layout.operator('nwo.assign_device_group', text=name, icon='DOWNARROW_HLT').field = field
+    picker = layout.row(align=True)
+    picker.operator_context = 'INVOKE_DEFAULT'
+    picker.operator('nwo.assign_device_group', text=name, icon='DOWNARROW_HLT').field = field
 
 
 def draw(layout, context):
@@ -265,20 +402,34 @@ def draw(layout, context):
     col = row.column(align=True)
     col.operator('nwo.edit_device_groups',text='',icon='ADD').action = 'ADD'
     col.operator('nwo.edit_device_groups',text='',icon='REMOVE').action = 'DELETE'
+    col.operator('nwo.edit_device_groups',text='',icon='DUPLICATE').action = 'DUPLICATE'
     if not 0 <= draft.active < len(draft.groups) or draft.groups[draft.active].deleted: return
     item = draft.groups[draft.active]
     box.prop(item,'initial'); box.prop(item,'once')
+    folder = 'No Editor Folder' if item.folder < 0 else f'Folder {item.folder}'
+    if item.folder_path:
+        folder = '/'.join(row[1] for _, row in json.loads(item.folder_path)) or folder
+    picker = box.row()
+    picker.operator_context = 'INVOKE_DEFAULT'
+    picker.operator('nwo.device_group_editor_folder', text=folder, icon='FILE_FOLDER')
+    box.prop(draft, 'channel')
+    row = box.row(align=True)
+    row.operator('nwo.edit_device_groups', text='Assign Selected').action = 'ASSIGN'
+    row.operator('nwo.edit_device_groups', text='Remove Selected').action = 'REMOVE'
     box.operator('nwo.edit_device_groups',text='Select Members',icon='RESTRICT_SELECT_OFF').action = 'SELECT'
     from .object_authoring import controller
     if controller(context) is not None:
         row = box.row(align=True)
-        row.operator('nwo.preview_device_group',text='Preview 0').value = 0
-        row.operator('nwo.preview_device_group',text='Preview 1').value = 1
-        row.operator('nwo.preview_device_group',text='Reset Preview').reset = True
+        row.operator_context = 'INVOKE_DEFAULT'
+        row.label(text='Preview')
+        row.operator('nwo.preview_device_group',text='0').value = 0
+        row.operator('nwo.preview_device_group',text='1').value = 1
+        row.operator('nwo.preview_device_group',text='Value…').custom = True
+        row.operator('nwo.preview_device_group',text='Reset').reset = True
 
 
 classes = (NWO_DeviceGroup, NWO_DeviceGroupDraft, NWO_UL_DeviceGroups, NWO_OT_LoadDeviceGroups,
-           NWO_OT_EditDeviceGroups, NWO_OT_AssignDeviceGroup, NWO_OT_PreviewDeviceGroup)
+           NWO_OT_EditDeviceGroups, NWO_OT_AssignDeviceGroup, NWO_OT_DeviceGroupFolder, NWO_OT_PreviewDeviceGroup)
 
 def register():
     for cls in classes: bpy.utils.register_class(cls)

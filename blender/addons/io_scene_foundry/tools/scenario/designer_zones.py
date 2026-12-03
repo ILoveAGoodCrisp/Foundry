@@ -96,14 +96,11 @@ def controller(context):
     return c if c and c.view.scene == context.scene and d and d.source and Path(d.source).resolve() == (c.root/c.source).resolve() else None
 
 
-def object_member(ob, d):
-    from ..game_view_scene import SCENARIO_OBJECT
-    n = ob.nwo
-    if n.marker_type != SCENARIO_OBJECT or n.get('runtime_read_only'):return None
-    source = tags.path_key(n.scenario_object_source_scenario)
-    if source != tags.path_key(Path(d.source).relative_to(d.tags_root)):return None
-    kind = next((k for k, v in tags.KINDS.items() if v == n.scenario_object_type), None)
-    return (kind, tags.path_key(n.marker_game_instance_tag_name)) if kind else None
+def placement_members(scene, source, root, candidates=None):
+    from .object_edits import placement_tags
+    kinds = {block: kind for kind, block in tags.KINDS.items()}
+    placements = placement_tags(scene, source, root, candidates=candidates)
+    return {ob: (kinds[block], path) for ob, (block, path) in placements.items() if block in kinds}
 
 
 class NWO_DesignerZone(bpy.types.PropertyGroup):
@@ -128,14 +125,12 @@ def palette_choices(self,context):
     from . import ai_authoring
     d=draft_for(context.scene);available={kind:set(paths) for kind,paths in json.loads(d.palettes).items()}
     ai=context.scene.nwo_ai_authoring
-    if ai.data and ai.source==d.source:
+    if ai.data and (ai.source, ai.root)==(d.source, d.tags_root):
         for kind,paths in ai_authoring.data(context)['palettes'].items():available[kind]=set(paths)
     # Native slots retain tags after Undo. Offer authored tags rather than
     # those cache-only entries, which would have no palette index on disk.
-    from .object_edits import markers
-    for ob in markers(context.scene):
-        member=object_member(ob,d)
-        if member:available.setdefault(member[0],set()).add(member[1])
+    for kind, path in placement_members(context.scene, d.source, d.tags_root).values():
+        available.setdefault(kind, set()).add(path)
     assigned=set(tuple(m) for m in json.loads(selected(d).members)) if selected(d) else set()
     rows=[(json.dumps((kind,path)),kind.replace('_',' ').title()+' · '+path,path)
           for kind,paths in sorted(available.items()) for path in sorted(paths)
@@ -228,12 +223,13 @@ class NWO_OT_DesignerZoneMembers(bpy.types.Operator):
         if not row:return {'CANCELLED'}
         members = {tuple(m) for m in json.loads(row.members)}
         if self.action == 'SELECT':
+            choices = placement_members(context.scene, d.source, d.tags_root, context.view_layer.objects)
             for ob in context.view_layer.objects:
-                ob.select_set(object_member(ob, d) in members)
+                ob.select_set(choices.get(ob) in members)
             context.view_layer.objects.active = next(iter(context.selected_objects), None)
         else:
-            chosen = {m for ob in context.selected_objects if (m := object_member(ob, d))}
-            if self.action == 'REMOVE_MEMBER':chosen = {tuple(json.loads(self.member))}
+            chosen = ({tuple(json.loads(self.member))} if self.action == 'REMOVE_MEMBER' else
+                      set(placement_members(context.scene, d.source, d.tags_root, context.selected_objects).values()))
             if not chosen:self.report({'INFO'}, 'Select scenario object markers from this scenario.');return {'CANCELLED'}
             row.members = json.dumps(sorted(members | chosen if self.action == 'ADD' else members-chosen))
         return {'FINISHED'}

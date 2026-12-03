@@ -1,4 +1,5 @@
 """Serialize verified generated streaming data without copying native pointers."""
+from dataclasses import replace
 import struct
 from .scenario_ai import block, value
 
@@ -6,6 +7,36 @@ PVS = 'zone set pvs'
 AUDIO = 'zone set audibility'
 FOG = 'planar fog visibility'
 MAX_PVS_ROWS = 49
+
+
+def with_sky_slots(generated, source, target):
+    """Convert captured selectors into the slot order used by the destination tag."""
+    from .scenario_skies import BSP_PVS, SKY_INDICES, SKY_MASK, verify_cluster_visibility
+
+    destinations = {slot: index for index, slot in enumerate(target)}
+    remap = {index: destinations.get(slot) for index, slot in enumerate(source) if destinations.get(slot) != index}
+    if not remap:
+        return generated
+    mask, pvs, fog, audio = generated
+    children = pvs.children.copy()
+    bsps = []
+    for bsp in children[(BSP_PVS,)]:
+        nodes = bsp.children.copy()
+        counts = tuple(len(nodes[(name,)]) for name in SKY_INDICES)
+        masks = tuple(int.from_bytes(node.raw, 'little') for node in nodes[(SKY_MASK,)])
+        verify_cluster_visibility(*counts, masks)
+        for name in SKY_INDICES:
+            converted = []
+            for node in nodes[(name,)]:
+                old, = node.raw
+                index = remap.get(old, old)
+                if index is None:
+                    raise ValueError('Activate this zone set again after removing its sky slot.')
+                converted.append(replace(node, raw=bytearray((index,))) if index != old else node)
+            nodes[(name,)] = converted
+        bsps.append(replace(bsp, children=nodes))
+    children[(BSP_PVS,)] = bsps
+    return mask, replace(pvs, children=children), fog, audio
 
 
 def fill(row, node, layout):
@@ -57,13 +88,20 @@ def verify_checksums(mask, checksums, actual):
         raise ValueError('A compiled BSP changed after visibility generation. Rebuild the visibility data.')
 
 
+def matching_pvs_slot(rows, mask):
+    return next((i for i, r in enumerate(rows) if value(r, 'structure bsp mask') & 0xffffffff == mask), None)
+
+
 def pvs_slot(rows, mask, *, zone_rows=None):
-    index = next((i for i, r in enumerate(rows) if value(r, 'structure bsp mask') & 0xffffffff == mask), None)
+    index = matching_pvs_slot(rows, mask)
     if index is not None:
         return index
     if zone_rows is not None and len(rows) >= MAX_PVS_ROWS:
         used = {value(zone, 'pvs index') for zone in zone_rows}
-        return next(i for i in range(len(rows)) if i not in used)
+        index = next((i for i in range(len(rows)) if i not in used), None)
+        if index is None:
+            raise ValueError('Every visibility entry is used. Remove an unused zone-set BSP combination before adding another.')
+        return index
     return rows.add()
 
 

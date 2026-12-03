@@ -202,7 +202,7 @@ def select_actors(context, view, snapshot, watch):
         ob = existing.get(obj.handle)
         if collection is None:
             collection = bpy.data.collections.new('Task Actor Locations')
-            collection[MARKER] = True
+            collection[MARKER] = watch.key[1]
             context.scene.collection.children.link(collection)
         if ob is None:
             if obj.parent != 0xffffffff and not getattr(snapshot,'world_space',False):

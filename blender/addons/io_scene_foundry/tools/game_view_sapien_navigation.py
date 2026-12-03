@@ -62,7 +62,7 @@ class Sampler:
         from ..tags.scenario_reference_frames import Frame
         c = self.controller
         mode = workspaces.mode(context.workspace)
-        if mode not in {'AI', 'OBJECTIVES'} or now < self.preview_at or 'navigation' not in c.state:
+        if mode not in {'AI', 'OBJECTIVES', 'MISSION'} or now < self.preview_at or 'objectives' not in c.state:
             return None
         if any(op.bl_idname.startswith('TRANSFORM_OT_') for op in context.window.modal_operators):
             return None
@@ -118,7 +118,8 @@ class Sampler:
 
     def inspect(self, request, deadline):
         from ..game.sapien_reference_frames import sample
-        writer = self.controller.state['navigation']
+        state = self.controller.state
+        writer = state.get('navigation') or state['objectives']
         try:
             transforms = sample(writer.session, writer.expected, request.frames, deadline)
         except (OSError, ValueError, RuntimeError):
@@ -181,12 +182,11 @@ class Sampler:
         navigation_outline.update_curve(context, draft.collection)
 
     def clear_preview(self, context):
-        from .scenario import navigation_edit as ui, navigation_outline
+        from .scenario import navigation_edit as ui, navigation_frames
         self.reset_preview()
         draft = ui.draft_for(context.scene)
         if draft and draft.collection and draft.active and ui.preview_frame_records(draft):
-            ui.frame_visibility(context, draft.collection)
-            navigation_outline.update_curve(context, draft.collection)
+            navigation_frames.restore_saved(context, draft)
 
     def restore(self):
         self.dirty = True

@@ -6,6 +6,7 @@ from pathlib import Path
 from .game_view_capture import windows_api, find_window
 
 SHA256 = 'c3c9521c7f5ee6669807072e97f5298a26b84de84153c11605baff9958fc1718'
+FILE_VERSION = '1.903.0.0'
 
 
 def supported(session):

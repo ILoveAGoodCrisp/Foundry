@@ -129,10 +129,12 @@ class NWO_OT_LightmapScenarioSettings(bpy.types.Operator):
         self.property_unset("lightmap_region")
 
     def update_filepath(self, context):
-        if self.get("_bsp_filepath") != self.filepath:
+        if self.previous_filepath != self.filepath:
             self.property_unset("lightmap_specific_bsp")
             self.property_unset("lightmap_region")
-            self["_bsp_filepath"] = self.filepath
+            self.previous_filepath = self.filepath
+
+    previous_filepath: bpy.props.StringProperty(options={"HIDDEN", "SKIP_SAVE"})
 
     filepath: bpy.props.StringProperty(
         name="Scenario Filepath",

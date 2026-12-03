@@ -10,6 +10,7 @@ from .sapien_objective_tree import PendingEdit
 from .sapien_script_point_sets import Staging
 from .sapien_palettes import Dependencies
 from .sapien_decal_state import Identities
+from .sapien_staging import Arena
 from . import sapien_sync_native as native
 from ..tags import scenario_decals as tags
 from ..tags.scenario_ai import block
@@ -62,6 +63,13 @@ class Decals(Memory):
         raw=self.process.read(self.process.sapien_sync_callback+native.DECAL_EPOCHS,128)
         if any(raw[64:]):raise PendingEdit('Waiting for Sapien to finish rebuilding BSP decal geometry.')
         return raw[:64]
+
+    def watch(self, edit, error, deadline):
+        if error:
+            self.check()
+            if self.generation() == self.generations:
+                return '', error
+        return self.apply(edit, deadline), ''
 
     def refresh(self,deadline):
         """Reconcile streamed BSP caches against Blender's acknowledged model."""
@@ -270,7 +278,7 @@ class Decals(Memory):
                     bsp = record[1][0x10]
                     if bsp == 0xff or not mask & (1<<bsp): hidden.append(results[i]); results[i] = 0xffffffff
                 if hidden:
-                    self.staging.operations([(30,h,0,0,0) for h in hidden],deadline)
+                    self.discard_projections(hidden, deadline)
                     created = [h for h in created if h not in hidden]
             for uid in active: handles[uid] = 0xffffffff
             handles.update(zip(projecting,results))
@@ -281,8 +289,8 @@ class Decals(Memory):
                             operations=retire_ops)
             committed = self._published = True
         finally:
-            if not committed and created and not getattr(self.process,'sapien_sync_uncertain',False):
-                self.staging.operations([(30,h,0,0,0) for h in created],deadline)
+            if not committed:
+                self.discard_projections(created, deadline)
         updated = {self.addresses[uid]:raw[uid] for uid in active}
         self.guards = [(at,updated.get(at,data)) for at,data in self.guards]
         self.raw.update(raw); self.runtime_handles = handles; self.baked.masked = masked
@@ -331,6 +339,16 @@ class Decals(Memory):
         self.process.write(at,payload)
         return [(at+i,payload[i:i+64]) for i in range(0,len(payload),64)],[(31,at,len(handles),0,0)]
 
+    def discard_projections(self, handles, deadline):
+        if not handles or getattr(self.process, 'sapien_sync_uncertain', False):
+            return
+        try:
+            self.staging.operations([(30, handle, 0, 0, 0) for handle in handles], deadline)
+        except Exception:
+            # Unknown candidate ownership can leave a projection on screen.
+            self.process.sapien_sync_uncertain = True
+            raise
+
     def _apply(self, edit, deadline, *, structural=False):
         known = self.model_baselines.get(namespace_key(edit.before))
         if self.accepted is not None and known is not None and tags.values(edit.before)==tags.values(known):
@@ -366,30 +384,19 @@ class Decals(Memory):
         baked_guards, baked_writes, baked_masked = self.baked.plan(edit.after)
         old_handles, runtime_guards = self._bindings(deadline)
         retired = [h for uid, h in old_handles.items() if h != 0xffffffff and (uid in changed or uid not in desired)]
-        scratch = self.process.sapien_sync_callback+native.SCRATCH
-        jobs = []; created = []; committed = False; cleanup = []
+        offset, stride = root_layout()[tags.PLACEMENTS]
+        header = self.root + offset
+        previous = self.process.read(header, 12)
+        arena = Arena(self, capacity=1)
+        created = []
+        committed = False
         handles = {uid: h for uid, h in old_handles.items() if uid in desired and uid not in changed}
         try:
-            for i, (name, entries) in enumerate(((tags.PALETTE, edit.after.palette), (tags.PLACEMENTS, edit.after.rows))):
-                # A placement stroke does not need 128 per-frame tag-reference
-                # operations or a replacement palette allocation.
-                if name == tags.PALETTE and edit.after.palette == self.model.palette: continue
-                header = self.root+root_layout()[name][0]; old = self.process.read(header, 12); slot = scratch+i*16
-                self.process.write(slot, bytes(8)+old[8:]); jobs.append((name, entries, header, slot, old))
-                cleanup.append(slot)
-            self.staging.operations([(1, slot, len(entries), 0, 0) for name, entries, header, slot, old in jobs], deadline)
-            targets = {}
-            for name, entries, header, slot, old in jobs:
-                addresses, _ = self.block(slot, root_layout()[name][1], 65536)
-                if name == tags.PLACEMENTS:
-                    if addresses: self.process.write(addresses[0],b''.join(bytes(row.raw) for row in block(doc.tag.root(),name)))
-                    targets.update((entry.uid,address) for entry,address in zip(entries,addresses))
-                else:
-                    for entry,address in zip(entries,addresses):
-                        if entry.path:
-                            pointer = scratch+0x800
-                            self.process.write(pointer, str(PureWindowsPath(entry.path).with_suffix('')).encode('ascii')+b'\0')
-                            self.staging.operations([(9, address, self.document.api.parse_group_tag('decs'), pointer, self.loaded[entry.path])], deadline)
+            # Palette changes already take the detached BSP rebuild path.
+            replacement = arena.allocate(len(desired), stride, previous[8:], deadline, limit=65536)
+            if desired:
+                arena.write(replacement.address, b''.join(bytes(row.raw) for row in block(doc.tag.root(), tags.PLACEMENTS)))
+            targets = {uid: replacement.address + i * stride for i, uid in enumerate(desired)}
             active = tuple(uid for uid in desired if uid in changed and not self.baked.reusable(desired[uid], new_palette))
             results = self.staging.operations([(29, self.loaded[new_palette[desired[uid].palette]], targets[uid], 0, 0) for uid in active], deadline)
             created = [h for h in results if h != 0xffffffff]
@@ -408,24 +415,21 @@ class Decals(Memory):
                     bsp = record[1][0x10]
                     if bsp == 0xff or not mask & (1 << bsp): hidden.append(results[i]); results[i] = 0xffffffff
                 if hidden:
-                    self.staging.operations([(30, h, 0, 0, 0) for h in hidden], deadline)
+                    self.discard_projections(hidden, deadline)
                     created = [h for h in created if h not in hidden]
             handles.update(zip(active, results))
             retire_guards,retire_ops = self.retirement(retired)
-            native.exchange(self.session, self.expected, [*self.guards, *runtime_guards, *baked_guards,*retire_guards],
-                            baked_writes+[(header, old, self.process.read(slot, 12)) for name, entries, header, slot, old in jobs], deadline,
+            native.exchange(self.session, self.expected, [*self.guards, *runtime_guards, *baked_guards,
+                            *retire_guards, *arena.guards], baked_writes + [(header, previous, replacement.header)], deadline,
                             operations=retire_ops)
             committed = self._published = True
-            # Published headers now own the staged allocations. Only a slot
-            # successfully rebound to the retired block may be freed. A late
-            # transport failure must never free an allocation still in use.
-            cleanup = []
-            for name, entries, header, slot, old in jobs:
-                self.process.write(slot, old); cleanup.append(slot)
+            arena.published(replacement, previous)
         finally:
-            if not getattr(self.process, 'sapien_sync_uncertain', False):
-                if not committed and created: self.staging.operations([(30, h, 0, 0, 0) for h in created], deadline)
-                self.staging.operations([(1, slot, 0, 0, 0) for slot in cleanup], deadline)
+            try:
+                if not committed:
+                    self.discard_projections(created, deadline)
+            finally:
+                arena.close(deadline)
         self.runtime_handles = handles
         self.baked.masked = baked_masked
         self.capture(edit.after, doc); self.model = edit.after

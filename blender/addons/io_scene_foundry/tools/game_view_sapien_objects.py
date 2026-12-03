@@ -31,6 +31,7 @@ class Sampler:
         self.error = ''
         self.retry_at = 0.
         self.layout_pending = False
+        self.weapon_tags = None
 
     def acknowledged(self, error):
         self.rejected = self.sent if error else None
@@ -79,12 +80,13 @@ class Sampler:
         if context.window and any(op.bl_idname.startswith('TRANSFORM_OT_') for op in context.window.modal_operators): return
         self.dirty = False
         try:
-            markers = [ob for ob in ui.markers(scene) if key(ob.nwo.scenario_object_source_scenario) == key(c.source)
+            markers = [ob for ob in ui.markers(scene, c.root) if key(ob.nwo.scenario_object_source_scenario) == key(c.source)
                        or not ob.nwo.scenario_object_source_scenario and not ob.nwo.scenario_child_scenario]
             ledger = json.loads(signature[1] or '{}')
             if path not in ledger:
-                ledger[path] = dict(revision=writer.initial_revision, baseline=[], layout=writer.resource_layout)
+                ledger[path] = dict(revision=writer.initial_revision, baseline=[], layout=writer.resource_layout, project_scoped=True)
             state = ledger[path]
+            ui.check_baseline_project(scene, c.root / c.source, c.root, state, markers)
             if (not self.layout_pending and not markers and not state['baseline']
                     and writer.accepted is None and writer.devices.matches_authored):
                 # An empty editor can follow a freshly loaded tag revision.
@@ -144,6 +146,11 @@ class Sampler:
             edit = Edit(state['revision'], tuple(state['baseline']), tuple(points),
                         tuple(ob.nwo.scenario_object_identifier for ob in markers if ob.get(ui.NEW)),
                         devices.edit_for(scene, c.root/c.source))
+            weapon_tags = frozenset(point.definition for point in points if point.block == 'weapons')
+            if self.weapon_tags != weapon_tags:
+                self.weapon_tags = weapon_tags
+                from .scenario import cues
+                cues.palette_changed(context, c.root / c.source, c.root)
         except (ValueError, RuntimeError, ReferenceError, OSError) as exc:
             self.error = f'Object placements pending: {exc}'
             return

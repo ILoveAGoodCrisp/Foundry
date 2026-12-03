@@ -296,7 +296,7 @@ class Performances(Memory):
                     label = f'Line {action_line + 1} sync action' if action_line >= 0 else 'Sync action'
                     status.append(label + (f' · {name}' if name else ''))
             return '\n'.join(status)
-        if self.current[slot] != selected:
+        if not tags.same_live_definition(self.current[slot], selected):
             raise PendingEdit('Wait for the edited performance to finish syncing before previewing.')
         if playing or any(i.handle == self.owned_preview for i in instances):
             raise PendingEdit('Finish or stop the current performance preview first.')
@@ -706,8 +706,7 @@ class Performances(Memory):
         # even if another performance keeps the root allocation live.
         for name, index in self.slots.items():
             old, new = self.current[index], desired.get(name)
-            if old == new or (old is not None and new is not None and old.reference_structure is not None
-                               and old.reference_structure == new.reference_structure and old.pose == new.pose):
+            if tags.same_live_definition(old, new):
                 self.current[index] = new
                 continue
             try:

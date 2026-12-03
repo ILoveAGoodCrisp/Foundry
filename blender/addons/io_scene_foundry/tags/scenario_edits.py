@@ -13,7 +13,9 @@ from . import scenario_decals, scenario_script_points, scenario_mission, scenari
 from . import scenario_decorator_edits, scenario_flocks, scenario_neuticles, scenario_lights, scenario_cubemaps, scenario_boundaries, scenario_scavenger
 from . import scenario_chapter_text, scenario_named_locations, scenario_performances, scenario_spawn_settings, scenario_titles, structure_ceiling_edit
 from . import scenario_airprobe_build, scenario_airprobes, scenario_cubemap_build, scenario_skies, scenario_wetness, scenario_wetness_build, scenario_zone_build
-from . import scenario_mission_dialogue, scenario_resource_layout, scenario_script_sources, scenario_structure_publish, scenario_trigger_anchors
+from . import scenario_mission_dialogue, scenario_mission_text, scenario_resource_layout, scenario_script_sources, scenario_structure_publish, scenario_trigger_anchors
+from . import scenario_well_hints
+from . import scenario_reference_frames, scenario_task_directions
 
 
 @dataclass(frozen=True)
@@ -63,11 +65,13 @@ class SavedScenarioEdits:
     script_sources: scenario_script_sources.Saved | None = None
     placement_layout: str | None = None
     mission_dialogue: scenario_mission_dialogue.Reference | None = None
+    mission_text: scenario_mission_text.Saved | None = None
+    well_hints: scenario_well_hints.Saved | None = None
 
 
 def save(path, tags_root, *, boxes=(), box_revision='', removed_boxes=(), spawns=(), objectives=None, clusters=None, navigation=None, navigation_build=None, airprobes=None, airprobe_build=None, cubemap_build=None,
-         attachments=None, jump_hints=None, jump_connections=None, objects=(), ai=None, script_points=None, box_ids=(), mission_dialogue=None,
-         script_point_bindings=None, mission=None, players=None, zone_sets=None, zone_visibility=None, designer_zones=None, patrols=None, patrol_bindings=None, air_hints=None, air_hint_bindings=None, cues=None, cue_bindings=None, ai_task_sources=None, decals=None, decorators=None, flocks=None, flock_bindings=None, neuticles=None, lights=None, cubemaps=None, boundaries=None, scavenger=None, ceiling_designs=(), titles=None, performances=None, locations=None, spawn_settings=None, skies=None, wetness=(), wetness_build=None, zone_build=None, structure_build=None, resource_layout=None, script_sources=None, capture_rollback=False):
+         attachments=None, bind_saved_firing=None, jump_hints=None, jump_connections=None, well_hints=None, objects=(), ai=None, script_points=None, observed_script_points=None, box_ids=(), mission_dialogue=None, mission_text=None,
+         script_point_bindings=None, mission=None, players=None, zone_sets=None, zone_visibility=None, designer_zones=None, patrols=None, patrol_bindings=None, bind_saved_patrol=None, air_hints=None, air_hint_bindings=None, cues=None, cue_bindings=None, ai_task_sources=None, decals=None, decorators=None, flocks=None, flock_bindings=None, neuticles=None, lights=None, cubemaps=None, boundaries=None, scavenger=None, ceiling_designs=(), titles=None, performances=None, locations=None, spawn_settings=None, skies=None, wetness=(), wetness_build=None, zone_build=None, structure_build=None, resource_layout=None, script_sources=None, capture_rollback=False):
     path = scenario_volumes.scenario_path(path, tags_root)
     boxes, removed_boxes = tuple(boxes), tuple(removed_boxes)
     fingerprint = scenario_volumes.fingerprint
@@ -82,13 +86,18 @@ def save(path, tags_root, *, boxes=(), box_revision='', removed_boxes=(), spawns
                     or restored_resources or script_sources is not None else None)
         restored_zone_build = scenario_zone_build.restoring(path, document.api)
         restored_navigation_build = scenario_pathfinding.restoring(document)
+        previous_dialogue_uses = (scenario_mission_dialogue.performance_uses(document)
+                                  if performances is not None and performances.operations != '[]' else None)
         performance_stage = (scenario_performances.prepare(document, performances)
                              if performances is not None or ((ai or objects) and len(document.block(document.tag.root(), 'thespian')))
                              else None)
         scavenger_base = scenario_scavenger.catalog(document) if scavenger is not None or objects and scenario_scavenger.rows(document) else None
         cue_baseline=scenario_cues.catalog(document,template_names=cues.before.templates) if cues else None
         patrol_stage, patrol_targets = scenario_patrols.defer_targets(document, patrols)
-        saved_patrols = scenario_patrols.stage(document, patrol_stage, bindings=patrol_bindings, defer_frames=True)
+        patrol_requests = tuple(scenario_patrols.binding_requests(patrol_stage)) if patrol_stage and bind_saved_patrol else ()
+        deferred_waypoints = {w.uid for w, _ in patrol_requests}
+        saved_patrols = scenario_patrols.stage(document, patrol_stage, bindings=patrol_bindings, defer_frames=True,
+                                               deferred_bindings=deferred_waypoints)
         designer_base = scenario_designer_zones.catalog(document, designer_zones.before) if designer_zones else None
         designer_names = tuple('' if r.deleted else r.name for r in designer_zones.after.rows) if designer_zones else None
         building_zones = {row.uid for row in zone_build.zones} if zone_build else ()
@@ -118,6 +127,17 @@ def save(path, tags_root, *, boxes=(), box_revision='', removed_boxes=(), spawns
             scenario_flocks.finish_volume_links(document, flocks.after, dict(zip(box_ids, saved_boxes[0])))
         saved_spawns = scenario_ai.stage_spawns(document, spawns) if spawns else ()
         ai_revision = scenario_objective_edits.revision(document) if navigation else ''
+        if air_hints and air_hints.navigation:
+            if navigation is None or air_hints.navigation != scenario_air_hints.navigation_changes(navigation.changes):
+                raise ValueError('The flying navigation and AI area drafts changed. Save again with their current assignments.')
+            original = scenario_air_hints.catalog(document, air_hints.before)
+            if original.layout != air_hints.before.layout or original.flight_slots != air_hints.before.flight_slots:
+                raise ValueError('The source AI areas or flight assignments changed outside Blender.')
+            scenario_air_hints.validate(scenario_air_hints.Edit(air_hints.before, air_hints.before), original)
+        refresh_flight_areas = (air_hints and not air_hints.navigation and navigation and scenario_navigation_structure.structural(navigation.changes)
+                                and scenario_air_hints.values(air_hints.before) == scenario_air_hints.values(air_hints.after))
+        if refresh_flight_areas:
+            scenario_air_hints.validate(air_hints, scenario_air_hints.catalog(document))
         if navigation:
             scenario_navigation.check_revision(document, navigation.revision, ai_revision)
             scenario_navigation_structure.prepare(document, navigation.changes)
@@ -128,41 +148,80 @@ def save(path, tags_root, *, boxes=(), box_revision='', removed_boxes=(), spawns
             if not ai_state or ai_task_sources != scenario_ai_task_refs.keys(ai_state):
                 raise ValueError('The objective selectors and AI draft changed. Try saving again after they finish syncing.')
         ai_counts = {kind:len(values) for kind,values in ai_task_sources.items()} if ai_task_sources is not None else None
+        direction_writes = [] if script_points else None
         saved_objectives = scenario_objective_edits.stage(document, objectives, baseline_revision=ai_revision,
-                                                        defer_area_validation=True, defer_compaction=True, ai_counts=ai_counts)
+                                                        defer_area_validation=True, defer_compaction=True, ai_counts=ai_counts,
+                                                        deferred_directions=direction_writes)
         scenario_performances.stage_tasks(document, performance_stage, objectives)
-        saved_ai = scenario_ai_edits.stage(document, ai)
-        if ai_task_sources is not None and saved_objectives:
-            from . import scenario_ai_task_refs
-            scenario_ai_task_refs.apply(document,json.loads(saved_objectives.data))
         # Script-point drafts use the existing tag indices for their own tail.
-        # Navigation resolves pending anchors by identity and may reuse those rows.
+        # New AI and navigation anchors resolve by identity after that tail exists.
+        pending_ai_frames = ({frame for _, frame in scenario_ai_edits.draft_frame_rows(ai_state)}
+                             if ai_state and (script_points or objects) else set())
+        defer_ai_frames = bool(pending_ai_frames and script_points)
+        saved_ai = None if defer_ai_frames else scenario_ai_edits.stage(document, ai)
         required_frames = scenario_patrols.used_frames(patrol_stage.after) if patrol_stage and script_points else set()
+        required_frames.update(pending_ai_frames)
+        pending_hint_frames = set(scenario_jump_hints.draft_frames(jump_hints))
+        if well_hints:
+            pending_hint_frames.update(scenario_well_hints.draft_frames(well_hints[1]))
+        required_frames.update(pending_hint_frames)
+        if script_points and (jump_hints or well_hints):
+            table = scenario_reference_frames.catalog(document)
+            required_frames.update(scenario_jump_hints.bound_frames(jump_hints, table))
+            if well_hints:
+                required_frames.update(scenario_well_hints.saved_frames(well_hints[1], table))
+        if cues and script_points:
+            touched = {row.frame for row in cues.after.rows if row.frame >= 0 and row not in cues.before.rows}
+            required_frames.update(scenario_cues.frame_identity(cues.after, index, cue_baseline.frames) for index in touched)
         if navigation and script_points:
             required_frames.update(scenario_navigation.binding_frame(binding) for binding in scenario_navigation.frame_bindings(navigation.changes)
                                    if binding['index'] >= 0)
+        if direction_writes:
+            table = scenario_reference_frames.catalog(document)
+            required_frames.update(scenario_task_directions.frame_binding(point, table)
+                                   for _, _, points in direction_writes for point in points or () if point['binding'])
         saved_script_points = scenario_script_points.stage(document, script_points, script_point_bindings, required_frames=required_frames)
+        if direction_writes:
+            rows = document.block(document.tag.root(), 'ai objectives')
+            for oi, ti, points in direction_writes:
+                task = document.block(rows[oi], 'tasks')[ti]
+                scenario_task_directions.patch(document, task, points)
+            saved_objectives = replace(saved_objectives, revision=scenario_objective_edits.revision(document),
+                                       data=scenario_objective_edits.encode(scenario_objective_edits.snapshot(document)))
+        if defer_ai_frames:
+            saved_ai = scenario_ai_edits.stage(document, ai)
+        if ai_task_sources is not None and saved_objectives:
+            from . import scenario_ai_task_refs
+            scenario_ai_task_refs.apply(document,json.loads(saved_objectives.data))
         bind_ground = (lambda _document, request: attachments.ground.get(request)) if attachments is not None else None
-        saved_navigation = scenario_navigation.stage(document, navigation, ai_revision, prepared=True, bind_ground=bind_ground)
+        deferred_ground = {} if bind_saved_firing is not None and attachments is None else None
+        saved_navigation = scenario_navigation.stage(document, navigation, ai_revision, prepared=True, bind_ground=bind_ground,
+                                                    deferred_ground=deferred_ground)
         if saved_objectives and saved_objectives.count:
             import json
             before, after = json.loads(objectives.before), json.loads(objectives.after)
             if scenario_objective_structure.structural(before, after):
-                saved_objectives = scenario_objective_structure.compact(document, after, saved_objectives)
+                saved_objectives = scenario_objective_structure.compact(document, after, saved_objectives, cue_edit=cues)
         scenario_objective_edits.validate_area_zones(document, objectives, saved_objectives)
         scenario_objective_edits.behaviour.validate_follow(document, objectives, saved_objectives, ai)
         if saved_navigation and attachments is not None:
-            saved_navigation = scenario_floor_points.apply_saved_attachments(document, saved_navigation, attachments)
+            saved_navigation = scenario_floor_points.apply_area_bindings(document, saved_navigation, attachments.areas)
         if saved_navigation:
             saved_navigation = replace(saved_navigation, ground_status=scenario_navigation.ground_status(document))
         if saved_objectives and saved_navigation:
             saved_objectives = replace(saved_objectives, revision=saved_navigation.revision)
         saved_clusters = scenario_clusters.stage(document, clusters)
         saved_hints = scenario_jump_hints.stage(document, jump_hints)
-        saved_air_hints = scenario_air_hints.stage(document, air_hints, air_hint_bindings)
+        saved_wells = scenario_well_hints.stage(document, well_hints)
+        if air_hints and air_hints.navigation:
+            air_hints = scenario_air_hints.after_navigation(document, air_hints)
+            refresh_flight_areas = scenario_air_hints.values(air_hints.before) == scenario_air_hints.values(air_hints.after)
+        # Retained flight assignments live on the area row itself. The navigation
+        # edit already moved, renamed or deleted those rows and their references.
+        saved_air_hints = (scenario_air_hints.Saved(scenario_air_hints.catalog(document, air_hints.after), 0)
+                           if refresh_flight_areas else scenario_air_hints.stage(document, air_hints, air_hint_bindings))
         import json
         objective_change=(json.loads(objectives.before),json.loads(objectives.after)) if objectives else None
-        saved_cues=scenario_cues.stage(document,cues,cue_bindings,baseline=cue_baseline,objective_change=objective_change,available=cues.after if cues else None)
         saved_mission = scenario_mission.stage(document, mission)
         saved_titles = scenario_titles.stage(document, titles)
         saved_chapter = (scenario_chapter_text.stage(path, document.tags_root, saved_titles.text, titles.chapter)
@@ -184,7 +243,7 @@ def save(path, tags_root, *, boxes=(), box_revision='', removed_boxes=(), spawns
         built_designs = structure_ceiling_edit.stage(document, ceiling_designs)
         if wetness_build is not None and any(update.path in dict(wetness_build.checks) for update in built_designs):
             raise ValueError('Save the changed structure design before generating its wetness masks.')
-        saved_wetness = scenario_wetness_build.stage(document, wetness_build, wetness)
+        saved_wetness = scenario_wetness_build.stage(document, wetness_build, wetness, airprobe_build=airprobe_build)
         lightmap_update = (next(update for update in saved_wetness if update.path.suffix.casefold() == scenario_wetness_build.LIGHTMAP)
                            if wetness_build is not None and airprobe_build is not None and airprobe_build.samples else None)
         saved_airprobe_lighting = scenario_airprobe_build.stage(document, airprobe_build, lightmap_update=lightmap_update)
@@ -207,14 +266,15 @@ def save(path, tags_root, *, boxes=(), box_revision='', removed_boxes=(), spawns
             scenario_jump_connections.apply(document, jump_connections)
             saved_hints = replace(saved_hints, connections=True, navigation_revision=scenario_navigation.revision(document),
                                   graph_revision=scenario_jump_connections.revision(document))
-        trigger_rebinds = []
+        trigger_rebinds, frame_checks = [], []
         for target, edit in objects:
             target = scenario_volumes.scenario_path(target, tags_root)
             target_stamp = stamp if target == path else fingerprint(target)
             owner = document if target == path else stack.enter_context(ScenarioDocument(target, tags_root=tags_root, game='reach', must_exist=True))
             object_stamps[target] = target_stamp
             result = scenario_object_edits.stage(owner, edit, object_revision if owner is document else None,
-                bound_scenery_actions=performance_stage.scenery if owner is document and performance_stage else ())
+                bound_scenery_actions=performance_stage.scenery if owner is document and performance_stage else (),
+                deferred_frame_checks=frame_checks)
             saved_objects.append((target, result))
             if result.count:
                 object_documents.append(owner)
@@ -224,6 +284,14 @@ def save(path, tags_root, *, boxes=(), box_revision='', removed_boxes=(), spawns
                 scenario_volumes.trigger_resource(owner)
                 resolver = scenario_trigger_anchors.Resolver.from_document(owner)
                 scenario_trigger_anchors.apply(owner, result.trigger_rebinds, resolver)
+        if pending_ai_frames and objects:
+            scenario_ai_edits.reference_frames.validate_placement_nodes(document, pending_ai_frames)
+        if pending_hint_frames and objects:
+            scenario_reference_frames.validate_placement_nodes(document, pending_hint_frames)
+        if objective_change and objects:
+            task_frames = set(scenario_task_directions.draft_frames(objective_change[1]))
+            if task_frames:
+                scenario_reference_frames.validate_placement_nodes(document, task_frames)
         explicit_anchors = getattr(document, '_trigger_anchor_changes', ())
         if trigger_anchors := (*explicit_anchors, *trigger_rebinds):
             if resource is None:
@@ -235,11 +303,17 @@ def save(path, tags_root, *, boxes=(), box_revision='', removed_boxes=(), spawns
                                            resource=resource if boxes or removed_boxes else None)
             saved_boxes = (saved_boxes[0], scenario_volumes.volume_revision(document, resource),
                            saved_boxes[2] + len(trigger_rebinds))
+        # Resolve cue names against the palettes after AI and object additions
+        # have received their final tag indices.
+        saved_cues=scenario_cues.stage(document,cues,cue_bindings,baseline=cue_baseline,objective_change=objective_change,available=cues.after if cues else None)
         saved_scavenger = scenario_scavenger.stage(document, scavenger_base, scavenger)
-        saved_mission_dialogue = scenario_mission_dialogue.stage(document, mission_dialogue)
+        saved_mission_dialogue = scenario_mission_dialogue.stage(document, mission_dialogue, previous_uses=previous_dialogue_uses)
+        saved_mission_text = scenario_mission_text.stage(document, mission_text)
         saved_locations = scenario_named_locations.stage(document, locations)
         saved_spawn_settings = scenario_spawn_settings.stage(document, spawn_settings)
-        saved_skies = scenario_skies.stage(document, skies)
+        sky_inputs = []
+        sky_bsps = []
+        saved_skies = scenario_skies.stage(document, skies, read_dependencies=sky_inputs, reindexed_bsps=sky_bsps)
         if airprobe_build is not None and airprobe_build.lighting_revision:
             bake_dependencies = dict(airprobe_build.checks)
             if (scenario_airprobe_build.lighting_revision(document) != airprobe_build.lighting_revision
@@ -263,6 +337,15 @@ def save(path, tags_root, *, boxes=(), box_revision='', removed_boxes=(), spawns
         if navigation_build and built_designs:
             raise ValueError('Save the structure design changes before rebuilding navigation.')
         built_navigation = scenario_pathfinding.stage(document, navigation_build)
+        firing_inputs = {}
+        if saved_navigation and deferred_ground is not None:
+            areas, firing_inputs = bind_saved_firing(document, saved_navigation, deferred_ground)
+            if areas:
+                saved_navigation = scenario_floor_points.apply_area_bindings(document, saved_navigation, areas)
+                total = sum(map(len, areas.values()))
+                verified = sum(binding is not None for points in areas.values() for binding in points.values())
+                saved_navigation = replace(saved_navigation, ground_status=scenario_navigation.ground_status(document),
+                                           attachment_counts=(verified, total - verified))
         if built_navigation or restored_navigation_build:
             status = scenario_navigation.ground_status(document)
             if saved_navigation:
@@ -284,10 +367,22 @@ def save(path, tags_root, *, boxes=(), box_revision='', removed_boxes=(), spawns
                 from .scenario_objectives import read_document
                 saved_navigation = replace(saved_navigation, revision=scenario_objective_edits.revision(document),
                     catalog=read_document(document) if scenario_navigation_structure.structural(saved_navigation.changes) else None)
+        if patrol_requests:
+            # Use the final placed node poses and compiled navigation from this save.
+            bindings = bind_saved_patrol(document, patrol_requests)
+            if bindings.keys() != deferred_waypoints:
+                raise ValueError('Could not resolve every edited patrol waypoint to a saved ground sector.')
+            scenario_patrols.finish_bindings(document, patrol_stage.after, bindings)
         saved_patrols = scenario_patrols.finish_targets(document, saved_patrols, patrol_targets)
-        if saved_script_points and saved_patrols and saved_script_points.catalog.frames != saved_patrols.catalog.frames:
-            saved_script_points = replace(saved_script_points, catalog=replace(scenario_script_points.catalog(document),
-                                                                               identities=saved_script_points.catalog.identities))
+        if saved_cues or saved_patrols or observed_script_points is not None:
+            final_frames = scenario_ai_edits.reference_frames.catalog(document)
+            if saved_script_points and saved_script_points.catalog.frames != final_frames:
+                saved_script_points = replace(saved_script_points, catalog=replace(scenario_script_points.catalog(document),
+                                                                                   identities=saved_script_points.catalog.identities))
+            if saved_cues:
+                saved_cues = replace(saved_cues, catalog=replace(saved_cues.catalog, frames=tuple(f.pack().hex() for f in final_frames)))
+            if saved_script_points is None and observed_script_points is not None:
+                saved_script_points = scenario_script_points.acknowledge_frame_append(document, observed_script_points, final_frames)
         saved_performances = (scenario_performances.finish(document, performance_stage,
                               saved_script_points.catalog.identities if saved_script_points else None)
                               if performance_stage is not None else None)
@@ -295,6 +390,8 @@ def save(path, tags_root, *, boxes=(), box_revision='', removed_boxes=(), spawns
         # metadata, retaining each editor's compact identity mapping.
         if saved_hints:
             saved_hints = replace(saved_hints, catalog=scenario_jump_hints.catalog(document))
+        if saved_wells:
+            saved_wells = replace(saved_wells, frames=scenario_reference_frames.catalog(document))
         if saved_air_hints:
             saved_air_hints = replace(saved_air_hints, catalog=scenario_air_hints.catalog(document, saved_air_hints.catalog))
         cluster_count = saved_clusters.count if saved_clusters else 0
@@ -307,7 +404,7 @@ def save(path, tags_root, *, boxes=(), box_revision='', removed_boxes=(), spawns
                 or (saved_flocks and saved_flocks.count) or (saved_neuticles and saved_neuticles.count) or (saved_lights and saved_lights.count)
                 or saved_cubemaps is not None or saved_cubemap_assets or saved_airprobes is not None or saved_airprobe_lighting or saved_boundaries is not None or saved_scavenger is not None or built_designs or saved_wetness or saved_titles is not None
                 or (saved_performances is not None and saved_performances[0])
-                or saved_mission_dialogue is not None
+                or saved_mission_dialogue is not None or saved_mission_text is not None or saved_wells is not None
                 or saved_locations is not None
                 or saved_spawn_settings is not None or saved_skies is not None or built_zones
                 or (saved_script_points and saved_script_points.count) or (saved_mission and saved_mission.count) or (saved_players and saved_players.count) or (saved_decals and saved_decals.count) or (saved_decorators and saved_decorators.count) or (saved_zones and saved_zones.count) or (saved_designers and saved_designers.count) or (saved_patrols and saved_patrols.count) or (saved_air_hints and saved_air_hints.count) or (saved_cues and saved_cues.count)):
@@ -376,6 +473,12 @@ def save(path, tags_root, *, boxes=(), box_revision='', removed_boxes=(), spawns
                 raise ValueError('The capture used the previous scene resources. Discard it, save the resource edits, and generate again.')
             if airprobes is not None:
                 scenario_airprobes.check_named_users(document, airprobes, documents)
+            frame_inputs = []
+            if frame_checks:
+                from . import scenario_frame_users
+                for owner, changes in frame_checks:
+                    scenario_frame_users.check_saved(owner, changes, linked_documents=documents,
+                                                     check_inputs=frame_inputs)
             if saved_boxes[2]:
                 # Resource reconciliation can also copy hidden trigger metadata.
                 # Acknowledge the bytes actually being committed, not the earlier
@@ -398,6 +501,7 @@ def save(path, tags_root, *, boxes=(), box_revision='', removed_boxes=(), spawns
             expected.update((mask.path, mask.stamp) for mask in saved_wetness)
             expected.update((asset.path, asset.stamp) for asset in saved_airprobe_lighting)
             expected.update((asset.path, asset.stamp) for asset in saved_cubemap_assets)
+            expected.update((asset.path, asset.stamp) for asset in sky_bsps)
             chapter_files = ()
             if saved_chapter is not None:
                 expected[saved_chapter.path] = saved_chapter.stamp
@@ -408,7 +512,15 @@ def save(path, tags_root, *, boxes=(), box_revision='', removed_boxes=(), spawns
                 + [(mask.path, mask.data) for mask in saved_wetness]
                 + [(asset.path, asset.data) for asset in saved_airprobe_lighting]
                 + [(asset.path, asset.data) for asset in saved_cubemap_assets])
+            if sky_bsps:
+                if {asset.path for asset in sky_bsps}.intersection(target for target, _ in files):
+                    raise ValueError('Save the other edits to the affected BSPs before publishing the sky order.')
+                files[:0] = [(asset.path, asset.data) for asset in sky_bsps]
             verify = None
+            if saved_mission_text is not None and saved_mission_text.file is not None:
+                target, data, previous = saved_mission_text.file
+                expected[target] = previous
+                files.insert(0, (target, data))
             if structure_build is not None:
                 if any(target != path for target, _ in files):
                     raise ValueError('Discard the prepared structure, save the pending dependency edits, then build the structure again.')
@@ -442,9 +554,43 @@ def save(path, tags_root, *, boxes=(), box_revision='', removed_boxes=(), spawns
                         scenario_script_sources.verify(saved_script_sources)
             if resource_layout is not None or restored_resources:
                 placement_layout = scenario_resource_layout.object_layout(document)
+            if firing_inputs:
+                verify_other_inputs = verify
+                def verify():
+                    if verify_other_inputs:
+                        verify_other_inputs()
+                    for dependency, previous in firing_inputs.items():
+                        if scenario_pathfinding.file_stamp(dependency) != previous:
+                            raise ValueError(f'{dependency.name} changed during firing-point attachment. Save again.')
+            if zone_build is not None or sky_inputs:
+                verify_before_build = verify
+                def verify():
+                    if verify_before_build:
+                        verify_before_build()
+                    if zone_build is not None:
+                        scenario_zone_build.checkpoint(document, zone_build)
+                    for linked, resolved, previous in sky_inputs:
+                        if linked.resolve() != resolved or scenario_zone_build.stamp(resolved) != previous:
+                            raise ValueError(f'{linked.name} changed while checking its sky assignments. Save again.')
+            if frame_inputs:
+                verify_other_frame_inputs = verify
+
+                def verify():
+                    if verify_other_frame_inputs:
+                        verify_other_frame_inputs()
+                    for linked, resolved, previous in frame_inputs:
+                        if linked.resolve() != resolved or scenario_zone_build.stamp(resolved) != previous:
+                            raise ValueError(f'{linked.name} changed while checking its reference frames. Save again.')
+            if lighting_checks := tuple(dict.fromkeys(check for mask in saved_wetness for check in mask.lighting_checks)):
+                verify_other_builds = verify
+
+                def verify():
+                    if verify_other_builds is not None:
+                        verify_other_builds()
+                    scenario_wetness.verify_lighting(lighting_checks)
             rollback = _commit_files(files, expected=expected, capture=capture_rollback, verify=verify)
         return SavedScenarioEdits(saved_boxes, saved_spawns, rollback, saved_objectives, saved_clusters, saved_navigation, saved_hints, tuple(saved_objects), saved_ai, saved_script_points, saved_mission, saved_players, saved_zones, saved_designers, saved_patrols, saved_air_hints, saved_cues, saved_decals, saved_decorators, saved_flocks, saved_neuticles, saved_lights, saved_cubemaps, saved_boundaries, saved_scavenger, built_designs, saved_titles, saved_chapter, saved_performances, saved_locations, saved_spawn_settings, saved_skies, saved_wetness, built_zones, restored_zone_build, saved_airprobes, built_navigation, restored_navigation_build, structure_build is not None, restored_structure, resource_layout is not None, restored_resources, saved_script_sources, placement_layout,
-                                  mission_dialogue=saved_mission_dialogue)
+                                  mission_dialogue=saved_mission_dialogue, mission_text=saved_mission_text, well_hints=saved_wells)
 
 
 def restore(rollback):

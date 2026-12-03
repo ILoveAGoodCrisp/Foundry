@@ -3,7 +3,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 import struct
 
-from . import scenario_zone_sets as zones, scenario_zone_visibility as visibility
+from . import scenario_skies, scenario_zone_sets as zones, scenario_zone_visibility as visibility
 from .scenario_ai import block, value
 from .scenario_resources import _copy_field, _copy_struct, _fingerprint, _references
 from .scenario_save_history import current, read_bytes, revision
@@ -53,9 +53,10 @@ def restoring(path, api):
     return caches(api.TagFile.read(path)) != caches(api.TagFile.read_from_bytes(read_bytes(path)))
 
 
-def dependencies(document):
+def dependencies(document, sky_tags=()):
     root = document.tag.root()
     refs = {ref.RelativePathWithExtension for ref, _ in _references(document, existing_only=False)}
+    refs.update(sky_tags)
     for name, field in (('structure bsps', 'structure bsp'), ('structure designs', 'structure design')):
         refs.update(ref.RelativePathWithExtension for row in block(root, name) if (ref := document.reference(row, field)))
     refs.update(ref.RelativePathWithExtension for field in ('structure seams', 'local structure seams')
@@ -71,7 +72,9 @@ def checkpoint(document, build, *, disk_dependencies=False):
             raise ValueError(f'{Path(name).name} changed since the build. Build visibility and audibility again.')
 
 
-def prepare(document, edit, target):
+def prepare(document, edit, target, *, sky_edit=None):
+    from . import scenario_lighting_resource_merge as lighting, scenario_resource_layout as resources
+
     baseline = revision(read_bytes(document.system_path))
     saved = zones.stage(document, edit, allow_unbuilt=True, defer_sources=True)
     catalog = saved.catalog if saved else zones.catalog(document)
@@ -79,14 +82,35 @@ def prepare(document, edit, target):
                   if row.bsps and (not target or row.uid == target))
     if not picks:
         raise ValueError('Choose a zone set with at least one structure BSP.')
-    build = Build(baseline, inputs(document), dependencies(document), tuple(row for _, row in picks))
+    root = document.tag.root()
+    sky_links = []
+    palette = sky_edit.after if sky_edit else scenario_skies.read(document)
+    sky_tags = {name for sky in palette.skies for name in (sky.scenery, sky.texture) if name}
+    checked_dependencies = dependencies(document, sky_tags)
+    if sky_edit is not None:
+        source_stamps = {(document.tags_root / name).resolve(): expected for name, expected in checked_dependencies}
+        for address, group, name in resources.references(document):
+            if group == lighting.SKY_GROUP:
+                path = resources.dependency_path(document.tags_root, name)
+                linked, data = resources.read_tag(document, path, group)
+                if revision(data) != source_stamps.get(path.resolve()):
+                    raise ValueError(f'{path.name} changed while preparing the sky palette. Build again.')
+                if not lighting.matches(document, root, linked.root(), group):
+                    raise ValueError('Merge the differing sky resource before building visibility from the edited palette.')
+                sky_links.append(address)
+        scenario_skies.stage(document, sky_edit)
+    build = Build(baseline, inputs(document), checked_dependencies, tuple(row for _, row in picks))
     scope = current()
     if scope is not None:
         for name, expected in build.dependencies:
             path = (document.tags_root / name).resolve()
             if path in scope.reads and stamp(path, disk_only=True) != expected:
                 raise ValueError(f'Save the restored {path.name} before rebuilding visibility and audibility.')
-    root = document.tag.root()
+    # Only the disposable build copy drops these links. Otherwise Sapien can
+    # load the saved split palette over the authored skies it is meant to build.
+    for i, j, field in sky_links:
+        resource = document.block(root, resources.RESOURCES)[i]
+        document.block(resource, resources.SPLIT)[j].field(field).set(None)
     block(root, visibility.PVS).clear()
     block(root, visibility.AUDIO).clear()
     for row in block(root, zones.BLOCK):
@@ -138,29 +162,22 @@ def audio_slot(zone_rows, audio_rows, index):
     return audio_rows.add() if reusable is None else reusable
 
 
-def stage(document, build, catalog=None):
-    if build is None:
-        return 0
+def generated_zones(document, build, catalog):
+    """Validate the staged output against the same authoring inputs for review and save."""
     checkpoint(document, build)
     if inputs(document) != build.inputs:
-        raise ValueError('Structure, sky, designer-zone or door placements changed. Save those edits before rebuilding visibility and audibility.')
+        raise ValueError('The structure, sky, designer-zone or door placements differ from the build. Rebuild visibility and audibility from the current edits.')
     current_zones = zones.catalog(document, catalog)
     identities = {row.uid: (i, row) for i, row in enumerate(current_zones.sets)}
     tag = document.api.TagFile.read_from_bytes(build.data)
     source = tag.root()
-    root = document.tag.root()
     stored_zones = block(source, zones.BLOCK)
     source_pvs = block(source, visibility.PVS)
     source_audio = block(source, visibility.AUDIO)
-    target_zones = block(root, zones.BLOCK)
-    target_pvs = block(root, visibility.PVS)
-    target_audio = block(root, visibility.AUDIO)
-    seen = {}
     for expected, stored in zip(build.zones, stored_zones, strict=True):
         i, row = identities.get(expected.uid, (-1, None))
         if row != expected:
             raise ValueError(f'{expected.name}: the zone definition changed. Build visibility and audibility again.')
-        target = target_zones[i]
         pvs_index = value(stored, 'pvs index')
         audio_index = value(stored, 'audibility index')
         if not 0 <= pvs_index < len(source_pvs) or not 0 <= audio_index < len(source_audio):
@@ -168,12 +185,54 @@ def stage(document, build, catalog=None):
         native_pvs = source_pvs[pvs_index]
         if row.bsps != value(native_pvs, 'structure bsp mask') & 0xffffffff or value(native_pvs, 'version') != 11:
             raise ValueError(f'{row.name}: saved draft has invalid visibility data.')
+        yield i, row, native_pvs, source_audio[audio_index], stored.field(visibility.FOG)
+
+
+def preview_sky(document, build, zone_edit, sky_edit, index):
+    saved_zones = zones.stage(document, zone_edit, allow_unbuilt=True, defer_sources=True)
+    scenario_skies.stage(document, sky_edit)
+    palette = scenario_skies.read(document)
+    if not 0 <= index < len(palette.skies):
+        raise ValueError('Select a sky slot in the palette used for this build.')
+    root = document.tag.root()
+    existing_pvs = block(root, visibility.PVS)
+    catalog = saved_zones.catalog if saved_zones else zones.catalog(document)
+    rebuilt = {row.uid for row in build.zones}
+    shared_by_slot = {}
+    for user, native in zip(catalog.sets, block(root, zones.BLOCK), strict=True):
+        slot = value(native, 'pvs index')
+        if slot >= 0 and user.uid not in rebuilt:
+            shared_by_slot.setdefault(slot, []).append(user.name)
+    result = []
+    for _, zone, region, _, _ in generated_zones(document, build, catalog):
+        members = [bsp.path for slot, bsp in enumerate(palette.bsps) if zone.bsps & (1 << slot)]
+        matches = []
+        for path, data in zip(members, block(region, scenario_skies.BSP_PVS), strict=True):
+            attached, visible = (tuple(i for i, row in enumerate(block(data, name)) if value(row, 'sky index') == index)
+                                 for name in scenario_skies.SKY_INDICES)
+            if attached or visible:
+                matches.append((path, attached, visible))
+        slot = visibility.matching_pvs_slot(existing_pvs, zone.bsps)
+        result.append((zone, matches, shared_by_slot.get(slot, ())))
+    return result
+
+
+def stage(document, build, catalog=None):
+    if build is None:
+        return 0
+    root = document.tag.root()
+    target_zones = block(root, zones.BLOCK)
+    target_pvs = block(root, visibility.PVS)
+    target_audio = block(root, visibility.AUDIO)
+    seen = {}
+    for i, row, native_pvs, native_audio, fog in generated_zones(document, build, catalog):
+        target = target_zones[i]
         if row.bsps not in seen:
             seen[row.bsps] = visibility.pvs_slot(target_pvs, row.bsps, zone_rows=target_zones)
             _copy_struct(native_pvs, target_pvs[seen[row.bsps]])
         target.field('pvs index').set(seen[row.bsps])
-        _copy_field(stored.field(visibility.FOG), target.field(visibility.FOG))
+        _copy_field(fog, target.field(visibility.FOG))
         index = audio_slot(target_zones, target_audio, value(target, 'audibility index'))
-        _copy_struct(source_audio[audio_index], target_audio[index])
+        _copy_struct(native_audio, target_audio[index])
         target.field('audibility index').set(index)
     return len(build.zones)

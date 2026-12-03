@@ -9,6 +9,7 @@ def indices(state):
     for i,s in enumerate(state['squads']):
         result[s['key']]=i
         result.update({p['key']:(i,j) for j,p in enumerate(s['points'])})
+        result.update({f['key']:(i,j) for j,f in enumerate(s.get('formations', ()))})
     return result
 
 
@@ -79,11 +80,12 @@ class References:
             token=(address,raw[:16]);active.add(token)
             if token in self.scripts:continue
             value=struct.unpack_from('<I',raw,16)[0];category=value&0xe0000000
-            if value==0xffffffff or category not in {0x20000000,0x40000000,0x80000000}:continue
+            if value==0xffffffff or category not in {0x20000000,0x40000000,0x80000000,0xa0000000}:continue
             try:
                 if category==0x20000000 and not value&0x1fff0000:key=squads[value&0xffff]['key']
                 elif category==0x40000000 and not value&0x1fff0000:key=groups[value&0xffff]['key']
                 elif category==0x80000000:key=squads[(value>>16)&0x1fff]['points'][value&0xffff]['key']
+                elif category==0xa0000000:key=squads[(value>>16)&0x1fff]['formations'][value&0xffff]['key']
                 else:continue
             except (IndexError,KeyError):raise PendingEdit('A compiled AI literal points outside the loaded scenario')
             self.scripts[token]=dict(key=key,category=category,raw=raw[16:20])
@@ -98,6 +100,8 @@ class References:
             if new!=ref['raw']:writes.append((address,ref['raw'],new))
         for (address,identity),ref in self.scripts.items():
             target=mapping.get(ref['key'],-1)
+            if target == -1 and ref['category'] == 0xa0000000:
+                raise PendingEdit('A running compiled script still references this formation. Update and compile it before deleting the formation.')
             value=0xffffffff if target==-1 else (ref['category']|target[0]<<16|target[1] if isinstance(target,tuple) else ref['category']|target)
             new=struct.pack('<I',value)
             guards.extend(script_guards);guards.extend(((address-16,identity),(address,ref['raw'])))

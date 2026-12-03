@@ -1,8 +1,10 @@
 """Replay undoable Thespian authoring in a guarded Reach scenario transaction."""
+from collections import Counter
 from dataclasses import dataclass, field
 from functools import lru_cache
 from hashlib import sha256
 import json
+from math import isfinite
 import re
 import struct
 
@@ -10,6 +12,7 @@ from ..mantini.mantini_performances import Document
 from . import scenario_performance_points as point_refs, scenario_performance_scenery as scenery
 from . import scenario_performance_tasks as task_refs
 from .scenario_ai import block, value
+from .scenario_mission_dialogue import performance_lines
 from .scenario_resources import _fingerprint, _walk
 from .scenario_markers import field_name, scenario_schema
 from .scenario_script_point_sources import stage_renames
@@ -53,12 +56,26 @@ class Definition:
     structure: bytes
     tree: object = field(default=None, compare=False, repr=False)
     reference_structure: bytes | None = field(default=None, compare=False, repr=False)
+    dialogue: tuple[str, ...] = field(default=(), compare=False, repr=False)
 
 
 @dataclass(frozen=True)
 class Preview:
     before: tuple[Definition, ...]
     after: tuple[Definition, ...]
+
+
+def same_live_definition(current, selected):
+    """Saving can resolve draft references to tag indices without changing the performance."""
+    if (current is None or selected is None or current.reference_structure is None
+            or selected.reference_structure is None):
+        return current == selected
+    return (current.name == selected.name and current.pose == selected.pose
+            and current.reference_structure == selected.reference_structure)
+
+
+def dialogue_uses(definitions):
+    return Counter(name for definition in definitions if definition for name in definition.dialogue)
 
 
 def definitions(document, *, live=False, editor=None, points=None, objectives=None):
@@ -79,7 +96,7 @@ def definitions(document, *, live=False, editor=None, points=None, objectives=No
             assignments = next((children for offset, _, children in tree.children if offset == 84), ())
             if any(row.retired for row in assignments):
                 structure.update(bytes(row.retired for row in assignments))
-        return Definition(value(row, 'name'), pose, structure.digest(), tree, reference_structure)
+        return Definition(value(row, 'name'), pose, structure.digest(), tree, reference_structure, performance_lines(row))
 
     rows = block(document.tag.root(), BLOCK)
     if live:
@@ -131,6 +148,21 @@ def operate(editor, operation):
         editor.scenery_refs[(*path, index)] = target.encode()
         editor.set(path, index, scenery.FIELD, 'TEXT', name)
         return index
+    if action == 'REASSIGN_ROLE':
+        target, = args
+        if (len(path) != 3 or path[-1] != 'Actors' or type(target) is not int or index == target
+                or not (0 <= index < len(editor.block(path)) and 0 <= target < len(editor.block(path)))):
+            raise ValueError('Choose a different role in the same performance.')
+        references = tuple(editor.role_references(path[1]))
+        affected = [(row, field) for row, field in references if field.value == index]
+        participants = {row[:-1] for row, field in references if row[-2] == 'Actors' and field.value == target}
+        if any(row[:-1] in participants for row, _ in affected):
+            raise ValueError('Both roles participate in the same sync action. Edit its participants before reassigning.')
+        for _, field in affected:
+            field.set(target)
+        if affected:
+            editor.changed()
+        return index
     if action == 'TIMING':
         minimum, maximum = args
         if path[-1] != 'Lines' or type(minimum) is not int or type(maximum) is not int or not 0 <= minimum <= maximum <= 32767:
@@ -171,7 +203,13 @@ def operate(editor, operation):
         raise ValueError('Unknown performance editing operation.')
     if action in {'ADD', 'DUPLICATE'} and len(editor.block(path)) >= capacity(tuple(path[::2])):
         raise ValueError(f'Reach’s {path[-1]} list is full.')
+    if action == 'ADD' and args:
+        position, = args
+        if path != [BLOCK] or len(position) != 3 or not all(isfinite(component) for component in position):
+            raise ValueError('Choose a performance definition and a finite world position.')
     target = editor.edit(path, index, action)
+    if action == 'ADD' and args:
+        editor.set(path, target, 'position', 'VECTOR', position)
     if action != 'ADD' and (target != index or action in {'DELETE', 'DUPLICATE'}):
         editor.point_refs.moved(path, index, target, action)
         editor.task_refs.moved(path, index, target, action)

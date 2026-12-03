@@ -318,6 +318,34 @@ class NWO_OT_ScenarioDecalTag(bpy.types.Operator):
         return {'FINISHED'}
 
 
+def pending_sampler(context):
+    from .ai_authoring import live_controller
+    controller = live_controller(context)
+    if controller is None or not controller.decals.error:
+        return None
+    draft = draft_for(context.scene)
+    if draft and draft.collection and Path(draft.source) == controller.root / controller.source:
+        return controller.decals
+
+
+class NWO_OT_RetryScenarioDecals(bpy.types.Operator):
+    bl_idname = 'nwo.retry_scenario_decals'
+    bl_label = 'Retry Decal Changes'
+    bl_description = 'Apply the current Blender decal draft in Sapien'
+    bl_options = {'INTERNAL'}
+
+    @classmethod
+    def poll(cls, context):
+        from ...game.sapien_edit_status import Phase
+        sampler = pending_sampler(context)
+        return bool(sampler and not sampler.controller.authoring_busy
+                    and getattr(sampler.error, 'phase', Phase.PENDING) in {Phase.CONFLICT, Phase.PENDING})
+
+    def execute(self, context):
+        pending_sampler(context).retry()
+        return {'FINISHED'}
+
+
 class NWO_UL_ScenarioDecals(bpy.types.UIList):
     def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
         layout.label(text=item.name, icon='SHADING_TEXTURE')
@@ -339,6 +367,12 @@ def draw(layout, context):
     row = layout.row(align=True)
     row.operator('nwo.edit_scenario_decal', text='Duplicate', icon='DUPLICATE').action = 'DUPLICATE'
     row.operator('nwo.edit_scenario_decal', text='Delete', icon='TRASH').action = 'DELETE'
+    if sampler := pending_sampler(context):
+        from textwrap import wrap
+        for line in wrap(sampler.error, max(27, int(context.region.width / 7))):
+            layout.label(text=line)
+        if NWO_OT_RetryScenarioDecals.poll(context):
+            layout.operator('nwo.retry_scenario_decals', icon='FILE_REFRESH')
     from . import decal_brush
     decal_brush.draw(layout, context)
 
@@ -362,7 +396,8 @@ class NWO_PT_ScenarioDecalInspector(bpy.types.Panel):
         for i, name in enumerate(cat.bsps[:16]): box.prop(ob.nwo_decal, 'bsps', index=i, text=f'{i}: {Path(name).stem}')
 
 
-classes = (NWO_DecalSettings, NWO_DecalPalette, NWO_DecalDraft, NWO_OT_EditScenarioDecal, NWO_OT_ScenarioDecalTag, NWO_UL_ScenarioDecals, NWO_PT_ScenarioDecalInspector)
+classes = (NWO_DecalSettings, NWO_DecalPalette, NWO_DecalDraft, NWO_OT_EditScenarioDecal, NWO_OT_ScenarioDecalTag,
+           NWO_OT_RetryScenarioDecals, NWO_UL_ScenarioDecals, NWO_PT_ScenarioDecalInspector)
 
 
 def register():

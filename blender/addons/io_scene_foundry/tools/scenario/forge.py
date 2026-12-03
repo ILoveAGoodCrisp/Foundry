@@ -1,4 +1,5 @@
 """Edit Reach's Forge settings, categories, entries and variants in Blender."""
+from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -76,6 +77,47 @@ def value(forge):
     return tags.Forge(tuple(forge.origin), forge.budget, tuple(row_value(row, 0) for row in forge.categories))
 
 
+def copy_position(before, palettes, item, category, entry, preferred):
+    """Find a slot in this list that leaves all published quota and variant indices in place."""
+    saved = tags.quota_slots(before.palettes)
+    if isinstance(item, tags.Palette):
+        rows = palettes
+        limit = tags.LIMITS[0]
+        index = preferred
+        count = sum(len(p.entries) for p in rows[:index])
+        while item.entries and count < len(saved) and index < len(rows):
+            count += len(rows[index].entries)
+            index += 1
+    else:
+        target = palettes[category]
+        first = sum(len(p.entries) for p in palettes[:category])
+        if isinstance(item, tags.Entry):
+            rows = target.entries
+            limit = tags.LIMITS[1]
+            index = max(preferred, len(saved) - first)
+            if index > len(rows):
+                raise ValueError('A later category contains published quotas. Use Copy Entry to Category to choose a destination.')
+        else:
+            rows = target.entries[entry].variants
+            limit = tags.LIMITS[2]
+            quota = first + entry
+            index = max(preferred, len(saved[quota]) if quota < len(saved) else 0)
+    if len(rows) >= limit:
+        raise ValueError('This Forge list is full.')
+    if index > len(rows):
+        raise ValueError('Restore the published Forge slots before making a copy.')
+    inserted = (*rows[:index], item, *rows[index:])
+    if isinstance(item, tags.Palette):
+        updated = inserted
+    else:
+        entries = inserted
+        if isinstance(item, tags.Variant):
+            entries = (*target.entries[:entry], replace(target.entries[entry], variants=inserted), *target.entries[entry + 1:])
+        updated = (*palettes[:category], replace(target, entries=entries), *palettes[category + 1:])
+    tags.compatibility_for(before, updated)
+    return index
+
+
 def load(forge, model):
     forge.origin, forge.budget = model.origin, model.budget
     forge.categories.clear()
@@ -126,11 +168,23 @@ class NWO_OT_ForgeRow(bpy.types.Operator):
     bl_options = {'UNDO', 'INTERNAL'}
     depth: bpy.props.IntProperty(min=0, max=2, options={'HIDDEN', 'SKIP_SAVE'})
     action: bpy.props.EnumProperty(items=(('ADD', 'Add', ''), ('REMOVE', 'Remove', ''),
-        ('DUPLICATE', 'Duplicate', ''), ('UP', 'Move Up', ''), ('DOWN', 'Move Down', '')))
+        ('DUPLICATE', 'Duplicate', ''), ('UP', 'Move Up', ''), ('DOWN', 'Move Down', ''),
+        ('COPY_TO', 'Copy Entry to Category', 'Copy this Forge entry and its variants without shifting published quotas')))
+    destination: bpy.props.IntProperty(default=-1, options={'HIDDEN', 'SKIP_SAVE'})
+    source_pointer: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    destination_pointer: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
 
     @classmethod
     def poll(cls, context):
         return editable(draft_for(context))
+
+    @classmethod
+    def description(cls, context, properties):
+        if properties.action == 'DUPLICATE':
+            return 'Duplicate the selected row, keeping previously published quotas and object variants in their original slots'
+        if properties.action == 'COPY_TO':
+            return 'Append a separate copy of this entry, its properties and its object variants to this category'
+        return cls.bl_label
 
     def execute(self, context):
         draft = draft_for(context)
@@ -142,19 +196,41 @@ class NWO_OT_ForgeRow(bpy.types.Operator):
         row = selected(parent, branch)
         if self.action != 'ADD' and row is None:
             return {'CANCELLED'}
-        if self.action in ('ADD', 'DUPLICATE'):
-            if len(rows) >= tags.LIMITS[self.depth]:
-                self.report({'ERROR'}, 'This Forge list is full.')
-                return {'CANCELLED'}
-            if self.action == 'DUPLICATE':
+        if self.action in ('ADD', 'DUPLICATE', 'COPY_TO'):
+            if self.action != 'ADD':
+                from .spawn_settings import baseline
                 item = row_value(row, self.depth)
-                target = index + 1
+                group = draft.forge.index
+                entry = draft.forge.categories[group].index if self.depth == 2 else -1
+                preferred = index + 1
+                if self.action == 'COPY_TO':
+                    if self.depth != 1 or not 0 <= self.destination < len(draft.forge.categories):
+                        return {'CANCELLED'}
+                    group = self.destination
+                    parent = draft.forge.categories[group]
+                    if ((self.source_pointer and self.source_pointer != str(row.as_pointer())) or
+                            (self.destination_pointer and self.destination_pointer != str(parent.as_pointer()))):
+                        self.report({'WARNING'}, 'The selection changed. Choose the Forge destination again.')
+                        return {'CANCELLED'}
+                    rows = parent.entries
+                    preferred = len(rows)
+                try:
+                    target = copy_position(baseline(draft.baseline).forge, value(draft.forge).palettes,
+                                           item, group, entry, preferred)
+                except ValueError as exc:
+                    self.report({'WARNING'}, str(exc))
+                    return {'CANCELLED'}
             else:
+                if len(rows) >= tags.LIMITS[self.depth]:
+                    self.report({'ERROR'}, 'This Forge list is full.')
+                    return {'CANCELLED'}
                 item = (tags.Palette, tags.Entry, tags.Variant)[self.depth]()
                 target = len(rows)
             set_row(rows.add(), item, self.depth)
             rows.move(len(rows) - 1, target)
             parent.index = target
+            if self.action == 'COPY_TO':
+                draft.forge.index = self.destination
         elif self.action == 'REMOVE':
             rows.remove(index)
             parent.index = min(index, len(rows) - 1)
@@ -223,6 +299,31 @@ class NWO_UL_ForgeRows(bpy.types.UIList):
         layout.label(text=item.name or (Path(path).stem if path else 'Unnamed'))
 
 
+class NWO_MT_CopyForgeEntry(bpy.types.Menu):
+    bl_label = 'Copy Entry to Category'
+
+    def draw(self, context):
+        from .spawn_settings import baseline
+        draft = draft_for(context)
+        parent = parent_for(draft, 1)
+        item = selected(parent, 'entries') if parent else None
+        if item is None or not editable(draft):
+            return
+        model = value(draft.forge)
+        before = baseline(draft.baseline).forge
+        copy = row_value(item, 1)
+        for i, category in enumerate(draft.forge.categories):
+            row = self.layout.row()
+            try:
+                copy_position(before, model.palettes, copy, i, -1, len(category.entries))
+            except ValueError:
+                row.enabled = False
+            op = row.operator('nwo.forge_row', text=category.name or f'Category {i + 1}')
+            op.action, op.depth, op.destination = 'COPY_TO', 1, i
+            op.source_pointer = str(item.as_pointer())
+            op.destination_pointer = str(category.as_pointer())
+
+
 class NWO_PT_ForgeCatalogue(bpy.types.Panel):
     bl_label = 'Forge Catalogue'
     bl_space_type = 'VIEW_3D'
@@ -237,10 +338,13 @@ class NWO_PT_ForgeCatalogue(bpy.types.Panel):
         return bool(draft and draft.forge.ready)
 
     def draw(self, context):
+        from .spawn_settings import baseline
         draft = draft_for(context)
         forge = draft.forge
         can_edit = editable(draft)
         layout = self.layout
+        if draft.vehicle_set_loaded and baseline(draft.baseline).default_vehicle_set is not None:
+            layout.prop(draft, 'default_vehicle_set')
         if not can_edit:
             layout.label(text='Forge catalogue is read-only for this scenario layout.', icon='INFO')
         settings = layout.column()
@@ -264,6 +368,8 @@ class NWO_PT_ForgeCatalogue(bpy.types.Panel):
                         operator.action, operator.depth = action, depth
             if item is None:
                 return
+            if can_edit and depth == 1:
+                panel.menu('NWO_MT_CopyForgeEntry', icon='DUPLICATE')
             details = panel.column(align=True)
             details.enabled = can_edit
             details.prop(item, 'name')
@@ -288,4 +394,4 @@ class NWO_PT_ForgeCatalogue(bpy.types.Panel):
 
 
 CLASSES = (NWO_ForgeVariant, NWO_ForgeEntry, NWO_ForgeCategory, NWO_ForgeSettings, NWO_OT_ForgeRow,
-           NWO_OT_ForgeTag, NWO_UL_ForgeRows)
+           NWO_OT_ForgeTag, NWO_UL_ForgeRows, NWO_MT_CopyForgeEntry)

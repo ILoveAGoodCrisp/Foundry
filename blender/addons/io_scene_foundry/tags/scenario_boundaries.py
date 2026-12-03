@@ -50,13 +50,16 @@ def design_flags(kind):
     return 2 if kind == 1 else 0
 
 
-def surface_values(values):
+def surface_values(values, previous=None):
     if len(values) != len(SURFACES) or any(not isfinite(v) for v in values):
         raise ValueError('Invalid Reach soft-surface thresholds.')
     authored_limits = tuple(item[2] for item in SURFACES)
     limits = struct.unpack('<4f', struct.pack('<4f', *authored_limits))
-    if any(not 0 <= value <= max(limit, authored) for value, limit, authored in zip(values, limits, authored_limits)):
-        raise ValueError('A soft-surface threshold is outside its Reach class limits.')
+    for index, (value, limit, (field, label, authored)) in enumerate(zip(values, limits, SURFACES)):
+        if previous is not None and value == previous[index]:
+            continue
+        if not 0 <= value <= max(limit, authored):
+            raise ValueError(f'{label}: enter a soft-surface threshold between 0 and {authored:g}.')
     return struct.unpack('<4f', struct.pack('<4f', *values))
 
 
@@ -120,7 +123,7 @@ def stage(document, edit):
         raise ValueError('Invalid soft-ceiling override. Keep the authored name, type and row order.')
     surfaces = after.surfaces
     if surfaces is not None and surfaces != before.surfaces:
-        surfaces = surface_values(surfaces)
+        surfaces = surface_values(surfaces, before.surfaces)
     root = document.tag.root()
     rows = document.block(root, 'soft ceilings')
     for index, desired in enumerate(after.ceilings):
@@ -146,6 +149,7 @@ def stage(document, edit):
             block.clear()
         else:
             row = block[0] if len(block) else block[block.add()]
-            for (field, _, _), threshold in zip(SURFACES, surfaces):
-                document.required_field(row, field).set(threshold)
+            for index, ((field, _, _), threshold) in enumerate(zip(SURFACES, surfaces)):
+                if before.surfaces is None or before.surfaces[index] != threshold:
+                    document.required_field(row, field).set(threshold)
     return read(document)

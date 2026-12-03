@@ -117,7 +117,7 @@ class ClusterOverlay:
             gpu.state.depth_mask_set(mask)
             gpu.state.blend_set(blend)
 
-    def pick(self, geometry, origin, direction):
+    def surface_tree(self, geometry):
         if self.pick_geometry is not geometry:
             positions, triangles, owners = [], [], []
             offset = 0
@@ -132,7 +132,35 @@ class ClusterOverlay:
                                              all_triangles=True) if owners else None
             self.owners = owners
             self.pick_geometry = geometry
-        if self.tree is None:
+        return self.tree
+
+    def pick(self, geometry, origin, direction):
+        tree = self.surface_tree(geometry)
+        if tree is None:
             return None
-        _, _, hit, _ = self.tree.ray_cast(origin, direction)
+        _, _, hit, _ = tree.ray_cast(origin, direction)
         return self.owners[hit] if hit is not None else None
+
+    def pick_portal(self, geometry, portals, origin, direction, *, xray):
+        # This runs on click. Use the visible polygons so filtered portals can
+        # never mask a portal that the user can select from the current list.
+        vertices, polygons, owners = [], [], []
+        for portal in portals:
+            if len(portal.vertices) < 3:
+                continue
+            start = len(vertices)
+            vertices.extend(portal.vertices)
+            polygons.append(tuple(range(start, len(vertices))))
+            owners.append(portal.index)
+        if not polygons:
+            return None
+        tree = BVHTree.FromPolygons(vertices, polygons)
+        _, _, hit, distance = tree.ray_cast(origin, direction)
+        if hit is None:
+            return None
+        if not xray and (surfaces := self.surface_tree(geometry)) is not None:
+            # A portal sharing a wall plane should remain pickable.
+            limit = distance - max(.0005, distance * .00002)
+            if limit > 0 and surfaces.ray_cast(origin, direction, limit)[2] is not None:
+                return None
+        return owners[hit]

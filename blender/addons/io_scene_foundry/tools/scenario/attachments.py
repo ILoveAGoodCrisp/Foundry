@@ -1,6 +1,7 @@
 """Author marker choices; display a derived attachment transform in Blender."""
 import json
 import math
+from functools import lru_cache
 from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ from mathutils import Matrix, Quaternion, Vector
 
 from ... import import_transform, utils
 from ...tags.scenario_attachments import PARENT
+from ...tags import scenario_map_variant_parents as forge
 from ...tags.scenario_attachment_markers import Catalog
 from ...tags.scenario_objects import object_fields
 
@@ -28,9 +30,9 @@ def catalog(context, ob):
     return _catalogs[key]
 
 
-def fields(ob):
+def fields(ob, group=PARENT):
     return {f.path[-1]: f for f in object_fields('reach', ob.nwo.scenario_object_type)
-            if f.path[:-1] == PARENT and f.path[-1] in {'parent marker', 'connection marker'}}
+            if f.path[:-1] == group and f.path[-1] in {'parent marker', 'connection marker'}}
 
 
 def choices(ob):
@@ -66,15 +68,21 @@ def bind_pose(position, rotation, label):
     return Matrix.LocRotScale(Vector(position), q.normalized(), Vector.Fill(3, 1.))
 
 
-def node_matrix(data, node):
+def node_matrix(data, node, pose=None):
+    if pose is not None and pose.node_count != len(data['nodes']):
+        raise ValueError('The placement node pose does not match its render model.')
     result = Matrix.Identity(4)
     seen = set()
     while node != -1:
         if node in seen or not 0 <= node < len(data['nodes']): raise ValueError('Invalid attachment marker node hierarchy')
         seen.add(node)
         label = f'Model node {node}'
-        node, position, rotation = data['nodes'][node]
+        parent, position, rotation = data['nodes'][node]
+        if pose is not None:
+            position = pose.translations[node] or position
+            rotation = pose.rotations[node] or rotation
         result = bind_pose(position, rotation, label) @ result
+        node = parent
     return result
 
 
@@ -143,48 +151,118 @@ def draw(layout, context, ob):
     box.label(text='Live View resolves animation and variants', icon='INFO')
 
 
-_items = []
-_numbers = {'': 0}
+_marker_items = {'': ('ORIGIN', 'Object Origin', '', 0)}
+
+
+def marker_source(context, ob, field, map_variant):
+    if ob is None or not ob.is_editable or ob.override_library:
+        raise ValueError('Choose an editable scenario placement.')
+    if map_variant:
+        from .multiplayer_placements import parent_candidates
+        if ob != context.active_object or utils.get_game() != 'reach' or field not in fields(ob, forge.GROUP):
+            raise ValueError('Select the Reach multiplayer placement whose marker you want to edit.')
+        ref = ob.nwo.scenario_map_variant_parent
+        inherited = field == 'parent marker' and not ob.nwo.is_property_set('scenario_map_variant_parent')
+        path, targets, links = parent_candidates(context, include_saved=inherited, lookup=ref if field == 'parent marker' else '')
+        if field == 'parent marker':
+            if inherited:
+                ref = links.get(ob.nwo.scenario_object_identifier)
+            parent = next((choice for choice in targets.values() if choice.identity == ref), None)
+            if parent is None:
+                raise ValueError('Choose a named Map Variant Parent to browse its model markers.')
+            return parent.definition, (str(path), ref, parent.object_uid)
+        return ob.nwo.marker_game_instance_tag_name, (str(path), ob.session_uid)
+    if not attached(ob):
+        raise ValueError('Select a placement attached to another scenario object.')
+    owner = ob.parent if field == 'parent marker' else ob
+    return owner.nwo.marker_game_instance_tag_name, (owner.session_uid,)
+
+
+def marker_edit(op, context):
+    ob = context.scene.objects.get(op.target) if op.target else context.object
+    definition, binding = marker_source(context, ob, op.field, op.map_variant)
+    prop = fields(ob, forge.GROUP if op.map_variant else PARENT)[op.field].property_name()
+    stamp = (context.scene.session_uid, ob.session_uid, definition, getattr(ob.nwo, prop), binding)
+    return ob, definition, prop, stamp
+
+
+def marker_names(context, ob, definition):
+    return sorted((name for name, entries in catalog(context, ob).get(definition)['markers'].items()
+                   if name and entries), key=str.casefold)
+
+
+@lru_cache(maxsize=32)
+def marker_menu(names):
+    items = [_marker_items['']]
+    for name in names:
+        if name not in _marker_items:
+            identifier = '@' + name if name == 'ORIGIN' or name.startswith('@') else name
+            _marker_items[name] = (identifier, name, '', len(_marker_items))
+        items.append(_marker_items[name])
+    return items
+
+
 class NWO_OT_PickAttachmentMarker(bpy.types.Operator):
     bl_idname = 'nwo.pick_attachment_marker'
     bl_label = 'Choose Attachment Marker'
     bl_options = {'UNDO'}
     bl_property = 'marker'
     field: bpy.props.EnumProperty(items=[('parent marker','Parent Marker',''),('connection marker','Connection Marker','')])
-    target: bpy.props.StringProperty(options={'HIDDEN'})
+    target: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    map_variant: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    # Blender also invokes the enum callback on OperatorProperties. Store
+    # the popup's choices on RNA so keyboard filtering needs no tag access.
+    suggestions: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    original: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    @classmethod
+    def description(cls, context, properties):
+        if properties.map_variant:
+            return ('Choose a marker from the Forge parent model' if properties.field == 'parent marker'
+                    else 'Choose a connection marker from this placement’s model')
+        return 'Choose the model marker used by this scenario object attachment'
+
     def items(self, context):
-        global _items
-        ob = context.scene.objects.get(self.target) if self.target else context.object
-        names = ()
-        if ob is not None and attached(ob):
-            owner = ob.parent if self.field == 'parent marker' else ob
-            try: names = catalog(context, ob).get(owner.nwo.marker_game_instance_tag_name)['markers']
+        if self.suggestions:
+            return marker_menu(tuple(json.loads(self.suggestions)))
+        if context is not None:
+            try:
+                ob, definition, _, _ = marker_edit(self, context)
+                return marker_menu(tuple(marker_names(context, ob, definition)))
             except (ValueError, RuntimeError, OSError): pass
-        _items = [('ORIGIN','Object Origin','',0)] + [(name,name,'',_numbers.setdefault(name,len(_numbers))) for name in sorted(names)]
-        return _items
+        return marker_menu(())
+
     marker: bpy.props.EnumProperty(items=items)
     def invoke(self, context, event):
-        global _items
         ob = context.object
-        if ob is None or not attached(ob): return {'CANCELLED'}
+        if ob is None: return {'CANCELLED'}
         self.target = ob.name
-        owner = ob.parent if self.field == 'parent marker' else ob
-        try: names = catalog(context, ob).get(owner.nwo.marker_game_instance_tag_name)['markers']
+        try:
+            ob, definition, _, stamp = marker_edit(self, context)
+            self.original = json.dumps(stamp)
+            self.suggestions = json.dumps(marker_names(context, ob, definition))
         except (ValueError, RuntimeError, OSError) as exc:
             self.report({'ERROR'}, str(exc)); return {'CANCELLED'}
-        _items = [('ORIGIN','Object Origin','',0)] + [(name,name,'',_numbers.setdefault(name,len(_numbers))) for name in sorted(names)]
         context.window_manager.invoke_search_popup(self); return {'RUNNING_MODAL'}
+
     def execute(self, context):
-        ob = context.scene.objects.get(self.target) if self.target else context.object
-        if ob is None or not attached(ob) or ob.library or ob.override_library: return {'CANCELLED'}
-        values = choices(ob); values[self.field] = '' if self.marker == 'ORIGIN' else self.marker
-        try: matrix = local_preview(context, ob, values)
+        try:
+            ob, definition, prop, stamp = marker_edit(self, context)
+            if self.original and self.original != json.dumps(stamp):
+                raise ValueError('The placement or marker source changed. Reopen Choose Attachment Marker.')
+            selected = self.marker
+            if not selected:
+                raise ValueError('Choose an available model marker or Object Origin.')
+            name = '' if selected == 'ORIGIN' else selected.removeprefix('@')
+            if name and not catalog(context, ob).get(definition)['markers'].get(name):
+                raise ValueError(f'Marker {name!r} is missing from {definition}.')
+            if not self.map_variant:
+                matrix = local_preview(context, ob, choices(ob) | {self.field: name})
+            setattr(ob.nwo, prop, name)
+            if not self.map_variant:
+                manage(ob, matrix)
         except (ValueError, RuntimeError, OSError) as exc:
             self.report({'ERROR'}, str(exc)); return {'CANCELLED'}
-        setattr(ob.nwo, fields(ob)[self.field].property_name(), values[self.field])
-        manage(ob, matrix)
-        from ..game_view_sapien_objects import changed
-        changed()
         return {'FINISHED'}
 
 

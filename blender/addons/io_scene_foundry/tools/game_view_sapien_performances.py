@@ -6,6 +6,7 @@ from .scenario import performances
 
 class Sampler:
     def __init__(self, controller):
+        self.controller = controller
         root = controller.root
         self.identity = str((root / controller.source).resolve()), str(root.resolve())
         self.original = None

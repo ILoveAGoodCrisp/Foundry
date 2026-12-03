@@ -124,6 +124,38 @@ def compose(name, kind, zone='', teleport=False):
 def zones(document):return tuple(value(row, 'name') for row in block(document.tag.root(), 'zone sets'))
 
 
+def duplicate_name(name, used, zone_names):
+    original = parse(name)
+    if original.kind == 'OTHER':
+        raise ValueError('The name of a location trigger identifies its location. Choose a script, boundary, requisition or zone-set volume to duplicate.')
+    transition = original.kind in ('PREPARE', 'COMMIT')
+    clean = re.sub(r'[^A-Za-z0-9_:*]' if transition else r'[^A-Za-z0-9_]', '_', name)
+    if not clean or not re.match(r'[A-Za-z_]', clean):
+        clean = 'trigger_' + clean
+    if transition and ':' not in clean.split(':', 1)[1]:
+        clean += ':'
+    used = {n.casefold() for n in used}
+    def meaning(label):
+        b = parse(label)
+        return b.kind, b.zone, b.teleport, b.requisition
+    required = meaning(name)
+    for number in range(1, len(used) + 2):
+        suffix = 'copy' if number == 1 else f'copy_{number}'
+        ending = suffix if clean.endswith(':') else '_' + suffix
+        candidate = clean[:127-len(ending)] + ending
+        if meaning(candidate) != required:
+            if transition:
+                candidate = name.partition(':')[0] + ':' + original.zone + ':' + ('*' if original.teleport else '') + suffix
+            elif original.requisition:
+                candidate = compose_requisition(suffix, original.requisition)
+            else:
+                candidate = compose(suffix, original.kind)
+        validate(candidate, zone_names)
+        if candidate.casefold() not in used:
+            return candidate
+    raise ValueError('Could not choose a unique trigger volume name.')
+
+
 def validate(name, zone_names):
     if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_:*]{0,126}', name):
         raise ValueError('Use a trigger name of up to 127 letters, digits, underscores, colons or asterisks.')

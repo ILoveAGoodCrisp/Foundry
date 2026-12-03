@@ -165,7 +165,7 @@ class NWO_OT_GenerateWetnessData(bpy.types.Operator):
             return {'RUNNING_MODAL'}
         if event.type != 'TIMER' or not self.future.done():
             return {'PASS_THROUGH'}
-        from . import clusters, wetness
+        from . import airprobe_build, clusters, wetness
         try:
             result = self.future.result()
             if self.cancelled.is_set() or self.scene != context.scene:
@@ -174,6 +174,7 @@ class NWO_OT_GenerateWetnessData(bpy.types.Operator):
                 raise ValueError('Save or discard wetness edits on the selected BSPs before building their masks.')
             if self.plan is None:
                 self.plan = result
+                self.airprobe_bake = airprobe_build.build_for(self.scene, self.path)
                 if Path(utils.get_tags_path()).resolve() != self.root:
                     raise ValueError('The active project changed. Select the project that owns this scenario and build again.')
                 tool = ToolPatcher(Path(utils.get_project_path(), 'tool.exe'))
@@ -186,8 +187,10 @@ class NWO_OT_GenerateWetnessData(bpy.types.Operator):
                 self.future = scenario_build_logs.submit(
                     _executor, 'Wetness Masks', self.path, self.root, cancel,
                     builds.compile_masks, result, self.relative,
-                    lambda name: navigation_rebuild.run_tool(runners[name], cancel), cancel, self.reads)
+                    lambda name: navigation_rebuild.run_tool(runners[name], cancel), cancel, self.reads, self.airprobe_bake)
                 return {'RUNNING_MODAL'}
+            if self.airprobe_bake != airprobe_build.build_for(self.scene, self.path):
+                raise ValueError('The airprobe bake changed during wetness generation. Run Build Wetness again.')
             if self.reads != save_history.floor_reads(self.scene, self.path):
                 raise ValueError('The saved baseline changed during the wetness build. Build again from the current state.')
             with transaction(self.reads):
