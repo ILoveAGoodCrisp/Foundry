@@ -250,7 +250,7 @@ class ExportScene:
             case AssetType.SCENARIO:
                 if self.export_settings.export_structure:
                     tag_types.add('structure')
-                    if self.project_game == 'halo4':
+                    if self.project_game in {'reach', 'halo4'}:
                         tag_types.add('shared')
                 if self.export_settings.export_design:
                     tag_types.add('design')
@@ -1058,7 +1058,7 @@ class ExportScene:
         
         for export_ob, region in self.pretend_object_instances.items():
             if not export_ob.nwo.marker_uses_regions:
-                for region in self.regions:
+                for region in (r for r in self.regions if r != "shared"):
                     for permutation in self.permutations:
                         new_export_ob = export_ob.copy()
                         v = self.ob_halo_data[export_ob].copy()
@@ -3042,7 +3042,7 @@ class ExportScene:
                 tag_type = nodes[0].tag_type
                 self.sidecar.add_file_data(tag_type, perm, region, granny_path, bpy.data.filepath)
                 in_permutation_selection = self.asset_type not in {AssetType.MODEL, AssetType.SCENARIO, AssetType.SKY, AssetType.PREFAB, AssetType.MULTI_MODEL, AssetType.MULTI_PREFAB} or not self.limit_perms_to_selection or perm in self.selected_permutations or tag_type in {'markers', 'skeleton'}
-                in_bsp_selection = self.asset_type != AssetType.SCENARIO or not self.limit_bsps_to_selection or region in self.selected_bsps
+                in_bsp_selection = self.asset_type != AssetType.SCENARIO or not self.limit_bsps_to_selection or region in self.selected_bsps or tag_type == 'shared'
                 if in_permutation_selection and in_bsp_selection and tag_type in self.export_tag_types:
                     job = f"--- {name}"
                     utils.update_job(job, 0)
@@ -3537,7 +3537,7 @@ class ExportScene:
             if self.asset_type == AssetType.MULTI_PREFAB:
                 self.sidecar.ensure_prefab_lighting_output()
         if self.has_no_virtual_scene:
-            structure = [region.name for region in self.scene_settings.regions_table]
+            structure = [region.name for region in self.scene_settings.regions_table if region.name.lower() != "shared"]
             design = []
         else:
             structure = self.virtual_scene.structure
