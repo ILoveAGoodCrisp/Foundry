@@ -378,6 +378,7 @@ class ExportScene:
         self.decals = []
         self.scenario_markers = []
         self.hidden_objects = {}
+        self.disabled_collections = []
         self.marker_instancers = []
         self.used_game_object_names = set()
         self.pretend_object_instances = {}
@@ -429,6 +430,12 @@ class ExportScene:
                 if coll_view_layer != collection_view_layer and not coll_view_layer.exclude:
                     coll_view_layer.exclude = True
                     
+            self.context.view_layer.update()
+
+        # collections with Disable in Viewports (the monitor icon) still export; excluded ones (the view layer
+        # checkbox) and hidden ones (the eye) are left as they are: excluded stays out, hidden already exports
+        self.disabled_collections = utils.enable_viewport_disabled_collections(self.context.scene)
+        if self.disabled_collections:
             self.context.view_layer.update()
 
         for ob in self.context.view_layer.objects:
@@ -3218,7 +3225,9 @@ class ExportScene:
                 ob.hide_set(True)
             if viewport_hidden:
                 ob.hide_viewport = True
-        
+        utils.restore_viewport_disabled_collections(getattr(self, "disabled_collections", ()))
+        self.disabled_collections = []
+
         if restore_animation and self.asset_type in {AssetType.MODEL, AssetType.ANIMATION} and self.scene_settings.animations and self.scene_settings.active_animation_index > -1:
             self.scene_settings.active_animation_index = self.scene_settings.active_animation_index
             

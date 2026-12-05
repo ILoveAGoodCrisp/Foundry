@@ -189,6 +189,9 @@ class StandaloneScene(LegacyExportScene):
             self.scene_settings.main_armature if self.scene_settings.main_armature in rigs else
             next(iter(sorted(rigs, key=lambda ob: ob.name)), None))
         self.scene_settings.main_armature = self.main_armature
+        # an object in a collection with Disable in Viewports isn't evaluated: turn it off for the export
+        # (restore_scene puts it back); excluded collections stay excluded
+        self.disabled_collections = utils.enable_viewport_disabled_collections(self.context.scene)
         for ob in dependencies:
             self.collection_properties[ob] = (ob.nwo.collection_region, ob.nwo.collection_permutation)
             hidden, viewport_hidden = ob.hide_get(), ob.hide_viewport
