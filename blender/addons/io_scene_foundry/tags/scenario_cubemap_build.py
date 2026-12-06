@@ -1,12 +1,13 @@
 """Stage verified Reach reflection bitmaps and their scenario BSP bindings."""
 from base64 import b64decode, b64encode
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from pathlib import Path
 import re
 import zlib
 
 from . import scenario_airprobe_build as lighting, scenario_cubemaps as cubemaps, scenario_wetness as tags
+from . import scenario_zone_sets as zones
 from .scenario_resources import _fingerprint
 from .scenario_save_history import current, disk_revision, revision
 from .scenario_wetness_build import assign, content_revision
@@ -36,6 +37,7 @@ class Build:
     checks: tuple[tuple[Path, str | None], ...]
     bitmaps: tuple[Bitmap, ...] = ()
     missing: tuple[int, ...] = ()
+    scope: tuple[int, ...] = ()
 
 
 def inputs(document):
@@ -44,11 +46,15 @@ def inputs(document):
     return (lighting.lighting_revision(document), *(_fingerprint(top.field(name)).hex() for name in fields))
 
 
-def prepare(document, edit):
+def prepare(document, edit, scope=(), zone_edit=None):
     points = cubemaps.stage(document, edit) if edit is not None else cubemaps.read(document)
     if not points:
         raise ValueError('Add a cubemap point before generating reflections.')
     root = document.tags_root
+    bsps = cubemaps.bsp_keys(document)
+    if any(not 0 <= i < len(bsps) or not bsps[i] for i in scope):
+        raise ValueError('A BSP in the selected cubemap scope does not have a structure tag.')
+    zones.stage(document, zone_edit, defer_sources=True)
     top = document.tag.root()
     checks = {(root / name).resolve(): value for name, value in dependencies(document)}
     names = set()
@@ -82,13 +88,13 @@ def prepare(document, edit):
         path = (root / name).resolve()
         if path not in checks:
             checks[path] = content_revision(path)
-    scope = current()
-    if scope is not None:
-        for path in checks.keys() & scope.reads.keys():
+    history = current()
+    if history is not None:
+        for path in checks.keys() & history.reads.keys():
             if stamp(path, disk_only=True) != checks[path]:
                 raise ValueError(f'Save the restored {path.name} before generating reflections.')
     checks[document.system_path] = content_revision(document.system_path)
-    return Build(points, inputs(document), tuple(sorted(checks.items())))
+    return Build(points, inputs(document), tuple(sorted(checks.items())), scope=scope)
 
 
 def verify(build):
@@ -136,6 +142,8 @@ def scratch_bindings(document, relative):
 def collect(document, plan, temporary, manifest, output):
     root, path = document.tags_root, document.system_path
     rows = tags.block(document.tag.root(), 'structure bsps')
+    bindings = tuple(tags.reference(document, row, BINDING, BITMAP) for row in rows)
+    uses = Counter(map(tags.key, bindings))
     order = defaultdict(dict)
     for bsp, image, point in RESULT.findall(output):
         bsp, image, point = int(bsp), int(image), int(point)
@@ -144,7 +152,6 @@ def collect(document, plan, temporary, manifest, output):
         order[bsp][image] = point
     checks = dict(plan.checks)
     bitmaps = []
-    covered = set()
     for bsp, indices in sorted(manifest.items()):
         expected = order[bsp]
         if set(expected) != set(range(len(indices))) or set(expected.values()) != indices:
@@ -166,14 +173,13 @@ def collect(document, plan, temporary, manifest, output):
                 raise ValueError(f'Tool generated an unexpected image size or type for cubemap {index}.')
             field = row.field('registration point')
             field.set(type(field.value)(*cubemaps.registration_point(point.position)))
-        original = tags.reference(document, rows[bsp], BINDING, BITMAP)
-        destination = lighting.reserve(root, path.parent.relative_to(root), checks, original,
+        original = bindings[bsp]
+        reusable = original if uses[tags.key(original)] == 1 else ''
+        destination = lighting.reserve(root, path.parent.relative_to(root), checks, reusable,
                                        f'{path.stem}_bsp_{bsp:03}_reflections', BITMAP)
         data = b64encode(zlib.compress(bitmap.write_to_bytes())).decode('ascii')
         bitmaps.append(Bitmap(bsp, original, destination, baked, data))
-        covered.update(baked)
-    result = replace(plan, checks=tuple(checks.items()), bitmaps=tuple(bitmaps),
-                     missing=tuple(i for i in range(len(plan.points)) if i not in covered))
+    result = replace(plan, checks=tuple(checks.items()), bitmaps=tuple(bitmaps))
     verify(result)
     return result
 
@@ -185,12 +191,17 @@ def stage(document, plan):
     if cubemaps.read(document) != plan.points or inputs(document) != plan.inputs:
         raise ValueError('Cubemap capture inputs changed. Discard the capture, save the input edits, and generate again.')
     rows = tags.block(document.tag.root(), 'structure bsps')
+    bindings = tuple(tags.reference(document, row, BINDING, BITMAP) for row in rows)
     checks = dict(plan.checks)
     outputs = []
     for image in plan.bitmaps:
+        if plan.scope and image.bsp not in plan.scope:
+            raise ValueError('A cubemap bitmap is outside the staged BSP scope. Generate Cubemaps again.')
         row = rows[image.bsp]
-        if tags.reference(document, row, BINDING, BITMAP) != image.source:
+        if bindings[image.bsp] != image.source:
             raise ValueError('A cubemap bitmap binding changed. Generate Cubemaps again.')
+        if any(i != image.bsp and tags.key(name) == tags.key(image.destination) for i, name in enumerate(bindings)):
+            raise ValueError('A staged cubemap bitmap is used by another BSP. Generate Cubemaps again.')
         path = document.tags_root / image.destination
         if path.parent != document.system_path.parent or path.resolve() != path or path not in checks or path.suffix != BITMAP:
             raise ValueError('A staged cubemap output is outside the scenario folder.')

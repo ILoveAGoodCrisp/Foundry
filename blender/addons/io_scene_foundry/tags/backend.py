@@ -136,12 +136,14 @@ class TagDocument:
     def __init__(self, path: TagPathInput, *, tags_root: str | PathLike[str], game: str,
                  extension: str | None = None, must_exist: bool = False,
                  always_save: bool = False,
+                 allow_linked_read: bool = False,
                  definitions: str | PathLike[str] | None = None) -> None:
         self.valid: bool = False
         self._tag: blam_tags.TagFile | None = None
         self.tag_has_changes: bool = False
         self.always_save: bool = always_save
         self.read_only: bool = _read_only_tags.get()
+        self.allow_linked_read = allow_linked_read and self.read_only
         if game not in PROFILES:
             raise ValueError(f'Unsupported Foundry game: {game!r}')
         self.game: str = game
@@ -153,11 +155,17 @@ class TagDocument:
         path = Path(path)
         if extension:
             path = path.with_suffix('.' + extension)
-        self.system_path: Path = (self.tags_root / path).resolve()
+        project_path = self.tags_root / path
+        self.system_path: Path = project_path.resolve()
         try:
             self.path: str = str(self.system_path.relative_to(self.tags_root))
         except ValueError as exc:
-            raise ValueError(f'Tag must be inside {self.tags_root}: {path}') from exc
+            # A project can link to a shared tag library. Keep its lexical
+            # reference when inspecting it and resolve further refs in this project.
+            if (not self.allow_linked_read or '..' in project_path.parts
+                    or not project_path.is_relative_to(self.tags_root)):
+                raise ValueError(f'Tag must be inside {self.tags_root}: {path}') from exc
+            self.path = str(project_path.relative_to(self.tags_root))
         try:
             self.api: BlamTagsModule = cast(
                 BlamTagsModule, importlib.import_module('blam_tags'))

@@ -7,6 +7,7 @@ import numpy as np
 
 from .backend import read_only_tags
 from .prefab import ReachGeometryDocument
+from .scenario_cluster_reconcile import bsp_read_path
 from .scenario_volumes import fingerprint
 from .terrain_surfaces import material_slots
 
@@ -44,11 +45,10 @@ def triangle_mesh(mesh):
 
 def read(tags_root, relative_path):
     root = Path(tags_root).resolve()
-    path = (root / relative_path).resolve()
-    if not path.is_relative_to(root) or path.suffix.lower() != '.scenario_structure_bsp':
-        raise ValueError('Choose a structure BSP in the current tags folder.')
+    path = bsp_read_path(root, relative_path)
+    document_root = root if path.is_relative_to(root) else path.parent
     stamp = fingerprint(path)
-    with read_only_tags(), ReachGeometryDocument(path, root) as document:
+    with read_only_tags(), ReachGeometryDocument(path, document_root) as document:
         rows = document.block(document.tag.root(), 'clusters')
         mesh_indices = document.cluster_mesh_indices()
         meshes = {}
@@ -75,6 +75,6 @@ def read(tags_root, relative_path):
         portals = tuple(document.portals())
         checksum = document.value(document.tag.root(), 'import info checksum')
         terrain = tuple(sorted(set(material_slots(document).values()), key=str.casefold))
-    if fingerprint(path) != stamp:
+    if bsp_read_path(root, relative_path) != path or fingerprint(path) != stamp:
         raise ValueError('The BSP changed while loading. Reload Cluster Data.')
     return Geometry(relative_path, stamp, tuple(clusters), portals, error, checksum, terrain)

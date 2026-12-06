@@ -321,6 +321,7 @@ def stage(document, edit):
     rows_by_kind = {'JUMP': block(group, JUMPS), 'CLIMB': block(group, CLIMBS),
                     'RAIL': rail_rows(group, create=any(h.kind == 'RAIL' for h in changed.values()))}
     quads, lines = block(group, QUADS), block(group, LINES)
+    retired_lines = set()
     for kind, _, _, prefix in FORMATS:
         rows = rows_by_kind[kind]
         removed = {int(k.split(':')[-1]) for k in edit.removed if before.hints[k].kind == kind}
@@ -330,6 +331,7 @@ def stage(document, edit):
             remove_rows(rows, quads, removed)
         else:
             # Climb hints and giant rails share the line table.
+            retired_lines.update(value(rows[index], 'geometry index') for index in removed)
             for index in sorted(removed, reverse=True): rows.delete(index)
     line_uses = Counter(value(row, 'geometry index') for kind in ('CLIMB', 'RAIL') for row in rows_by_kind[kind])
     for kind, row_def, geo_def, prefix in FORMATS:
@@ -367,5 +369,10 @@ def stage(document, edit):
                 row.field('force hoist height' if kind == 'CLIMB' else 'force jump height').set(hint.height)
             if kind == 'JUMP':
                 for name in options('jump_flags'): row.field('control flags').set_flag(name, name in hint.controls)
+    for index in retired_lines:
+        if not line_uses[index]:
+            # Keep the reusable slot but release its object-node dependencies.
+            for endpoint in range(2):
+                lines[index].field(f'reference frame {endpoint}').set(-1)
     count = len(edit.removed) + sum(before.hints.get(key) != hint for key, hint in changed.items())
     return Saved(catalog(document), indices, count) if count else None

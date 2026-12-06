@@ -40,6 +40,8 @@ class Build:
     samples: tuple[Samples, ...]
     unmatched: tuple[str, ...]
     lighting_revision: str = ''
+    zone: tuple[str, int] | None = None
+    unlit: tuple[int, ...] = ()
 
     @property
     def automatic(self):
@@ -227,6 +229,12 @@ def stage(document, plan, *, lightmap_update=None):
     if plan is None or not plan.samples:
         return ()
     verify(plan)
+    if plan.zone is not None:
+        from . import scenario_zone_sets
+        name, mask = plan.zone
+        matches = [row.bsps for row in scenario_zone_sets.catalog(document).sets if row.name == name]
+        if matches != [mask]:
+            raise ValueError(f'{name}: the BSP membership changed. Bake the zone set again.')
     scenario = document.tag.root()
     expected_lightmap = (lightmap_update.path.relative_to(document.tags_root).as_posix()
                          if lightmap_update is not None else plan.lightmap)

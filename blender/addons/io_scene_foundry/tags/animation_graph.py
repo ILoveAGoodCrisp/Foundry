@@ -72,6 +72,20 @@ class SyncAction:
     weapon_class: str = 'any'
 
 
+def sync_action_entries(document):
+    content = document.required_field(document.tag.root(), 'content').as_struct()
+    if content is None:
+        return
+    for mode in document.block(content, 'modes'):
+        for weapon_class in document.block(mode, 'weapon class'):
+            groups = weapon_class.field('sync actions groups')
+            if groups is None or (entries := groups.as_block()) is None:
+                continue
+            for group in entries:
+                for action in document.block(group, 'sync actions'):
+                    yield mode, weapon_class, group, action
+
+
 @dataclass(frozen=True)
 class AnimationGraphIkChain:
     name: str
@@ -243,43 +257,34 @@ class AnimationGraphTag(BlenderTag, TagDocument):
         if self.game not in REACH_PLUS_GAMES:
             return []
         names = self.animation_names()
-        content = self.required_field(self.tag.root(), 'content').as_struct()
-        if content is None:
-            return []
         records = []
-        for mode in self.block(content, 'modes'):
-            for weapon_class in self.block(mode, 'weapon class'):
-                groups = weapon_class.field('sync actions groups')
-                if groups is None or (entries := groups.as_block()) is None:
+        for _, weapon_class, group, action in sync_action_entries(self):
+            participants = []
+            for participant in self.block(action, 'same type participants'):
+                if self.optional_flag(participant, 'flags', 'Disabled'):
                     continue
-                for group in entries:
-                    for action in self.block(group, 'sync actions'):
-                        participants = []
-                        for participant in self.block(action, 'same type participants'):
-                            if self.optional_flag(participant, 'flags', 'Disabled'):
-                                continue
-                            reference = self.required_field(participant, 'animation').as_struct()
-                            if reference is None:
-                                continue
-                            index = int(self.value(reference, 'animation'))
-                            if int(self.value(reference, 'graph index')) != -1 or not 0 <= index < len(names):
-                                continue
-                            offset = cast(ArrayValue, self.value(participant, 'start offset'))
-                            facing = cast(ArrayValue, self.value(participant, 'start facing'))
-                            participants.append(SyncActionParticipant(
-                                names[index], self.optional_flag(participant, 'flags', 'Initiator'),
-                                tuple(offset.to_array()), tuple(facing.to_array()),
-                            ))
-                        if participants:
-                            others = tuple(
-                                self.reference(participant, 'object type', skip_unsupported=True)
-                                for participant in self.block(action, 'other participants')
-                                if not self.optional_flag(participant, 'flags', 'Disabled')
-                            )
-                            records.append(SyncAction(
-                                str(self.value(group, 'name')), str(self.value(action, 'name')),
-                                tuple(participants), others, str(self.value(weapon_class, 'label') or 'any'),
-                            ))
+                reference = self.required_field(participant, 'animation').as_struct()
+                if reference is None:
+                    continue
+                index = int(self.value(reference, 'animation'))
+                if int(self.value(reference, 'graph index')) != -1 or not 0 <= index < len(names):
+                    continue
+                offset = cast(ArrayValue, self.value(participant, 'start offset'))
+                facing = cast(ArrayValue, self.value(participant, 'start facing'))
+                participants.append(SyncActionParticipant(
+                    names[index], self.optional_flag(participant, 'flags', 'Initiator'),
+                    tuple(offset.to_array()), tuple(facing.to_array()),
+                ))
+            if participants:
+                others = tuple(
+                    self.reference(participant, 'object type', skip_unsupported=True)
+                    for participant in self.block(action, 'other participants')
+                    if not self.optional_flag(participant, 'flags', 'Disabled')
+                )
+                records.append(SyncAction(
+                    str(self.value(group, 'name')), str(self.value(action, 'name')),
+                    tuple(participants), others, str(self.value(weapon_class, 'label') or 'any'),
+                ))
         return records
 
     def _animation_path_index(self, element: blam_tags.TagStruct) -> int:
@@ -1236,7 +1241,10 @@ class AnimationGraphTag(BlenderTag, TagDocument):
         return len(records)
 
     def parent_graph(self) -> TagReference | None:
-        return self.reference(self._definitions(), 'parent animation graph')
+        definitions = self._definitions()
+        if definitions.field('parent animation graph') is None:
+            return None
+        return self.reference(definitions, 'parent animation graph')
 
     def frame_event_list(self) -> TagReference | None:
         if self._definitions().field('imported events') is None:

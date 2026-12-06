@@ -312,18 +312,21 @@ def stage(document, build):
     return True
 
 
-def prepare(path, tags_root, expected_revision, scratch, generate, *, bsp_mask=0, all_bsps=False):
+def prepare(path, tags_root, expected_revision, scratch, generate, *, bsp_mask=0, all_bsps=False, zone_edit=None):
     """Run a native build on the copy and retain its verified navigation fields."""
     source_bytes = read_bytes(path)
     stamp = sha256(source_bytes).hexdigest()
     with read_only_tags(), ScenarioDocument(path, tags_root=tags_root, game='reach', must_exist=True) as original:
         check_revision(original, expected_revision, revision(original))
         checks = dependencies(original)
+        if zone_edit is not None:
+            from . import scenario_zone_sets
+            scenario_zone_sets.stage(original, zone_edit, allow_unbuilt=True, defer_sources=True)
         source_inputs = inputs(original, scoped=bool(bsp_mask))
         stream = scratch.open('xb')
         try:
             with stream:
-                stream.write(source_bytes)
+                stream.write(original.tag.write_to_bytes() if zone_edit is not None else source_bytes)
             before_tool = file_stamp(scratch)
             completed = generate()
             requested = bsp_mask

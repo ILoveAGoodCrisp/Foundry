@@ -4849,6 +4849,73 @@ class AnimationTag(AnimationGraphTag):
 
         return camera
 
+    def _inherited_preview_base(self, base_graph, base, animations, model, nodes, reference, frame_mode):
+        metadata = base_graph.import_metadata()
+        if not metadata.nodes and model is not None:
+            metadata = base_graph._model_skeleton_fallback(metadata, model)
+        defaults, base_nodes, overlay_defaults = base_graph._build_default_animation_nodes(metadata, model)
+        base_graph.nodes_count = len(base_nodes)
+        base_graph._no_root_movement = self._no_root_movement
+        base_graph._biped_controller_node = self._biped_controller_node
+        base_graph._biped_controller_frames = {}
+        base_graph._preview_base_roots = []
+        frames = base_graph._animation_transforms(
+            base, defaults, overlay_defaults, base_nodes, base_graph.to_dict(animations), None, {}, {},
+            animations, preview_frames=frame_mode,
+        )
+        self._preview_base_period = base_graph._preview_base_period
+        self._preview_base_roots = base_graph._preview_base_roots
+
+        def node_key(node):
+            return utils.remove_node_prefix(node.name).casefold()
+
+        by_name = {node.name.casefold(): node for node in base_nodes}
+        matches = {node: by_name[node.name.casefold()] for node in nodes if node.name.casefold() in by_name}
+        unclaimed = set(base_nodes) - set(matches.values())
+        for node in nodes:
+            if node not in matches:
+                candidates = [source for source in unclaimed if node_key(source) == node_key(node)]
+                if len(candidates) == 1:
+                    matches[node] = candidates[0]
+                    unclaimed.remove(candidates[0])
+        if not base_nodes or not nodes or matches.get(nodes[0]) is not base_nodes[0]:
+            raise ValueError('The base and layer graphs do not share an animation root')
+
+        # Keep base-only bones when an inherited overlay uses a reduced skeleton.
+        targets = {source: node for node, source in matches.items()}
+        extras = []
+        for source in base_nodes:
+            if source not in targets:
+                target = Node(source.name)
+                targets[source] = target
+                matches[target] = source
+                extras.append(target)
+        indices = {node: index for index, node in enumerate((*nodes, *extras))}
+        for node in extras:
+            node.parent = targets.get(matches[node].parent)
+            node.parent_index = indices.get(node.parent, -1)
+
+        remapped = {}
+        for frame, pose in frames.items():
+            base_world = {}
+            target_world = {}
+
+            def world(node):
+                if node not in target_world:
+                    if node in matches:
+                        target_world[node] = base_graph._node_world_matrix(matches[node], pose, base_world)
+                    else:
+                        target_world[node] = world(node.parent) @ reference[node] if node.parent else reference[node]
+                return target_world[node]
+
+            remapped[frame] = {
+                node: world(node.parent).inverted_safe() @ world(node) if node.parent else world(node)
+                for node in indices
+            }
+            if self._biped_controller_node is not None:
+                remapped[frame][self._biped_controller_node] = pose[self._biped_controller_node]
+        return remapped, extras
+
     def to_blender(
         self,
         render_model: str,
@@ -4871,6 +4938,8 @@ class AnimationTag(AnimationGraphTag):
         add_biped_controller=False,
         preview_name: str | None = None,
         preview_base_name: str = '',
+        preview_base_graph: AnimationTag | None = None,
+        preview_include_reference: bool = False,
         preview_skip_final_base_frame: bool = False,
         preview_bake_replacement_corrections: bool = True,
         preview_apply_object_space_offsets: bool = True,
@@ -4972,9 +5041,13 @@ class AnimationTag(AnimationGraphTag):
                     if not preview_skip_final_base_frame:
                         preview_frames = _PreviewFrames.BASE_WITH_ENDPOINT
                 elif preview_base_name.strip():
-                    preview_base = self._preview_clip(tag_animations, preview_base_name)
+                    base_animations = preview_base_graph.get_animations() if preview_base_graph is not None else tag_animations
+                    preview_base = self._preview_clip(base_animations, preview_base_name)
                     if preview_base.animation_type not in (AnimationType.NONE, AnimationType.BASE):
                         raise ValueError(f'Choose a base animation for the preview: {preview_base_name}')
+                elif preview_include_reference:
+                    # Pose sources use the same leading reference as imported actions.
+                    preview_frames = None
             # Decode using source graph paths when converting back: H1 hyphens
             # and mode names must not interfere with Reach base-pose matching.
             defer_name_conversion = convert_to_legacy or target_game == 'halo1'
@@ -5061,7 +5134,7 @@ class AnimationTag(AnimationGraphTag):
                     raise ValueError(f'{animation_name} has no decoded frames to preview')
                 frame_end = max(transforms, default=imported_frame_count)
                 object_space_offsets = []
-                if preview and overlay and preview_apply_object_space_offsets:
+                if preview and overlay and preview_apply_object_space_offsets and not preview_include_reference:
                     resource = native_resource_cache.get(tag_animation.index)
                     if resource is not None:
                         for index in sorted(resource.offsets,
@@ -5074,6 +5147,7 @@ class AnimationTag(AnimationGraphTag):
                                     Matrix.Translation(Vector((x, y, z)) * 100.0), root=True)
                                 samples.append((matrix.translation, Quaternion((qw, qx, qy, qz)).normalized()))
                             object_space_offsets.append((native_nodes[index], samples))
+                extra_base_nodes = []
                 if preview_base is not None:
                     layer_data = native_animation_cache[tag_animation.index]
                     legacy_corrections = None
@@ -5084,9 +5158,17 @@ class AnimationTag(AnimationGraphTag):
                     loop_base = self._preview_base_loops(preview_base.name)
                     needs_cycle_endpoint = loop_base and (replacement or frame_end > preview_base.frame_count)
                     base_frames = _PreviewFrames.LOOPING_BASE if needs_cycle_endpoint else _PreviewFrames.LAYER_BASE
-                    base_transforms = self._animation_transforms(
-                        preview_base, defaults, overlay_defaults, native_nodes, graph, shared_static_codec,
-                        native_resource_cache, {}, tag_animations, preview_frames=base_frames)
+                    if preview_base_graph is None:
+                        base_transforms = self._animation_transforms(
+                            preview_base, defaults, overlay_defaults, native_nodes, graph, shared_static_codec,
+                            native_resource_cache, {}, tag_animations, preview_frames=base_frames)
+                    else:
+                        reference = (self._preview_overlay_reference_pose(native_nodes, transforms[1])
+                                     if overlay else transforms[1])
+                        base_transforms, extra_base_nodes = self._inherited_preview_base(
+                            preview_base_graph, preview_base, base_animations, model,
+                            native_nodes, reference, base_frames,
+                        )
                     correction_nodes = []
                     for index, _, _, _, translate, rotate, scale, _ in sorted(
                             preview_corrections if not legacy_parent_corrections else (),
@@ -5151,12 +5233,14 @@ class AnimationTag(AnimationGraphTag):
                         track.object = armature
                         track.action = action
                     action.use_frame_range = True
+                    output_nodes = [*native_nodes, *extra_base_nodes]
+                    if controller := self._reach_pedestal_node or self._biped_controller_node:
+                        output_nodes.append(controller)
                     self._to_armature_action(
                         transforms,
                         armature,
                         action,
-                        [*native_nodes, self._reach_pedestal_node or self._biped_controller_node]
-                        if self._reach_pedestal_node or self._biped_controller_node else native_nodes,
+                        output_nodes,
                         overlay_defaults,
                         defaults if model is not None else None,
                         {},

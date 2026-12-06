@@ -41,6 +41,27 @@ class Use:
         names = dict(self.names)
         return names.get(3, ''), names.get(5, '') if self.path[4:5] == ('points',) else ''
 
+    @property
+    def objective_task(self):
+        path = self.path
+        if (self.resource or len(path) != 9
+                or path[::2] != ('ai objectives', 'tasks', 'direction', 'points', 'reference frame0')
+                or path[5] != 0):
+            return '', ''
+        names = dict(self.names)
+        return names.get(1, ''), names.get(3, '')
+
+    @property
+    def squad_spawn(self):
+        path = self.path
+        if self.resource or len(path) != 5 or path[0] != 'squads' or path[4] != 'reference frame':
+            return '', '', ''
+        kind = {'spawn points': 'SPAWN', 'spawn formations': 'FORMATION'}.get(path[2])
+        names = dict(self.names)
+        if kind and names.get(1) and names.get(3):
+            return names[1], names[3], kind
+        return '', '', ''
+
 
 @dataclass(frozen=True)
 class FrameUses:

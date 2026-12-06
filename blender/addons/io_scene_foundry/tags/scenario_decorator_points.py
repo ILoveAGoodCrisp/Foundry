@@ -167,6 +167,15 @@ def cached_rows(before,after,physical,*,same_frame=True):
         return data.tobytes()
     if before is None or before.path!=after.path or len(physical)!=len(before.rows):return after.rows
     if before.ids==after.ids and before.signature==after.signature and before.surface_signature==after.surface_signature:return physical
+    # Brush additions and their inverse usually leave the entire retained
+    # prefix byte-identical. Keep its engine bindings without sorting IDs or
+    # normalizing the point buffers. Other edits still use the stable-ID path.
+    if (len(after.ids) > len(before.ids)
+            and after.ids.startswith(before.ids) and after.rows.startswith(before.rows)):
+        return physical + after.rows[len(before.rows):]
+    if (len(after.ids) < len(before.ids)
+            and before.ids.startswith(after.ids) and before.rows.startswith(after.rows)):
+        return physical[:len(after.rows)]
     previous=np.frombuffer(physical,dtype=WIRE)
     result=np.frombuffer(after.rows,dtype=WIRE).copy()
     old_ids=np.frombuffer(before.ids,dtype='<u4');new_ids=np.frombuffer(after.ids,dtype='<u4')
@@ -214,14 +223,22 @@ def changed_bsps(before,after,physical):
     for old,new,loaded in zip(before.sets,after.sets,physical):
         if len(loaded)!=len(old.rows):return None
         if old.ids==new.ids and old.signature==new.signature:continue
+        if old.ids != new.ids and len(new.ids) >= len(old.ids):
+            return None
+        owners=np.frombuffer(loaded,dtype=WIRE)['cache'][:,0]
+        if (len(new.ids) < len(old.ids)
+                and old.ids.startswith(new.ids) and old.rows.startswith(new.rows)):
+            removed = owners[len(new.ids) // 4:]
+            if np.any((removed < 0) | (removed >= len(after.bsps))):
+                return None
+            result.update(map(int,np.unique(removed)))
+            continue
         a=normalized(old.rows).view(np.uint8).reshape(-1,80)[:,:48]
         b=normalized(new.rows).view(np.uint8).reshape(-1,80)[:,:48]
-        owners=np.frombuffer(loaded,dtype=WIRE)['cache'][:,0]
         touched=np.zeros(len(a),dtype=bool)
         if old.ids!=new.ids:
             previous=np.frombuffer(old.ids,dtype='<u4')
             remaining=np.frombuffer(new.ids,dtype='<u4')
-            if len(remaining)>=len(previous):return None
             order=np.argsort(previous)
             indices=np.searchsorted(previous[order],remaining)
             if np.any(indices>=len(previous)):return None

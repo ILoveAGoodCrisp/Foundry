@@ -360,6 +360,7 @@ def choices(data, field):
 
 
 def compiled_counts(document, changes, *, verify_checksum=False):
+    from .scenario_cluster_reconcile import bsp_read_path
     counts = {}
     records = indexed_rows(document, MAIN)
     for edit in changes:
@@ -368,19 +369,18 @@ def compiled_counts(document, changes, *, verify_checksum=False):
             if counts[address][1] != edit.stamp:
                 raise ValueError('Cluster edits use different revisions of the same BSP.')
             continue
-        path = (document.tags_root / edit.bsp).resolve()
-        if not path.is_relative_to(document.tags_root):
-            raise ValueError('The BSP must be inside the project tags folder.')
+        path = bsp_read_path(document.tags_root, edit.bsp)
+        root = document.tags_root if path.is_relative_to(document.tags_root) else path.parent
         if fingerprint(path) != edit.stamp:
             raise ValueError(f'{path.name} changed on disk. Reload the cluster data before editing it.')
-        with read_only_tags(), TagDocument(path, tags_root=document.tags_root, game='reach', must_exist=True) as bsp:
+        with read_only_tags(), TagDocument(path, tags_root=root, game='reach', must_exist=True) as bsp:
             counts[address] = len(bsp.block(bsp.tag.root(), 'clusters')), edit.stamp
             expected = read_value(records[address], 'bsp checksum') if address in records else None
             # Disk saves retain Sapien's normal load-time remapping. In-place
             # live writes additionally require an exact compiled namespace.
             if verify_checksum and (expected is None or read_value(bsp.tag.root(), 'import info checksum') != expected):
                 raise ValueError(f'{path.name}: cluster records have an older BSP checksum; rebuild the cluster data before live editing.')
-        if fingerprint(path) != edit.stamp:
+        if bsp_read_path(document.tags_root, edit.bsp) != path or fingerprint(path) != edit.stamp:
             raise ValueError(f'{path.name} changed while validating the edits.')
     return counts
 

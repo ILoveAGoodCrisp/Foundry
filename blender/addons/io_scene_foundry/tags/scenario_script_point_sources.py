@@ -115,10 +115,13 @@ def rewrite(data, changes, functions=None, variables=None, *, reference_type='po
     from .scenario_trigger_behaviour import POSITIONS as trigger_positions
     from .scenario_zone_sets import POSITIONS as zone_positions
     from .scenario_designer_zones import POSITIONS as designer_positions
+    from .scenario_interpolators import POSITIONS as interpolator_positions
+    from .scenario_sound_effects import POSITIONS as sound_effect_positions
     # Equal names in different reference namespaces are legal. Recognize the
     # other namespaces' functions too, without rewriting their operands.
     known = {'point_reference': POSITIONS, **mission_positions, 'starting_profile': profile_positions,
-             'trigger_volume': trigger_positions, 'zone_set': zone_positions, 'designer_zone': designer_positions}
+             'trigger_volume': trigger_positions, 'zone_set': zone_positions, 'designer_zone': designer_positions,
+             'scenario_interpolator': interpolator_positions, 'sound_effect': sound_effect_positions}
     typed = positions if positions is not None else known[reference_type]
     positions = {fn: {argc: () for argc in variants} for table in known.values() for fn, variants in table.items()}
     for fn, variants in typed.items():positions.setdefault(fn, {}).update(variants)
@@ -205,6 +208,41 @@ def changes(before, after, mapping):
 
 def stage(document, before, after, mapping):
     return stage_renames(document, changes(before,after,mapping))
+
+
+def check_named_calls(document, old, new, *, positions, label, reference_type):
+    """Keep names used as the first string-id argument of these commands."""
+    removed = {name for name in old or () if not new[name] or (new[name] > 1 and new[name] != old[name])}
+    if old is not None and not removed:
+        return
+    root = document.tag.root()
+    rows = block(root, 'hs syntax datums')
+    strings = value(root, 'script string data')
+
+    def token(row):
+        offset = value(row, 'source_offset')
+        if 0 <= offset < len(strings):
+            return strings[offset:offset + 256].split(b'\0', 1)[0].decode('ascii', errors='replace').strip('"').casefold()
+        return ''
+
+    for row in rows:
+        # A function-name primitive (type 2) links to its first argument with a salted index.
+        if value(row, 'type') != 2 or not value(row, 'flags') & 1 or token(row) not in positions:
+            continue
+        link = value(row, 'next node index') & 0xffffffff
+        index = link & 0xffff
+        if index < len(rows):
+            arg = rows[index]
+            if (value(arg, 'datum header') & 0xffff == link >> 16 and value(arg, 'type') == 11
+                    and value(arg, 'flags') & 1 and not value(arg, 'flags') & 20):
+                name = token(arg)
+                if name:
+                    if name in removed or (old is None and new[name] != 1):
+                        raise ValueError(f'Compiled HaloScript still uses {label} "{name}". Keep that name unique or update and compile the script.')
+                    continue
+        raise ValueError(f'Compiled HaloScript chooses the {label} at runtime. Keep the existing names when editing this tag.')
+    stage_renames(document, dict.fromkeys(removed), reference_type=reference_type,
+                  positions=positions, validate_only=True)
 
 
 def stage_renames(document, renames, *, reference_type='point_reference', positions=None, read_dependencies=None,

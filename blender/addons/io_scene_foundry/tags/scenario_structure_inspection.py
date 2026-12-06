@@ -11,6 +11,7 @@ from .scenario_ai import block, value as read_value
 from ..scenario_object_identity import ObjectIdentifier
 from .scenario_objects import bsp_references, object_identifier, read_identifier
 from .seams import SeamGeometry, StructureSeamsDocument, read_seam, seam_identifier
+from .scenario_volumes import fingerprint
 from . import scenario_airprobes as airprobes, scenario_cubemaps as cubemaps
 
 
@@ -20,6 +21,11 @@ class BspLink:
     path: str
     clusters: tuple[int, ...]
     mapped_edges: int
+    centers: tuple = ()
+    checksum: int | None = None
+    cluster_count: int = 0
+    stamp: str = ''
+    signature: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -34,6 +40,45 @@ class Seam:
 class Topology:
     seams: tuple[Seam, ...]
     notices: tuple[str, ...]
+    inputs: tuple = ()
+
+
+@dataclass(frozen=True)
+class StructureDesign:
+    shared: str
+    local: str
+    shared_exists: bool
+    local_exists: bool
+    shared_editable: bool
+    local_editable: bool
+
+    @property
+    def label(self):
+        return PureWindowsPath(self.shared or self.local).stem or 'Empty Slot'
+
+
+def read_designs(path, root):
+    with read_only_tags(), ScenarioDocument(path, tags_root=root, game='reach', must_exist=True) as doc:
+        designs = []
+        project = Path(root).resolve()
+        for row in doc.block(doc.tag.root(), 'structure designs'):
+            shared = reference_path(doc.reference(row, 'structure design'))
+            local = reference_path(doc.reference(row, 'local structure design'))
+            shared_file = dependency_path(root, shared) if shared else None
+            local_file = dependency_path(root, local) if local else None
+            shared_exists = shared_file is not None and shared_file.is_file()
+            local_exists = local_file is not None and local_file.is_file()
+            designs.append(StructureDesign(shared, local, shared_exists, local_exists,
+                                           shared_exists and shared_file.is_relative_to(project),
+                                           local_exists and local_file.is_relative_to(project)))
+        return tuple(designs)
+
+
+def read_design_boundaries(relative, root):
+    from . import structure_ceiling_edit
+    path = dependency_path(root, relative)
+    with read_only_tags(), TagDocument(path, tags_root=path.parent, game='reach', must_exist=True) as doc:
+        return structure_ceiling_edit.read(doc)
 
 
 @dataclass(frozen=True)
@@ -90,6 +135,11 @@ def dependency_path(root, relative):
         raise ValueError(f'Expected a tag-relative path for {relative}.')
     # The compiled dependency may be shared through a project junction.
     return Path(root).joinpath(*parts.parts).resolve()
+
+
+def file_signature(path):
+    stat = path.stat()
+    return stat.st_size, stat.st_mtime_ns, stat.st_ino
 
 
 def read_probes(path, root):
@@ -526,12 +576,17 @@ def _collision_edges_match(document, geometry, mapping):
 def bsp_links(document, bsp, path, candidates, *, ambiguous=()):
     root = document.tag.root()
     cluster_count = len(document.block(root, 'clusters'))
+    checksum = read_value(root, 'import info checksum')
     unresolved = 0
     result = []
     for index, row in enumerate(document.block(root, 'seam identifiers')):
         edges = tuple(document.value(edge, 'structure edge index') for edge in document.block(row, 'edge mapping'))
         mapped = sum(edge >= 0 for edge in edges)
-        clusters = {document.value(item, 'cluster_index') for item in document.block(row, 'cluster mapping')}
+        clusters = {}
+        for item in document.block(row, 'cluster mapping'):
+            cluster = document.value(item, 'cluster_index')
+            center = tuple(document.value(item, 'cluster center').to_array())
+            clusters.setdefault(cluster, set()).add(center)
         if not mapped and not clusters:
             continue
         key = (index, seam_identifier(document, row, 'seams identifier'), len(edges))
@@ -544,12 +599,16 @@ def bsp_links(document, bsp, path, candidates, *, ambiguous=()):
         if key not in candidates or key in ambiguous or not all(0 <= cluster < cluster_count for cluster in clusters):
             unresolved += 1
             continue
-        result.append((key, BspLink(bsp, path, tuple(sorted(clusters)), mapped)))
+        indices = tuple(sorted(clusters))
+        centers = tuple((cluster, center) for cluster in indices if len(clusters[cluster]) == 1
+                        for center in clusters[cluster] if all(map(isfinite, center)))
+        result.append((key, BspLink(bsp, path, indices, mapped, centers, checksum, cluster_count)))
     return result, unresolved
 
 
 def read_seams(path, root):
     notices = []
+    inputs = []
     with read_only_tags(), ScenarioDocument(path, tags_root=root, game='reach', must_exist=True) as scenario:
         tags = scenario.tag.root()
         sources, seen = [], set()
@@ -564,8 +623,13 @@ def read_seams(path, root):
                 if not source.is_file():
                     notices.append(f'Missing {field} tag · {relative}')
                     continue
+                signature = file_signature(source)
                 with StructureSeamsDocument(source, tags_root=source.parent, game='reach', must_exist=True) as document:
-                    sources.extend((relative, field.startswith('local'), item) for item in document.read_geometry(topology=True))
+                    geometry = document.read_geometry(topology=True)
+                if file_signature(source) != signature:
+                    raise ValueError('The seam file changed while reading it.')
+                inputs.append((relative, signature))
+                sources.extend((relative, field.startswith('local'), item) for item in geometry)
             except (OSError, ValueError, RuntimeError, scenario.api.BlamTagsError) as exc:
                 notices.append(f'Cannot read {field} · {exc}')
         # Reach can compile multiple pieces of one seam with the same ID.
@@ -587,15 +651,19 @@ def read_seams(path, root):
                 relative = reference_path(ref)
                 try:
                     source = dependency_path(root, relative)
+                    signature = file_signature(source)
                     with TagDocument(source, tags_root=source.parent, game='reach', must_exist=True) as document:
                         mappings, unresolved = bsp_links(document, bsp, relative, candidates, ambiguous=ambiguous)
+                    stamp = fingerprint(source) if any(link.clusters for _, link in mappings) else ''
+                    if file_signature(source) != signature:
+                        raise ValueError('The BSP changed while reading its seam mappings.')
                 except (OSError, ValueError, RuntimeError, scenario.api.BlamTagsError) as exc:
                     notices.append(f'Cannot inspect seams for {Path(relative).stem} · {exc}')
                     continue
                 for key, link in mappings:
-                    links[key].append(link)
+                    links[key].append(replace(link, stamp=stamp, signature=signature))
                 if unresolved:
                     notices.append(f'{Path(relative).stem} has {unresolved} unmatched seam mapping(s).')
     records = tuple(Seam(source, local, item, tuple(links[item.index, item.identifier, len(item.edges)]))
                     for source, local, item in sources)
-    return Topology(records, tuple(notices))
+    return Topology(records, tuple(notices), tuple(inputs))

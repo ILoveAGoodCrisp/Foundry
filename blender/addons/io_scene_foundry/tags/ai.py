@@ -65,7 +65,8 @@ class AIUnitDocument(TagDocument):
             parent = self.reference(root, 'parent character')
             if parent is not None:
                 with AIUnitDocument(parent, tags_root=self.tags_root, game=self.game,
-                                    definitions=self.definitions, must_exist=True) as document:
+                                    definitions=self.definitions, must_exist=True,
+                                    allow_linked_read=self.allow_linked_read) as document:
                     return document.resolve_import(visited)
         raise ValueError(f'{self.path}: no unit reference to import')
 

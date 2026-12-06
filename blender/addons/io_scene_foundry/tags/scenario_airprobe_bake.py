@@ -1,5 +1,6 @@
 """Isolate a Reach lighting farm and keep its generated airprobe tables."""
 from concurrent.futures import CancelledError
+from dataclasses import replace
 from pathlib import Path
 from shutil import rmtree
 
@@ -30,7 +31,7 @@ def bindings(document, lightmap, *, allow_unwritten=False):
     return result, stamp
 
 
-def bake(path, root, edit, selected, relative, run, cancelled, reads, progress):
+def bake(path, root, edit, selected, relative, run, cancelled, reads, progress, *, zone=None):
     scratch = root / relative
     if scratch.parent != root or scratch.resolve() != scratch:
         raise ValueError('Invalid private airprobe bake directory.')
@@ -47,9 +48,20 @@ def bake(path, root, edit, selected, relative, run, cancelled, reads, progress):
         if not lightmap:
             raise ValueError('Build the scenario surface lightmap before baking airprobes.')
         previous, stamp = bindings(doc, lightmap)
-        indices = sorted(previous) if selected is None else [selected]
-        if not indices or any(index not in previous for index in indices):
-            raise ValueError('Choose a BSP with saved surface lightmap data.')
+        unlit = ()
+        if zone is None:
+            indices = sorted(previous) if selected is None else [selected]
+            if not indices or any(index not in previous for index in indices):
+                raise ValueError('Choose a BSP with saved surface lightmap data.')
+        else:
+            name, mask = zone
+            members = tuple(i for i in range(mask.bit_length()) if mask & (1 << i))
+            indices = [i for i in members if i in previous]
+            unlit = tuple(i for i in members if i not in previous)
+            if not indices:
+                raise ValueError(f'{name} has no BSPs with saved surface lighting.')
+            if unlit:
+                progress(f'{name} · Skipping {len(unlit)} BSP(s) without saved surface lighting.')
         checks = {path: content_revision(path), (root / lightmap).resolve(): stamp}
         builds.override_checks(doc, points, checks)
         lighting_revision = builds.lighting_revision(doc)
@@ -102,8 +114,9 @@ def bake(path, root, edit, selected, relative, run, cancelled, reads, progress):
                 check_cancel()
                 tables[index] = generated_table(doc, private_scenario, relative, index)
             progress('Verifying baked airprobe tables…')
-            return collect(doc, points, lightmap, checks, checksums, previous, tables,
-                           selected is None, lighting_revision, check_cancel)
+            result = collect(doc, points, lightmap, checks, checksums, previous, tables,
+                             selected is None and zone is None, lighting_revision, check_cancel)
+            return replace(result, zone=zone, unlit=unlit)
         finally:
             if scratch.resolve() == scratch:
                 rmtree(scratch)

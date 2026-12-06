@@ -1,4 +1,4 @@
-"""Ordered Reach AI wells and giant/flood sector hint outlines."""
+"""Ordered Reach AI wells, sector hint outlines and scenario cookie cutters."""
 from dataclasses import dataclass
 from math import isfinite
 
@@ -9,8 +9,11 @@ from .scenario_navigation import set_normal, set_position
 
 
 WELLS = 'well hints'
+COOKIE = 'COOKIE'
+COOKIE_ROWS = 'cookie cutters'
 POINT_TYPES = 'user_hint_well_point_type_enum'
-KINDS = ('WELL', 'GIANT', 'FLOOD')
+KINDS = ('WELL', 'GIANT', 'FLOOD', COOKIE)
+COOKIE_LIMIT = 512
 
 
 def native_rows(group, kind, *, create=False):
@@ -18,6 +21,8 @@ def native_rows(group, kind, *, create=False):
         return ()
     if kind == 'WELL':
         return block(group, WELLS)
+    if kind == COOKIE:
+        return block(group, COOKIE_ROWS)
     label = kind.lower()
     parent = block(group, f'{label} hints')
     if len(parent) > 1:
@@ -75,6 +80,14 @@ def catalog(document, template=()):
     return result
 
 
+def cookie_cutters(document):
+    groups = block(document.tag.root(), HINTS)
+    if len(groups) > 1:
+        raise ValueError('This scenario has multiple AI user hint blocks.')
+    table = frames.catalog(document)
+    return list(read_shapes(native_rows(groups[0] if len(groups) else None, COOKIE), COOKIE, (), table)), table
+
+
 def read_shapes(native, kind, template, table):
     for i, row in enumerate(native):
         old = template[i] if i < len(template) else {}
@@ -88,7 +101,10 @@ def read_shapes(native, kind, template, table):
                                normal=[normal.yaw, normal.pitch], type=value(p, 'type') if kind == 'WELL' else '',
                                frame=selector, binding=frames.identity(table, selector), bsp=value(p, 'structure bsp')))
         bidirectional = kind == 'WELL' and row.field('flags').get_flag('bidirectional')
-        yield dict(id=uid, kind=kind, bidirectional=bidirectional, points=points)
+        shape = dict(id=uid, kind=kind, bidirectional=bidirectional, points=points)
+        if kind == COOKIE:
+            shape.update(z_height=value(row, 'z height'), z_sink=value(row, 'z sink'))
+        yield shape
 
 
 def ordered(rows, before, after, limit=1000):
@@ -140,6 +156,22 @@ def saved_frames(rows, table):
                 yield table[slot]
 
 
+def cookie_extents(shape):
+    if not 3 <= len(shape['points']) <= 32:
+        raise ValueError('A cookie cutter outline needs 3 to 32 points.')
+    extents = shape['z_height'], shape['z_sink']
+    if any(type(value) not in {int, float} or not isfinite(value) or value < 0 for value in extents):
+        raise ValueError('Cookie cutter height and sink must be finite, nonnegative distances.')
+    return extents
+
+
+def validate_point(point, bsps):
+    if (type(point['bsp']) is not int or not -1 <= point['bsp'] < bsps
+            or len(point['position']) != 3 or len(point['normal']) != 2
+            or not all(isfinite(v) for coords in (point['position'], point['normal']) for v in coords)):
+        raise ValueError('Choose a valid structure BSP and finite hint coordinates.')
+
+
 def stage(document, edit):
     if not edit:
         return None
@@ -149,8 +181,13 @@ def stage(document, edit):
     restriction = authoring_restriction(document)
     if restriction:
         raise ValueError(restriction)
-    if before != catalog(document, before):
-        raise ValueError('The wells, sector hints or their node references changed. Reload the navigation hints.')
+    current = catalog(document, before)
+    if not any(shape['kind'] == COOKIE for rows in (before, after) for shape in rows):
+        # Older Blender drafts never loaded this block. Preserve those rows
+        # when saving a pending edit from another hint family.
+        current = [shape for shape in current if shape['kind'] != COOKIE]
+    if before != current:
+        raise ValueError('The scenario hints or their node references changed. Reload the navigation hints.')
     root = document.tag.root()
     bsps, table = len(block(root, 'structure bsps')), frames.catalog(document)
     pending = set(draft_frames(after))
@@ -163,7 +200,7 @@ def stage(document, edit):
     groups = block(root, HINTS)
     group = groups[0] if len(groups) else groups[groups.add()]
     if any(w['kind'] not in KINDS for w in after):
-        raise ValueError('Choose a well, giant sector or flood sector.')
+        raise ValueError('Choose a well, sector hint or cookie cutter.')
     for kind in KINDS:
         previous = [w for w in before if w['kind'] == kind]
         desired = [w for w in after if w['kind'] == kind]
@@ -175,13 +212,17 @@ def stage(document, edit):
 
 def write_shapes(native, kind, before, after, bsps, table):
     original = {w['id']: w for w in before}
-    ordered(native, before, after)
+    ordered(native, before, after, COOKIE_LIMIT if kind == COOKIE else 1000)
     for row, well in zip(native, after):
         old = original.get(well['id'], {})
         if well == old:
             continue
         if kind == 'WELL':
             row.field('flags').set_flag('bidirectional', well['bidirectional'])
+        elif kind == COOKIE:
+            height, sink = cookie_extents(well)
+            row.field('z height').set(height)
+            row.field('z sink').set(sink)
         points = block(row, 'points')
         old_points = {p['id']: p for p in old.get('points', ())}
         ordered(points, old.get('points', ()), well['points'], 1000 if kind == 'WELL' else 32)
@@ -194,9 +235,9 @@ def write_shapes(native, kind, before, after, bsps, table):
                 frame.validate()
                 if slot >= frames.DRAFT_FRAME:
                     slot = table.index(frame)
-            if (type(p['bsp']) is not int or not -1 <= p['bsp'] < bsps or kind == 'WELL' and p['type'] not in options(POINT_TYPES)
-                    or len(p['position']) != 3 or not all(isfinite(v) for v in p['position'])):
-                raise ValueError('Choose a valid point type, structure BSP and finite well coordinates.')
+            validate_point(p, bsps)
+            if kind == 'WELL' and p['type'] not in options(POINT_TYPES):
+                raise ValueError('Choose a valid well point type.')
             set_position(target, 'point', p['position'])
             set_normal(target, p['normal'])
             if kind == 'WELL':

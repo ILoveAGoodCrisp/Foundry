@@ -1,6 +1,7 @@
 """Resolve a Reach wetness atlas through the saved lightmap's BSP binding."""
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections import Counter
 from dataclasses import dataclass
 from functools import cached_property
@@ -78,6 +79,31 @@ class ClusterExposure:
     bitmap: str
     stamp: str
     layout: str
+    atlas_indices: np.ndarray | None = None
+    # Half-open vertex and triangle ranges for separately indexed surfaces.
+    parts: tuple[tuple[int, int, int, int], ...] = ()
+
+    @cached_property
+    def samples(self):
+        if self.atlas_indices is not None:
+            return self.atlas_indices
+        return np.arange(self.offset, self.offset + len(self.exposed), dtype=np.int64)
+
+    @cached_property
+    def atlas_order(self):
+        if self.atlas_indices is not None and np.any(self.samples[:-1] > self.samples[1:]):
+            return self.samples.argsort()
+        return None
+
+    def sample_slots(self, indices):
+        """Match packed atlas indices to this surface's vertex order."""
+        order = self.atlas_order
+        slots = self.samples.searchsorted(indices, sorter=order)
+        present = slots < len(self.samples)
+        if order is not None:
+            slots[present] = order[slots[present]]
+        present[present] = self.samples[slots[present]] == indices[present]
+        return slots[present], present
 
 
 @dataclass(frozen=True)
@@ -186,7 +212,7 @@ def source_geometry(structure, lightmap_bsp):
     return geometry_field.as_struct()
 
 
-def mesh_surface(geometry, mesh_index):
+def mesh_surface(geometry, mesh_index, *, allow_empty=False):
     meshes = block(geometry, 'per mesh temporary')
     if not 0 <= mesh_index < len(meshes):
         raise ValueError('The wetness mask has no matching source mesh for this surface.')
@@ -197,6 +223,8 @@ def mesh_surface(geometry, mesh_index):
     if not len(indices):
         indices = block(mesh, 'raw indices')
         index_mask = 0xffff
+    if allow_empty and not len(vertices) and not len(indices):
+        return None
     if (not len(vertices) or not len(indices) or len(indices) % 3
             or not mesh.field('flags').get_flag('indices are triangle lists')):
         raise ValueError('This surface has no saved triangle mesh for the wetness overlay.')
@@ -207,30 +235,88 @@ def mesh_surface(geometry, mesh_index):
     return positions, triangles.astype(np.int32)
 
 
-def exposure_surface(mask, positions, triangles, start, end):
+def exposure_surface(mask, positions, triangles, start, end, *, red=None):
     if start + len(positions) > end:
         raise ValueError('The wetness sample offsets do not match the saved source geometry.')
-    exposed = exposure_samples(mask.pixels()[:, :, 0], start, len(positions))
+    if red is None:
+        red = mask.pixels()[:, :, 0]
+    exposed = exposure_samples(red, start, len(positions))
     return ClusterExposure(positions, triangles, start, exposed, mask.bitmap, mask.stamp, mask.layout)
 
 
-def cluster_exposure(mask, structure, lightmap_bsp, data, cluster_index):
+def cluster_exposures(mask, structure, lightmap_bsp, data, indices=None):
     clusters = block(structure, 'clusters')
-    if not 0 <= cluster_index < len(clusters):
-        raise ValueError('Select a BSP cluster to show its wetness.')
-    mesh_index = read_value(clusters[cluster_index], 'mesh index', -1)
     geometry = source_geometry(structure, lightmap_bsp)
-    positions, triangles = mesh_surface(geometry, mesh_index)
+    red = np.ascontiguousarray(mask.pixels()[:, :, 0])
     offsets = [read_value(row, 'cluster offset') for row in block(data, 'cluster_offset')]
-    start = offsets[cluster_index]
     # Single-probe instance offsets index the separate scalar byte table.
-    bounds = offsets[cluster_index+1:] + [offset for offset, single in mask.instance_offsets if not single]
-    end = min((offset for offset in bounds if offset >= start), default=mask.width * mask.height * 4)
-    return exposure_surface(mask, positions, triangles, start, end)
+    instance_starts = [offset for offset, single in mask.instance_offsets if not single]
+    capacity = mask.width * mask.height * 4
+    all_clusters = indices is None
+    for index in range(len(clusters)) if all_clusters else indices:
+        if not 0 <= index < len(clusters):
+            raise ValueError('Select a BSP cluster to show its wetness.')
+        mesh_index = read_value(clusters[index], 'mesh index', -1)
+        if all_clusters and mesh_index == -1:
+            continue
+        mesh = mesh_surface(geometry, mesh_index, allow_empty=all_clusters)
+        if mesh is None:
+            continue
+        positions, triangles = mesh
+        start = offsets[index]
+        bounds = offsets[index + 1:] + instance_starts
+        end = min((offset for offset in bounds if offset >= start), default=capacity)
+        yield exposure_surface(mask, positions, triangles, start, end, red=red)
 
 
-def instance_mesh(geometry, row):
-    positions, triangles = mesh_surface(geometry, read_value(row, 'mesh_index', -1))
+def cluster_exposure(mask, structure, lightmap_bsp, data, cluster_index):
+    return next(cluster_exposures(mask, structure, lightmap_bsp, data, (cluster_index,)))
+
+
+def join_exposure(mask, surfaces, *, partition=False):
+    if not surfaces:
+        raise ValueError('This BSP has no vertex wetness geometry to paint.')
+    if len(surfaces) == 1:
+        return surfaces[0]
+    positions, triangles, exposed, samples = [], [], [], []
+    parts = []
+    vertex = face = 0
+    for surface in surfaces:
+        positions.append(surface.positions)
+        triangles.append(surface.triangles + vertex)
+        exposed.append(surface.exposed)
+        samples.append(surface.samples)
+        if partition:
+            parts.append((vertex, vertex + len(surface.positions), face, face + len(surface.triangles)))
+        vertex += len(surface.exposed)
+        face += len(surface.triangles)
+    combined = ClusterExposure(np.concatenate(positions), np.concatenate(triangles), surfaces[0].offset,
+                               np.concatenate(exposed), mask.bitmap, mask.stamp, mask.layout, np.concatenate(samples),
+                               tuple(parts))
+    ordered = combined.samples if combined.atlas_order is None else combined.samples[combined.atlas_order]
+    if np.any(ordered[:-1] == ordered[1:]):
+        raise ValueError('The wetness sample ranges overlap in the atlas.')
+    return combined
+
+
+def bsp_exposure(mask, structure, lightmap_bsp, data, *, include_instances=False):
+    clusters = sorted(cluster_exposures(mask, structure, lightmap_bsp, data), key=lambda surface: surface.offset)
+    if not include_instances:
+        return join_exposure(mask, clusters)
+    surfaces = [join_exposure(mask, clusters)] if clusters else []
+    surfaces.extend(instance_exposures(mask, structure, lightmap_bsp, data))
+    return join_exposure(mask, surfaces, partition=True)
+
+
+def instance_mesh(geometry, row, meshes, *, allow_empty=False):
+    index = read_value(row, 'mesh_index', -1)
+    if allow_empty and index == -1:
+        return None
+    if index not in meshes:
+        meshes[index] = mesh_surface(geometry, index, allow_empty=allow_empty)
+    if meshes[index] is None:
+        return None
+    positions, triangles = meshes[index]
     compression = read_value(row, 'compression_index', -1)
     if compression >= 0:
         bounds = block(geometry, 'compression info')
@@ -247,20 +333,36 @@ def instance_mesh(geometry, row):
     return world, triangles
 
 
-def instance_exposure(mask, structure, lightmap_bsp, data, index):
+def instance_exposures(mask, structure, lightmap_bsp, data, indices=None):
     instances = block(structure, 'instanced geometry instances')
-    if not 0 <= index < len(instances):
-        raise ValueError('Select a BSP instance to show its wetness.')
-    start, single = mask.instance_offsets[index]
-    if single:
-        raise ValueError('This instance uses one probe exposure for the entire mesh.')
-    world, triangles = instance_mesh(source_geometry(structure, lightmap_bsp), instances[index])
-    bounds = [offset for i, (offset, single) in enumerate(mask.instance_offsets)
-              if not single and i != index and (offset > start or offset == start and i > index)]
-    bounds.extend(read_value(row, 'cluster offset') for row in block(data, 'cluster_offset')
-                  if read_value(row, 'cluster offset') >= start)
-    end = min(bounds, default=mask.width * mask.height * 4)
-    return exposure_surface(mask, world, triangles, start, end)
+    capacity = mask.width * mask.height * 4
+    packed = sorted((offset, i) for i, (offset, single) in enumerate(mask.instance_offsets) if not single)
+    limits = {index: end for (_, index), (end, _) in zip(packed, packed[1:] + [(capacity, -1)])}
+    cluster_starts = sorted(read_value(row, 'cluster offset') for row in block(data, 'cluster_offset'))
+    geometry = source_geometry(structure, lightmap_bsp)
+    red = np.ascontiguousarray(mask.pixels()[:, :, 0])
+    meshes = {}
+    all_instances = indices is None
+    if all_instances:
+        indices = sorted(limits)
+    for index in indices:
+        if not 0 <= index < len(instances):
+            raise ValueError('Select a BSP instance to show its wetness.')
+        start, single = mask.instance_offsets[index]
+        if single:
+            raise ValueError('This instance uses one probe exposure for the entire mesh.')
+        mesh = instance_mesh(geometry, instances[index], meshes, allow_empty=all_instances)
+        if mesh is None:
+            continue
+        next_cluster = bisect_left(cluster_starts, start)
+        end = limits[index]
+        if next_cluster < len(cluster_starts):
+            end = min(end, cluster_starts[next_cluster])
+        yield exposure_surface(mask, *mesh, start, end, red=red)
+
+
+def instance_exposure(mask, structure, lightmap_bsp, data, index):
+    return next(instance_exposures(mask, structure, lightmap_bsp, data, (index,)))
 
 
 def reference(document, row, name, extension):
@@ -396,11 +498,13 @@ def read_bound(document, bsp, *, with_airprobes=False, binding=None):
     return mask, structure, lightmap_bsp, data, bitmap_tag
 
 
-def read(path, root, bsp, *, cluster=None, instance=None):
+def read(path, root, bsp, *, cluster=None, instance=None, all_clusters=False, include_instances=False):
     with read_only_tags(), ScenarioDocument(path, tags_root=root, game='reach', must_exist=True) as document:
         mask, structure, lightmap_bsp, data, _ = read_bound(document, bsp)
         if instance is not None:
             return instance_exposure(mask, structure, lightmap_bsp, data, instance)
+        if all_clusters:
+            return bsp_exposure(mask, structure, lightmap_bsp, data, include_instances=include_instances)
         return mask if cluster is None else cluster_exposure(mask, structure, lightmap_bsp, data, cluster)
 
 

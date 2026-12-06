@@ -1,4 +1,6 @@
 """Resolve performance task assignments through the objective draft's row identities."""
+from collections import Counter, defaultdict
+
 from .scenario_ai import block, value
 from .scenario_performance_points import Table as ReferenceTable, move_rows
 
@@ -65,6 +67,29 @@ class Bindings:
 
     def moved(self, path, previous, index, action):
         self.edits = move_rows(self.edits, path, previous, index, action)
+
+
+def match_objective_tasks(table, source, destination, references):
+    """Keep objective-only assignments and match tasks by an unambiguous name."""
+    if source == destination or destination[1] is not None or table.name(destination) is None:
+        raise ValueError('Choose a different objective.')
+    source_counts = Counter(name.casefold() for _, name in table.choices(source))
+    by_name = defaultdict(list)
+    for reference, name in table.choices(destination):
+        by_name[name.casefold()].append(reference)
+    targets, missing = {}, []
+    for reference in dict.fromkeys(references):
+        if reference == source:
+            targets[reference] = destination
+            continue
+        named = table.name(reference)
+        name = named[1] if named else ''
+        candidates = by_name.get(name.casefold(), ())
+        if source_counts[name.casefold()] == len(candidates) == 1:
+            targets[reference] = candidates[0]
+        else:
+            missing.append(name or 'Unavailable task')
+    return targets, missing
 
 
 def resolve(document, edits, identities, model=None):

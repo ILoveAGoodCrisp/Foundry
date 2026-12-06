@@ -134,21 +134,21 @@ class Curve:
 DEFAULT = Curve((Segment('LINEAR', ((0., 1.), (1., 0.))),))
 
 
-def validate(curve):
+def validate(curve, *, extended_handles=False):
     if (len(curve.output) != 2 or any(not isfinite(y) or abs(y) > FLOAT_MAX for y in curve.output)
             or abs(curve.output[1] - curve.output[0]) > FLOAT_MAX):
         raise ValueError('Enter a finite falloff output range.')
     if curve.secondary is None:
-        validate_segments(curve.segments)
+        validate_segments(curve.segments, extended_handles=extended_handles)
         return
     for slot, segments in enumerate((curve.segments, curve.secondary)):
         try:
-            validate_segments(segments)
+            validate_segments(segments, extended_handles=extended_handles)
         except ValueError as exc:
             raise ValueError(f'Range {slot}: {exc}') from exc
 
 
-def validate_segments(segments):
+def validate_segments(segments, *, extended_handles=False):
     if not 1 <= len(segments) <= LIMIT:
         raise ValueError('A spawn falloff curve needs one to four segments.')
     previous = None
@@ -156,14 +156,18 @@ def validate_segments(segments):
         points = segment.points
         if segment.kind not in KINDS or len(points) != (2 if segment.kind == 'LINEAR' else 4):
             raise ValueError('Incomplete falloff curve segment.')
-        if any(not isfinite(x) or not isfinite(y) or not 0. <= x <= 1. or not 0. <= y <= 1. for x, y in points):
+        bounded = (points[0], points[-1]) if extended_handles else points
+        if any(not 0. <= x <= 1. or not 0. <= y <= 1. for x, y in bounded):
             raise ValueError('Falloff positions and multipliers must be between zero and one.')
         start, end = points[0], points[-1]
         if previous is not None and start != previous:
             raise ValueError('Adjacent falloff curve segments must meet at a shared point.')
         if end[0] - start[0] < MIN_SPAN:
             raise ValueError('Falloff curve points must increase in distance.')
-        if any(not start[0] <= x <= end[0] for x, _ in points[1:-1]):
+        if extended_handles:
+            if any(not -FLOAT_MAX <= x <= FLOAT_MAX or not -FLOAT_MAX <= y <= FLOAT_MAX for x, y in points[1:-1]):
+                raise ValueError('Falloff handles must contain finite coordinates.')
+        elif any(not start[0] <= x <= end[0] for x, _ in points[1:-1]):
             raise ValueError('Falloff handles must lie within their segment’s distance range.')
         previous = end
     if segments[0].points[0][0] != 0. or previous[0] != 1.:
@@ -282,7 +286,7 @@ def _read_segments(data, offset, end, editor):
     for index in range(count):
         kind, left, right, *flat = EDITOR_PART.unpack_from(data, editor + 4 + index * EDITOR_PART.size)
         name = BY_ID.get(kind)
-        if name is None or left > 1 or right > 1:
+        if name is None or left > 2 or right > 2:
             return None
         points = tuple(zip(flat[::2], flat[1::2]))[:(2 if name == 'LINEAR' else 4)]
         part = struct.Struct(f'<B3x{COEFFICIENTS[kind] + 1}f')
@@ -320,8 +324,8 @@ def _read_slots(data):
     return slots if offset == end else None
 
 
-def encode(curve, original=None):
-    validate(curve)
+def encode(curve, original=None, *, extended_handles=False):
+    validate(curve, extended_handles=extended_handles)
     slots = _read_slots(original)
     header = bytearray(original[:HEADER_SIZE]) if slots else bytearray(HEADER_SIZE)
     header[0] = MULTISPLINE
@@ -341,7 +345,7 @@ def encode(curve, original=None):
     return bytes(header + compact + editor)
 
 
-def decode(data):
+def decode(data, *, extended_handles=False):
     """Return editable scalar segments, preserving other imported blobs as-is."""
     slots = _read_slots(data)
     if not slots:
@@ -349,7 +353,7 @@ def decode(data):
     curve = Curve(slots[0][0], struct.unpack_from('<2f', data, 4), bool(data[1] & CLAMPED),
                   slots[1][0] if len(slots) == 2 else None)
     try:
-        validate(curve)
+        validate(curve, extended_handles=extended_handles)
     except ValueError:
         return None
     return curve

@@ -9,6 +9,7 @@ from typing import NamedTuple
 from . import scenario_campaign_scoring as scoring
 from . import scenario_player_representations as representations
 from . import scenario_world_references as world_references
+from . import scenario_map_flags as map_flags
 from . import scenario_forge as forge_tags, scenario_requisition_palette as requisition
 from .backend import read_only_tags
 from .scenario import ScenarioDocument
@@ -141,17 +142,27 @@ class Settings:
     default_vehicle_set: str | None = None
     environment_tags: tuple[str | None, ...] | None = None
     required_resources: str | None = None
+    map_flags: int | None = None
+
+
+def live_settings(settings):
+    flags = settings.map_flags
+    return replace(settings, environment_tags=None, required_resources=None,
+                   map_flags=None if flags is None else flags & map_flags.LIVE_MASK)
 
 
 @dataclass(frozen=True)
 class Edit:
     before: Settings
     after: Settings
+    vehicle_catalogue: str | None = None
+    environment_profiles: tuple[world_references.profiles.Edit, ...] = ()
 
     def live(self):
-        """Omit environment references consumed on reload and resources consumed at cache build."""
-        return Edit(replace(self.before, environment_tags=None, required_resources=None),
-                    replace(self.after, environment_tags=None, required_resources=None))
+        """Use the subset of scenario settings that Sapien can apply in place."""
+        catalogue = (self.vehicle_catalogue if self.after.environment_tags is None
+                     else world_references.object_catalogue(self.after.environment_tags))
+        return Edit(live_settings(self.before), live_settings(self.after), catalogue)
 
 
 def encode(settings):
@@ -162,7 +173,8 @@ def encode(settings):
         settings.campaign_scoring.encode() if settings.campaign_scoring is not None else None,
         None,  # Reserved for compatibility with saved scenario settings drafts.
         settings.player_representations.encode() if settings.player_representations is not None else None,
-        settings.identifiers, settings.default_vehicle_set, settings.environment_tags, settings.required_resources),
+        settings.identifiers, settings.default_vehicle_set, settings.environment_tags, settings.required_resources,
+        settings.map_flags),
         separators=(',', ':'))
 
 
@@ -181,7 +193,8 @@ def decode(text):
         MapIdentifiers(*extra[7]) if len(extra) > 7 and extra[7] is not None else None,
         extra[8] if len(extra) > 8 else None,
         tuple(extra[9]) if len(extra) > 9 and extra[9] is not None else None,
-        extra[10] if len(extra) > 10 else None)
+        extra[10] if len(extra) > 10 else None,
+        extra[11] if len(extra) > 11 else None)
 
 
 def read(document):
@@ -196,7 +209,8 @@ def read(document):
                     representations.read(document),
                     MapIdentifiers(*(document.value(root, name) for name in IDENTIFIER_FIELDS)),
                     vehicle_set.value if vehicle_set is not None and vehicle_set.type_name == 'string id' else None,
-                    world_references.read(document), world_references.read_reference(document, 'required resources'))
+                    world_references.read(document), world_references.read_reference(document, 'required resources'),
+                    map_flags.read(root))
 
 
 def object_rows(document, root, kind, field):
@@ -244,22 +258,10 @@ def default_influences(document):
                     tuple(object_rows(document, constants, kind, f'{kind.extension} influencers') for kind in OBJECTS))
 
 
-def vehicle_set_names(document):
-    """Use the project's vehicle remapping names as editable suggestions."""
-    root = document.tags_root
+def vehicle_set_names(document, path=''):
+    """Use the scenario catalogue or inherited project catalogue for suggestions."""
     try:
-        globals_tag = document.api.TagFile.read_from_bytes(read_bytes(root / 'globals/globals.globals'))
-        ref = document.reference(globals_tag.root(), 'global multiplayer object type list')
-        if ref is None:
-            return ()
-        path = PureWindowsPath(ref.RelativePathWithExtension)
-        if path.anchor or '..' in path.parts or path.suffix.lower() != '.multiplayer_object_type_list':
-            return ()
-        tag = document.api.TagFile.read_from_bytes(read_bytes(root / path.as_posix()))
-        block = tag.root().field('vehicle remapping')
-        if block is None:
-            return ()
-        return tuple(dict.fromkeys(name for row in block.as_block() if (name := document.value(row, 'name'))))
+        return world_references.multiplayer.vehicle_names(document, path)
     except (OSError, ValueError, RuntimeError, document.api.BlamTagsError):
         return ()
 
@@ -365,8 +367,9 @@ def validate(edit):
         if required is None or edit.before.required_resources is None:
             raise ValueError('Reload World Settings before editing Required Resources.')
         required = world_references.reference_path(required, {'.scenario_required_resource': 'sdzg'})
+    flags = map_flags.validate(edit.before.map_flags, edit.after.map_flags)
     return Settings(scalar(height) if height is not None else None, tuple(players), after, items, catalog, world,
-                    campaign, player_representations, identifiers, vehicle_set, environment, required)
+                    campaign, player_representations, identifiers, vehicle_set, environment, required, flags)
 
 
 def stage_objects(document, before, after):
@@ -410,6 +413,8 @@ def stage(document, edit):
         current = replace(current, default_vehicle_set=None)
     if edit.before.required_resources is None:
         current = replace(current, required_resources=None)
+    if edit.before.map_flags is None:
+        current = replace(current, map_flags=None)
     known_environment = edit.before.environment_tags
     current = replace(current, environment_tags=current.environment_tags[:len(known_environment)]
                       if known_environment is not None else None)
@@ -459,13 +464,16 @@ def stage(document, edit):
                 root.field(name).set(after)
     scoring.stage(root, edit.before.campaign_scoring, desired.campaign_scoring)
     representations.stage(document, edit.before.player_representations, desired.player_representations)
+    map_flags.stage(root, edit.before.map_flags, desired.map_flags)
     if desired.identifiers is not None and desired.identifiers != edit.before.identifiers:
         for field, old, new in zip(IDENTIFIER_FIELDS, edit.before.identifiers, desired.identifiers):
             if old != new:
                 root.field(field).set(new)
     if desired.default_vehicle_set is not None and desired.default_vehicle_set != edit.before.default_vehicle_set:
         root.field(DEFAULT_VEHICLE_SET).set(desired.default_vehicle_set)
-    world_references.stage(document, edit.before.environment_tags, desired.environment_tags)
+    profiles = world_references.stage(document, edit.before.environment_tags, desired.environment_tags, edit.environment_profiles)
+    if profiles:
+        document._scenario_environment_updates = profiles
     result = read(document)
     return replace(result, objects=None if desired.objects is None else result.objects,
                    requisitions=None if desired.requisitions is None else result.requisitions,
@@ -476,5 +484,6 @@ def stage(document, edit):
                    identifiers=None if desired.identifiers is None else result.identifiers,
                    default_vehicle_set=None if desired.default_vehicle_set is None else result.default_vehicle_set,
                    required_resources=None if desired.required_resources is None else result.required_resources,
+                   map_flags=None if desired.map_flags is None else result.map_flags,
                    environment_tags=result.environment_tags[:len(desired.environment_tags)]
                    if desired.environment_tags is not None else None)

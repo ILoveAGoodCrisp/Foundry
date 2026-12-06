@@ -36,6 +36,17 @@ class Settings:
         return cls(tuple(Ceiling(*row) for row in ceilings), None if surfaces is None else tuple(surfaces))
 
 
+class Outlines(dict):
+    """Scenario boundary groups with the original source of each triangle."""
+
+    def __init__(self, sources):
+        self.sources = tuple(sources)
+        grouped = defaultdict(list)
+        for _, identity, triangles in self.sources:
+            grouped[identity].extend(triangles)
+        super().__init__((identity, tuple(triangles)) for identity, triangles in grouped.items())
+
+
 def keys(ceilings):
     """The ordinal distinguishes duplicate authored name/type pairs."""
     counts = defaultdict(int)
@@ -81,7 +92,7 @@ def catalog(path, root, *, design_updates=(), draft_surfaces=None):
     from .structure_ceiling_edit import design_references
 
     generated = {update.path: update.data for update in design_updates}
-    outlines = defaultdict(list)
+    sources = []
     with read_only_tags(), ScenarioDocument(path, tags_root=root, game='reach', must_exist=True) as document:
         settings = read(document)
         seen = set()
@@ -92,7 +103,7 @@ def catalog(path, root, *, design_updates=(), draft_surfaces=None):
             seen.add(file)
             if draft_surfaces is not None and file in draft_surfaces:
                 for surface in draft_surfaces[file]:
-                    outlines[surface.name, surface.kind].extend(surface.triangles)
+                    sources.append((file, (surface.name, surface.kind), surface.triangles))
                 continue
             with TagDocument(file, tags_root=file.parent, game='reach', must_exist=True) as design:
                 if (data := generated.get(file)) is not None:
@@ -100,10 +111,10 @@ def catalog(path, root, *, design_updates=(), draft_surfaces=None):
                 physics = design.required_field(design.tag.root(), 'physics').as_struct()
                 for item in design.block(physics, 'soft ceilings block'):
                     identity = (str(design.value(item, 'name') or ''), design.required_field(item, 'type').options().current)
-                    triangles = outlines[identity]
-                    for tri in design.block(item, 'soft ceiling triangles'):
-                        triangles.append(tuple(tuple(design.value(tri, f'vertex{i}').to_array()) for i in range(3)))
-    return settings, {identity: tuple(triangles) for identity, triangles in outlines.items()}
+                    triangles = tuple(tuple(tuple(design.value(tri, f'vertex{i}').to_array()) for i in range(3))
+                                      for tri in design.block(item, 'soft ceiling triangles'))
+                    sources.append((file, identity, triangles))
+    return settings, Outlines(sources)
 
 
 def stage(document, edit):

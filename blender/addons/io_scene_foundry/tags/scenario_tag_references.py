@@ -4,7 +4,7 @@ from .scenario_player_representations import reference_path
 from .scenario_structure_publish import reference_fields
 
 
-def check_tag(document, path, extension, code, label):
+def read_tag(document, path, extension, code, label):
     path = reference_path(path, {extension: code})
     try:
         tag = document.api.TagFile.read(document.tags_root / path)
@@ -13,6 +13,10 @@ def check_tag(document, path, extension, code, label):
     group = tag.group_tag
     if (group if isinstance(group, str) else document.api.format_group_tag(group)) != code:
         raise ValueError(f'{path} contains the wrong type of tag for {label}.')
+    return tag
+
+
+def check_dependencies(document, tag, path):
     extensions = group_names(str(document.definitions / document.definitions_profile / '_meta.json'))
     for field in reference_fields(tag.root(), {}):
         if not (ref := field.value) or not ref[1]:
@@ -25,3 +29,8 @@ def check_tag(document, path, extension, code, label):
         dependency = reference_path(f'{name}.{extension}', {'.' + extension: group})
         if not (document.tags_root / dependency).is_file():
             raise ValueError(f'{path} references missing {dependency}.')
+
+
+def check_tag(document, path, extension, code, label):
+    tag = read_tag(document, path, extension, code, label)
+    check_dependencies(document, tag, path)

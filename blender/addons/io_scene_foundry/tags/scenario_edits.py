@@ -7,11 +7,12 @@ from . import scenario_ai, scenario_clusters, scenario_floor_points, scenario_ju
 from .scenario import ScenarioDocument
 from .scenario_pathfinding import check_bsps
 from .scenario_resources import _commit_files
+from .scenario_save_history import replaying
 from . import scenario_object_edits, scenario_resources, scenario_ai_edits, scenario_navigation_structure, scenario_objective_structure
 from .backend import read_only_tags, TagDocument
 from . import scenario_decals, scenario_script_points, scenario_mission, scenario_players, scenario_zone_sets, scenario_designer_zones, scenario_patrols, scenario_air_hints, scenario_cues
 from . import scenario_decorator_edits, scenario_flocks, scenario_neuticles, scenario_lights, scenario_cubemaps, scenario_boundaries, scenario_scavenger
-from . import scenario_chapter_text, scenario_named_locations, scenario_performances, scenario_spawn_settings, scenario_titles, structure_ceiling_edit
+from . import scenario_chapter_text, scenario_environment_profiles, scenario_named_locations, scenario_performances, scenario_spawn_settings, scenario_titles, structure_ceiling_edit
 from . import scenario_airprobe_build, scenario_airprobes, scenario_cubemap_build, scenario_skies, scenario_wetness, scenario_wetness_build, scenario_zone_build
 from . import scenario_mission_dialogue, scenario_mission_text, scenario_resource_layout, scenario_script_sources, scenario_structure_publish, scenario_trigger_anchors
 from . import scenario_well_hints
@@ -82,7 +83,7 @@ def save(path, tags_root, *, boxes=(), box_revision='', removed_boxes=(), spawns
         document = stack.enter_context(ScenarioDocument(path, tags_root=tags_root, game='reach', must_exist=True))
         restored_structure = scenario_structure_publish.restoring(document)
         restored_resources = scenario_resource_layout.restoring(document)
-        authored = (document.tag.write_to_bytes() if structure_build is not None or resource_layout is not None
+        authored = (document.tag.write_to_bytes() if replaying() or structure_build is not None or resource_layout is not None
                     or restored_resources or script_sources is not None else None)
         restored_zone_build = scenario_zone_build.restoring(path, document.api)
         restored_navigation_build = scenario_pathfinding.restoring(document)
@@ -398,7 +399,6 @@ def save(path, tags_root, *, boxes=(), box_revision='', removed_boxes=(), spawns
         rollback = ()
         saved_script_sources = None
         placement_layout = None
-        from .scenario_save_history import replaying
         if (replaying() or structure_build is not None or resource_layout is not None or script_sources is not None or saved_boxes[2] or any(changed for _, changed in saved_spawns) or (saved_objectives and saved_objectives.count)
                 or cluster_count or saved_navigation or saved_hints or object_documents or (saved_ai and saved_ai.count)
                 or (saved_flocks and saved_flocks.count) or (saved_neuticles and saved_neuticles.count) or (saved_lights and saved_lights.count)
@@ -423,10 +423,13 @@ def save(path, tags_root, *, boxes=(), box_revision='', removed_boxes=(), spawns
                            and document.tag.write_to_bytes() == authored)
             if resource_layout is not None and not layout_only:
                 raise ValueError('Discard the resource preview, save the pending scenario edits, then prepare the layout again.')
+            replay_without_scenario_edits = (replaying() and not (saved_decorators and saved_decorators.resource)
+                                             and document.tag.write_to_bytes() == authored)
             for owner in [document, *[d for d in object_documents if d is not document]]:
-                if owner is document and layout_only:
-                    # Preparing the layout already verified every resource. A
-                    # historical layout can also link to a read-only stock kit.
+                if owner is document and (layout_only or replay_without_scenario_edits):
+                    # History restores the exact linked files it recorded.
+                    # A replay with no new scenario edits does not need to
+                    # open unrelated, potentially read-only links for writing.
                     continue
                 baseline = stack.enter_context(ScenarioDocument(owner.system_path, tags_root=tags_root, game='reach', must_exist=True))
                 changes = {}
@@ -521,6 +524,10 @@ def save(path, tags_root, *, boxes=(), box_revision='', removed_boxes=(), spawns
                 target, data, previous = saved_mission_text.file
                 expected[target] = previous
                 files.insert(0, (target, data))
+            profile_updates = getattr(document, '_scenario_environment_updates', ())
+            if profile_updates:
+                expected.update(dict.fromkeys(update.path for update in profile_updates))
+                files[:0] = [(update.path, update.data) for update in profile_updates]
             if structure_build is not None:
                 if any(target != path for target, _ in files):
                     raise ValueError('Discard the prepared structure, save the pending dependency edits, then build the structure again.')
@@ -588,6 +595,13 @@ def save(path, tags_root, *, boxes=(), box_revision='', removed_boxes=(), spawns
                     if verify_other_builds is not None:
                         verify_other_builds()
                     scenario_wetness.verify_lighting(lighting_checks)
+            if profile_updates:
+                verify_other_edits = verify
+
+                def verify():
+                    if verify_other_edits is not None:
+                        verify_other_edits()
+                    scenario_environment_profiles.verify(profile_updates)
             rollback = _commit_files(files, expected=expected, capture=capture_rollback, verify=verify)
         return SavedScenarioEdits(saved_boxes, saved_spawns, rollback, saved_objectives, saved_clusters, saved_navigation, saved_hints, tuple(saved_objects), saved_ai, saved_script_points, saved_mission, saved_players, saved_zones, saved_designers, saved_patrols, saved_air_hints, saved_cues, saved_decals, saved_decorators, saved_flocks, saved_neuticles, saved_lights, saved_cubemaps, saved_boundaries, saved_scavenger, built_designs, saved_titles, saved_chapter, saved_performances, saved_locations, saved_spawn_settings, saved_skies, saved_wetness, built_zones, restored_zone_build, saved_airprobes, built_navigation, restored_navigation_build, structure_build is not None, restored_structure, resource_layout is not None, restored_resources, saved_script_sources, placement_layout,
                                   mission_dialogue=saved_mission_dialogue, mission_text=saved_mission_text, well_hints=saved_wells)
