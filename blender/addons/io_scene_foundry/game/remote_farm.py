@@ -54,7 +54,8 @@ def source_files(directory, kind):
 
 def init_text(game, scenario):
     # No console injection through a selected filename.
-    scenario = str(Path(scenario).with_suffix('')).replace('/', '\\')
+    path = Path(scenario)
+    scenario = str(path.with_suffix('') if path.suffix.casefold() == '.scenario' else path).replace('/', '\\')
     if any(c in scenario for c in '"\r\n\0'):
         raise ValueError('The scenario path contains unsupported characters')
     scenario.encode('ascii')

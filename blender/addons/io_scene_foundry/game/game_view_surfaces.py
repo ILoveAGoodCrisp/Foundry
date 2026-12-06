@@ -50,13 +50,24 @@ class Surfaces:
         return ((longest < np.maximum(.005, np.linalg.norm(a-self.camera[:3,3],axis=-1)*.15))
                 & (longest < np.maximum(.005,shortest*8)))
 
-    def at(self, uv):
+    def sample(self, uv):
         u, v = uv
         if not np.isfinite(uv).all() or not 0 <= u < 1 or not 0 <= v < 1:
             raise ValueError('Click inside the rendered game image')
         x, y = int(u*self.width), int(v*self.height)
         center, valid = self.points(np.array(x), np.array(y))
         if not valid: raise ValueError('No game surface at this point')
+        return x, y, center
+
+    def ray_at(self, uv):
+        """Return the origin, unit ray and world point of the sampled depth texel."""
+        _, _, point = self.sample(uv)
+        origin = self.camera[:3, 3]
+        ray = point - origin
+        return origin, ray / np.linalg.norm(ray), point
+
+    def at(self, uv):
+        x, y, center = self.sample(uv)
         candidates = []
         for dx,dy in ((1,1),(-1,1),(-1,-1),(1,-1)):
             if not 0 <= x+dx < self.width or not 0 <= y+dy < self.height: continue

@@ -1,5 +1,6 @@
 """Blender-authoritative packed decorator sources and compiled live geometry."""
 from concurrent.futures import CancelledError
+from dataclasses import dataclass, replace
 from pathlib import Path,PureWindowsPath
 import struct
 import time
@@ -20,6 +21,25 @@ from ..tags.scenario import ScenarioDocument
 LINKED = 'Merge Decorators and reopen Live View before editing the split decorator data.'
 
 
+@dataclass(frozen=True)
+class ReverseScope:
+    before: tuple
+    after: tuple
+    bsps: tuple
+    owners: frozenset[int]
+    generations: bytes
+    active: int
+    clones: tuple[int, ...]
+
+    @staticmethod
+    def source_key(model):
+        return tags.render_values(model), tuple((row.uid, row.ids, row.surface_signature) for row in model.sets)
+
+    def matches(self, before, after, bsps, generations, active, clones):
+        return (before == self.after and after == self.before and bsps == self.bsps
+                and generations == self.generations and active == self.active and clones == self.clones)
+
+
 def edit_issue(exc):
     if isinstance(exc,native.DataChanged):
         exc=native.DataChanged('Sapien changed during the decorator update. Retry Decorator Sync to recheck the Blender draft.')
@@ -37,6 +57,8 @@ class Decorators(Memory):
         self.dependencies=Dependencies(self.document);self.loaded={};self.assets={}
         self.staging=object.__new__(Staging);self.staging.owner,self.staging.strings=self,{'':0}
         self.accepted=None;self.authored_bsps=frozenset();self._published=False;self.generations=self.generation()
+        self.refresh_source=False
+        self.reverse_scope = None
         try:
             linked = tags.linked_source(self.document)
         except (OSError, RuntimeError, ValueError) as exc:
@@ -70,14 +92,16 @@ class Decorators(Memory):
         return b''.join(struct.pack('<I16h',self.staging.strings[p.name],
             *(v for key,weight in zip(p.sets,p.weights) for v in (tags.ordinal(model.sets,key),weight))) for p in model.palette)
 
-    def capture(self,model,deadline):
-        source=cache.Source(self)
+    def capture(self,model,deadline,*,reuse=False):
+        previous = self.physical if reuse else None
+        source = cache.Source(self, previous=previous)
         if bool(struct.unpack_from('<I',source.header)[0])!=model.present or len(source.sets)!=len(model.sets):
             raise PendingEdit('Loaded decorator sources differ from Blender. Reload Set Dressing and Live View.')
-        for physical,expected in zip(source.sets,model.sets):
+        for index,(physical,expected) in enumerate(zip(source.sets,model.sets)):
+            verified = previous is not None and index < len(previous.sets) and physical is previous.sets[index]
             if (physical.path.casefold()!=PureWindowsPath(expected.path).as_posix().casefold()
                     or len(physical.rows)!=len(expected.rows)
-                    or tags.Set(expected.uid,physical.path,physical.rows,expected.ids).signature!=expected.signature):
+                    or (not verified and tags.Set(expected.uid,physical.path,physical.rows,expected.ids).signature!=expected.signature)):
                 raise PendingEdit('Loaded decorator points differ from Blender. Reload Set Dressing and Live View.')
             if physical.path and physical.datum!=0xffffffff:
                 self.loaded[physical.path]=physical.datum
@@ -87,6 +111,8 @@ class Decorators(Memory):
         if model.present and (source.group[80:128]!=model.group[80:128] or source.palette!=self.palette(model,deadline)):
             raise PendingEdit('Loaded decorator frames or brush palettes differ from Blender. Reload Set Dressing and Live View.')
         self.physical=source
+        if not reuse:
+            self.refresh_source = False
 
     def prepare(self,model,deadline):
         from ..tags.scenario_decorator_points import asset_signature
@@ -133,6 +159,7 @@ class Decorators(Memory):
     def rebuild(self,model,deadline,*,geometry=True,active_scope=None,check_cancel=None):
         if check_cancel is not None:check_cancel()
         self.prepare(model,deadline)
+        if check_cancel is not None:check_cancel()
         before=self.physical;generation=self.generation()
         streamed = self.streamed_edits(generation)
         group=bytearray(before.group);group[:128]=model.group
@@ -150,23 +177,33 @@ class Decorators(Memory):
             same_frame=model.group[80:128]==self.model.group[80:128]
             sets=[]
             for s in model.sets:
+                if check_cancel is not None:check_cancel()
                 old,physical=previous.get(s.uid,(None,b''))
                 rows=cached_rows(old,s,physical,same_frame=same_frame)
                 sets.append(cache.Set(s.path,self.loaded.get(s.path,0xffffffff),rows))
             sets=tuple(sets)
+            if check_cancel is not None:check_cancel()
             tree=cache.Tree(self,arena,before,sets,self.palette(model,deadline),bytes(group),deadline,present=model.present)
             refs,guards=self.block(self.root+0x50,172,16)
             guards=[*before.guards,*guards,(self.process.sapien_sync_callback+native.DECORATOR_EPOCHS,generation),
                     (self.process.sapien_sync_callback+native.DECORATOR_EPOCHS+64,bytes(64))]
-            if affected and active_scope is None:
+            active=self.staging.operations([(19,0,0,0,0)],deadline)[0]
+            scope = None
+            if geometry and active_scope is None and (affected or self.reverse_scope is not None):
                 # The packed source keeps only one owner even when Reach
                 # renders the placement on several cloned BSPs.
                 clone_fields = [(ref+0x78,self.process.read(ref+0x78,4)) for ref in refs]
                 guards.extend(clone_fields)
-                affected = cache.cloned_scope(affected,tuple(struct.unpack('<I',data)[0] for _,data in clone_fields))
+                clones = tuple(struct.unpack('<I', data)[0] for _, data in clone_fields)
+                previous, desired = ReverseScope.source_key(self.model), ReverseScope.source_key(model)
+                if (affected is None and self.reverse_scope is not None
+                        and self.reverse_scope.matches(previous, desired, model.bsps, generation, active, clones)):
+                    affected = self.reverse_scope.owners
+                if affected:
+                    scope = ReverseScope(previous, desired, model.bsps, affected, generation, active, clones)
+                    affected = cache.cloned_scope(affected, clones)
             edited_bsps = frozenset(range(len(model.bsps))) if affected is None else affected
             affected = edited_bsps | streamed
-            active=self.staging.operations([(19,0,0,0,0)],deadline)[0]
             if active_scope is not None:
                 if active != active_scope:
                     raise cache.StreamingChanged('The active BSPs changed before the decorator rebuild.')
@@ -205,6 +242,10 @@ class Decorators(Memory):
             # Retain even unloaded owners and clones for later zone switches.
             self.authored_bsps |= edited_bsps
             self.capture(model,deadline)
+            if geometry:
+                # A successful bounded erase already identified every BSP that
+                # can render its points. Keep that scope for an exact undo.
+                self.reverse_scope = replace(scope, generations=self.generations) if scope else None
         finally:
             cleanup_deadline=max(deadline,time.monotonic()+1)
             for c in candidates:c.close(cleanup_deadline)
@@ -266,9 +307,13 @@ class Decorators(Memory):
             identities,effective=self.identities.plan(edit.before,edit.after)
             try:tags.validate(effective,effective.before,self.root_path)
             except ValueError as exc:raise PendingEdit(str(exc)) from exc
-            self.capture(self.model,deadline)
+            changed = not tags.same_values(effective.after, self.model)
+            # Only reuse placement bytes when the next step will submit a
+            # guarded transaction. A no-op acknowledgement still reads back
+            # the live model. Streaming and conflicts refresh the snapshot.
+            self.capture(self.model, deadline, reuse=changed and not streamed and not self.refresh_source)
             message=''
-            if tags.values(effective.after)!=tags.values(self.model) or repair:
+            if changed or repair:
                 geometry = tags.render_values(effective.after) != tags.render_values(self.model)
                 message = self.rebuild(effective.after, deadline, geometry=geometry, check_cancel=check_cancel)
             elif streamed:
@@ -277,6 +322,9 @@ class Decorators(Memory):
             return message
         except Exception as exc:
             if self._published:self.process.sapien_sync_uncertain=True
-            elif isinstance(exc,native.DataChanged) and self.generation()!=self.generations:
-                raise cache.StreamingChanged('The BSP streamed while decorators were being prepared. Blender will retry against the new geometry.') from exc
+            elif isinstance(exc,native.DataChanged):
+                self.refresh_source = True
+                self.reverse_scope = None
+                if self.generation()!=self.generations:
+                    raise cache.StreamingChanged('The BSP streamed while decorators were being prepared. Blender will retry against the new geometry.') from exc
             raise

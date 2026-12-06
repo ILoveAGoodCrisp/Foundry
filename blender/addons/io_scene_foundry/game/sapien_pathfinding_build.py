@@ -56,9 +56,13 @@ def private_resources(document, folder):
                 source = dependency_path(document.tags_root, relative)
                 if relative not in remapped:
                     target = folder / f'{len(remapped):03}_{source.name}'
-                    if source.is_file():
-                        target.write_bytes(read_bytes(source))
                     remapped[relative] = target
+                    try:
+                        data = read_bytes(source)
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        target.write_bytes(data)
                 document.set_reference(split, field.clean_name, remapped[relative])
     return tuple(path for path in remapped.values() if path.is_file())
 
@@ -84,7 +88,8 @@ def close(session):
         session.close()
 
 
-def build(executable, project, root, path, revision, selection, reads, cancelled, progress, *, startup_timeout=1200):
+def build(executable, project, root, path, revision, selection, reads, cancelled, progress, *, startup_timeout=1200,
+          zone_edit=None):
     from _winapi import CreateJunction
     from .reach_remote_patch import Image
 
@@ -118,7 +123,7 @@ def build(executable, project, root, path, revision, selection, reads, cancelled
             if not all_bsps:
                 zones = block(doc.tag.root(), 'zone sets')
                 if zone_index >= len(zones) or value(zones[zone_index], 'bsp zone flags') & 0xffffffff != requested:
-                    raise ValueError('The active zone set differs from the saved tag. Save the zone set or reload Live View.')
+                    raise ValueError('The requested zone set differs from the build inputs. Check the zone set and rebuild.')
                 zone_name = value(zones[zone_index], 'name')
                 startup = startup_zone(zones, zone_name)
             private_resources(doc, temporary)
@@ -231,7 +236,8 @@ def build(executable, project, root, path, revision, selection, reads, cancelled
                 for name in ('project.root', 'steam_appid.txt'):
                     if (project / name).is_file():
                         copyfile(project / name, working / name)
-                return tags.prepare(path, root, revision, scenario, run, bsp_mask=requested, all_bsps=all_bsps)
+                return tags.prepare(path, root, revision, scenario, run, bsp_mask=requested, all_bsps=all_bsps,
+                                    zone_edit=zone_edit)
             finally:
                 if working.resolve() == working:
                     scenario_build_logs.collect_engine_reports(working)

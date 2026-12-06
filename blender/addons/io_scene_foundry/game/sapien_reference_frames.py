@@ -129,7 +129,7 @@ def inspect_placement(owner, identifier, deadline):
 
 class FramePublication:
     """Stage a shared frame tail alongside its consumer in one guarded exchange."""
-    def __init__(self, owner, desired, *, may_add=(), known=()):
+    def __init__(self, owner, desired, *, may_add=(), known=(), document=None):
         current, self.raw, self.guards = read_table(owner)
         if known and current[:len(known)] != known:
             raise PendingEdit('Loaded reference frames changed in Sapien. Reload Live View.')
@@ -142,7 +142,7 @@ class FramePublication:
             raise PendingEdit('An existing scenario reference frame is missing in Sapien. Reload Live View.')
         if added:
             try:
-                frames.validate_additions(owner.document, current, added)
+                frames.validate_additions(document if document is not None else owner.document, current, added)
             except ValueError as exc:
                 raise PendingEdit(str(exc)) from exc
         self.owner = owner

@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 
 from . import sapien_sync_native as native
 from .object_transform import key
+from .sapien_authoring import Memory, root_layout
 from .sapien_clusters import reference_name, tag_address
 from .sapien_objective_tree import PendingEdit
 from .sapien_staging import Arena
@@ -23,6 +24,48 @@ SUFFIX = '.structure_design'
 CEILING_ROWS = 0x40
 MOPP_ROWS = 0x34
 DESIGN_VARIANT_OVERRIDE = 0x2266284
+
+
+def design_rows(memory):
+    offset, stride = root_layout()['structure designs']
+    if (offset, stride) != (0x5c, 32):
+        raise PendingEdit('Unverified Reach structure design reference layout.')
+    return memory.block(memory.root + offset, stride, 128)
+
+
+def active_variants(memory, rows, guards, deadline):
+    # The selector considers the seam references and the design-variant override.
+    seam_refs = memory.root + 0x68
+    override = memory.process.base + DESIGN_VARIANT_OVERRIDE
+    guards.extend((address, memory.process.read(address, size)) for address, size in ((seam_refs, 32), (override, 4)))
+    for start in range(0, len(rows), 64):
+        slots = native.exchange(memory.session, memory.expected, guards, (), deadline, operations=[
+            (native.ACTIVE_CEILING_DESIGN, memory.root, index, address, 0)
+            for index, address in rows[start:start + 64]
+        ])
+        if any(slot not in (0, 16) for slot in slots):
+            raise PendingEdit('Sapien returned an unknown structure design reference.')
+        yield from slots
+
+
+def inspect_variant(session, source, index, paths, deadline):
+    memory = Memory(session)
+    if key(source).removesuffix('.scenario') != key(memory.expected[1][0]):
+        raise PendingEdit('Sapien is running a different scenario.')
+    rows, guards = design_rows(memory)
+    if not 0 <= index < len(rows):
+        raise PendingEdit('This structure design slot is missing in Sapien.')
+    address = rows[index]
+    pair = memory.process.read(address, 32)
+    guards.append((address, pair))
+    for slot, path in zip((0, 16), paths, strict=True):
+        raw = pair[slot:slot + 16]
+        _, _, length, _ = struct.unpack('<4I', raw)
+        name = reference_name(memory, raw, guards, group=DESIGN, label='structure design') if length else ''
+        if name != key(path).removesuffix(SUFFIX):
+            raise PendingEdit('Sapien’s structure design references differ. Reload Live View or the BSP workspace.')
+    slot, = active_variants(memory, ((index, address),), guards, deadline)
+    return slot // 16, struct.unpack_from('<I', pair, slot + 12)[0] != 0xffffffff
 
 
 @dataclass
@@ -43,15 +86,12 @@ class Collision:
 
     def targets(self, paths, deadline):
         memory, p = self.memory, self.process
-        offset, stride = memory.layout['structure designs']
-        if (offset, stride) != (0x5c, 32):
-            raise PendingEdit('Unverified Reach structure design reference layout.')
-        rows, guards = memory.block(memory.root + offset, stride, 128)
+        rows, guards = design_rows(memory)
         wanted = {key(path).removesuffix(SUFFIX): path for path in paths}
         found = {path: [] for path in paths}
         candidates = []
         for index, address in enumerate(rows):
-            pair = p.read(address, stride)
+            pair = p.read(address, 32)
             matches, checked = {}, []
             for slot in (0, 16):
                 reference = pair[slot:slot + 16]
@@ -64,22 +104,9 @@ class Collision:
             if matches:
                 candidates.append((index, address, matches))
                 guards.extend(((address, pair), *checked))
-        if not candidates:
-            return found, guards
-
-        # The native selector also considers the seam references and the
-        # editor's design-variant override. Guard both until publication.
-        seam_refs = memory.root + offset + 12
-        variant = p.base + DESIGN_VARIANT_OVERRIDE
-        guards.extend(((seam_refs, p.read(seam_refs, 32)), (variant, p.read(variant, 4))))
-        for start in range(0, len(candidates), 64):
-            batch = candidates[start:start + 64]
-            slots = native.exchange(memory.session, memory.expected, guards, (), deadline, operations=[
-                (native.ACTIVE_CEILING_DESIGN, memory.root, index, address, 0) for index, address, _ in batch
-            ])
-            for slot, (_, _, matches) in zip(slots, batch, strict=True):
-                if slot not in (0, 16):
-                    raise PendingEdit('Sapien returned an unknown structure design reference.')
+        if candidates:
+            slots = active_variants(memory, [(index, address) for index, address, _ in candidates], guards, deadline)
+            for slot, (_, _, matches) in zip(slots, candidates, strict=True):
                 if slot in matches:
                     path, address, datum = matches[slot]
                     found[path].append((address, datum))

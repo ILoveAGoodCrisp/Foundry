@@ -29,6 +29,7 @@ class Set:
     path: str
     datum: int
     rows: bytes
+    address: int = 0
 
 
 def cloned_scope(indices, masks):
@@ -64,7 +65,7 @@ def reference(owner,raw,guards):
 
 
 class Source:
-    def __init__(self,owner):
+    def __init__(self,owner,*,previous=None):
         self.owner=owner;self.guards=[];p=owner.process
         self.scenario=p.read(owner.root,2136);self.guards.append((owner.root,self.scenario))
         self.header=self.scenario[0x758:0x764]
@@ -79,13 +80,22 @@ class Source:
         if self.palette:self.guards.append((self.palette_address,self.palette))
         addresses,guards=owner.block(self.group_address+0x8c,28,48);self.guards.extend(guards)
         sets=[]
-        for address in addresses:
+        previous_sets = previous.sets if previous is not None else ()
+        for index,address in enumerate(addresses):
             raw=p.read(address,28);self.guards.append((address,raw))
             path,datum=reference(owner,raw[:16],self.guards)
             at,count,guards=owner.block_data(address+16,80,262144);self.guards.extend(guards)
-            data=p.read(at,count*80) if count else b''
-            if data:self.guards.append((at,data))
-            sets.append(Set(path,datum,data))
+            old = previous_sets[index] if index < len(previous_sets) else None
+            size = count * 80
+            # The publication guard still compares these bytes in Sapien. A
+            # borrowed snapshot is never evidence that the engine kept them.
+            if old is not None and (path, datum, at, size) == (old.path, old.datum, old.address, len(old.rows)):
+                item = old
+            else:
+                item = Set(path, datum, p.read(at, size) if count else b'', at)
+            if item.rows:
+                self.guards.append((at, item.rows))
+            sets.append(item)
         self.sets=tuple(sets)
 
     def acknowledge_brush(self, brush, palette):

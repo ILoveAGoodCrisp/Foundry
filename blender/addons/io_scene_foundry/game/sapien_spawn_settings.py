@@ -11,7 +11,7 @@ from .sapien_campaign_scoring import CampaignScoring
 from .sapien_chapter_text import pointer as data_pointer
 from .sapien_forge import ForgeCatalogue
 from .sapien_objective_tree import Layout, PendingEdit
-from .sapien_player_representations import PlayerRepresentations
+from .sapien_player_representations import FLAG_OFFSET, PlayerRepresentations
 from .sapien_requisition_palette import RequisitionPalette
 from .sapien_spawn_objects import ObjectInfluences
 from .sapien_staging import Arena
@@ -49,7 +49,7 @@ class Block:
 
 
 class SpawnSettings(Memory):
-    def __init__(self, session, source, baseline, palettes):
+    def __init__(self, session, source, palettes):
         super().__init__(session)
         if key(source).removesuffix('.scenario') != key(self.expected[1][0]):
             raise PendingEdit('The spawn settings belong to a different scenario.')
@@ -64,10 +64,14 @@ class SpawnSettings(Memory):
             raise PendingEdit('Unverified Reach map identifier layout.')
         self.layouts = layouts
         self.staging = self
-        self.accepted = baseline
         self.parked = {}
         self.objects = ObjectInfluences(self, palettes, schema)
         self.document = self.objects.document
+        # A Blender undo checkpoint can predate the tag loaded by a new host.
+        loaded = tags.read(self.document)
+        self.vehicle_catalogue = tags.world_references.object_catalogue(loaded.environment_tags)
+        baseline = tags.live_settings(loaded)
+        self.accepted = baseline
         self.original_objects = self.current_objects = baseline.objects
         self.requisitions = RequisitionPalette(self, palettes, schema)
         self.original_requisitions = self.current_requisitions = baseline.requisitions
@@ -82,6 +86,7 @@ class SpawnSettings(Memory):
         self.original_scoring = self.current_scoring = baseline.campaign_scoring
         self.player_representations = PlayerRepresentations(self, palettes)
         self.original_representations = self.current_representations = baseline.player_representations
+        self.original_map_flags = self.current_map_flags = baseline.map_flags
 
     def operations(self, jobs, deadline):
         at = self.root + HEIGHT[0]
@@ -146,8 +151,45 @@ class SpawnSettings(Memory):
         intern_strings(self.process, self.identifier_strings, (desired,), self.operations, deadline)
         return address, before, struct.pack('<I', self.identifier_strings[desired])
 
+    def vehicle_catalogue_pending(self, edit):
+        return edit.vehicle_catalogue is not None and edit.vehicle_catalogue != self.vehicle_catalogue
+
+    def map_flag_write(self, previous, desired):
+        if previous == desired:
+            return None
+        from ..tags.scenario_markers import scenario_schema
+        options = scenario_schema('reach')['enums_flags']['scenario_flags']['options']
+        mask = tags.map_flags.LIVE_MASK
+        if (previous is None or desired is None or root_layout().get('flags') != (FLAG_OFFSET, 2)
+                or not tags.map_flags.supported(options, mask)):
+            raise PendingEdit('Unverified Reach map flag layout. Reload Live View.')
+        address = self.root + FLAG_OFFSET
+        raw = self.process.read(address, 2)
+        flags, = struct.unpack('<H', raw)
+        if flags & mask != previous:
+            raise PendingEdit('Sapien has different live map flags. Reload Live View.')
+        return address, raw, struct.pack('<H', (flags & ~mask) | desired)
+
+    @staticmethod
+    def stage_map_flags(writes, edit):
+        if edit is None:
+            return
+        address, original, updated = edit
+        for i, (at, before, after) in enumerate(writes):
+            if at != address:
+                continue
+            if before != original or len(after) != len(original):
+                raise PendingEdit('The map flags changed while staging player settings. Retry the edit.')
+            # Override Globals shares the word with gameplay and display flags.
+            mask = tags.map_flags.LIVE_MASK
+            flags = (int.from_bytes(after, 'little') & ~mask) | (int.from_bytes(updated, 'little') & mask)
+            writes[i] = address, original, struct.pack('<H', flags)
+            return
+        writes.append(edit)
+
     def apply(self, edit, deadline, *, client=None):
         self.check()
+        edit = edit.live()
         desired = tags.validate(edit)
         blocks = self.read()
         current = replace(self.accepted, reset_height=blocks[0].value, players=tuple(item.value for item in blocks[1:]))
@@ -182,6 +224,9 @@ class SpawnSettings(Memory):
         original_set = self.original_vehicle_set if self.original_vehicle_set is not None else edit.before.default_vehicle_set
         target_set = desired.default_vehicle_set if desired.default_vehicle_set is not None else original_set
         current_set = self.current_vehicle_set if self.current_vehicle_set is not None else original_set
+        defer_vehicle_set = self.vehicle_catalogue_pending(edit) and target_set != current_set
+        if defer_vehicle_set:
+            target_set = current_set
         vehicle_set_write = self.vehicle_set_write(current_set, target_set, deadline)
         world_write = None
         if target_world is not None:
@@ -200,8 +245,13 @@ class SpawnSettings(Memory):
         target_players = desired.player_representations if desired.player_representations is not None else original_players
         expected_players = self.current_representations if self.current_representations is not None else original_players
         representation_edit = self.player_representations.prepare(expected_players, target_players, deadline)
+        original_flags = self.original_map_flags if self.original_map_flags is not None else edit.before.map_flags
+        expected_flags = self.current_map_flags if self.current_map_flags is not None else original_flags
+        target_flags = desired.map_flags if desired.map_flags is not None else original_flags
+        flag_write = self.map_flag_write(expected_flags, target_flags)
         if (current == desired and not object_changes and not requisition_edit and not forge_edit
-                and not world_write and not identifier_write and not vehicle_set_write and scoring_edit is None and representation_edit is None):
+                and not world_write and not identifier_write and not vehicle_set_write and not flag_write
+                and scoring_edit is None and representation_edit is None):
             self.original_objects, self.current_objects = original_objects, target_objects
             self.original_requisitions, self.current_requisitions = original_requisitions, target_requisitions
             self.original_forge, self.current_forge = original_forge, target_forge
@@ -210,6 +260,7 @@ class SpawnSettings(Memory):
             self.original_vehicle_set, self.current_vehicle_set = original_set, target_set
             self.original_scoring, self.current_scoring = original_scoring, target_scoring
             self.original_representations, self.current_representations = original_players, target_players
+            self.original_map_flags, self.current_map_flags = original_flags, target_flags
             return ''
         guards = [entry for block in blocks for entry in block.guards]
         edits = [(block, value) for block, value in zip(blocks, (desired.reset_height, *desired.players))
@@ -273,6 +324,7 @@ class SpawnSettings(Memory):
                 if arena is None:
                     arena = Arena(self)
                 self.player_representations.stage(representation_edit, arena, guards, writes, published, swaps, deadline)
+            self.stage_map_flags(writes, flag_write)
             if writes:
                 native.exchange(self.session, self.expected, [*guards, *(arena.guards if arena else ())], writes, deadline)
             for replacement, previous in published:
@@ -293,8 +345,10 @@ class SpawnSettings(Memory):
         self.original_vehicle_set, self.current_vehicle_set = original_set, target_set
         self.original_scoring, self.current_scoring = original_scoring, target_scoring
         self.original_representations, self.current_representations = original_players, target_players
+        self.original_map_flags, self.current_map_flags = original_flags, target_flags
         self.accepted = desired
-        return 'Scenario settings updated in Sapien.'
+        return ('Default Vehicle Set will apply after the multiplayer tags are saved and reloaded.'
+                if defer_vehicle_set else 'Scenario settings updated in Sapien.')
 
     def patch_influence(self, row, value, writes, published, deadline, arena):
         raw = self.pack(value, row.raw)

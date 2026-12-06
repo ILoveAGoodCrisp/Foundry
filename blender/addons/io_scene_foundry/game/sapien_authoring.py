@@ -157,7 +157,7 @@ def root_layout():
         if kind == 'block':
             definition = schema['blocks'][f['definition']]
             result[field_name(f['name'])] = offset, schema['structs'][definition['struct']]['size']
-        elif kind in {'angle', 'real', 'long_integer', 'short_integer', 'string_id'}:
+        elif kind in {'angle', 'real', 'long_integer', 'short_integer', 'string_id', 'word_flags'}:
             result[field_name(f['name'])] = offset, size
         offset += size
     if offset != root['size'] or result['ai objectives'] != (0x734, 36):

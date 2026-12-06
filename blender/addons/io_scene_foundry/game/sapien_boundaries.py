@@ -23,6 +23,21 @@ class RegistryEdit:
     enabled: dict
 
 
+@dataclass(frozen=True)
+class BoundaryState:
+    enabled: bool | None
+    flags: int | None
+    thresholds: tuple | None
+
+
+def preview_slots(rows):
+    # Reach tests the first registration for a name, including the empty name.
+    slots = {}
+    for index, (row, _) in enumerate(rows):
+        slots.setdefault(row.name, index)
+    return slots
+
+
 class Registry:
     def __init__(self, owner):
         self.owner = owner
@@ -57,18 +72,21 @@ class Registry:
         enabled.update({identity: bool(bits & (1 << index)) for index, identity in enumerate(keys)})
         retained = set(indices)
         retired_names = {}
+        group_bits = {}
         for index, identity in enumerate(keys):
+            group_bits.setdefault(identity[0], enabled[identity])
             if index not in retained:
                 retired_names.setdefault(identity[0], enabled[identity])
         new_bits = (1 << LIMIT) - 1
         payload = bytearray()
         for index in indices:
-            if not enabled[keys[index]]:
+            identity = keys[index]
+            if not group_bits.pop(identity[0], enabled[identity]):
                 new_bits &= ~(1 << (len(payload) // ROW.size))
             payload.extend(raw[index * ROW.size:(index + 1) * ROW.size])
         for name_id, kind in added:
             name = owner.text(name_id)
-            if not enabled.get((name, kind, 0), retired_names.get(name, True)):
+            if not group_bits.pop(name, enabled.get((name, kind, 0), retired_names.get(name, True))):
                 new_bits &= ~(1 << (len(payload) // ROW.size))
             payload.extend(ROW.pack(tags.design_flags(kind), 1, name_id, kind))
 
@@ -120,16 +138,43 @@ class Boundaries(CompiledMemory):
         raw = self.process.read(address, 16)
         return address, raw
 
+    def surface_block(self):
+        offset, stride = self.layout['soft surfaces']
+        return self.block_data(self.root + offset, stride, 1)
+
+    def inspect(self, identity, deadline):
+        rows, guards = self.ceiling_rows()
+        flags = next((row.flags for key, (row, _) in zip(tags.keys(row for row, _ in rows), rows) if key == identity), None)
+        enabled = None
+        slot = preview_slots(rows).get(identity[0])
+        address, count, checked = self.surface_block()
+        guards.extend(checked)
+        thresholds = None
+        if count:
+            data = self.process.read(address + 4, 16)
+            guards.append((address + 4, data))
+            thresholds = struct.unpack('<4f', data)
+        if slot is not None:
+            address, mask = self.mask(guards, deadline)
+            guards.append((address, mask))
+            enabled = bool(int.from_bytes(mask, 'little') & (1 << slot))
+        native.exchange(self.session, self.expected, guards, (), deadline)
+        return BoundaryState(enabled, flags, thresholds)
+
     def apply(self, edit, deadline):
         before, desired, preview = edit
         rows, guards = self.ceiling_rows()
         indices = dict(zip(tags.keys(row for row, _ in rows), range(len(rows))))
         baseline = dict(zip(tags.keys(before.ceilings), before.ceilings))
         target = dict(zip(tags.keys(desired.ceilings), desired.ceilings))
+        slots = preview_slots(rows)
+        requested = {}
+        for identity, enabled in preview.items():
+            requested.setdefault(identity[0], enabled)
         changed = (self.edited_flags & indices.keys()) | {identity for identity, row in target.items()
                                        if identity not in baseline or baseline[identity].flags != row.flags
                                        or identity in indices and (row.flags ^ rows[indices[identity]][0].flags) & 0xf}
-        if (changed | set(preview)) - indices.keys():
+        if changed - indices.keys() or requested.keys() - slots.keys():
             raise PendingEdit('The edited ceiling is absent in Sapien’s loaded structure design.')
         writes = []
         for identity in changed:
@@ -140,21 +185,20 @@ class Boundaries(CompiledMemory):
             if flags != row.flags:
                 writes.append((address, struct.pack('<H', row.flags), struct.pack('<H', flags)))
 
-        preview_defaults = {identity: value for identity, value in self.preview_defaults.items() if identity in indices}
-        if preview or preview_defaults:
+        preview_defaults = {name: value for name, value in self.preview_defaults.items() if name in slots}
+        if requested or preview_defaults:
             address, raw = self.mask(guards, deadline)
             current = int.from_bytes(raw, 'little')
             next_mask = current
-            for identity in preview.keys() | preview_defaults.keys():
-                bit = 1 << indices[identity]
-                default = preview_defaults.setdefault(identity, bool(current & bit))
-                enabled = preview.get(identity, default)
+            for name in requested.keys() | preview_defaults.keys():
+                bit = 1 << slots[name]
+                default = preview_defaults.setdefault(name, bool(current & bit))
+                enabled = requested.get(name, default)
                 next_mask = next_mask | bit if enabled else next_mask & ~bit
             if next_mask != current:
                 writes.append((address, raw, next_mask.to_bytes(16, 'little')))
 
-        offset, stride = self.layout['soft surfaces']
-        address, count, surface_guards = self.block_data(self.root + offset, stride, 1)
+        address, count, surface_guards = self.surface_block()
         surface_error = ''
         if not count and desired.surfaces is not None:
             surface_error = 'Wait for Sapien’s soft surfaces to finish loading.'
@@ -169,6 +213,6 @@ class Boundaries(CompiledMemory):
 
         if writes:
             native.exchange(self.session, self.expected, guards, writes, deadline)
-        self.preview_defaults = {identity: preview_defaults[identity] for identity in preview}
+        self.preview_defaults = {name: preview_defaults[name] for name in requested}
         self.edited_flags = changed
         return surface_error

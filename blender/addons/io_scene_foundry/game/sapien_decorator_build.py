@@ -10,14 +10,45 @@ from .reach_model import quote
 from .sapien_decorators import Decorators
 from .sapien_pathfinding_build import close, private_resources, scope
 from .. import scenario_build_logs
-from ..tags import scenario_decorator_edits, scenario_zone_build, scenario_zone_sets
+from ..tags import scenario_decorator_edits, scenario_resource_layout, scenario_zone_build, scenario_zone_sets
 from ..tags.backend import read_only_tags
 from ..tags.scenario import ScenarioDocument
 from ..tags.scenario_decorator_points import asset_signature
+from ..tags.scenario_resources import _copy_field
 from ..tags.scenario_save_history import disk_revision, transaction
 
 
-def build(executable, project, root, path, edit, zone_edit, reads, cancelled, progress):
+def build_scope(zones, selected):
+    if selected is None:
+        picks = tuple((i, row.name, row.bsps) for i, row in enumerate(zones.sets) if row.bsps)
+        if not picks:
+            raise ValueError('The scenario has no zone sets with structure BSPs.')
+        return picks
+
+    name, mask = selected
+    matches = tuple((i, row.name, row.bsps) for i, row in enumerate(zones.sets) if row.name.casefold() == name.casefold())
+    if len(matches) != 1 or matches[0][2] != mask:
+        raise ValueError(f'{name}: the selected zone set changed. Open the rebuild again.')
+    if not mask:
+        raise ValueError(f'{name} has no structure BSPs.')
+    return matches
+
+
+def stage_sources(document, edit, scratch):
+    # Stage both sources before launching so the private host loads the same
+    # draft even when Reach takes its decorators from the split resource.
+    resources = private_resources(document, scratch)
+    saved = scenario_decorator_edits.stage(document, edit)
+    if saved.resource:
+        path, _ = saved.resource
+        if path not in resources:
+            raise ValueError('The linked decorator source was not copied to the private build.')
+        resource, _ = scenario_resource_layout.read_tag(document, path, scenario_decorator_edits.RESOURCE_GROUP)
+        _copy_field(document.tag.root().field('decorators'), resource.root().field('decorators'))
+        path.write_bytes(resource.write_to_bytes())
+
+
+def build(executable, project, root, path, edit, zone_edit, reads, cancelled, progress, *, selected=None):
     """Build the Blender snapshot without streaming or saving in the user's session."""
     from _winapi import CreateJunction
 
@@ -36,24 +67,28 @@ def build(executable, project, root, path, edit, zone_edit, reads, cancelled, pr
         wanted = target.relative_to(root).with_suffix('').as_posix().casefold()
         with transaction(reads), read_only_tags(), ScenarioDocument(path, tags_root=root, game='reach', must_exist=True) as document:
             check()
-            actual = scenario_decorator_edits.catalog(document, edit.before)
-            scenario_decorator_edits.validate(edit, actual, root)
             if not edit.after.present:
                 raise ValueError('The scenario has no decorator source group.')
             staged = scenario_zone_sets.stage(document, zone_edit, allow_unbuilt=True, defer_sources=True)
             zones = staged.catalog if staged else scenario_zone_sets.catalog(document)
-            picks = tuple((i, row.name, row.bsps) for i, row in enumerate(zones.sets) if row.bsps)
-            if not picks:
-                raise ValueError('The scenario has no zone sets with structure BSPs.')
-            dependencies = scenario_zone_build.dependencies(document)
+            picks = build_scope(zones, selected)
+            dependencies = dict(scenario_zone_build.dependencies(document))
             if reads:
-                for name, expected in dependencies:
+                private_names = {name for _, _, name in scenario_resource_layout.references(document)}
+                for name, expected in dependencies.items():
                     dependency = (root / name).resolve()
-                    if dependency in reads and scenario_zone_build.stamp(dependency, disk_only=True) != expected:
+                    if dependency not in reads:
+                        continue
+                    disk = scenario_zone_build.stamp(dependency, disk_only=True)
+                    if disk != expected and name not in private_names:
                         raise ValueError(f'Save the restored {dependency.name} before rebuilding decorator caches.')
+                    # The private split files use the historical read bytes.
+                    # Watch the actual project files for concurrent changes.
+                    dependencies[name] = disk
             paths = {row.path for model in (edit.before, edit.after) for row in model.sets if row.path and row.rows}
             assets = {name: asset_signature(root, name) for name in paths}
-            private_resources(document, scratch)
+            stage_sources(document, edit, scratch)
+            check()
             target.write_bytes(document.tag.write_to_bytes())
 
         links = []
@@ -94,7 +129,10 @@ def build(executable, project, root, path, edit, zone_edit, reads, cancelled, pr
                 check(deadline)
                 client.request('(set run_game_scripts false)', min(10, deadline - time.monotonic()))
                 writer = Decorators(session, root, source, deadline)
-                writer.apply(edit, deadline)
+                # The private tag already contains the Blender draft. Use its
+                # loaded identity map for each explicit cache rebuild.
+                loaded = scenario_decorator_edits.Edit(writer.current, writer.current)
+                writer.apply(loaded, deadline, check_cancel=lambda: check(deadline))
                 result = []
                 for number, (index, name, mask) in enumerate(picks, 1):
                     zone_deadline = min(deadline, time.monotonic() + 180)
@@ -105,7 +143,7 @@ def build(executable, project, root, path, edit, zone_edit, reads, cancelled, pr
                         while scope(session, client, zone_deadline) != (index, mask):
                             check(zone_deadline)
                             cancelled.wait(.15)
-                    counts = writer.regenerate(edit, zone_deadline, cancelled, expected_mask=mask)
+                    counts = writer.regenerate(loaded, zone_deadline, cancelled, expected_mask=mask)
                     if (scope(session, client, zone_deadline) != (index, mask)
                             or counts != sapien_decorator_cache.rendered_counts(writer, writer.document, mask)):
                         raise ValueError(f'{name}: Sapien did not retain the rebuilt decorator cache.')
@@ -121,7 +159,7 @@ def build(executable, project, root, path, edit, zone_edit, reads, cancelled, pr
             result = future.result()
             if disk_revision(path) != baseline:
                 raise ValueError('The scenario tag changed during the build. Rebuild the current version.')
-            for name, expected in dependencies:
+            for name, expected in dependencies.items():
                 check()
                 if scenario_zone_build.stamp(root / name, disk_only=True) != expected:
                     raise ValueError(f'{Path(name).name} changed during the decorator rebuild.')
