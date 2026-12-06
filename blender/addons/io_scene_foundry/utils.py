@@ -7151,13 +7151,8 @@ def test_point_bvh(bvhs, point):
     return False
 
 def enable_viewport_disabled_collections(scene) -> list[bpy.types.Collection]:
-    """Turn off Disable in Viewports (Collection.hide_viewport, the monitor icon) on every collection in the scene,
-    for an export. Objects in a collection disabled that way are left out of the evaluated scene, so the export
-    never sees them, whatever their own visibility. A collection excluded from the view layer (its checkbox) stays
-    excluded: that is the view layer's own setting, not touched here. Linked collections (from another .blend)
-    count too: Blender lets their Disable in Viewports change, and it isn't saved back to their file. So do the
-    collections an empty instances (Instance Collection, how linked assets are usually placed), and the ones
-    instanced inside those, which aren't in the scene's collection tree but are left out the same way.
+    """Turn off Disable in Viewports on every collection for an export, so their objects get evaluated.
+    Includes linked and instanced collections. Excluded collections stay excluded.
     Returns the collections changed, for restore_viewport_disabled_collections."""
     changed = []
     seen = set()
