@@ -7486,6 +7486,10 @@ def copy_material_nodes(existing_mat: bpy.types.Material, mat: bpy.types.Materia
                     pass
 
         node_map[node] = new
+        # Cached shader copies need the same sampler and function metadata for export.
+        for key in node.keys():
+            if key.startswith(('foundry_', 'h3_')):
+                new[key] = node[key]
 
         if hasattr(node, 'image_user'):
             for property_name in ('frame_duration', 'frame_start', 'frame_offset',

@@ -15,9 +15,12 @@ from ..bitmap_color_space import bitmap_color_space_id
 from ..tags.backend import TagDocument
 
 from ..icons import get_icon_id
-from ..tags.bitmap import BitmapTag
-from ..tools.export_bitmaps import save_image_as, bitmap_export_image, export_bitmap, BitmapImportBatch
-from ..tools.shader_builder import build_shader
+from ..tags.bitmap import BitmapTag, matching_sequence_bitmap
+from ..tools.export_bitmaps import save_image_as, bitmap_export_image, export_bitmap, has_export_pixels, BitmapImportBatch
+from ..tools.water_bitmap import is_water_array
+from ..tools.material_conversion import ERROR_KEY, detect_game
+from ..tools.shader_nodes import connected_nodes
+from ..tools.shader_builder import build_shader, prepare_material_for_shader_build
 
 
 def bitmap_duplicate_key(image, data_dir, bitmaps_data_dir):
@@ -27,7 +30,7 @@ def bitmap_duplicate_key(image, data_dir, bitmaps_data_dir):
     Keep uncertain sources and deliberately different destinations separate.
     """
     if (image.source != 'FILE' or image.is_dirty or image.packed_file
-            or image.nwo.reexport_tiff or image.get('foundry_channel_conversion')
+            or image.nwo.reexport_tiff or is_water_array(image) or image.get('foundry_channel_conversion')
             or image.get('foundry_cubemap_source') or image.get('foundry_cubemap_export')):
         return None
     source = image.filepath_from_user()
@@ -58,7 +61,7 @@ def bitmap_pixel_digest(image, cache):
     """Compare complete pixel buffers only when source/destination/settings match."""
     if image not in cache:
         try:
-            if not image.has_data or not len(image.pixels):
+            if not has_export_pixels(image) or not len(image.pixels):
                 return None
             pixels = array('f', [0.0]) * len(image.pixels)
             image.pixels.foreach_get(pixels)
@@ -149,16 +152,6 @@ class NWO_FarmShaders(bpy.types.Operator):
     def invoke(self, context: bpy.types.Context, _):
         return context.window_manager.invoke_props_dialog(self, width=800)
 
-    def image_in_valid_node(self, image, materials):
-        for mat in materials:
-            if not mat.node_tree:
-                continue
-            nodes = mat.node_tree.nodes
-            for n in nodes:
-                if getattr(n, "image", 0) == image:
-                    return True
-        return False
-
     def execute(self, context):
         corinth = utils.is_corinth(context)
         tag_type = 'Material' if corinth else 'Shader'
@@ -203,7 +196,9 @@ class NWO_FarmShaders(bpy.types.Operator):
                 if s_name in shader_names:
                     continue
                 shader_names.add(s_name)
-                if mat_nwo.shader_path and Path(self.tags_dir, mat_nwo.shader_path).exists():
+                # A failed conversion can still point at a same-named tag in the source kit.
+                pending = self.farm_type != 'bitmaps' and mat.get(ERROR_KEY) and detect_game(mat) != self.game
+                if not pending and mat_nwo.shader_path and Path(self.tags_dir, mat_nwo.shader_path).exists():
                     if mat_nwo.uses_blender_nodes:
                         shaders['update'].append(mat)
                 else:
@@ -215,14 +210,39 @@ class NWO_FarmShaders(bpy.types.Operator):
                 valid_shaders = shaders['new']
             else:
                 valid_shaders = shaders['update']
+            total_shaders = len(valid_shaders)
+            skipped_shaders = 0
+            if self.farm_type != 'bitmaps':
+                prepared = []
+                for material in valid_shaders:
+                    try:
+                        prepare_material_for_shader_build(material, self.game)
+                    except (RuntimeError, ValueError, OSError, CalledProcessError) as error:
+                        utils.print_warning(f"Skipping {tag_type.lower()} {material.name}: {error}")
+                        skipped_shaders += 1
+                        continue
+                    prepared.append(material)
+                valid_shaders = prepared
+
             # Apply scope before looking for duplicates: an unused image must
             # never cause a material's only texture to be skipped.
+            material_images = set()
+            if not self.all_bitmaps:
+                for material in valid_shaders:
+                    tree = material.node_tree
+                    if tree is None:
+                        continue
+                    # Approximate conversions can retain the original graph disconnected.
+                    nodes = connected_nodes(tree) if material.get('foundry_material_target_game') else tree.nodes
+                    material_images.update(node.image for node in nodes if getattr(node, 'image', None))
             for image in bpy.data.images:
                 if image.get('foundry_preview_mip'):
                     continue
                 if image.name != image.name_full:
                     continue
-                if not self.all_bitmaps and not self.image_in_valid_node(image, valid_shaders):
+                if not self.all_bitmaps and image not in material_images:
+                    continue
+                if matching_sequence_bitmap(image):
                     continue
                 bitmap = image.nwo
                 bitmap_path = utils.dot_partition(bitmap.filepath) + '.bitmap'
@@ -282,7 +302,7 @@ class NWO_FarmShaders(bpy.types.Operator):
                                 reused_bitmaps += 1
                                 continue
                         if (self.game in CLASSIC_GAMES or bitmap.get('foundry_channel_conversion')
-                                or bitmap.get('foundry_cubemap_export')):
+                                or bitmap.get('foundry_cubemap_export') or is_water_array(bitmap)):
                             # Blender image access stays on this thread.
                             path = export_bitmap(bitmap, bitmaps_data_dir=self.bitmaps_data_dir,
                                                  import_batch=import_batch)
@@ -352,7 +372,6 @@ class NWO_FarmShaders(bpy.types.Operator):
                 # Share the bitmap-stage batch so images discovered while
                 # writing shaders do not cause a second import of that folder.
                 shader_bitmap_batch = import_batch
-                skipped_shaders = 0
                 for idx, shader in enumerate(valid_shaders):
                     foundry_output.operation_progress(idx, shader_count)
                     utils.update_progress(job, idx / shader_count)
@@ -383,7 +402,7 @@ class NWO_FarmShaders(bpy.types.Operator):
                     elif errors:
                         raise RuntimeError('; '.join(str(error) for _, error in errors))
                 utils.update_progress(job, 1)
-                self.report({'INFO'}, f"Exported {shader_count - skipped_shaders} {tag_type}s")
+                self.report({'INFO'}, f"Exported {total_shaders - skipped_shaders} {tag_type}s")
                 if skipped_shaders:
                     self.report({'WARNING'}, f"Skipped {skipped_shaders} {tag_type}s; see Foundry Output for details")
 
@@ -403,7 +422,7 @@ class NWO_FarmShaders(bpy.types.Operator):
                 and user_path.is_file() and not image.packed_file):
             image.nwo.filepath = utils.relative_path(user_path)
             if image.nwo.reexport_tiff or image.packed_file:
-                if image.has_data or image.source == 'SEQUENCE':
+                if has_export_pixels(image):
                     image.nwo.filepath = save_image_as(image, user_path.parent, tiff_name=image.nwo.source_name)
                 else:
                     utils.print_warning(f"{image.name} has no data. Cannot export Tif")
@@ -411,13 +430,13 @@ class NWO_FarmShaders(bpy.types.Operator):
 
         elif Path(image.nwo.filepath.lower()).suffix in {".tif", ".tiff"} and Path(self.data_dir, image.nwo.filepath).exists():
             if image.nwo.reexport_tiff or image.packed_file:
-                if image.has_data or image.source == 'SEQUENCE':
+                if has_export_pixels(image):
                     image.nwo.filepath = save_image_as(image, Path(self.data_dir, image.nwo.filepath).parent, tiff_name=image.nwo.source_name)
                 else:
                     utils.print_warning(f"{image.name} has no data. Cannot export Tif")
                     return ''
         else:
-            if image.has_data or image.source == 'SEQUENCE':
+            if has_export_pixels(image):
                 image.nwo.filepath = save_image_as(image, self.bitmaps_data_dir, tiff_name=image.nwo.source_name)
             else:
                 utils.print_warning(f"{image.name} has no data. Cannot export Tif")

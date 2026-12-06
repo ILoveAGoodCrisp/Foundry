@@ -82,7 +82,43 @@ def apply_options(shader):
     return selected
 
 
+RENDER_SETTINGS = ('shader flags', 'sort layer', 'Custom fog setting index')
+MATERIAL_NAMES = ('material name', 'material name 0', 'material name 1', 'material name 2', 'material name 3')
+
+
+def remember_render_settings(shader, material):
+    # These tag settings have no sockets in the Blender surface group.
+    settings = {}
+    for name in RENDER_SETTINGS:
+        field = shader.render_method.SelectField(name)
+        if field is not None:
+            settings[name] = field.Data
+    for name in MATERIAL_NAMES:
+        field = shader._native_root.SelectField('StringId:' + name)
+        if field is not None:
+            settings[name] = field.GetStringData()
+    material['foundry_h3_render_settings'] = json.dumps(settings)
+
+
+def apply_reach_render_settings(shader, material):
+    settings = json.loads(material.get('foundry_h3_render_settings', '{}'))
+    for name, value in settings.items():
+        if name in MATERIAL_NAMES:
+            field = shader._native_root.SelectField('StringId:' + name)
+            if field is not None and value:
+                field.SetStringData(value)
+        elif name in RENDER_SETTINGS:
+            field = shader.render_method.SelectField(name)
+            if field is not None:
+                if name == 'shader flags':
+                    for flag in value:
+                        field.field.set_flag(flag, True)
+                else:
+                    field.Data = value
+
+
 def to_nodes(shader,material):
+    remember_render_settings(shader, material)
     selected=selections(shader)
     shader.has_rotating_bitmaps='rotating_bitmaps' in selected.get('misc','')
     shader.shader_parameters={}
@@ -119,6 +155,11 @@ def to_nodes(shader,material):
             # if not engine_only_limit(shader.game,family,category,choice):
             #     utils.print_warning(f'H3 {category}: {choice} is not implemented; preview uses {target}. The source option is retained for export.')
         socket.default_value=target;preview[category]=target
+    # Reach can expose options that the Halo 3 preview had to substitute.
+    substitutions = {key: (selected[key], value) for key, value in preview.items()
+                     if canonical(selected[key]) != canonical(value)}
+    if substitutions:
+        node['foundry_h3_preview_options'] = json.dumps(substitutions)
     node['foundry_source_game'] = shader.game
     shader.populate_chiefster_node(tree,node,0)
     # Alpha components are sometimes appended far from their original color
@@ -157,10 +198,17 @@ def to_nodes(shader,material):
     if family in {'shader_cortana','shader_water'} or selected.get('blend_mode','opaque')!='opaque' or selected.get('alpha_test','none') not in {'none','off'}:
         material.surface_render_method='BLENDED'
         if node.inputs.get('material is two-sided'):node.inputs['material is two-sided'].default_value=True
-    if (shader.game == 'halo3' and selected.get('albedo') == 'texture_from_misc'
-            and getattr(shader, '_mcc_external_textures', None)):
-        from .halo3_projected import setup
-        setup(shader, tree, node, selected)
+    if shader.game == 'halo3' and selected.get('albedo') == 'texture_from_misc':
+        if getattr(shader, '_mcc_external_textures', None):
+            from .halo3_projected import setup
+            setup(shader, tree, node, selected)
+        elif 'detail_map.rgb' in node.inputs and 'color_texture' in shader.true_parameters:
+            # Outside MCC the projected UV stream is unavailable. Keep the
+            # colour sample on the ordinary detail input alongside the base.
+            texture = shader.group_set_image(tree, node, shader.true_parameters['color_texture'],
+                                             specified_input='detail_map.rgb')
+            if texture is not None and 'Alpha' in texture.outputs and 'detail_map.a' in node.inputs:
+                tree.links.new(texture.outputs['Alpha'], node.inputs['detail_map.a'])
     out=tree.nodes.new('ShaderNodeOutputMaterial');tree.links.new(node.outputs['Shader'],out.inputs['Surface'])
     from .connected_material import add_change_color_attributes
     add_change_color_attributes(shader,tree,node,decal=family=='shader_decal')

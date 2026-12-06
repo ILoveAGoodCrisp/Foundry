@@ -2172,7 +2172,7 @@ class ExportScene:
                 or not self.export_tag_types.intersection({'render', 'structure', 'shared'})):
             return
 
-        from ..tools.shader_builder import build_shader, shader_build_target
+        from ..tools.shader_builder import build_shader, prepare_material_for_shader_build, shader_build_target
 
         folder = Path(self.asset_path_relative, 'materials' if self.corinth else 'shaders')
         materials = set()
@@ -2200,6 +2200,7 @@ class ExportScene:
                 continue
             foundry_output._raise_if_cancel_requested()
             try:
+                prepare_material_for_shader_build(material, self.project_game)
                 target = shader_build_target(material, self.corinth, self.project_game, folder, True,
                                              preserve_tag_type=True)
                 path = (self.tags_dir / target[0]).resolve()

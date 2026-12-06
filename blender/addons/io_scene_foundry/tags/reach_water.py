@@ -117,13 +117,22 @@ def setup_water_sampling(shader, tree, root):
             # well as texcoord. Neither stream has a universal scale factor.
             _set_coordinates(tree, texture, uv)
 
+    setup_wave_sampler(tree, root, wave)
+
+
+def setup_wave_sampler(tree, root, wave):
+    from .. import utils
     texture = _texture(root, 'wave_slope_array')
     if texture is None or texture.image is None:
         return
     atlas = padded_slope_atlas(texture.image)
     if atlas is None:
         return
-    sampler = shader._add_group_node(tree, tree.nodes, '.Reach water animated slopes')
+    resource = utils.add_node_from_resources('reach_nodes', '.Reach water animated slopes')
+    if resource is None:
+        return
+    sampler = tree.nodes.new('ShaderNodeGroup')
+    sampler.node_tree = resource
     sampler.location = (-450, -750)
     sampler.label = 'Reach main, auxiliary and detail waves'
     root['reach_water_owner'] = uuid4().hex

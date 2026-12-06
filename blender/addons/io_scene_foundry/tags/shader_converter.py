@@ -19,7 +19,7 @@ from .backend import TagDocument, TagReference
 from .blender import BlenderTag
 from .field_view import NativeTagStruct
 import os
-from .bitmap import BitmapTag, bitmap_to_image
+from .bitmap import BitmapTag, bitmap_to_image, matching_sequence_bitmap
 from .scene_time import scene_time_node
 from ..tools.export_bitmaps import export_bitmap, bitmap_export_image, bitmap_needs_rebuild, BitmapImportBatch
 from .. import utils
@@ -35,6 +35,55 @@ last_group_node = None
 # Opt in to applying imported H1 radiosity power/color to the node preview.
 # The material's export properties are still imported when this is disabled.
 H1_WRITE_RADIOSITY_TO_NODES = False
+
+
+def _linked_render_function(socket):
+    seen = set()
+    while socket.is_linked:
+        node = socket.links[0].from_node
+        if node.type != 'REROUTE':
+            payload = node.get('foundry_render_function')
+            return payload.to_dict() if payload is not None else None
+        if node in seen:
+            break
+        seen.add(node)
+        socket = node.inputs[0]
+    return None
+
+
+def _converted_uv_transform(texture):
+    from ..tools.material_bitmap_mapping import _uv_transform
+    vector = texture.inputs['Vector']
+    if not vector.is_linked:
+        return None
+    direct = vector.links[0].from_node
+    if utils.is_halo_mapping_node(direct):
+        coordinates = direct.inputs.get('Vector')
+        if coordinates and coordinates.is_linked and coordinates.links[0].from_node.type in {'UVMAP', 'TEX_COORD'}:
+            # Preserve separate uniform and axis scales on ordinary Halo tiling nodes.
+            return None
+    try:
+        _, matrix = _uv_transform(texture)
+    except (ValueError, KeyError, TypeError):
+        # Animated tiling and preview coordinates use the original sampler path.
+        return None
+    return matrix
+
+
+def _write_sampler_address(element, texture):
+    modes = texture.get('foundry_address_modes')
+    if modes is None:
+        return
+    x, y = modes
+    if x == y and x < 4:
+        # Ordinary samplers expose their current addressing choice directly.
+        x = y = {'REPEAT': 0, 'EXTEND': 1, 'MIRROR': 2, 'CLIP': 3}.get(texture.extension, x)
+    horizontal = element.SelectField('bitmap address mode x')
+    vertical = element.SelectField('bitmap address mode y')
+    if horizontal is not None and vertical is not None:
+        horizontal.Data = x
+        vertical.Data = y
+        element.SelectField('bitmap flags').Data |= 4 | 8
 
 
 class _EmptyReference:
@@ -468,6 +517,11 @@ class ShaderTag(BlenderTag, TagDocument):
     def write_tag(self, blender_material, linked_to_blender, material_shader=''):
         self.blender_material = blender_material
         self.material_shader = material_shader
+        if (self.game == 'reach' and self.tag_is_new
+                and blender_material.get('foundry_material_source_game') in {'halo3', 'halo3odst'}
+                and blender_material.get('foundry_h3_render_settings')):
+            from .halo3_shader_io import apply_reach_render_settings
+            apply_reach_render_settings(self, blender_material)
         self._camera_node_parameters = set()
         if linked_to_blender and self.game not in {'halo1', 'halo2'}:
             from ..tools.texture_source import migrate_material
@@ -889,6 +943,11 @@ class ShaderTag(BlenderTag, TagDocument):
                 if type_tokens is None:
                     continue
                 source_type, tag_type = type_tokens
+                if self.game == 'reach' and parameter_name == 'specular_color_by_angle':
+                    from .reach_shader_io import write_converted_specular_curve
+                    if write_converted_specular_curve(self, input_socket, tag_type):
+                        seen_parameters.add(parameter_name)
+                        continue
 
                 source = self._source_from_input_and_parameter_type(input_socket, source_type, source_node)
                 if source is None:
@@ -905,8 +964,10 @@ class ShaderTag(BlenderTag, TagDocument):
                             import json
                             ports=json.loads(source_node.node_tree['reach_parameter_sockets']).get(parameter_name,[])
                             if len(ports)>1:alpha=source_node.inputs.get(ports[1])
-                        if alpha is not None and not alpha.is_linked:
-                            self._setup_function_parameters(float(alpha.default_value), element, 'alpha')
+                        if alpha is not None:
+                            value = _linked_render_function(alpha) if alpha.is_linked else float(alpha.default_value)
+                            if value is not None:
+                                self._setup_function_parameters(value, element, 'alpha')
                     seen_parameters.add(parameter_name)
 
         return True
@@ -1403,8 +1464,11 @@ class ShaderTag(BlenderTag, TagDocument):
                     return element
                 bitmap_path = str(source) if isinstance(source, (str, Path)) else self._get_bitmap_path(source)
                 if bitmap_path:
-                    element.SelectField('bitmap flags').SetStringData('1') # sets override
-                    element.SelectField('bitmap filter mode').SetStringData('6') # sets anisotropic (4) EXPENSIVE
+                    element.SelectField('bitmap flags').Data = 1
+                    if self.game in {'halo3', 'halo3odst', 'reach'} and getattr(source, 'type', '') == 'TEX_IMAGE':
+                        _write_sampler_address(element, source)
+                    filter_mode = source.get('foundry_bitmap_filter', 6) if isinstance(source, bpy.types.Node) else 6
+                    element.SelectField('bitmap filter mode').Data = filter_mode
                     element.SelectField('bitmap').Path = self._TagPath_from_string(bitmap_path)
                 else:
                     element.SelectField('bitmap').Path = None
@@ -1416,10 +1480,9 @@ class ShaderTag(BlenderTag, TagDocument):
                 # migration as well, which asserts when that function exists.
                 # H4 materials still use their scalar field as a default.
                 element.SelectField('real').SetStringData(str(source if self.corinth else 0))
-            case 'int':
-                element.SelectField('int\\bool').SetStringData(str(source))
-            case 'bool':
-                element.SelectField('int\\bool').SetStringData(str(source))
+            case 'int' | 'bool':
+                if not isinstance(source, dict):
+                    element.SelectField('int\\bool').SetStringData(str(source))
                 
         return element
     
@@ -1430,6 +1493,8 @@ class ShaderTag(BlenderTag, TagDocument):
         if not image:
             return
         image = bitmap_export_image(image)
+        if sequence := matching_sequence_bitmap(image):
+            return sequence
         if bitmap_needs_rebuild(image):
             bitmap = export_bitmap(image, import_batch=getattr(self, 'bitmap_import_batch', None))
             if bitmap and Path(self.tags_dir, bitmap).exists():
@@ -1460,6 +1525,16 @@ class ShaderTag(BlenderTag, TagDocument):
                            AnimatedParameterType.SCALE_Y: 1., AnimatedParameterType.TRANSLATION_X: 0.,
                            AnimatedParameterType.TRANSLATION_Y: 0.}
                 if isinstance(source, bpy.types.Node):
+                    if (self.game in {'halo3', 'halo3odst', 'reach'} and source.type == 'TEX_IMAGE'
+                            and self.blender_material.get('foundry_material_target_game') == self.game):
+                        matrix = _converted_uv_transform(source)
+                        if matrix is not None:
+                            mapping[AnimatedParameterType.SCALE_X] = float(matrix[0, 0])
+                            mapping[AnimatedParameterType.SCALE_Y] = float(matrix[1, 1])
+                            mapping[AnimatedParameterType.TRANSLATION_X] = float(matrix[0, 2])
+                            # Halo measures V from the top of the texture.
+                            mapping[AnimatedParameterType.TRANSLATION_Y] = float(1 - matrix[1, 1] - matrix[1, 2])
+                            return mapping
                     if self.group_node is None:
                         return mapping
                     scale_node, is_texture_tiling = utils.find_mapping_node(source, self.group_node)
@@ -1482,9 +1557,11 @@ class ShaderTag(BlenderTag, TagDocument):
                             if input_socket is not None and not input_socket.is_linked:
                                 mapping[animated_type] = input_socket.default_value
                             elif input_socket is not None:
-                                # Linked tag functions are preserved by the group
-                                # exporter, not replaced with identity transforms.
-                                mapping.pop(animated_type, None)
+                                function = _linked_render_function(input_socket)
+                                if function is not None and self.game in {'halo3', 'halo3odst', 'reach'}:
+                                    mapping[animated_type] = function
+                                else:
+                                    mapping.pop(animated_type, None)
                     elif scale_node.type == 'MAPPING':
                         mapping[AnimatedParameterType.SCALE_X] = scale_node.inputs['Scale'].default_value.x
                         mapping[AnimatedParameterType.SCALE_Y] = scale_node.inputs['Scale'].default_value.y
@@ -1547,6 +1624,15 @@ class ShaderTag(BlenderTag, TagDocument):
 
             field_animation_function = sub_element.SelectField(self.animated_function)
             value = field_animation_function.Value
+            if isinstance(v, dict):
+                # A newly created destination has no authored function to retain.
+                # Preserve existing native tag edits on same-game round trips.
+                if new or self.blender_material.get('foundry_material_target_game') == self.game:
+                    sub_element.SelectField('input name').Data = v['input']
+                    sub_element.SelectField('range name').Data = v['range']
+                    sub_element.SelectField('time period').Data = v['period']
+                    value.data_field.set(bytes.fromhex(v['mapping']))
+                continue
             if k in {'color', AnimatedParameterType.COLOR}:
                 if new:
                     value.ColorGraphType = self._FunctionEditorColorGraphType(2) # Sets 2-color
@@ -1567,6 +1653,10 @@ class ShaderTag(BlenderTag, TagDocument):
         # Socket defaults are not evaluations of linked functions. Preserve the
         # authored tag animation instead of overwriting it with that default.
         if parameter_type != 'bitmap' and input.is_linked:
+            if self.game in {'halo3', 'halo3odst', 'reach'}:
+                function = _linked_render_function(input)
+                if function is not None:
+                    return function
             linked = input.links[0].from_node
             if linked.type == 'GROUP' and linked.node_tree.get('foundry_shader_function'):
                 return None
@@ -3268,7 +3358,7 @@ class ShaderTag(BlenderTag, TagDocument):
         
         return color
         
-    def _image_from_parameter(self, parameter: OptionParameter, return_none_if_default=False):
+    def _image_from_parameter(self, parameter: OptionParameter, return_none_if_default=False, *, sampler=None):
         """Saves an image (or gets the already existing one) from a shader parameter element"""
         element = None
         bitmap_path = None
@@ -3281,7 +3371,7 @@ class ShaderTag(BlenderTag, TagDocument):
             if not self.corinth and self.reference.Path:
                 with ShaderTag(path=self.reference.Path) as shader:
                     shader.always_extract_bitmaps = self.always_extract_bitmaps
-                    return shader._image_from_parameter(parameter)
+                    return shader._image_from_parameter(parameter, sampler=sampler)
             else:
                 if return_none_if_default:
                     return
@@ -3291,6 +3381,12 @@ class ShaderTag(BlenderTag, TagDocument):
                     if bitmap_path is None:
                         return
         
+        if element is not None and sampler is not None and self.game in {'halo3', 'halo3odst', 'reach'}:
+            flags = element.SelectField('bitmap flags')
+            mode = element.SelectField('bitmap filter mode')
+            if flags is not None and mode is not None and flags.Data & 1:
+                # The nearest explicit filter wins when the image comes from a parent.
+                sampler.setdefault('filter', mode.Data)
         if bitmap_path is None:
             bitmap_path = element.SelectField('bitmap').Path
 
@@ -3298,7 +3394,7 @@ class ShaderTag(BlenderTag, TagDocument):
             if not self.corinth and self.reference.Path:
                 with ShaderTag(path=self.reference.Path) as shader:
                     shader.always_extract_bitmaps = self.always_extract_bitmaps
-                    result = shader._image_from_parameter(parameter)
+                    result = shader._image_from_parameter(parameter, sampler=sampler)
                     if result is not None:
                         image, modes, count = result
                         return image, read_address_modes(element, modes), count
@@ -3560,7 +3656,8 @@ class ShaderTag(BlenderTag, TagDocument):
     def group_set_image(self, tree: bpy.types.NodeTree, node: bpy.types.Node, parameter: OptionParameter, channel_type=ChannelType.DEFAULT, specified_input=None):
         from ..tools.texture_source import set_source
         camera = parameter.name in getattr(self, '_camera_import_parameters', ())
-        result = self._image_from_parameter(parameter)
+        sampler = {}
+        result = self._image_from_parameter(parameter, sampler=sampler)
         if result is None:
             if not camera:
                 return
@@ -3583,6 +3680,8 @@ class ShaderTag(BlenderTag, TagDocument):
                 data_node['foundry_address_modes'] = list(wrap_mode)
             
         data_node.image = data
+        if 'filter' in sampler:
+            data_node['foundry_bitmap_filter'] = sampler['filter']
         set_source(data_node, camera)
         data_node['foundry_shader_parameter'] = parameter.name
         if camera:
@@ -3984,6 +4083,14 @@ class ShaderTag(BlenderTag, TagDocument):
         function = tree.nodes.new('ShaderNodeGroup')
         function.node_tree = group
         function.label = end_input.name + ' function'
+        if self.game in {'halo3', 'halo3odst', 'reach'} and hasattr(data.editor, 'to_bytes'):
+            # The preview graph samples curves and cannot recover their original keys.
+            function['foundry_render_function'] = {
+                'mapping': data.editor.to_bytes().hex(),
+                'input': data.input if data.uses_input else '',
+                'range': data.range,
+                'period': data.time_period,
+            }
         if hasattr(data, 'h2_color_animation'):
             function['h2_color_animation'] = json.dumps(data.h2_color_animation)
         tree.links.new(function.outputs[0], end_input)

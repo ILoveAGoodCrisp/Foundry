@@ -56,6 +56,43 @@ def _is_texture_tiling(node):
                     ('Vector', 'Translate X', 'Translate Y', 'Scale Multiplier', 'Scale X', 'Scale Y')))
 
 
+def _vector_math_transform(node):
+    """Reduce one UV input and constant operands to per-axis scale and offset."""
+    operation = node.operation
+    inputs = [port for port in node.inputs if port.enabled and port.is_linked]
+    if len(inputs) != 1 or inputs[0].type != 'VECTOR':
+        raise ValueError('Vector Math needs one UV input and constant operands')
+    vector = inputs[0]
+    scale = np.ones(2)
+    offset = np.zeros(2)
+    first, second, third = node.inputs[:3]
+    other = second if vector == first else first
+    constant = np.array(other.default_value[:2])
+    if operation == 'ADD':
+        offset = constant
+    elif operation == 'SUBTRACT':
+        if vector == first:
+            offset = -constant
+        else:
+            scale *= -1
+            offset = constant
+    elif operation == 'MULTIPLY':
+        scale = constant
+    elif operation == 'DIVIDE' and vector == first and np.all(constant):
+        scale = 1. / constant
+    elif operation == 'SCALE':
+        scale *= node.inputs['Scale'].default_value
+    elif operation == 'MULTIPLY_ADD':
+        if vector == third:
+            offset = constant * np.array(second.default_value[:2])
+        else:
+            scale = constant
+            offset = np.array(third.default_value[:2])
+    else:
+        raise ValueError(f'Vector Math {operation} cannot be represented by static UV scale and offset')
+    return vector, np.array([[scale[0], 0, offset[0]], [0, scale[1], offset[1]], [0, 0, 1]])
+
+
 def _uv_transform(node, *, include_tiling=False):
     """Return mesh-to-texture UVs, optionally retaining Halo tiling provenance.
 
@@ -82,14 +119,19 @@ def _uv_transform(node, *, include_tiling=False):
             return '', np.eye(3)
         if source.type == 'UVMAP':
             return source.uv_map, np.eye(3)
+        animation = source.id_data.animation_data
+        if animation and (animation.action or animation.nla_tracks or any(
+                driver.data_path.startswith(source.path_from_id() + '.') for driver in animation.drivers)):
+            raise ValueError('Animated texture transforms cannot be resampled')
+        if source.type == 'VECT_MATH':
+            vector, transform = _vector_math_transform(source)
+            uv, matrix = walk(vector)
+            return uv, transform @ matrix
         tiling = _is_texture_tiling(source)
         if not tiling and (source.type != 'MAPPING' or source.vector_type != 'POINT'):
-            raise ValueError('Resampling requires UV coordinates and static Point mapping or Texture Tiling nodes')
+            raise ValueError(f'{source.name} cannot be represented by static UV scale and offset')
         if any(s.is_linked for s in source.inputs if s.name != 'Vector'):
             raise ValueError('Animated/procedural texture transforms cannot be resampled')
-        animation = source.id_data.animation_data
-        if animation and (animation.action or animation.drivers or animation.nla_tracks):
-            raise ValueError('Animated texture transforms cannot be resampled')
         if tiling:
             animation = source.node_tree.animation_data
             if animation and (animation.action or animation.drivers or animation.nla_tracks):

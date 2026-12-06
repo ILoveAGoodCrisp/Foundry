@@ -36,9 +36,6 @@ class NWO_OT_ConvertMaterialGame(bpy.types.Operator):
         ('AUTO', 'Detect from Nodes', 'Identify the game from shader group metadata'),
         *((game, profile.name, '') for game, profile in GAME_PROFILES.items())])
     material_name: bpy.props.StringProperty(options={'HIDDEN'})
-    fallback: bpy.props.EnumProperty(name='Specialised Materials', items=(
-        ('KEEP', 'Keep When No Native Match', 'Keep water, skin and other effects when no reviewed native mapping exists'),
-        ('SURFACE', 'Approximate Static Surface', 'Use the declared static approximation and report omitted effects; runtime inputs and unknown families remain unsupported')))
 
     @classmethod
     def poll(cls, context):
@@ -53,7 +50,7 @@ class NWO_OT_ConvertMaterialGame(bpy.types.Operator):
         self.layout.label(text='Destination: ' + GAME_PROFILES[project.game].name)
         self.layout.prop(self, 'scope')
         self.layout.prop(self, 'source_game')
-        self.layout.prop(self, 'fallback')
+        self.layout.label(text='Unsupported effects use an approximate surface.')
         self.layout.label(text='Materials are updated in place for all objects using them.')
 
     def execute(self, context):
@@ -69,12 +66,11 @@ class NWO_OT_ConvertMaterialGame(bpy.types.Operator):
         if not materials:
             self.report({'WARNING'}, 'No materials in the selected scope')
             return {'CANCELLED'}
-        converted, skipped, unchanged, notes, reports = 0, 0, 0, [], []
+        converted, skipped, unchanged, reports = 0, 0, 0, []
         for material in sorted(materials, key=lambda value: value.name):
             source_game = detect_game(material) if self.source_game == 'AUTO' else self.source_game
             if material.library is not None or not material.is_editable:
                 skipped += 1
-                notes.append(f'{material.name}: make the linked material local before converting')
                 result = ConversionResult(source_game, project.game, status=Status.UNSUPPORTED,
                     diagnostics=[Diagnostic('linked_material', 'Make the linked material local before converting', 'error')])
                 reports.append({'material': material.name, **result.as_dict()})
@@ -83,15 +79,12 @@ class NWO_OT_ConvertMaterialGame(bpy.types.Operator):
                 unchanged += 1
                 reports.append({'material': material.name, **ConversionResult(source_game, project.game).as_dict()})
                 continue
-            result = convert_material(material, source_game, project.game, project=project, fallback=self.fallback)
+            result = convert_material(material, source_game, project.game, project=project)
             reports.append({'material': material.name, **result.as_dict()})
-            notes.extend(f'{material.name}: {d.message}' for d in result.diagnostics)
             if not result.converted:
                 skipped += 1
             else:
                 converted += 1
-        for note in notes:
-            self.report({'WARNING'}, note)
         context.scene['foundry_material_conversion_batch_report'] = json.dumps(reports)
         self.report({'INFO'}, f'Converted {converted} materials to {GAME_PROFILES[project.game].name}; '
                     f'{unchanged} already use that game; {skipped} skipped')

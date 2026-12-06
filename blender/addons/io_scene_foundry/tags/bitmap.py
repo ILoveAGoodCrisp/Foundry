@@ -137,6 +137,33 @@ def apply_bitmap_info_color_space(image: bpy.types.Image, info: BitmapInfo):
     if not info.for_normal:
         image.alpha_mode = 'CHANNEL_PACKED'
     
+def matching_sequence_bitmap(image):
+    """Reuse an identical destination sequence instead of exporting only its first frame."""
+    if image.source != 'SEQUENCE' or image.is_dirty or image.packed_file or image.nwo.reexport_tiff:
+        return None
+    relative = Path(image.get('foundry_source_bitmap_path', ''))
+    if relative.suffix.lower() != '.bitmap' or relative.is_absolute() or '..' in relative.parts:
+        return None
+    frames_path = Path(bpy.path.abspath(image.filepath))
+    if frames_path.is_relative_to(utils.get_data_path()) or not Path(utils.get_tags_path(), relative).is_file():
+        return None
+    try:
+        frames = _bitmap_sequence_paths(frames_path)
+        if len(frames) < 2:
+            return None
+        with BitmapTag(path=relative, tag_must_exist=True) as bitmap:
+            if len(bitmap.block_bitmaps) != len(frames):
+                return None
+            for index, frame in enumerate(frames):
+                source = bitmap._uncompressed_rgba_tiff(frame.read_bytes())
+                if source != bitmap._uncompressed_rgba_tiff(bitmap.tag.bitmap_tiff(index)):
+                    return None
+    except (OSError, ValueError, RuntimeError, IndexError):
+        # Edited or externally encoded frames can use the usual export path.
+        return None
+    return str(relative)
+
+
 def bitmap_to_image(path: str | Path, always_extract_bitmaps=False, *, frame_index=None) -> BitmapInfo:
     
     image = None
@@ -174,6 +201,12 @@ def bitmap_to_image(path: str | Path, always_extract_bitmaps=False, *, frame_ind
                 f"{system_tiff_path.stem}_00001{system_tiff_path.suffix}")
             alt_sequence_tiff_path = sequence_tiff_path.with_suffix(".tif")
 
+        water_format = None
+        if bitmap.game not in CLASSIC_GAMES and bitmap.longenum_usage.value == 'Water Array' and len(bitmap.block_bitmaps):
+            entry = bitmap.block_bitmaps[0]
+            if entry.field('type').value == 'array':
+                water_format = entry.field('format').value
+                water_game = bitmap.game
         info.curve = bitmap.curve_index()
         info.for_normal = bitmap.used_as_normal_map()
         info.shader_type = bitmap.get_shader_type()
@@ -199,7 +232,18 @@ def bitmap_to_image(path: str | Path, always_extract_bitmaps=False, *, frame_ind
             if incomplete_cubemap_sequence:
                 path_cache.discard(system_tiff_path)
                 path_cache.discard(alt_system_tiff_path)
-        if (always_extract_bitmaps or incomplete_cubemap_sequence
+        water_plate = (water_format and len(bitmap.block_usage_override)
+                       and bitmap.block_usage_override[0].field('slicer').value == 'Color Plate Slicer')
+        if water_plate:
+            # Keep Tool's horizontal colour plate intact. The water preview
+            # samples a vertical stack without the plate's separator pixels.
+            preview = system_tiff_path.with_stem(system_tiff_path.stem + '_layers')
+            if always_extract_bitmaps or not preview.exists() or preview.stat().st_mtime_ns < tag_path.stat().st_mtime_ns:
+                preview.parent.mkdir(parents=True, exist_ok=True)
+                preview.write_bytes(bitmap.tag.bitmap_tiff(0))
+                extracted = True
+            info.image_path = str(preview)
+        elif (always_extract_bitmaps or incomplete_cubemap_sequence
                 or (frame_index is not None and len(bitmap.block_bitmaps) > 1)):
             info.image_path = bitmap.save_to_tiff(info.for_normal)
             extracted = True
@@ -257,9 +301,16 @@ def bitmap_to_image(path: str | Path, always_extract_bitmaps=False, *, frame_ind
         # existing sequence users intact while loading the requested still.
         image = image.copy()
         image.source = 'FILE'
-    image.nwo.filepath = utils.relative_path(info.image_path)
+    if water_plate:
+        image.nwo.filepath = utils.relative_path(system_tiff_path if system_tiff_path.exists() else alt_system_tiff_path)
+    else:
+        image.nwo.filepath = utils.relative_path(info.image_path)
     image['foundry_source_bitmap_path'] = utils.relative_path(path)
     image['foundry_bitmap_shape'] = array_shape
+    if water_format:
+        image['foundry_water_format'] = water_format
+        image['foundry_water_tag'] = str(tag_path)
+        image['foundry_water_game'] = water_game
     image['foundry_bitmap_source_pixels'] = tiff_has_source_pixels(info.image_path)
     image.nwo.shader_type = info.shader_type
     if info.cubemap:
@@ -295,7 +346,8 @@ class BitmapTag(BlenderTag, TagDocument):
                                    self._enum_index(self.block_bitmaps[0], 'type') == 2)
             return
         self.longenum_usage = self.required_field(root, 'Usage')
-        self.charenum_usage = self.required_field(root, 'curve mode')
+        # Older H3 tags only store the curve on each bitmap.
+        self.charenum_usage = root.field('curve mode')
         self.block_usage_override = self.block(root, 'usage override')
         self.block_bitmaps = self.block(root, 'bitmaps')
         self.is_cubemap = bool(len(self.block_bitmaps) and
@@ -339,7 +391,8 @@ class BitmapTag(BlenderTag, TagDocument):
         # Native field-name normalization treats ':' as metadata, including in
         # the Float Map label. Use the index from this game's exact definition.
         self.longenum_usage.set(bitmap_usage_names(self.game).index(bitmap_type))
-        self.charenum_usage.set('force PRETTY')
+        if self.charenum_usage is not None:
+            self.charenum_usage.set('force PRETTY')
         if not len(self.block_usage_override):
             # A zero-filled override replaces Tool's complete usage preset,
             # including height conversion, sprite packing and volume slicing.

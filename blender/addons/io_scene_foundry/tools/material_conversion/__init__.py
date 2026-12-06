@@ -15,6 +15,16 @@ REPORT_KEY = 'foundry_material_conversion_report'
 ERROR_KEY = 'foundry_material_conversion_error'
 
 
+def reset_conversion_metadata(material, source=None):
+    """Keep reports and native settings in sync when replacing an entire graph."""
+    for key in (REPORT_KEY, ERROR_KEY, 'foundry_material_source_game', 'foundry_material_target_game',
+                'foundry_material_source_shader_path', 'foundry_material_conversion_notes', 'foundry_h3_render_settings'):
+        if source is not None and key in source:
+            material[key] = source[key]
+        elif key in material:
+            del material[key]
+
+
 def surface_nodes(material):
     """Find actual surfaces through known preview wrappers, not arbitrary mixes."""
     if material.node_tree is None:
@@ -67,8 +77,9 @@ def record_result(material, result):
         material[ERROR_KEY] = '; '.join(d.message for d in result.diagnostics if d.severity == 'error')
     elif result.converted and ERROR_KEY in material:
         del material[ERROR_KEY]
-    for diagnostic in result.diagnostics:
-        utils.print_warning(f'{material.name}: {diagnostic.message}')
+    if result.status == Status.FAILED:
+        for diagnostic in result.diagnostics:
+            utils.print_warning(f'{material.name}: {diagnostic.message}')
     return result
 
 
@@ -84,20 +95,22 @@ def _finish_metadata(material, source_game, target_game, template=''):
         material.nwo.material_shader = ''
         material.nwo.uses_blender_nodes = True
         if hasattr(material.nwo, 'set_shader_type') and target_game not in {'halo4', 'halo2a'}:
-            kind = template.split('.', 1)[-1] if template.startswith('foundry_') else 'shader'
+            kind = 'shader_environment' if target_game == 'halo1' else 'shader'
+            if template.startswith('foundry_'):
+                kind = template.split('.', 1)[-1]
             material.nwo.set_shader_type('.' + kind, target_game)
 
 
-def convert_material(material, source_game=None, target_game='halo4', *, project=None, layout=True, fallback='KEEP'):
+def convert_material(material, source_game=None, target_game='halo4', *, project=None, layout=True, fallback='SURFACE'):
     source_game = source_game or detect_game(material)
     result = ConversionResult(source_game, target_game)
-    if material.library is not None:
+    if material.library is not None or not material.is_editable:
         result.status = Status.UNSUPPORTED
         result.diagnostics.append(Diagnostic('linked_material', 'Make the linked material local before converting', 'error'))
         return result  # Never mutate a linked datablock, even its report.
-    if not source_game or source_game not in GAME_PROFILES or target_game not in GAME_PROFILES:
+    if target_game not in GAME_PROFILES:
         result.status = Status.UNSUPPORTED
-        result.diagnostics.append(Diagnostic('unknown_game', 'The source or destination game could not be identified', 'error'))
+        result.diagnostics.append(Diagnostic('unknown_game', 'The destination game could not be identified', 'error'))
         return record_result(material, result)
     if source_game == target_game:
         return result
@@ -105,22 +118,24 @@ def convert_material(material, source_game=None, target_game='halo4', *, project
         result.status = Status.UNSUPPORTED
         result.diagnostics.append(Diagnostic('fallback_policy', 'Unknown specialised-material fallback policy', 'error'))
         return record_result(material, result)
-    source_profile, target_profile = GAME_PROFILES[source_game], GAME_PROFILES[target_game]
+    source_profile = GAME_PROFILES.get(source_game)
+    target_profile = GAME_PROFILES[target_game]
+    project = project or utils.get_project(use_external=False)
 
     builder = None
     tree = material.node_tree
-    original_nodes = set(tree.nodes) if tree else set()
     try:
         sources = list(surface_nodes(material))
-        reader = import_module('.' + source_profile.reader, __name__)
+        reader = import_module('.' + source_profile.reader, __name__) if source_profile else None
+        if len(sources) != 1 or reader is None or not reader.recognizes(sources[0]):
+            from ..material_game_mapping import convert_preview
+            return convert_preview(material, source_game, target_game, project, layout=layout)
         writer = import_module('.' + target_profile.writer, __name__)
-        if len(sources) != 1 or not reader.recognizes(sources[0]):
-            raise UnsupportedMaterial('Convert one supported surface at a time; mixed/custom surface graphs are not supported')
         source = sources[0]
         from .families import family, direct, approximate, FAMILY_CAPABILITIES
         result.family = family(source)
         from .graph import GraphBuilder, validate_static
-        project = project or utils.get_project(use_external=False)
+        original_nodes = set(tree.nodes)
         builder = GraphBuilder(tree, project.data_directory if project else None, target_game)
         target = direct(source, source_game, target_game, builder, project=project)
         is_direct = target is not None
@@ -130,9 +145,6 @@ def convert_material(material, source_game=None, target_game='halo4', *, project
             description = MaterialDescription(source_game, name(source), family=result.family,
                 blend_mode=inputs.constant(('blend_mode', 'blend mode'), 'opaque') or target.get('foundry_material_blend_mode', 'alpha_blend' if material.surface_render_method == 'BLENDED' else 'opaque'))
             plan = ConversionPlan(target_game, name(target), description, list(builder.diagnostics), strategy=builder.strategy)
-            for socket in source.outputs:
-                if socket.is_linked and not any(s.name == socket.name and s.type == socket.type for s in target.outputs):
-                    raise UnsupportedMaterial(f'The target template lacks the linked {socket.name} output')
         else:
             if any(socket.is_linked and socket.type != 'SHADER' for socket in source.outputs):
                 raise UnsupportedMaterial('This surface has extra outputs that need an explicit target mapping')
@@ -151,8 +163,7 @@ def convert_material(material, source_game=None, target_game='halo4', *, project
                 used_fallback = True
             else:
                 rule = FAMILY_CAPABILITIES[result.family]
-                raise UnsupportedMaterial(f'{rule.label} has no compatible native template for this pair. '
-                    + ('Choose Approximate Static Surface to continue: ' if rule.fallback else '') + rule.losses)
+                raise UnsupportedMaterial(f'{rule.label} has no compatible native template for this pair. {rule.losses}')
             plan = writer.plan(description, project, target_game=target_game)
             if used_fallback:
                 plan.strategy = 'static_fallback'
@@ -165,36 +176,65 @@ def convert_material(material, source_game=None, target_game='halo4', *, project
         target.location = source.location
         output = next(s for s in target.outputs if s.type == 'SHADER')
         # All conversion and file work has succeeded before touching source links.
-        destinations = [(next(s for s in target.outputs if s.name == socket.name and s.type == socket.type)
-                         if is_direct else output, link.to_socket) for socket in source.outputs for link in socket.links]
+        destinations = []
+        keep_source = False
+        for socket in source.outputs:
+            if not socket.is_linked:
+                continue
+            replacement = output if socket.type == 'SHADER' else None
+            if is_direct:
+                replacement = next((s for s in target.outputs
+                                    if s.name == socket.name and s.type == socket.type), replacement)
+            if replacement is None:
+                # Keep auxiliary preview links alive when the new template only exposes a surface.
+                keep_source = True
+                plan.diagnostics.append(Diagnostic('preview_output', f'{socket.name} still uses the source group'))
+                continue
+            destinations.extend((replacement, link.to_socket) for link in socket.links)
     except Exception as exc:
-        if tree:
-            for node in list(tree.nodes):
-                if node not in original_nodes:
-                    tree.nodes.remove(node)
-        if builder:
+        if builder is not None:
+            for node in set(tree.nodes) - original_nodes:
+                tree.nodes.remove(node)
             builder.rollback()
-        result.status = Status.UNSUPPORTED if isinstance(exc, (UnsupportedMaterial, ValueError)) else Status.FAILED
+        result.status = Status.UNSUPPORTED if isinstance(exc, ValueError) else Status.FAILED
         result.diagnostics.append(Diagnostic('conversion_failed', str(exc), 'error'))
+        if fallback == 'SURFACE':
+            from .fallback import build_fallback
+            try:
+                return build_fallback(material, source_game, target_game, project, str(exc), layout=layout)
+            except Exception as error:
+                result.status = Status.FAILED
+                result.diagnostics.append(Diagnostic('fallback_failed', str(error), 'error'))
         return record_result(material, result)
 
     for output, destination in destinations:
         tree.links.new(output, destination)
-    tree.nodes.remove(source)
-    material.surface_render_method = 'BLENDED' if description.blend_mode != 'opaque' else 'DITHERED'
-    _finish_metadata(material, source_game, target_game, plan.template)
+    if is_direct and source_game in {'halo3', 'halo3odst'} and target_game == 'reach':
+        from .modern import remap_animation
+        try:
+            remap_animation(source, target)
+        except (AttributeError, KeyError, RuntimeError, TypeError, ValueError) as error:
+            keep_source = True
+            plan.diagnostics.append(Diagnostic('animation', f'Could not transfer all socket animation: {error}'))
+    else:
+        material.surface_render_method = 'BLENDED' if description.blend_mode != 'opaque' else 'DITHERED'
+    if not keep_source:
+        tree.nodes.remove(source)
     result.template = plan.template
     result.strategy = plan.strategy
     result.diagnostics = plan.diagnostics + [Diagnostic('texture_bake', note) for note in sorted(builder.baker.notes)]
-    result.status = Status.APPROXIMATE if result.diagnostics else Status.CONVERTED
-    # Preview decoration/layout failure must not masquerade as conversion failure
-    # after a successful commit. Target nodes and tags remain usable.
+    return finish_conversion(material, result, layout=layout)
+
+
+def finish_conversion(material, result, *, layout):
+    """Commit destination metadata and record any non-fatal preview issues."""
+    _finish_metadata(material, result.source_game, result.target_game, result.template)
     try:
-        utils.update_foundry_material(material, target_game, arrange_nodes=False)
+        utils.update_foundry_material(material, result.target_game, arrange_nodes=False)
         if layout:
             from ..node_layout import layout_nodes
-            layout_nodes(tree)
+            layout_nodes(material.node_tree)
     except Exception as exc:
-        result.status = Status.APPROXIMATE
-        result.diagnostics.append(Diagnostic('preview_refresh', f'Converted nodes; preview refresh failed: {exc}'))
+        result.diagnostics.append(Diagnostic('preview_refresh', f'Converted nodes, preview refresh failed: {exc}'))
+    result.status = Status.APPROXIMATE if result.diagnostics else Status.CONVERTED
     return record_result(material, result)

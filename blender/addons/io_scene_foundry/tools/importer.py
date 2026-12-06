@@ -715,7 +715,7 @@ def draw_material_project_option(operator, layout):
     if not hasattr(operator, "build_materials_for_project"):
         return
     project = utils.get_project(use_external=False)
-    if project is None or project.game == 'halo2':
+    if project is None:
         return
     row = layout.row()
     row.enabled = operator.build_blender_materials
@@ -2025,7 +2025,7 @@ class NWO_Import(bpy.types.Operator):
 
     build_materials_for_project: bpy.props.BoolProperty(
         name="Build Materials for Current Project",
-        description="Convert common surfaces between all supported games, including packed bitmap channels. Compatible specialised shaders retain their native family; unsupported materials are kept and reported. Use Convert Existing Nodes for explicit static approximations",
+        description="Convert materials to the current project's game. Unsupported effects use an approximate surface",
         default=False,
     )
     
@@ -7630,7 +7630,7 @@ class NWO_OT_ImportFromDrop(bpy.types.Operator):
 
     build_materials_for_project: bpy.props.BoolProperty(
         name="Build Materials for Current Project",
-        description="Convert common surfaces between all supported games, including packed bitmap channels. Compatible specialised shaders retain their native family; unsupported materials are kept and reported. Use Convert Existing Nodes for explicit static approximations",
+        description="Convert materials to the current project's game. Unsupported effects use an approximate surface",
         default=False,
     )
     
@@ -8659,7 +8659,7 @@ class NWO_OT_ImportShader(bpy.types.Operator):
 
     build_materials_for_project: bpy.props.BoolProperty(
         name="Build Materials for Current Project",
-        description="Use the current project's game nodes and convert packed bitmap channels where possible",
+        description="Convert materials to the current project's game. Unsupported effects use an approximate surface",
         default=False,
     )
 
@@ -8734,7 +8734,7 @@ class NWO_OT_ImportShader(bpy.types.Operator):
         layout.use_property_decorate = False
         row = layout.row()
         project = utils.get_project(use_external=False)
-        row.enabled = project is not None and project.game != 'halo2'
+        row.enabled = project is not None
         row.prop(self, 'build_materials_for_project')
         layout.prop(self, "use_mips")
     
@@ -8845,10 +8845,9 @@ def setup_materials(context: bpy.types.Context, importer: NWOImporter, starting_
                     utils.copy_material_nodes(existing_mat, mat)
                     mat.nwo.game_functions = existing_mat.nwo.game_functions
                     mat.nwo.object_functions = existing_mat.nwo.object_functions
+                    from .material_conversion import reset_conversion_metadata
+                    reset_conversion_metadata(mat, existing_mat)
                     if existing_mat.get('foundry_material_target_game'):
-                        for key in ('foundry_material_source_game', 'foundry_material_target_game'):
-                            if key in existing_mat:
-                                mat[key] = existing_mat[key]
                         mat.nwo['shader_path'] = existing_mat.nwo.shader_path
                         mat.nwo.prev_shader_path = existing_mat.nwo.prev_shader_path
                         mat.nwo.material_shader = existing_mat.nwo.material_shader
@@ -8865,17 +8864,8 @@ def setup_materials(context: bpy.types.Context, importer: NWOImporter, starting_
                 # Some decal-system materials are built while reading their
                 # owning tag and have no standalone shader path to rebuild.
                 from .material_game_mapping import convert_material_game
-                if convert_material_game(mat, importer.game, importer.target_game):
-                    mat.nwo.uses_blender_nodes = True
-                    mat.nwo.material_shader = ''
-                    for node in mat.node_tree.nodes:
-                        if node.type == 'GROUP' and node.node_tree is not None:
-                            family = node.node_tree.name.partition('.')[2].partition('.')[0]
-                            if family in {'shader', 'shader_custom', 'shader_decal', 'shader_foliage',
-                                          'shader_glass', 'shader_halogram', 'shader_terrain'}:
-                                mat.nwo.set_shader_type('.' + family, importer.target_game)
-                                break
-        
+                convert_material_game(mat, importer.game, importer.target_game)
+
         if material_count:
             foundry_output.operation_progress(material_count, material_count)
 

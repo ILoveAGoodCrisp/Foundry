@@ -9,6 +9,7 @@ from ..tags.bitmap import BitmapTag
 from ..bitmap_color_space import SRGB_IDS, bitmap_color_space_id
 from ..bitmap_usage import CLASSIC_GAMES, bitmap_import_command, image_bitmap_type
 from .bitmap_tiff import write_image_tiff, write_cube_tiff
+from .water_bitmap import is_water_array, write_water_plate, configure_water_array, finish_water_array
 
 import logging
 
@@ -121,6 +122,10 @@ def bitmap_export_image(image):
 
 
 def bitmap_needs_rebuild(image):
+    if is_water_array(image) and utils.get_game() in {'halo3', 'halo3odst', 'reach'}:
+        if image.get('foundry_water_tag') == str(Path(utils.get_tags_path(), image.get('foundry_source_bitmap_path', ''))):
+            return False
+        return image.get('foundry_water_export_root') != str(utils.get_data_path())
     # Rebuild tags made by the old Deflate/preview export, even if they exist.
     return bool(image.get('foundry_channel_conversion') or image.get('foundry_cubemap_export')) and (
         image.get('foundry_bitmap_export_version') != BITMAP_EXPORT_VERSION or
@@ -182,6 +187,11 @@ class BitmapImportBatch:
         return completed, errors
 
 
+def has_export_pixels(image):
+    # Blender lazily loads imported files when their dimensions are requested.
+    return image.source == 'SEQUENCE' or image.has_data or min(image.size) > 0
+
+
 def export_bitmap(image: bpy.types.Image, report=None, *, bitmaps_data_dir=None, import_batch=None):
     if image.get('foundry_preview_mip'):
         raise ValueError('Detail mip previews cannot be exported; use the original bitmap image')
@@ -208,7 +218,12 @@ def export_bitmap(image: bpy.types.Image, report=None, *, bitmaps_data_dir=None,
         
     image.nwo.source_name = valid_name
     
-    if image.get('foundry_cubemap_export'):
+    water = is_water_array(image) and utils.get_game() in {'halo3', 'halo3odst', 'reach'}
+    if water:
+        destination, water_pixels = write_water_plate(image, bitmaps_data_dir)
+        image.nwo.filepath = utils.relative_path(destination)
+        image.nwo.source_name = destination.name
+    elif image.get('foundry_cubemap_export'):
         # Tool's cube slicer uses a different face arrangement from extracted
         # DX crosses. Keep the source intact and write a lossless target plate.
         bitmaps_data_dir.mkdir(parents=True, exist_ok=True)
@@ -221,7 +236,7 @@ def export_bitmap(image: bpy.types.Image, report=None, *, bitmaps_data_dir=None,
         logging.log(logging.DEBUG, f"Image is TIFF and has user path and user path starts with {data_dir} and {user_path} exists")
         image.nwo.filepath = utils.relative_path(user_path)
         if image.nwo.reexport_tiff or image.packed_file:
-            if image.has_data or image.source == 'SEQUENCE':
+            if has_export_pixels(image):
                 image.nwo.filepath = save_image_as(image, user_path.parent, tiff_name=image.nwo.source_name)
             else:
                 utils.print_warning(f"{image.name} has no data. Cannot export Tif")
@@ -235,7 +250,7 @@ def export_bitmap(image: bpy.types.Image, report=None, *, bitmaps_data_dir=None,
         # 16-bit TIFFs that classic Tool cannot decode.
         if (image.nwo.reexport_tiff or image.packed_file or
                 (utils.get_game() in CLASSIC_GAMES and image.source == 'GENERATED' and image.is_float)):
-            if image.has_data or image.source == 'SEQUENCE':
+            if has_export_pixels(image):
                 image.nwo.filepath = save_image_as(image, Path(data_dir, image.nwo.filepath).parent, tiff_name=image.nwo.source_name)
             else:
                 utils.print_warning(f"{image.name} has no data. Cannot export Tif")
@@ -244,7 +259,7 @@ def export_bitmap(image: bpy.types.Image, report=None, *, bitmaps_data_dir=None,
                 return
     else:
         logging.log(logging.DEBUG, "We hit the else...")
-        if image.has_data or image.source == 'SEQUENCE':
+        if has_export_pixels(image):
             image.nwo.filepath = save_image_as(image, bitmaps_data_dir, tiff_name=image.nwo.source_name)
             logging.log(logging.DEBUG, f"nwo filepath: {image.nwo.filepath}")
         else:
@@ -266,9 +281,12 @@ def export_bitmap(image: bpy.types.Image, report=None, *, bitmaps_data_dir=None,
         path_no_ext = nwo_path.with_suffix("")
         bitmap_path = nwo_path.with_suffix(".bitmap")
         with BitmapTag(path=bitmap_path) as bitmap:
-            bitmap.new_bitmap(nwo_path.stem, image_bitmap_type(image), bitmap_color_space_id(image),
-                              preserve_size=converted or bool(image.get('foundry_cubemap_export')),
-                              bitmap_shape=image.nwo.bitmap_shape)
+            if water:
+                configure_water_array(bitmap, image)
+            else:
+                bitmap.new_bitmap(nwo_path.stem, image_bitmap_type(image), bitmap_color_space_id(image),
+                                  preserve_size=converted or bool(image.get('foundry_cubemap_export')),
+                                  bitmap_shape=image.nwo.bitmap_shape)
 
         if import_batch is not None:
             import_batch.add(image, bitmap_path)
@@ -278,6 +296,10 @@ def export_bitmap(image: bpy.types.Image, report=None, *, bitmaps_data_dir=None,
         utils.run_tool(bitmap_import_command(path_no_ext, game), False, False,
                        force_tool=game == 'halo1')
         validate_bitmap_export(image, bitmap_path)
+        if water:
+            with BitmapTag(path=bitmap_path, tag_must_exist=True) as bitmap:
+                finish_water_array(bitmap, image, water_pixels)
+            image['foundry_water_export_root'] = str(data_dir)
     else:
         if report:
             report({'ERROR'}, f"{image.name} has no data filepath. Cannot build bitmap")

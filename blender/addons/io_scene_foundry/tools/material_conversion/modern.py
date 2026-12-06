@@ -9,6 +9,257 @@ def recognizes(source):
         ('foundry_h3.', 'foundry_h3odst.', 'foundry_reach.'))
 
 
+def reach_socket(target, port):
+    from ..material_game_mapping import PARAMETER_ALIASES
+    key = port.name
+    names = [key]
+    if key.endswith('.rgb'):
+        names.append(key.removesuffix('.rgb'))
+    else:
+        names.append(key + '.rgb')
+    if key in {'Primary Color', 'Secondary Color', 'Tertiary Color', 'Quaternary Color'}:
+        names.append(key.split()[0].lower() + '_change_color')
+    for aliases in PARAMETER_ALIASES:
+        if key in aliases:
+            names.extend(aliases)
+            break
+    for candidate in names:
+        destination = target.inputs.get(candidate)
+        if destination is not None and destination.type == port.type:
+            return destination
+
+
+def remap_animation(source, target):
+    """Retarget keyed socket paths before Blender removes the original node."""
+    animation = source.id_data.animation_data
+    if animation is None:
+        return
+    paths = {}
+    for port in source.inputs:
+        destination = reach_socket(target, port)
+        if destination is not None and hasattr(port, 'default_value'):
+            paths[port.path_from_id('default_value')] = destination.path_from_id('default_value')
+
+    for curve in animation.drivers:
+        if curve.data_path in paths:
+            curve.data_path = paths[curve.data_path]
+        for variable in curve.driver.variables:
+            for reference in variable.targets:
+                if reference.id == source.id_data and reference.data_path in paths:
+                    reference.data_path = paths[reference.data_path]
+
+    def matching_curves(action, slot):
+        for layer in action.layers:
+            for strip in layer.strips:
+                bag = strip.channelbag(slot)
+                if bag is not None:
+                    yield from (curve for curve in bag.fcurves if curve.data_path in paths)
+
+    owners = [animation]
+    owners.extend(strip for track in animation.nla_tracks for strip in track.strips if strip.type == 'CLIP')
+    for owner in owners:
+        action = owner.action
+        slot = owner.action_slot
+        if action is None or slot is None or not any(matching_curves(action, slot)):
+            continue
+        if action.users - int(action.use_fake_user) > 1 or action.library:
+            identifier = slot.identifier
+            action = action.copy()
+            owner.action = action
+            slot = action.slots[identifier]
+            owner.action_slot = slot
+        for curve in matching_curves(action, slot):
+            curve.data_path = paths[curve.data_path]
+
+
+def transfer_to_reach(source, target, builder):
+    """Keep native samplers, including independent detail UVs and tag functions."""
+    from ..material_game_mapping import Mapping
+    from .common import signal
+
+    mapping = Mapping(builder.tree, source, target, set(), builder.baker)
+    copied = mapping.matching_inputs()
+    for port in source.inputs:
+        if port.identifier in copied or port.type == 'MENU':
+            continue
+        destination = reach_socket(target, port)
+        if destination is not None and not destination.is_linked:
+            mapping.copy(port.name, destination.name)
+        elif destination is None and port.is_linked and port.name != 'Preview wave slope':
+            builder.diagnostics.append(Diagnostic('missing_input', f'Reach has no {port.name} input'))
+    template = name(target)
+    if source.get('h3_dependent_textures'):
+        target['h3_dependent_textures'] = source['h3_dependent_textures']
+    if name(source).endswith('.shader_cortana'):
+        from ...tags.halo3_specialized_io import source_detail_texture
+        detail = source_detail_texture(source)
+        if detail is not None:
+            mapping.set('detail_map.rgb', detail.outputs['Color'])
+            mapping.set('detail_map.a', detail.outputs['Alpha'])
+        mapping.set('blend_mode', 'alpha_blend')
+        mapping.set('self_illumination', 'from_diffuse')
+        mapping.set('self_illum_color', WHITE)
+        mapping.set('self_illum_intensity', 1.)
+        builder.diagnostics.append(Diagnostic('cortana_surface',
+            'Reach uses an emissive translucent surface for Cortana. Scanlines and view-dependent fading are approximated.'))
+
+    if source.get('foundry_mcc_albedo') == 'texture_from_misc' and mapping.get('albedo') == 'constant_color':
+        # The MCC preview multiplies these maps in a projected colour graph.
+        # Reach can retain both authored samplers as base and detail.
+        texture = next((node for node in builder.tree.nodes if node.type == 'TEX_IMAGE'
+                        and node.get('foundry_shader_parameter') == 'color_texture'), None)
+        if texture is not None:
+            mapping.set('albedo', 'default')
+            mapping.set('detail_map.rgb', texture.outputs['Color'])
+            mapping.set('detail_map.a', texture.outputs['Alpha'])
+            mapping.set('albedo_color', WHITE)
+            mapping.set('albedo_color_alpha', 1.)
+
+    transfer_options(mapping, builder)
+
+    # H3 two-colour uses a normal-directed cube lookup. Its mean tint
+    # keeps both authored colours in Reach's simple base-map mode.
+    albedo = source.inputs.get('albedo')
+    if albedo is not None and albedo.default_value == 'two_color':
+        for suffix in ('', '_alpha'):
+            first = mapping.get('albedo_color' + suffix)
+            second = mapping.get('albedo_second_color' + suffix)
+            if isinstance(first, tuple) and isinstance(second, tuple):
+                mapping.set('albedo_color' + suffix, tuple((a + b) / 2 for a, b in zip(first, second)))
+            elif isinstance(first, float) and isinstance(second, float):
+                mapping.set('albedo_color' + suffix, (first + second) / 2)
+    elif albedo is not None and albedo.default_value in {'chameleon', 'chameleon_masked', 'two_change_color_chameleon'}:
+        mapping.copy('chameleon_color0', 'albedo_color')
+
+    # H3 exposes some bitmap parameters only via alpha. Reach's tag writer
+    # looks up their RGB sockets, even when the shader uses only alpha.
+    for alpha in target.inputs:
+        if not alpha.name.endswith('.a') or not alpha.is_linked:
+            continue
+        key = alpha.name.removesuffix('.a')
+        rgb = target.inputs.get(key + '.rgb') or target.inputs.get(key)
+        if rgb is None or rgb.type != 'RGBA' or rgb.is_linked:
+            continue
+        sample = signal(alpha)
+        if hasattr(sample, 'node') and sample.node.type == 'TEX_IMAGE':
+            builder.tree.links.new(sample.node.outputs['Color'], rgb)
+
+    if template in {'foundry_reach.shader', 'foundry_reach.shader_custom'}:
+        transfer_lighting(source, target, builder)
+    elif template.endswith('.shader_water'):
+        from ...tags.reach_water import setup_wave_sampler
+        wave = builder.tree.nodes.get('Water wave UV')
+        if wave is not None and wave.type == 'UVMAP':
+            setup_wave_sampler(builder.tree, target, wave.outputs['UV'])
+    elif template.endswith('.shader_foliage') and source.inputs.get('back_light') is not None:
+        back_light = signal(source.inputs['back_light'])
+        if isinstance(back_light, tuple):
+            set_value(builder, target, 'foliage_translucency_scale', sum(back_light[:3]) / 3.)
+
+    builder.strategy = 'native_family'
+    builder.diagnostics.append(Diagnostic('lighting_model', 'Reach uses its own lighting and reflection response'))
+
+
+def transfer_options(mapping, builder):
+    import json
+    source, target = mapping.source, mapping.target
+    template = name(target)
+    # Some H3 menus have renamed or simplified counterparts in Reach.
+    equivalents = {
+        'bump_mapping': {'detail_masked': 'detail_blend', 'detail_plus_detail_masked': 'three_detail_blend'},
+        'albedo': {'two_change_color_anim_overlay': 'two_change_color',
+                   'two_change_color_tex_overlay': 'two_change_color', 'two_change_color_chameleon': 'two_change_color',
+                   'color_mask_hard_light': 'color_mask', 'two_color': 'simple', 'custom_cube': 'simple'},
+        'specular_mask': {'specular_mask_from_color_texture': 'specular_mask_from_texture'},
+        'environment_mapping': {'custom_map': 'per_pixel', 'from_flat_texture_as_cubemap': 'from_flat_texture'},
+        'reflection': {'static_ssr': 'static'},
+        'self_illumination': {'illum_change_color': 'change_color', 'simple_four_change_color': 'change_color',
+                              'illum_detail_world_space_four_cc': 'change_color_detail',
+                              'ml_add_five_change_color': 'multilayer_additive',
+                              'ml_add_four_change_color': 'multilayer_additive',
+                              'plasma_wide_and_sharp_five_change_color': 'plasma',
+                              'self_illum_holograms': 'simple'},
+    }
+    choices = json.loads(target.node_tree.get('reach_option_choices', '{}'))
+    # Restore engine options hidden behind H3 preview substitutes, while
+    # respecting edits made to those menus after import.
+    authored = {}
+    for category, (original, preview) in json.loads(source.get('foundry_h3_preview_options', '{}')).items():
+        port = source.inputs.get(category)
+        if port is not None and port.default_value == preview:
+            authored[category] = original
+    for category, options in choices.items():
+        original = source.inputs.get(category)
+        destination = target.inputs.get(category)
+        if destination is None or not options:
+            continue
+        if category in authored and authored[category] in options:
+            mapping.set(category, authored[category])
+            continue
+        if original is None or not original.default_value:
+            if not destination.default_value:
+                mapping.set(category, options[0])
+            continue
+        value = authored.get(category, original.default_value)
+        if value in options:
+            continue
+        replacement = equivalents.get(category, {}).get(value)
+        if category.startswith('material_') and value.endswith('_plus_self_illum'):
+            replacement = value.removesuffix('_plus_self_illum')
+        elif template.endswith('.shader_foliage') and category == 'alpha_test':
+            mask = source.inputs.get('alpha_test_map.a')
+            replacement = 'from_texture' if mask is not None and mask.is_linked else 'from_albedo_alpha'
+        elif template.endswith('.shader_foliage') and category == 'material_model':
+            replacement = 'translucent'
+        elif category == 'material_model':
+            replacement = 'cook_torrance' if value.startswith('cook_torrance') or value == 'car_paint' else 'two_lobe_phong'
+        mapping.set(category, replacement if replacement in options else options[0])
+
+    for port in source.inputs:
+        if port.type != 'MENU' or not (port.default_value or port.name in authored):
+            continue
+        destination = target.inputs.get(port.name)
+        choice = (destination.default_value or 'default') if destination is not None else 'omitted'
+        value = authored.get(port.name, port.default_value)
+        if choice != value:
+            builder.diagnostics.append(Diagnostic('native_option', f'{port.name}: {value} -> {choice}'))
+
+
+def transfer_lighting(source, target, builder):
+    from .common import signal
+    # Duplicate sockets belong to different lighting models. Use the active
+    # H3 implementation for every occurrence of each corresponding Reach input.
+    inputs = Inputs(source, category='material_model')
+    model = inputs.get('material_model', '')
+    if model == 'glass':
+        set_value(builder, target, 'alpha_blend_source', 'from_albedo_alpha')
+    if model == 'car_paint':
+        for key in ('specular_tint', 'fresnel_color', 'use_material_texture'):
+            set_value(builder, target, key, inputs.get(key + '0'))
+    for old, new in (
+            ('diffuse_coefficient', 'diffuse_contribution'),
+            ('specular_coefficient', 'specular_coefficient'),
+            ('analytical_specular_contribution', 'point_specular_contribution'),
+            ('area_specular_contribution', 'wide_specular_contribution'),
+            ('environment_map_specular_contribution', 'environment_map_specular_contribution')):
+        source_key = old
+        if model == 'car_paint':
+            source_key += '1' if old == 'environment_map_specular_contribution' else '0'
+        if port := inputs.port(source_key):
+            set_value(builder, target, new, signal(port))
+    roughness = inputs.get('roughness0' if model == 'car_paint' else 'roughness', .5)
+    if model in {'two_lobe_phong', 'single_lobe_phong', 'two_lobe_phong_tint_map'}:
+        power = inputs.get(('normal_specular_power', 'specular_power'), 32.)
+        if isinstance(power, (int, float)):
+            roughness = (2. / (max(0., power) + 2.)) ** .5
+        for old, new in (('normal_specular_tint', 'normal_specular_color'),
+                         ('glancing_specular_tint', 'glancing_specular_color')):
+            if port := inputs.port(old):
+                set_value(builder, target, new, signal(port))
+    for key in ('point_light_roughness', 'wide_roughness', 'wide_specular_roughness'):
+        set_value(builder, target, key, roughness)
+
+
 def read(material, source, *, source_game='reach'):
     i = Inputs(source, category='material_model')
     family = name(source).split('.', 1)[-1]

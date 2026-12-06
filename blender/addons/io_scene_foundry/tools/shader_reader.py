@@ -236,8 +236,8 @@ def tag_to_nodes(corinth: bool, mat: bpy.types.Material, tag_path: str, always_e
         return
     
     print(f"--- Building Material Nodes for {mat.name}")
-    if 'foundry_material_conversion_error' in mat:
-        del mat['foundry_material_conversion_error']
+    from .material_conversion import reset_conversion_metadata
+    reset_conversion_metadata(mat)
     shader = None
     shader_type = Path(tag_path).suffix[1:].casefold()
     if shader_type == 'material':
@@ -298,29 +298,13 @@ def tag_to_nodes(corinth: bool, mat: bpy.types.Material, tag_path: str, always_e
         mat.nwo.set_shader_type(Path(shader.system_path).suffix, shader.game)
         mat.nwo.game_functions = ",".join(shader.game_functions)
         mat.nwo.object_functions = ",".join(shader.object_functions)
+        converted = False
         if target_game is not None:
-            from .material_game_mapping import GAME_LIBRARIES, convert_material_game
+            from .material_game_mapping import convert_material_game
             converted = convert_material_game(mat, shader.game, target_game, layout=False)
-            shared_library = (shader.game != target_game and target_game in GAME_LIBRARIES
-                              and GAME_LIBRARIES.get(shader.game) == GAME_LIBRARIES[target_game])
-            if converted or shared_library:
-                # Keep provenance, but do not offer to overwrite a foreign
-                # shader or accidentally resolve its relative path in this kit.
-                mat['foundry_material_source_game'] = shader.game
-                mat['foundry_material_target_game'] = target_game
-                mat.nwo['shader_path'] = ''
-                mat.nwo.prev_shader_path = ''
-                mat.nwo.material_shader = ''
-                mat.nwo.uses_blender_nodes = True
-                for node in mat.node_tree.nodes:
-                    if node.type == 'GROUP' and node.node_tree is not None:
-                        family = node.node_tree.name.partition('.')[2].partition('.')[0]
-                        if family in {'shader', 'shader_custom', 'shader_decal', 'shader_foliage',
-                                      'shader_glass', 'shader_halogram', 'shader_terrain'}:
-                            mat.nwo.set_shader_type('.' + family, target_game)
-                            break
         if mat.node_tree is not None:
-            utils.update_foundry_material(mat, target_game or shader.game, arrange_nodes=False)
+            if not converted:
+                utils.update_foundry_material(mat, shader.game, arrange_nodes=False)
             layout_nodes(mat.node_tree)
         return shader.sequence_drivers
     if mat.node_tree is not None:

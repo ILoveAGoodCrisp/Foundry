@@ -52,6 +52,15 @@ def family(source):
 def direct(source, source_game, target_game, builder, *, project=None):
     """Keep native implementations when their authored controls really match."""
     from ..material_game_mapping import _equivalent_material_group, Mapping
+    if source_game in {'halo3', 'halo3odst'} and target_game == 'reach':
+        from .modern import transfer_to_reach
+        suffix = name(source).split('.', 1)[-1]
+        # The stock Reach kit omits Cortana's render method options.
+        if suffix == 'shader_cortana':
+            suffix = 'shader'
+        target = new_group(builder, target_game, PREFIXES[target_game] + suffix)
+        transfer_to_reach(source, target, builder)
+        return target
     animation = source.id_data.animation_data
     if animation and (animation.action or animation.nla_tracks or any(
             d.data_path.startswith(source.path_from_id()) for d in animation.drivers)):

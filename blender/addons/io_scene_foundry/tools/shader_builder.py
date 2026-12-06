@@ -15,6 +15,7 @@ from ..tags.shader_specialized import (ShaderBlackTag, ShaderCortanaTag, ShaderS
     ShaderFurTag, ShaderFurStencilTag, ShaderMuxTag, ShaderMuxMaterialTag, ShaderScreenTag)
 from ..tags.material import MaterialTag
 from .. import utils
+from .material_conversion import ERROR_KEY, convert_material, detect_game
 from .shader_nodes import connected_nodes
 
 global_material_shaders = []
@@ -154,15 +155,23 @@ def shader_build_target(material, corinth, game, folder, linked_to_blender, *, p
     return shader_path.with_name(shader_path.name + suffix), tag_class
 
 
+def prepare_material_for_shader_build(material, game):
+    """Recover older failed conversions before choosing the destination or collecting bitmaps."""
+    if not material.get(ERROR_KEY):
+        return
+    source_game = detect_game(material)
+    if source_game == game:
+        # The graph has since been repaired or the user returned to its original kit.
+        del material[ERROR_KEY]
+        return
+    project = utils.get_project(use_external=False)
+    result = convert_material(material, source_game, game, project=project, fallback='SURFACE')
+    if not result.converted:
+        raise RuntimeError(material.get(ERROR_KEY) or 'Could not convert material for shader export')
+
+
 def build_shader(material, corinth, folder="", report=None, *, bitmap_import_batch=None,
                  linked_to_blender=None, target=None):
-    conversion_error = material.get('foundry_material_conversion_error')
-    if conversion_error:
-        message = f'{material.name}: material conversion is incomplete: {conversion_error}. Reimport the material before building its shader'
-        utils.print_warning(message)
-        if report:
-            report({'WARNING'}, message)
-        return {'CANCELLED'}
     if not utils.get_shader_name(material):
         return {"FINISHED"}
     if material.name != material.name_full:
@@ -173,6 +182,16 @@ def build_shader(material, corinth, folder="", report=None, *, bitmap_import_bat
     project = utils.get_project(utils.get_scene_props().scene_project)
     game = project.game if project else 'reach'
     asset_export = target is not None
+    if material.get(ERROR_KEY):
+        try:
+            prepare_material_for_shader_build(material, game)
+        except (RuntimeError, ValueError, OSError) as error:
+            if report is None:
+                raise
+            report({'ERROR'}, str(error))
+            return {'CANCELLED'}
+        if linked_to_blender is not None:
+            nwo.uses_blender_nodes = linked_to_blender
     if linked_to_blender is None:
         linked_to_blender = nwo.uses_blender_nodes
     if target is None:
@@ -293,6 +312,7 @@ class NWO_Shader_BuildSingle(bpy.types.Operator):
                 context.object.active_material,
                 utils.is_corinth(context),
                 report=self.report,
+                linked_to_blender=self.linked_to_blender,
             )
     
     @classmethod

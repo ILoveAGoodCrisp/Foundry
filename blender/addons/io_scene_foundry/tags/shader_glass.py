@@ -51,6 +51,61 @@ class ShaderGlassTag(ShaderTag):
     default_parameter_bitmaps = None
     category_parameters = None
     
+    def _to_nodes_bsdf(self, blender_material):
+        # The H3 kit includes legacy glass tags without a glass definition.
+        # Use the Reach glass interface for the preview and retain H3 identity
+        # so manual conversion still assigns a destination shader and paths.
+        if self.game not in {'halo3', 'halo3odst'}:
+            return super()._to_nodes_bsdf(blender_material)
+        from .connected_material import AnimatedParameterType
+        from .halo3_shader_io import remember_render_settings
+        from .render_method_option import OptionParameter
+        from .shader_address import finalize_addresses
+
+        remember_render_settings(self, blender_material)
+        prefix = 'foundry_h3.' if self.game == 'halo3' else 'foundry_h3odst.'
+        group_name = prefix + 'shader_glass'
+        preview = bpy.data.node_groups.get(group_name)
+        if preview is None:
+            resource = utils.add_node_from_resources('reach_nodes', 'foundry_reach.shader_glass')
+            if resource is None:
+                return super()._to_nodes_bsdf(blender_material)
+            preview = resource.copy()
+            preview.name = group_name
+            preview['foundry_material_game'] = self.game
+
+        blender_material.use_nodes = True
+        blender_material.surface_render_method = 'BLENDED'
+        tree = blender_material.node_tree
+        tree.nodes.clear()
+        node = tree.nodes.new('ShaderNodeGroup')
+        node.node_tree = preview
+        node.inputs['albedo'].default_value = 'map'
+        node.inputs['material_model'].default_value = 'two_lobe_phong'
+        node.inputs['alpha_blend_source'].default_value = 'from_albedo_alpha'
+        node.inputs['material is two-sided'].default_value = True
+        for key, socket in (('tint_texture', 'base_map.rgb'), ('bump_map', 'bump_map'),
+                            ('reflection_cubemap', 'environment_map.rgb')):
+            parameter = OptionParameter(name=key, ui_name=key, type=0, default_bitmap=None, default=0.)
+            texture = self.group_set_image(tree, node, parameter, specified_input=socket)
+            if texture is None:
+                continue
+            if key == 'tint_texture':
+                tree.links.new(texture.outputs['Alpha'], node.inputs['base_map.a'])
+            elif key == 'bump_map':
+                node.inputs['bump_mapping'].default_value = 'standard'
+            else:
+                node.inputs['environment_mapping'].default_value = 'per_pixel'
+                coord = tree.nodes.new('ShaderNodeTexCoord')
+                tree.links.new(coord.outputs['Reflection'], texture.inputs['Vector'])
+
+        tint = OptionParameter(name='tint_color', type=1, default=(1., 1., 1., 1.))
+        color = self._value_from_parameter(tint, AnimatedParameterType.COLOR)
+        self._setup_input_with_function(node.inputs['albedo_color'], color, color_no_alpha=True)
+        finalize_addresses(tree)
+        output = tree.nodes.new('ShaderNodeOutputMaterial')
+        tree.links.new(node.outputs['Shader'], output.inputs['Surface'])
+
     def _to_nodes_group(self, blender_material: bpy.types.Material):
         e_albedo = Albedo(self._option_value_from_index(0))
         e_bump_mapping = BumpMapping(self._option_value_from_index(1))

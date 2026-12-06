@@ -5,6 +5,7 @@ albedo is distinct from multiply_map. Reach must not use shared Python enums
 to address those native option blocks.
 """
 import json
+import struct
 from .. import utils
 from .connected_material import AnimatedParameterType, Function, FunctionEditorMasterType
 from .halo3_shader_io import render_method_family, selections
@@ -69,6 +70,44 @@ def populate(shader,tree,node):
                     if port.name==ports[1].name:
                         shader._setup_input_with_function(port,alpha,for_alpha=True)
     populate_specular_curve(shader, node)
+
+
+def write_converted_specular_curve(shader, socket, tag_type):
+    """Supply Reach's angle curve from the separate H3 Cook-Torrance colours."""
+    from ..tools.shader_nodes import constant_input
+
+    if shader.blender_material.get('foundry_material_source_game') not in {'halo3', 'halo3odst'}:
+        return False
+    ports = shader.group_node.inputs
+    model = ports.get('material_model')
+    if socket.is_linked or model is None or model.default_value not in {'cook_torrance', 'organism'}:
+        return False
+    name = 'specular_color_by_angle'
+    element = shader._Element_from_field_value(shader.block_parameters, 'parameter name', name)
+    if element is not None:
+        for row in element.SelectField(shader.function_parameters).Elements:
+            if row.SelectField('type').Value == AnimatedParameterType.COLOR.value:
+                # An existing authored curve takes precedence over the unused white socket.
+                return True
+    normal = constant_input(ports.get('specular_tint'))
+    grazing = constant_input(ports.get('fresnel_color'))
+    exponent = constant_input(ports.get('fresnel_curve_steepness'))
+    if normal is None or grazing is None or exponent is None:
+        return False
+
+    element = shader._setup_parameter(normal, name, tag_type)
+    row = element.SelectField(shader.function_parameters).AddElement()
+    shader._set_animated_parameter_type(row, AnimatedParameterType.COLOR)
+    field = row.SelectField(shader.animated_function)
+    # Native clamped two-colour exponent mapping. The header holds the colour
+    # slots and exclusion bounds, followed by three identical RGB graphs.
+    header = struct.pack('<4B4xf8x2fI', 9, 0x24, 2, 0, 1., .001, .002, 12)
+    graph = struct.pack('<3f', 0., 1., exponent)
+    field.Value.data_field.set(header + graph * 3 + bytes(12))
+    function = field.Value
+    function.SetColor(0, shader._GameColor_from_RGB(*normal[:3]))
+    function.SetColor(1, shader._GameColor_from_RGB(*grazing[:3]))
+    return True
 
 
 def populate_specular_curve(shader, node):

@@ -528,7 +528,7 @@ def _principled_to_modern(m):
 def _new_group(tree, library, name):
     group_tree = utils.add_node_from_resources(library, name)
     if group_tree is None:
-        raise ValueError(f'Missing material node resource {library}/{name}')
+        raise RuntimeError(f'Missing material node resource {library}/{name}')
     group = tree.nodes.new('ShaderNodeGroup')
     group.node_tree = group_tree
     return group
@@ -705,48 +705,27 @@ def _remove_unused_nodes(tree):
 
 
 def convert_material_game(material, source_game, target_game, *, layout=True):
-    """Return whether a material was converted; failures retain the source graph.
+    from .material_conversion import convert_material
+    return convert_material(material, source_game, target_game, layout=layout).converted
 
-    Recognised game groups use shared readers/writers. The older Principled
-    path remains available for generic previews and mixed legacy graphs.
-    """
-    from .material_conversion import surface_nodes, convert_material
-    from .material_conversion.model import GAME_PROFILES
-    from importlib import import_module
-    profile = GAME_PROFILES.get(source_game)
-    if profile and profile.reader:
-        reader = import_module('.material_conversion.' + profile.reader, __package__)
-        surfaces = list(surface_nodes(material))
-        if len(surfaces) == 1 and reader.recognizes(surfaces[0]):
-            return convert_material(material, source_game, target_game, layout=layout).converted
-    if source_game == target_game or (source_game in GAME_LIBRARIES and target_game in GAME_LIBRARIES
-                                    and GAME_LIBRARIES[source_game] == GAME_LIBRARIES[target_game]):
-        return False
-    if target_game not in GAME_LIBRARIES:
-        utils.print_warning(f'{material.name}: current-project materials are unavailable for {target_game}; keeping source nodes')
-        return False
+
+def convert_preview(material, source_game, target_game, project, *, layout):
+    """Map Principled previews and mixed legacy graphs through Reach."""
+    from .material_conversion import finish_conversion
+    from .material_conversion.model import ConversionResult, Diagnostic, UnsupportedMaterial
+
     tree = material.node_tree
-    if tree is None:
-        return False
-    sources = list(_surface_nodes(tree))
-    if not sources:
-        utils.print_warning(f'{material.name}: no supported source surface; keeping source nodes')
-        return False
+    sources = list(_surface_nodes(tree)) if tree else []
+    if not sources or target_game not in GAME_LIBRARIES:
+        raise UnsupportedMaterial('This preview needs a simplified destination surface')
     if target_game not in MATERIAL_LIBRARIES and any(
             source.type == 'GROUP' and source.node_tree.get('foundry_source_compiled') for source in sources):
-        # These templates contain independent image samples inside the group.
-        # The generic socket mapper cannot see them and would silently replace
-        # their textures with defaults. Keep the usable source material intact.
-        reason = 'Source-built material textures require an explicit target-game mapping'
-        material['foundry_material_conversion_error'] = reason
-        utils.print_warning(f'{material.name}: {reason}; keeping source nodes')
-        return False
+        raise UnsupportedMaterial('Source-built material textures require an explicit target-game mapping')
     original_nodes = set(tree.nodes)
     replacements = []
     created_groups = []
     notes = set()
-    project = utils.get_project(use_external=False)
-    baker = DataTextureBaker(tree, project.data_directory if project else None)
+    baker = DataTextureBaker(tree, project.data_directory if project else None, game=target_game)
     try:
         for source in sources:
             direct = _equivalent_material_group(tree, source, source_game, target_game, notes, baker, created_groups)
@@ -787,16 +766,15 @@ def convert_material_game(material, source_game, target_game, *, layout=True):
             target.location = source.location
             _prepare_shader_export(tree, target, baker, notes)
             replacements.append((source, target, intermediates, False))
-    except Exception as exc:
+    except Exception:
         for node in list(tree.nodes):
             if node not in original_nodes:
                 tree.nodes.remove(node)
         for group in created_groups:
             if group.users == 0:
                 bpy.data.node_groups.remove(group)
-        material['foundry_material_conversion_error'] = str(exc)
-        utils.print_warning(f'{material.name}: material conversion failed ({exc}); keeping source nodes. Material is not ready for target-game shader export')
-        return False
+        baker.rollback()
+        raise
 
     source_render_method = material.surface_render_method
     material.surface_render_method = 'DITHERED'
@@ -817,15 +795,8 @@ def convert_material_game(material, source_game, target_game, *, layout=True):
                 direct and not blend and source_render_method == 'BLENDED'):
             material.surface_render_method = 'BLENDED'
     _remove_unused_nodes(tree)
-    if 'foundry_material_conversion_error' in material:
-        del material['foundry_material_conversion_error']
-    material['foundry_material_source_game'] = source_game
-    material['foundry_material_target_game'] = target_game
-    utils.update_foundry_material(material, target_game, arrange_nodes=False)
-    if layout:
-        from .node_layout import layout_nodes
-        layout_nodes(tree)
+    template = _name(replacements[0][1])
     material['foundry_material_conversion_notes'] = '\n'.join(sorted(notes))
-    for note in sorted(notes):
-        utils.print_warning(f'{material.name}: {note}')
-    return True
+    result = ConversionResult(source_game, target_game, template=template, strategy='preview',
+                              diagnostics=[Diagnostic('preview_mapping', note) for note in sorted(notes)])
+    return finish_conversion(material, result, layout=layout)
