@@ -109,7 +109,53 @@ def _resolve_reach_shader_class(material: bpy.types.Material, shader_path: Path,
 
     return REACH_SUFFIX_TO_CLASS[".shader"]
 
-def build_shader(material, corinth, folder="", report=None, *, bitmap_import_batch=None):
+def shader_build_target(material, corinth, game, folder, linked_to_blender, *, preserve_tag_type=False):
+    """Resolve the destination and writer before any tag is opened."""
+    nwo = material.nwo
+    assigned_path = nwo.shader_path.strip()
+    shader_path = Path(assigned_path) if assigned_path else Path(folder, utils.get_shader_name(material))
+    path_suffix = shader_path.suffix.lower() if assigned_path else ''
+    shader_type = nwo.get_shader_type(game)
+
+    if game == 'halo1':
+        from ..tags.halo1_shader_conversion import SHARED_SHADER_TYPES
+        supported = SHARED_SHADER_TYPES | {'.shader_model', '.shader_environment'}
+        if path_suffix in supported and (preserve_tag_type or shader_type == 'auto'):
+            suffix = path_suffix
+        elif shader_type == 'auto':
+            suffix = '.shader_environment' if utils.get_scene_props().asset_type == 'scenario' else '.shader_model'
+            group = _material_output_group(material) if linked_to_blender else None
+            if group is not None:
+                group_name = _normalize_group_name(group.node_tree.name)
+                if group_name.startswith('foundry_h1.shader_') and not group_name.endswith('_vector'):
+                    suffix = '.' + group_name.partition('.')[2]
+        else:
+            suffix = shader_type
+        tag_class = ShaderTag if linked_to_blender else EmptyShaderTag
+    elif game == 'halo2':
+        suffix = '.shader'
+        tag_class = ShaderTag if linked_to_blender else EmptyShaderTag
+    elif corinth:
+        suffix = '.material'
+        tag_class = MaterialTag
+    elif linked_to_blender:
+        if preserve_tag_type and path_suffix in REACH_SUFFIX_TO_CLASS:
+            tag_class, suffix = REACH_SUFFIX_TO_CLASS[path_suffix]
+        else:
+            path_for_type = shader_path if assigned_path else Path()
+            tag_class, suffix = _resolve_reach_shader_class(material, path_for_type, shader_type)
+    else:
+        suffix = shader_type
+        tag_class = REACH_SUFFIX_TO_CLASS.get(suffix, (EmptyShaderTag,))[0]
+
+    if assigned_path:
+        return shader_path.with_suffix(suffix), tag_class
+    # A Blender name ending in .001 is distinct from the unsuffixed name.
+    return shader_path.with_name(shader_path.name + suffix), tag_class
+
+
+def build_shader(material, corinth, folder="", report=None, *, bitmap_import_batch=None,
+                 linked_to_blender=None, target=None):
     conversion_error = material.get('foundry_material_conversion_error')
     if conversion_error:
         message = f'{material.name}: material conversion is incomplete: {conversion_error}. Reimport the material before building its shader'
@@ -117,104 +163,53 @@ def build_shader(material, corinth, folder="", report=None, *, bitmap_import_bat
         if report:
             report({'WARNING'}, message)
         return {'CANCELLED'}
-    asset_dir = utils.get_asset_path()
     if not utils.get_shader_name(material):
         return {"FINISHED"}
     if material.name != material.name_full:
         print(f"{material.name} is linked, skipping")
         return {"FINISHED"}
+
     nwo = material.nwo
     project = utils.get_project(utils.get_scene_props().scene_project)
     game = project.game if project else 'reach'
-    shader_type = nwo.get_shader_type(game)
-    if nwo.shader_path.strip():
-        shader_path = Path(nwo.shader_path)
-    else:
-        if folder:
-            shader_dir = folder
-        else:
-            if utils.is_corinth():
-                shader_dir = Path(asset_dir, "materials")
-            else:
-                shader_dir = Path(asset_dir, "shaders")
-                
-        shader_name = utils.get_shader_name(material)
-        shader_path = Path(shader_dir, shader_name)
-        
-    if not shader_path.suffix:
-        shader_path = shader_path.with_suffix("")
-        
-    if game == 'halo1':
-        suffix = shader_type
-        if suffix == 'auto':
-            suffix = '.shader_environment' if utils.get_scene_props().asset_type == 'scenario' else '.shader_model'
-            if nwo.uses_blender_nodes:
-                group = _material_output_group(material)
-                if group is not None:
-                    group_name = _normalize_group_name(group.node_tree.name)
-                    if group_name.startswith('foundry_h1.shader_') and not group_name.endswith('_vector'):
-                        suffix = '.' + group_name.partition('.')[2]
-                if shader_path.suffix.lower() in {'.shader_model', '.shader_environment',
-                        '.shader_transparent_generic', '.shader_transparent_chicago',
-                        '.shader_transparent_chicago_extended', '.shader_transparent_glass',
-                        '.shader_transparent_meter', '.shader_transparent_plasma', '.shader_transparent_water'}:
-                    suffix = shader_path.suffix.lower()
-        tag_class = ShaderTag if nwo.uses_blender_nodes else EmptyShaderTag
-        try:
-            with tag_class(path=shader_path.with_suffix(suffix), tag_must_exist=False) as tag:
+    asset_export = target is not None
+    if linked_to_blender is None:
+        linked_to_blender = nwo.uses_blender_nodes
+    if target is None:
+        folder = folder or Path(utils.get_asset_path(), "materials" if corinth else "shaders")
+        target = shader_build_target(material, corinth, game, folder, linked_to_blender)
+    shader_path, tag_class = target
+
+    try:
+        with tag_class(path=shader_path, tag_must_exist=False) as tag:
+            if game in {'halo1', 'halo2'}:
                 tag.bitmap_import_batch = bitmap_import_batch
-                path = (tag.write_tag(material, True) if nwo.uses_blender_nodes
-                        else tag.tag_path.RelativePathWithExtension)
-            nwo.shader_path = path
-        except ValueError as exc:
-            if report is None:
-                raise
-            report({'ERROR'}, str(exc))
-            return {'CANCELLED'}
-        if report is not None:
-            report({'INFO'}, f"Created Shader Tag for {material.name}")
-    elif game == 'halo2':
-        tag_class = ShaderTag if nwo.uses_blender_nodes else EmptyShaderTag
-        try:
-            with tag_class(path=shader_path.with_suffix('.shader'), tag_must_exist=False) as tag:
-                tag.bitmap_import_batch = bitmap_import_batch
-                if tag.tag_is_new and not nwo.uses_blender_nodes:
+                if game == 'halo2' and tag.tag_is_new and not linked_to_blender:
                     from ..tags.halo2_shader_io import DEFAULT_TEMPLATE
                     tag.set_reference(tag.tag.root(), 'template', DEFAULT_TEMPLATE)
-                nwo.shader_path = (tag.write_tag(material, True) if nwo.uses_blender_nodes
-                                  else tag.tag_path.RelativePathWithExtension)
-        except ValueError as exc:
-            if report is None:
-                raise
-            report({'ERROR'}, str(exc))
-            return {'CANCELLED'}
-        if report is not None:
-            report({'INFO'}, f"Created Shader Tag for {material.name}")
-    elif corinth:
-        with MaterialTag(path=shader_path.with_suffix(".material"), tag_must_exist=False) as tag:
-            nwo.shader_path = tag.write_tag(material, nwo.uses_blender_nodes, material_shader=nwo.material_shader)
-    else:
-        if nwo.uses_blender_nodes:
-            tag_class, suffix = _resolve_reach_shader_class(material, shader_path, shader_type)
-            with tag_class(path=shader_path.with_suffix(suffix), tag_must_exist=False) as tag:
-                nwo.shader_path = tag.write_tag(material, nwo.uses_blender_nodes)
-        else:
-            # Initialize modern shaders with their default definition/options so
-            # their template can be generated even without Blender node export.
-            tag_class = REACH_SUFFIX_TO_CLASS.get(shader_type, (EmptyShaderTag,))[0]
-            with tag_class(path=shader_path.with_suffix(shader_type),
-                           tag_must_exist=False) as tag:
-                from ..tags.texture_camera import write_texture_camera_source
-                if nwo.use_texture_camera:
+            if corinth:
+                path = tag.write_tag(material, linked_to_blender, material_shader=nwo.material_shader)
+            elif linked_to_blender:
+                path = tag.write_tag(material, True)
+            else:
+                if game not in {'halo1', 'halo2'} and nwo.use_texture_camera:
+                    from ..tags.texture_camera import write_texture_camera_source
                     write_texture_camera_source(tag, nwo.texture_camera_parameter, True)
-                nwo.shader_path = tag.tag_path.RelativePathWithExtension
-                
-        if nwo.shader_path:
-            build_templates([nwo.shader_path], from_options=True, report=report)
-        
-        if report is not None:
-            report({'INFO'}, f"Created Shader Tag for {material.name}")
+                path = tag.tag_path.RelativePathWithExtension
+    except ValueError as exc:
+        if game not in {'halo1', 'halo2'} or report is None:
+            raise
+        report({'ERROR'}, str(exc))
+        return {'CANCELLED'}
 
+    if asset_export:
+        # Linking the saved tag should retain the Blender nodes that built it.
+        nwo.prev_shader_path = utils.clean_tag_path(path)
+    nwo.shader_path = path
+    if not corinth and game not in {'halo1', 'halo2'} and nwo.shader_path:
+        build_templates([nwo.shader_path], from_options=True, report=report)
+    if not corinth and report is not None:
+        report({'INFO'}, f"Created Shader Tag for {material.name}")
     return {"FINISHED"}
 
 class NWO_ListMaterialShaders(bpy.types.Operator):

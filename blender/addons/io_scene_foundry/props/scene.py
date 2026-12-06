@@ -3166,6 +3166,31 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
     previous_active_animation_index: bpy.props.IntProperty(default=-1, options={'HIDDEN'})
     
     animations: bpy.props.CollectionProperty(type=NWO_AnimationPropertiesGroup)
+
+    def move_active_animation(self, target_index):
+        active_index = self.active_animation_index
+        step = 1 if target_index > active_index else -1
+        new_indices = {index: index - step for index in range(active_index + step, target_index + step, step)}
+        new_indices[active_index] = target_index
+
+        # Collection items are addressed by slot. Move cached leaves with their animations.
+        cached_leaves = {}
+        for index, new_index in new_indices.items():
+            animation = self.animations[index]
+            if animation in last_used_compo_leaf:
+                cached_leaves[new_index] = last_used_compo_leaf.pop(animation)
+
+        self.animations.move(active_index, target_index)
+        for index, leaf in cached_leaves.items():
+            last_used_compo_leaf[self.animations[index]] = leaf
+
+        previous_index = self.previous_active_animation_index
+        self.previous_active_animation_index = new_indices.get(previous_index, previous_index)
+        if self.keyframe_sync_active:
+            sync_index = self.keyframe_sync_animation_index
+            self.keyframe_sync_animation_index = new_indices.get(sync_index, sync_index)
+        # The selected animation is the same, so skip its playback update callback.
+        self['active_animation_index'] = target_index
     
     # exclude_first_frame: bpy.props.BoolProperty(options=set())
     # exclude_last_frame: bpy.props.BoolProperty(options=set())
@@ -4179,6 +4204,7 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
     object_controls_active_index: bpy.props.IntProperty(options=set())
     
     keyframe_sync_active: bpy.props.BoolProperty(options=set())
+    keyframe_sync_animation_index: bpy.props.IntProperty(default=-1, options={'HIDDEN', 'SKIP_SAVE'})
     
     
     forced_animation_compression: bpy.props.EnumProperty(

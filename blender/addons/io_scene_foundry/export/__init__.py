@@ -1082,6 +1082,7 @@ def export_asset(context, sidecar_path_full, sidecar_path, asset_name, asset_pat
                 export_scene.ready_scene(collection_view_layer, object_scope=object_scope)
                 export_scene.get_initial_export_objects()
                 export_scene.map_halo_properties()
+                export_scene.export_materials()
                 if not current_scene_only or bscene == start_scene:
                     if cinematic_tags_only:
                         foundry_output.operation_stage("Sampling cinematic shots", mapped, scene_end)
@@ -1129,6 +1130,7 @@ def export_asset(context, sidecar_path_full, sidecar_path, asset_name, asset_pat
                 export_scene.ready_scene(collection_view_layer, object_scope=object_scope)
                 export_scene.get_initial_export_objects()
                 export_scene.map_halo_properties()
+                export_scene.export_materials()
             finally:
                 export_scene.restore_scene()
         

@@ -53,6 +53,53 @@ def recursive_parentage(ob):
         
     return ob.nwo.ignore_for_export
 
+class NWO_FaceAnimationSettings(bpy.types.PropertyGroup):
+    source_kind: bpy.props.EnumProperty(
+        name="Pose Source",
+        items=(
+            ('AUTO', "Automatic", "Use a compatible action or the original animation graph, with default poses as a fallback"),
+            ('TAG', "Animation Graph", "Read poses directly from an animation graph and its parents"),
+            ('ACTION', "Blender Action", "Read poses from a Blender action"),
+            ('DEFAULT', "Default Poses", "Generate expressions from the rig's facial bones"),
+        ),
+    )
+    graph_path: bpy.props.StringProperty(
+        name="Animation Graph", subtype='FILE_PATH',
+        description="Optional graph override. Leave blank to use the rig's original animation graph",
+    )
+    source: bpy.props.PointerProperty(
+        name="Source Action", type=bpy.types.Action,
+        description="Action containing facial poses for this character",
+    )
+    layout: bpy.props.EnumProperty(
+        name="Frame Layout",
+        items=(
+            ('AUTO', "Automatic", "Detect a supported facial overlay layout"),
+            ('HALO3', "Halo 3 Overlay", "Use the documented or retail Halo 3 expression order"),
+            ('CUSTOM', "Custom Frames", "Use the frame assignments saved on this character"),
+        ),
+    )
+    source_frame: bpy.props.IntProperty(
+        name="Source Frame", default=1, description="Blender frame to sample in the source action",
+    )
+    expression_frames: bpy.props.IntVectorProperty(
+        size=9, min=-1, default=(-1,) * 9,
+        description="Source action frame for this expression. Use -1 to use the detected layout when available",
+    )
+    jaw_open_frame: bpy.props.IntProperty(
+        name="Jaw Open", min=-1, default=-1,
+        description="Source frame for Jaw Open. Use -1 to use the detected layout when available",
+    )
+    show_expression_frames: bpy.props.BoolProperty(name="Expression Frames")
+    strength: bpy.props.FloatProperty(
+        name="Strength", min=0.0, max=1.0, default=1.0, subtype='FACTOR',
+        description="Blend from the current face pose towards the selected expression",
+    )
+    insert_keys: bpy.props.BoolProperty(
+        name="Insert Keys", description="Key the affected facial controls in the active animation",
+    )
+
+
 # MARKER PERM PROPERTIES
 # ----------------------------------------------------------
 class NWO_MarkerPermutationItems(bpy.types.PropertyGroup):
@@ -329,6 +376,8 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
         description="Inverts the constraint relationship between the control (FK & IK) rig and deform bones"
     )
     
+    face_animation: bpy.props.PointerProperty(type=NWO_FaceAnimationSettings)
+
     # CINEMATIC
     
     # CIN CAMERA

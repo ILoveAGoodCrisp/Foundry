@@ -22,6 +22,11 @@ _messages = {}
 def identity(context, path):return context.scene.session_uid, str(Path(path).resolve())
 
 
+def has_unsaved_live_output(context, path, session):
+    result = _results.get(identity(context, path))
+    return bool(result and result.live_session is session and result.applied and not result.saved)
+
+
 def source(context):
     from . import game_view
     from .scenario.scenario_save import toolbar_source

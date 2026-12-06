@@ -11,6 +11,7 @@ from . import (settings_control_name, foot_roll_control_bone_name, foot_roll_tar
                foot_roll_heel_bone_name, foot_roll_pivot_bone_name, is_control_bone_name,
                head_track_prop_name, eye_track_prop_name, gun_control_prop_name,
                head_control_name, look_control_name, gun_control_name, ik_constraint_name)
+from .face_animation import NWO_OT_ApplyFacePose
 from .first_person_offhand import NWO_OT_RemoveFirstPersonOffhand, NWO_OT_SetFirstPersonOffhand
 from .first_person_poses import NWO_MT_FirstPersonPose, NWO_OT_ApplyFirstPersonPose, first_person_pose_available
 from .enhancements import (SPACE_NAMES, space_property, side_suffix,
@@ -768,4 +769,5 @@ def draw_foot_controls(layout, arm):
 classes=(NWO_OT_ControlLimb,NWO_OT_HandSpace,NWO_OT_PlantFoot,
          NWO_OT_ControlPose,NWO_OT_FootSetup,NWO_OT_GripPose,NWO_OT_ApplyFirstPersonPose,
          NWO_OT_SetFirstPersonOffhand,NWO_OT_RemoveFirstPersonOffhand,NWO_OT_SelectPoseControlBones,
+         NWO_OT_ApplyFacePose,
          NWO_MT_ControlRigLimb,NWO_MT_ControlRigPose,NWO_MT_FirstPersonPose)

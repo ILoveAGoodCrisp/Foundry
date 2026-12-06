@@ -49,6 +49,29 @@ def _animation_filter_key(context, scene_nwo):
     return region.as_pointer(), scene_nwo.as_pointer()
 
 
+def animation_move_targets(context, scene_nwo, *, use_cached_flags=False):
+    settings = _animation_filter_settings.get(_animation_filter_key(context, scene_nwo))
+    if settings is None:
+        visible = range(len(scene_nwo.animations))
+    else:
+        if settings.use_filter_sort_alpha or settings.use_filter_sort_frame or settings.use_filter_sort_reverse:
+            return None, None
+        if use_cached_flags:
+            flags = settings.flags
+        else:
+            flags, _ = NWO_UL_AnimationList._filter_items(settings, context, scene_nwo, 'animations')
+        visible = [index for index, flag in enumerate(flags)
+                   if bool(flag & settings.bitflag_filter_item) != settings.use_filter_invert]
+
+    active_index = scene_nwo.active_animation_index
+    if active_index not in visible:
+        return None, None
+    row = visible.index(active_index)
+    up = visible[row - 1] if row > 0 else None
+    down = visible[row + 1] if row + 1 < len(visible) else None
+    return up, down
+
+
 def _animation_tag_property_source(context):
     source = getattr(context, "button_pointer", None)
     prop = getattr(context, "button_prop", None)
@@ -1051,6 +1074,27 @@ class NWO_OT_DeleteAnimation(bpy.types.Operator):
         
         return {"FINISHED"}
     
+class NWO_OT_MoveAnimation(bpy.types.Operator):
+    bl_idname = "nwo.move_animation"
+    bl_label = "Move Animation"
+    bl_description = "Move the selected animation one row. Turn off list sorting to reorder animations"
+    bl_options = {'UNDO'}
+
+    direction: bpy.props.EnumProperty(items=[('UP', "Up", ""), ('DOWN', "Down", "")], options={'SKIP_SAVE'})
+
+    def execute(self, context):
+        scene_nwo = utils.get_scene_props()
+        up, down = animation_move_targets(context, scene_nwo)
+        target_index = up if self.direction == 'UP' else down
+        if target_index is None:
+            return {'CANCELLED'}
+
+        scene_nwo.move_active_animation(target_index)
+        if context.screen is not None:
+            _tag_redraw_areas(context)
+        return {'FINISHED'}
+
+
 class NWO_OT_UnlinkAnimation(bpy.types.Operator):
     bl_label = "Unlink Animation"
     bl_idname = "nwo.unlink_animation"
@@ -3373,6 +3417,7 @@ class NWO_UL_AnimationList(bpy.types.UIList):
                 layout.label(text='No matches. Reset filters to show animations.')
 
     def filter_items(self, context, data, propname):
+        flags, order = self._filter_items(context, data, propname)
         key = _animation_filter_key(context, data)
         if key is not None:
             _animation_filter_settings[key] = SimpleNamespace(**{
@@ -3380,8 +3425,8 @@ class NWO_UL_AnimationList(bpy.types.UIList):
                 for prop in self.bl_rna.properties
                 if prop.identifier.startswith('use_filter_')
                 or prop.identifier in {"filter_name", "bitflag_filter_item"}
-            })
-        return self._filter_items(context, data, propname)
+            }, flags=flags)
+        return flags, order
 
     def _filter_items(self, context, data, propname):
         items = getattr(data, propname)
@@ -3703,7 +3748,6 @@ class NWO_OT_AnimationFramesSyncToKeyFrames(bpy.types.Operator):
         return scene_nwo.active_animation_index > -1
 
     _timer = None
-    _current_animation_index = -1
     
     def update_frame_range_from_keyframes(self, context: bpy.types.Context):
         scene_nwo = utils.get_scene_props()
@@ -3729,7 +3773,8 @@ class NWO_OT_AnimationFramesSyncToKeyFrames(bpy.types.Operator):
 
     def modal(self, context, event):
         scene_nwo = utils.get_scene_props()
-        if scene_nwo.active_animation_index != self._current_animation_index or scene_nwo.export_in_progress or not scene_nwo.keyframe_sync_active:
+        if (scene_nwo.active_animation_index != scene_nwo.keyframe_sync_animation_index
+                or scene_nwo.export_in_progress or not scene_nwo.keyframe_sync_active):
             self.cancel(context)
             return {'CANCELLED'}
 
@@ -3746,7 +3791,7 @@ class NWO_OT_AnimationFramesSyncToKeyFrames(bpy.types.Operator):
         scene_nwo.keyframe_sync_active = True
         wm = context.window_manager
         self._timer = wm.event_timer_add(0.5, window=context.window)
-        self._current_animation_index = scene_nwo.active_animation_index
+        scene_nwo.keyframe_sync_animation_index = scene_nwo.active_animation_index
         wm.modal_handler_add(self)
         return {'RUNNING_MODAL'}
 

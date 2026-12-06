@@ -177,9 +177,12 @@ def read_shared_depth(view, texture):
     future = getattr(view,'surface_future',None)
     if future is None or future.done(): return
     try:
+        from ..game.game_view_depth import DepthFrame
+        from ..game.game_view_geometry import source_size
+
         raw = np.asarray(texture.read(),dtype='<f4').tobytes()
         frame = (*view.frame[:3],raw,view.frame[4],40,*view.frame[6:8])
-        future.set_result((frame,view.last_frame))
+        future.set_result((DepthFrame(frame, source_size(view.frame)), view.last_frame))
     except Exception as exc:
         future.set_exception(ValueError(f'Could not read shared game depth: {exc}'))
 

@@ -14,7 +14,7 @@ from bpy.app.handlers import persistent
 
 from .. import utils
 from ..constants import VALID_MESHES
-from ..tools.asset_types import is_camera_animation_graph
+from ..tools.asset_types import is_camera_animation_graph, supports_material_export
 
 GAME_NAMES = {'halo1': 'Halo 1', 'halo2': 'Halo 2', 'halo3': 'Halo 3',
               'halo3odst': 'Halo 3 ODST', 'reach': 'Halo Reach',
@@ -138,6 +138,10 @@ def draw_export_controls(layout, nwo, settings, context=None, *, show_scope=True
     """Use identical names and semantics in both export entry points."""
     layout.prop(settings, 'export_quick', text='Use Saved Settings')
     layout.prop(settings, 'show_output', text='Open Output on Export')
+    if supports_material_export(nwo):
+        row = layout.row()
+        row.enabled = settings.export_mode != 'GRANNY'
+        row.prop(settings, 'material_export')
     if show_scope:
         layout.prop(nwo, 'workflow_export_scope_expanded', text='Export Scope',
                     icon='TRIA_DOWN' if nwo.workflow_export_scope_expanded else 'TRIA_RIGHT', emboss=False)

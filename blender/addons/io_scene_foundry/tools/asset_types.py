@@ -196,6 +196,13 @@ class NWO_MT_AssetType(bpy.types.Menu):
                                     **icon_args)
             props.asset_type = asset.internal_name
 
+def supports_material_export(scene):
+    return (scene.asset_type in {'model', 'multi_model', 'scenario', 'prefab', 'multi_prefab',
+                                 'sky', 'particle_model', 'decorator_set', 'animation'}
+            and not is_camera_animation_graph(scene)
+            and not (scene.asset_type == 'animation' and scene.is_child_asset))
+
+
 class AssetType(Enum):
     MODEL = 0
     SCENARIO = 1

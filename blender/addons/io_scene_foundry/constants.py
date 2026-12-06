@@ -26,6 +26,7 @@ POSE_CONTROL_PANEL_ITEMS = (
     ('feet', 'Feet', 'Foot roll, planting and contact controls', 'CON_LOCLIKE', 2),
     ('hands', 'Hands', 'Hand attachment, finger posing and finger follow', 'VIEW_PAN', 32),
     ('look', 'Look & Weapon', 'Head and eye tracking, look follow and weapon controls', 'VIEWZOOM', 64),
+    ('face', 'Face Animation', 'Apply facial expressions from an imported action', 'POSE_HLT', 1024),
     ('other', 'Other Controls', 'Additional rig controls', 'PROPERTIES', 256),
     ('collections', 'Bone Collections', 'Select and show bone collections', 'GROUP_BONE', 512),
 )

@@ -379,8 +379,10 @@ _sections_actions = {
     'Content Source': ('SCENARIO_CONTENT_DEBUG', 'CONTENT_RELOAD', 'CONTENT_LOCAL', 'CONTENT_CONTENT', 'CONTENT_CLEAR'),
     'AI Actions': ('IGNORE', 'ACKNOWLEDGE', 'AI_GRENADES_ON', 'AI_GRENADES_OFF', 'AI_DIALOGUE_ON', 'AI_DIALOGUE_OFF', 'AI_ERASE'),
     'HUD & View': ('HUD_ON', 'HUD_OFF', 'FIRST_PERSON', 'WIREFRAME'),
-    'Rendering': ('LIGHTS_ON', 'LIGHTS_OFF', 'RENDER_STRUCTURE', 'RENDER_INSTANCES', 'RENDER_SKY'),
-    'World Physics': ('COLLISION_RAYS', 'PHYSICS_DEBUG', 'HAVOK_STATS'),
+    'Rendering': ('LIGHTS_ON', 'LIGHTS_OFF', 'RENDER_STRUCTURE', 'RENDER_INSTANCES', 'RENDER_SKY',
+                  'RENDER_SCREEN_EFFECTS', 'SCREEN_EFFECTS_DEBUG'),
+    'World Physics': ('COLLISION_RAYS', 'COLLISION_FEATURES', 'COLLISION_HIT_FACE', 'PHYSICS_DEBUG', 'HAVOK_STATS'),
+    'Collision Filters': tuple(key for key, _, _ in remote_quick.REACH_COLLISION_FILTERS),
     'Set Dressing': remote_quick.SET_DRESSING_DIAGNOSTICS,
     'Audio': (*remote_quick.AUDIO_DIAGNOSTICS, *remote_quick.AUDIO_FILTER_ACTIONS),
     'Audio Mix': remote_quick.AUDIO_MIX_DIAGNOSTICS,
@@ -401,8 +403,9 @@ _section_descriptions = {
     'Content Source': 'Choose where the game loads scenario tags from',
     'AI Actions': 'Change how AI interacts with players',
     'HUD & View': 'Change the HUD and first-person view',
-    'Rendering': 'Show or hide lights, level geometry and sky',
+    'Rendering': 'Show or hide lights, level geometry, sky and screen effects',
     'World Physics': 'Inspect physics and collision in the level',
+    'Collision Filters': 'Choose what the collision query debugger tests',
     'Set Dressing': 'Inspect decorator bounds and control set dressing visibility',
     'Audio': 'Inspect acoustic sectors, active sounds, listeners and reverb',
     'Audio Mix': 'Inspect speaker levels, sound channel usage and mixing in the running editor',
@@ -417,6 +420,7 @@ _section_descriptions = {
     'Perception & Targets': 'Inspect AI sight, hearing and targets',
     'Combat & Firing': 'Show firing positions, aiming and combat ranges',
     'Navigation & Hints': 'Show AI navigation sectors, links and hints',
+    'Pathfinding Errors': 'Inspect sector geometry errors and suspect links',
     'Mission AI': 'Inspect squad patrols, formations and Thespian performances',
 }
 _section_labels = {
@@ -654,7 +658,8 @@ def draw_display(layout, context, session, busy):
     controls = _controls(layout, session, busy)
     game = _game(session)
     _action(controls, game, 'DEBUGGING')
-    _sections(controls, game, ('HUD & View', 'Rendering', 'World Physics', 'Set Dressing', 'Audio', 'Audio Mix'))
+    _sections(controls, game, ('HUD & View', 'Rendering', 'World Physics', 'Collision Filters',
+                              'Set Dressing', 'Audio', 'Audio Mix'))
     box = controls.box()
     box.label(text='Scenario Geometry')
     box = box.column(align=True)

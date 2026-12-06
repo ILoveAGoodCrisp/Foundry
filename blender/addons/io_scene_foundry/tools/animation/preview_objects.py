@@ -657,7 +657,7 @@ def load_weapon(context, armature, path, *, temporary=True, load_materials=True,
 
 
 def _sync_weapon_draw_frame(graph_path, animation_name, start, end, animation):
-    from .preview import _tag_project
+    from .preview import _tag_project, preview_clip_sources
 
     event_type = 'tertiary keyframe'
     if animation is not None:
@@ -666,7 +666,9 @@ def _sync_weapon_draw_frame(graph_path, animation_name, start, end, animation):
                     and start <= event.frame_frame <= end]
         if authored:
             return min(authored)
-    with _tag_project(graph_path), read_only_tags(), AnimationGraphTag(path=graph_path) as graph:
+    source = preview_clip_sources(graph_path)[0].get(animation_name_key(animation_name))
+    path = source.path if source is not None else graph_path
+    with _tag_project(path), read_only_tags(), AnimationGraphTag(path=path) as graph:
         offsets = graph.frame_event_offsets(animation_name, event_type)
     if animation is not None:
         offsets = (utils.blender_frame(offset) for offset in offsets)

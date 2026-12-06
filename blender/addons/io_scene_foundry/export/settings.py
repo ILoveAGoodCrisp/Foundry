@@ -4,7 +4,7 @@ from bpy.types import UILayout
 
 from .. import utils
 from ..game_capabilities import CORINTH_GAMES
-from ..tools.asset_types import is_camera_animation_graph
+from ..tools.asset_types import is_camera_animation_graph, supports_material_export
 
 
 def _setting(owner, name, label=None):
@@ -87,6 +87,8 @@ def print_export_settings(scene, settings, *, legacy, for_cache_build):
     if not camera_tracks:
         show('export_mode')
         show('event_level')
+    if supports_material_export(scene) and settings.export_mode != 'GRANNY':
+        show('material_export')
     if scenario or (corinth and render):
         if utils.supports_game_feature('lighting_info', game):
             show('update_lighting_info')

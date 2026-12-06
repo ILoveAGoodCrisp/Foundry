@@ -1,4 +1,7 @@
 """Launch one scenario, wait for rendered frames, then hand it to Game View."""
+from __future__ import annotations
+
+from dataclasses import dataclass
 from pathlib import Path
 import time
 
@@ -10,6 +13,49 @@ from .game_view_loading import LoadingScreen
 
 _pending=None
 _owners = {}
+_sapien_recovery = None
+
+
+@dataclass(frozen=True)
+class SapienRecovery:
+    window: bpy.types.Window
+    scene_uid: int
+    project: str
+    scenario: Path
+    area: bpy.types.Area
+
+
+def clear_recovery():
+    global _sapien_recovery
+    _sapien_recovery = None
+
+
+def remember_sapien(view, filepath=None):
+    global _sapien_recovery
+    controller = getattr(view, 'sapien_sync', None)
+    if not (features.REACH_SAPIEN_LIVE_VIEW and controller and getattr(view.session, 'live_view', False)
+            and owns_scene(view.window, view.scene_uid)):
+        return
+    scenario = Path(filepath) if filepath is not None else controller.root / controller.source
+    _sapien_recovery = SapienRecovery(view.window, view.scene_uid, view.session.project_path,
+                                      scenario.resolve(), view.area)
+    if not bpy.app.timers.is_registered(check_hosts):
+        bpy.app.timers.register(check_hosts, first_interval=.25)
+    return _sapien_recovery
+
+
+def recovery_for(context):
+    request = _sapien_recovery
+    if not features.REACH_SAPIEN_LIVE_VIEW or request is None:
+        return None
+    if not owns_scene(request.window, request.scene_uid):
+        clear_recovery()
+        return None
+    if context.window != request.window or context.scene.session_uid != request.scene_uid:
+        return None
+    project = utils.get_project()
+    if project and project.game == 'reach' and reach_remote._project_key(project.project_path) == request.project:
+        return request
 
 
 class Settings:
@@ -46,8 +92,15 @@ def owns_scene(window, scene_uid):
 def check_hosts():
     """A stopped viewport can still have a hidden preview ready to resume."""
     from . import game_view
+    request = _sapien_recovery
+    if request is not None and not owns_scene(request.window, request.scene_uid):
+        clear_recovery()
     for session, window, scene_uid in tuple(_owners.values()):
         state = session.info().state
+        if (state in {'exited', 'closed', 'error'} and game_view._live is not None
+                and game_view._live.session is session and owns_scene(window, scene_uid)):
+            game_view.host_ended(game_view._live)
+            continue
         if state == 'exited':
             _owners.pop(session.pid, None)
             continue
@@ -66,7 +119,7 @@ def check_hosts():
         else:
             notice = release_host(session)
         game_view._status = f'{message} • {notice}' if notice else message
-    return .25 if _owners else None
+    return .25 if _owners or _sapien_recovery is not None else None
 
 
 def release_hosts():
@@ -186,12 +239,55 @@ def restart_sapien(context, view, filepath):
     remote_quick.scenario_tag(utils.get_tags_path(), str(filepath))
     window, area, region, session = view.window, view.area, view.region, view.session
     _replaceable_host_handle(session)
+    remember_sapien(view, filepath)
     game_view.stop('Reloading Sapien…')
     close_owned_host(session)
     with context.temp_override(window=window, area=area, region=region):
         result = bpy.ops.nwo.game_view_launch(filepath=str(filepath), host='SAPIEN', reload_scene=True)
     if result != {'RUNNING_MODAL'}:
         raise RuntimeError('Sapien Live View could not restart')
+    return _pending.session
+
+
+def reset_sapien_preview(context, session):
+    """Reset an owned, hidden authoring preview and reattach its Blender drafts."""
+    from . import game_view, haloscript_scripts
+
+    view = game_view._live
+    controller = getattr(view, 'sapien_sync', None)
+    if (not controller or controller.closed or view.session is not session or view.window != context.window
+            or view.scene != context.scene or view.suspended or not view.editing_scenario()
+            or not _can_discard_host(session)):
+        return False
+    from ..game.scenario_sync_state import model_context
+
+    if model_context(session) != view.map:
+        return False
+    path = controller.root / controller.source
+    if haloscript_scripts.has_unsaved_live_output(context, path, session):
+        return False
+    restart_sapien(context, view, path)
+    return True
+
+
+def resume_sapien(context, request):
+    from .scenario import workspaces
+
+    remote_quick.scenario_tag(utils.get_tags_path(), str(request.scenario))
+    screen = request.window.screen
+    area = request.area
+    try:
+        present = area in screen.areas[:] and area.type == 'VIEW_3D'
+    except ReferenceError:
+        present = False
+    if not present:
+        area = workspaces.main_view(screen)
+    if area is None or not (region := next((r for r in area.regions if r.type == 'WINDOW'), None)):
+        raise ValueError('Open a 3D Viewport in the scenario scene before resuming Sapien.')
+    with context.temp_override(window=request.window, area=area, region=region):
+        result = bpy.ops.nwo.game_view_launch(filepath=str(request.scenario), host='SAPIEN', reload_scene=True)
+    if result != {'RUNNING_MODAL'}:
+        raise RuntimeError('Sapien Live View could not resume.')
     return _pending.session
 
 
@@ -337,6 +433,7 @@ class NWO_OT_GameViewLaunch(bpy.types.Operator):
         self.startup_future = None
         self.scripts_connection = None
         self.prepared=None
+        self.recovering = False
         if self.host == 'SAPIEN' and not features.REACH_SAPIEN_LIVE_VIEW:
             self.report({'WARNING'}, 'Reach Sapien Live View is temporarily disabled.')
             return {'CANCELLED'}
@@ -371,6 +468,8 @@ class NWO_OT_GameViewLaunch(bpy.types.Operator):
             self.source=source
             self.expected=source.replace('\\','/').removesuffix('.scenario').casefold()
             filepath=str(Path(tags_root)/source)
+            request = recovery_for(context) if self.sapien and self.reload_scene else None
+            self.recovering = request is not None and request.scenario == Path(filepath).resolve()
             settings=Settings(utils.get_launcher_props(),gameplay_preview=not editing)
             self.run_game_scripts=settings.run_game_scripts
             self.difficulty = settings.difficulty
@@ -435,7 +534,8 @@ class NWO_OT_GameViewLaunch(bpy.types.Operator):
                 if notice: game_view._status += f' • {notice}'
                 return {'CANCELLED'}
             if event.type in {'ESC','RIGHTMOUSE'}:
-                self.finish();game_view._status=f'Game View launch cancelled; {self.host_label} will stay open';return {'CANCELLED'}
+                cancel_launch(self)
+                return {'CANCELLED'}
             if event.type!='TIMER':return {'PASS_THROUGH'}
             project=utils.get_project()
             if (project is None or (reach_remote._project_key(project.project_path),project.game)!=self.project
@@ -505,6 +605,7 @@ class NWO_OT_GameViewLaunch(bpy.types.Operator):
                     self.report({'INFO'},self.prepared.message)
                     if game_view._live is not None:game_view._live.message=self.prepared.message
             self.finish(transfer=True)
+            clear_recovery()
             return {'FINISHED'}
         except Exception as exc:
             if game_view._live is not None and game_view._live.session is self.session:game_view.stop(str(exc))
@@ -526,7 +627,7 @@ class NWO_OT_GameViewLaunch(bpy.types.Operator):
                 self.timer = None
         finally:
             if not transfer and getattr(self,'session',None):
-                if close_host:
+                if close_host or self.recovering:
                     notice = release_host(self.session)
                 else:
                     guard=getattr(self.session.process,'_game_view_visibility',None)
@@ -536,16 +637,28 @@ class NWO_OT_GameViewLaunch(bpy.types.Operator):
     def cancel(self,context):self.finish()
 
 
+def cancel_launch(job):
+    from . import game_view
+    notice = job.finish()
+    game_view._status = ('Sapien restart cancelled' if job.recovering else
+                         f'Game View launch cancelled; {job.host_label} will stay open')
+    if notice:
+        game_view._status += f' • {notice}'
+
+
 class NWO_OT_GameViewLaunchCancel(bpy.types.Operator):
     bl_idname='nwo.game_view_launch_cancel'
     bl_label='Cancel Launch'
     bl_description='Cancel opening Game View and reveal the launched engine without closing it'
     @classmethod
     def poll(cls,context):return _pending is not None
+
+    @classmethod
+    def description(cls, context, properties):
+        return 'Cancel the Sapien restart' if _pending and _pending.recovering else cls.bl_description
+
     def execute(self,context):
-        from . import game_view
-        cancel_pending()
-        game_view._status='Game View launch cancelled; the engine will stay open'
+        cancel_launch(_pending)
         return {'FINISHED'}
 
 
@@ -559,15 +672,24 @@ class NWO_OT_GameViewRestartSapien(bpy.types.Operator):
         from . import game_view
         view = game_view._live
         controller = getattr(view, 'sapien_sync', None)
-        return bool(features.REACH_SAPIEN_LIVE_VIEW and controller and not controller.closed
-                    and context.window == view.window and context.scene == view.scene)
+        if not features.REACH_SAPIEN_LIVE_VIEW or _pending is not None:
+            return False
+        if view is None:
+            return recovery_for(context) is not None
+        return bool(controller and not controller.closed and context.window == view.window and context.scene == view.scene)
 
     def execute(self, context):
         from . import game_view
         view = game_view._live
-        controller = view.sapien_sync
         try:
-            restart_sapien(context, view, controller.root / controller.source)
+            if view is None:
+                request = recovery_for(context)
+                if request is None:
+                    raise ValueError('This window no longer owns the Sapien recovery.')
+                resume_sapien(context, request)
+            else:
+                controller = view.sapien_sync
+                restart_sapien(context, view, controller.root / controller.source)
         except (OSError, RuntimeError, ValueError) as exc:
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}

@@ -71,6 +71,18 @@ class Sampler(Base):
         if self.sync_cancel is not None:
             self.sync_cancel.set()
 
+    def begin_stroke(self):
+        # The shared Sapien worker also serves the brush's surface queries.
+        # Retire an unfinished build before its next guarded native call.
+        self.cancel_sync()
+        if self.rebuild_edit is None:
+            self.cancel_rebuild()
+
+    def painting(self):
+        from .scenario.decorator_brush import stroke_in_progress
+
+        return stroke_in_progress(self.controller.view)
+
     def sync_superseded(self):
         # Resample even if the latest draft equals the cancelled request.
         self.sent = None
@@ -79,7 +91,7 @@ class Sampler(Base):
     def can_rebuild(self):
         controller = self.controller
         entry = controller.readiness.features.get('decorators')
-        return (self.rebuild_cancel is None and self.sent is not None and self.sent.after.present
+        return (self.rebuild_cancel is None and self.sent is not None and self.sent.after.present and not self.painting()
                 and not self.dirty and not self.error and not controller.authoring_busy
                 and not getattr(controller.session, 'script_compile_busy', False)
                 and entry is not None and entry.phase == Phase.APPLIED
@@ -95,7 +107,7 @@ class Sampler(Base):
             self.rebuild_cancel.set()
 
     def submit_rebuild(self):
-        if self.rebuild_edit is None:
+        if self.rebuild_edit is None or self.painting():
             return False
         controller = self.controller
         cancelled, edit = self.rebuild_cancel, self.rebuild_edit
@@ -133,7 +145,7 @@ class Sampler(Base):
 
     def watch(self):
         held = getattr(self.controller.state.get('decorators'), 'held_resource', False)
-        return not held and (not self.error or getattr(self.error,'retry_after_streaming',False)) and super().watch()
+        return not held and not self.painting() and (not self.error or getattr(self.error,'retry_after_streaming',False)) and super().watch()
 
     def tick(self,context):
         from .scenario import decorators as ui
@@ -155,10 +167,8 @@ class Sampler(Base):
         now = time.monotonic()
         if now < self.due:
             return
-        if self.queued_strokes:
-            from .scenario.decorator_brush import stroke_in_progress
-            if now < self.brush_due or stroke_in_progress(c.view):
-                return
+        if self.painting() or (self.queued_strokes and now < self.brush_due):
+            return
         if context.window and any(op.bl_idname.startswith('TRANSFORM_OT_') or op.bl_idname=='NWO_OT_duplicate_scenario_decorator_move' for op in context.window.modal_operators):return
         self.queued_strokes = 0
         self.dirty=False;self.sampling=True

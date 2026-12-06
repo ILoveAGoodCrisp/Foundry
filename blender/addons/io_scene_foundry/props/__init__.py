@@ -13,6 +13,7 @@ classes = [
     mesh.NWO_FaceProperties_ListItems,
     mesh.NWO_MeshPropertiesGroup,
     material.NWO_MaterialPropertiesGroup,
+    object.NWO_FaceAnimationSettings,
     object.NWO_MarkerPermutationItems,
     object.NWO_ActorItems,
     object.NWO_ActorAttachmentItems,

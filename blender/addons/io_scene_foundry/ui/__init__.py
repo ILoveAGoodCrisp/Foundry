@@ -140,6 +140,7 @@ classes = [
     animation.NWO_OT_SingleRemoveAnimationEventData,
     animation.NWO_UL_AnimProps_Events,
     animation.NWO_OT_DeleteAnimation,
+    animation.NWO_OT_MoveAnimation,
     animation.NWO_OT_UnlinkAnimation,
     animation.NWO_OT_AnimationLinkToGR2,
     animation.NWO_OT_SelectExternalAnimationPath,

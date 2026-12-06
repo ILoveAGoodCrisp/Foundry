@@ -1,4 +1,5 @@
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from functools import lru_cache
 from math import ceil
 from pathlib import Path
@@ -67,7 +68,40 @@ def _sibling_render_model(graph):
     return next((str(model) for ext in extensions if (model := graph.with_suffix(ext)).is_file()), '')
 
 
-def resolve_preview_graph(armature, graph_path='', *, allow_missing=False):
+def _original_preview_graph(armature, errors):
+    missing = None
+    for source in dict.fromkeys((armature.get('foundry_source_object_tag', ''), armature.nwo.cinematic_object)):
+        if not source.strip():
+            continue
+        try:
+            path = _tag_file(source)
+            if path.is_file():
+                graph, render = _object_graph(path)
+                if graph is not None:
+                    if graph.is_file():
+                        return graph, render
+                    missing = missing or (graph, render)
+        except TAG_ERRORS as exc:
+            errors.append(str(exc))
+
+    if source := armature.nwo.node_order_source:
+        try:
+            render = _tag_file(source)
+            with _tag_project(render) as game, read_only_tags():
+                graph = render.with_suffix('.model_animations' if game == 'halo1' else '.model_animation_graph')
+                model = render.with_suffix('.model')
+                if game != 'halo1' and model.is_file():
+                    path, _ = _model_graph(model, utils.get_tags_path(), game)
+                    if path is not None and path.is_file():
+                        return path, str(render)
+                if graph.is_file():
+                    return graph, str(render)
+        except TAG_ERRORS as exc:
+            errors.append(str(exc))
+    return missing
+
+
+def resolve_preview_graph(armature, graph_path='', *, allow_missing=False, prefer_original=False):
     """Return the graph and its render model for skeleton defaults."""
     if graph_path.strip():
         graph = _tag_file(graph_path)
@@ -79,6 +113,11 @@ def resolve_preview_graph(armature, graph_path='', *, allow_missing=False):
 
     errors = []
     fallback = None
+    if prefer_original and (original := _original_preview_graph(armature, errors)):
+        if original[0].is_file():
+            return original
+        fallback = original
+
     root = utils.get_tags_path()
     if root and utils.valid_nwo_asset():
         asset = Path(utils.get_asset_path())
@@ -103,19 +142,10 @@ def resolve_preview_graph(armature, graph_path='', *, allow_missing=False):
     if allow_missing and fallback is not None:
         return fallback
 
-    for source in dict.fromkeys((armature.get('foundry_source_object_tag', ''), armature.nwo.cinematic_object)):
-        if not source.strip():
-            continue
-        try:
-            path = _tag_file(source)
-            if path.is_file():
-                graph, render = _object_graph(path)
-                if graph is not None:
-                    if graph.is_file():
-                        return graph, render
-                    fallback = fallback or (graph, render)
-        except TAG_ERRORS as exc:
-            errors.append(str(exc))
+    if not prefer_original and (original := _original_preview_graph(armature, errors)):
+        if original[0].is_file():
+            return original
+        fallback = fallback or original
     if allow_missing and fallback is not None:
         return fallback
     if errors:
@@ -123,18 +153,49 @@ def resolve_preview_graph(armature, graph_path='', *, allow_missing=False):
     raise ValueError('No animation graph found for the asset or armature. Enter an Animation Graph path.')
 
 
-@lru_cache(maxsize=8)
+@dataclass(frozen=True)
+class PreviewClipSource:
+    path: Path
+    name: str
+    animation_type: AnimationType
+
+
+@lru_cache(maxsize=24)
 def _read_preview_graph(path, _mtime_ns, _size):
     with _tag_project(path), read_only_tags(), AnimationTag(path=path) as graph:
-        clips = {clip.name.tag_name.replace(':', ' '): clip.animation_type
-                 for clip in graph.get_animations() if clip.has_preview_frames and clip.name.tag_name}
-        has_ik = graph.has_preview_ik()
-    return dict(sorted(clips.items(), key=lambda item: item[0].casefold())), has_ik
+        clips = tuple(PreviewClipSource(path, clip.name.tag_name.replace(':', ' '), clip.animation_type)
+                      for clip in graph.get_animations() if clip.has_preview_frames and clip.name.tag_name)
+        parent = graph.parent_graph()
+        return clips, graph.has_preview_ik(), Path(parent.Filename) if parent else None
+
+
+def preview_clip_sources(path):
+    """Index playable clips by name, keeping the closest graph's definition."""
+    clips = {}
+    has_ik = False
+    seen = set()
+    while path is not None:
+        path = Path(path).resolve()
+        if path in seen:
+            break
+        try:
+            stat = path.stat()
+            local, local_ik, parent = _read_preview_graph(path, stat.st_mtime_ns, stat.st_size)
+        except TAG_ERRORS:
+            if not seen:
+                raise
+            break
+        seen.add(path)
+        for clip in local:
+            clips.setdefault(animation_name_key(clip.name), clip)
+        has_ik |= local_ik
+        path = parent
+    return clips, has_ik
 
 
 def _preview_graph_info(path):
-    stat = path.stat()
-    return _read_preview_graph(path, stat.st_mtime_ns, stat.st_size)
+    clips, has_ik = preview_clip_sources(path)
+    return {clip.name: clip.animation_type for _, clip in sorted(clips.items())}, has_ik
 
 
 def _search_armature(properties, context):
@@ -224,17 +285,36 @@ def _load_preview(context, armature, graph_path, render_model, animation_name, *
     from ..rigging.create_rig import armature_has_control_rig, bake_imported_actions_to_control_rig
 
     ignore_final_frame = update_timeline and utils.get_prefs().ignore_final_frame
+    graph_path = Path(graph_path).resolve()
+    clips, _ = preview_clip_sources(graph_path)
+    source = clips.get(animation_name_key(animation_name))
+    if source is None:
+        raise ValueError(f'Choose an animation from the graph or its parents: {animation_name}')
+    base = None
+    if base_animation_name.strip() and source.animation_type in (AnimationType.OVERLAY, AnimationType.REPLACEMENT):
+        base = clips.get(animation_name_key(base_animation_name))
+        if base is None or base.animation_type not in (AnimationType.NONE, AnimationType.BASE):
+            raise ValueError(f'Choose a base animation for the preview: {base_animation_name}')
+
     sync = None
-    with _tag_project(graph_path) as game, read_only_tags(), AnimationTag(path=graph_path) as graph:
+    with _tag_project(graph_path) as game, read_only_tags(), ExitStack() as stack:
+        graph = stack.enter_context(AnimationTag(path=source.path))
         if read_sync_action and game in REACH_PLUS_GAMES:
             try:
-                sync = preview_objects.find_sync_action(graph, animation_name)
+                if source.path != graph_path:
+                    with AnimationGraphTag(path=graph_path) as root:
+                        sync = preview_objects.find_sync_action(root, animation_name)
+                if sync is None:
+                    sync = preview_objects.find_sync_action(graph, animation_name)
             except TAG_ERRORS as exc:
                 utils.print_warning(f'Could not read sync actions in {graph_path.name}: {exc}')
+        base_graph = (stack.enter_context(AnimationTag(path=base.path))
+                      if base is not None and base.path != source.path else None)
         result = graph.to_blender(
             render_model, armature, '', metadata=graph.import_metadata(),
             scale_animations_to_skeleton=root_translation_scale_only,
-            preview_name=animation_name, preview_base_name=base_animation_name,
+            preview_name=source.name, preview_base_name=base.name if base is not None else '',
+            preview_base_graph=base_graph,
             preview_skip_final_base_frame=ignore_final_frame, no_root_movement=no_root_movement,
             preview_bake_replacement_corrections=bake_replacement_corrections,
             preview_apply_object_space_offsets=apply_object_space_offsets,
@@ -279,11 +359,11 @@ def _load_preview(context, armature, graph_path, render_model, animation_name, *
 
 class PreviewOptions:
     animation_name: bpy.props.StringProperty(
-        name='Animation', description='Search for an animation in the resolved graph',
+        name='Animation', description='Search the animation graph and its parents',
         search=_animation_name_search, search_options={'SUGGESTION'}, options={'SKIP_SAVE'},
     )
     base_animation_name: bpy.props.StringProperty(
-        name='Base Animation', description='Optional base animation from this graph to play underneath the selected clip',
+        name='Base Animation', description='Optional base animation from the graph or its parents to play under the selected clip',
         search=_base_animation_name_search, search_options={'SUGGESTION'}, options={'SKIP_SAVE'},
     )
     graph_path: bpy.props.StringProperty(
@@ -671,8 +751,12 @@ def animation_panel_companions(context):
         sync = bool({'sync_action', 'sync_actions'}.intersection(name.split(':')))
         if not sync and graph is not None:
             try:
-                stat = graph.stat()
-                sync = name in _sync_action_clips(graph, stat.st_mtime_ns, stat.st_size)
+                clip = preview_clip_sources(graph)[0].get(name)
+                for path in dict.fromkeys((graph, clip.path if clip is not None else graph)):
+                    stat = path.stat()
+                    if name in _sync_action_clips(path, stat.st_mtime_ns, stat.st_size):
+                        sync = True
+                        break
             except TAG_ERRORS:
                 pass
     return vehicle, sync

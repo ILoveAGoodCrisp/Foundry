@@ -464,6 +464,12 @@ class NWO_OT_HaloScriptQuickAction(_HaloScriptOperation, bpy.types.Operator):
                 raise RuntimeError('Wait for the tool connection and its current command')
             if getattr(self, '_invoked_session', session) is not session:
                 raise RuntimeError('The selected tool changed; choose the command again')
+            if self.action == 'RESTART' and session.protocol.game == 'reach':
+                from . import game_view_launch
+                if game_view_launch.reset_sapien_preview(context, session):
+                    context.window_manager.nwo_haloscript.result = ''
+                    self.report({'INFO'}, 'Sapien reset requested')
+                    return {'FINISHED'}
             self._capture_session = session
             self._capture_connections = session.info().connections
             self._placement = None

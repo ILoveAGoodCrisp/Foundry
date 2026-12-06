@@ -8,6 +8,7 @@ from math import degrees
 import os
 from pathlib import Path
 import random
+from subprocess import CalledProcessError
 from types import SimpleNamespace
 import xml.etree.ElementTree as ET
 import bmesh
@@ -68,14 +69,14 @@ from .export_info import AdditionalCompression, BoundarySurfaceType, ExportInfo,
 from ..props.mesh import NWO_MeshPropertiesGroup
 from ..props.object import NWO_ObjectPropertiesGroup
 from ..auto_bsp import AutoBSPAssigner
-from .virtual_geometry import AnimatedBone, VectorEvent, VirtualAnimation, VirtualNode, VirtualScene
+from .virtual_geometry import AnimatedBone, VectorEvent, VirtualAnimation, VirtualNode, VirtualScene, is_rendered
 from ..granny import Granny
 from ..granny_export import (ExportBackend, ExportDataError, backend_for_export, backend_for_scene,
     build_export_file, write_minimal_file, write_rust_file)
-from .. import utils
+from .. import foundry_output, utils
 from ..coordinate_system import CoordinateSystem
 from ..constants import GENERAL_OBJECTS, IK_INFLUENCE_ROUNDING_TOLERANCE, VALID_MESHES, VALID_OBJECTS, WATER_SURFACE_FACE_PROPS, WU_SCALAR, face_prop_game_supported
-from ..tools.asset_types import AssetType
+from ..tools.asset_types import AssetType, supports_material_export
 
 MAXIMUM_CINEMATIC_SHOTS = 64
 MAXIMUM_CINEMATIC_SCENES = 32
@@ -161,6 +162,7 @@ class ExportScene:
         
         self.is_model = self.asset_type in {AssetType.MODEL, AssetType.SKY, AssetType.ANIMATION, AssetType.MULTI_MODEL}
         self.export_tag_types = self._get_export_tag_types()
+        self.created_material_shader_paths = set()
         
         self.pre_title_printed = False
         self.post_title_printed = False
@@ -2155,6 +2157,67 @@ class ExportScene:
                 armature.pose_position = pose
             if meshes:
                 self.context.view_layer.update()
+
+    def export_materials(self):
+        mode = self.export_settings.material_export
+        if (mode == 'NONE' or self.export_settings.export_mode == 'GRANNY'
+                or not supports_material_export(self.scene_settings)
+                or not self.export_tag_types.intersection({'render', 'structure', 'shared'})):
+            return
+
+        from ..tools.shader_builder import build_shader, shader_build_target
+
+        folder = Path(self.asset_path_relative, 'materials' if self.corinth else 'shaders')
+        materials = set()
+        for ob, (props, region, permutation, _) in self.ob_halo_data.items():
+            if (ob.type not in VALID_MESHES or not is_rendered(props) or 'material_override' in props
+                    or (self.limit_perms_to_selection and permutation not in self.selected_permutations)
+                    or (self.limit_bsps_to_selection and region not in self.selected_bsps)):
+                continue
+            source = ob.eval_ob if ob.eval_ob is not None else ob
+            materials.update(slot.material.original for slot in source.material_slots if slot.material is not None)
+
+        if self.corinth and self.asset_type in {AssetType.MODEL, AssetType.SKY}:
+            for perm in self.scene_settings.permutations_table:
+                if self.limit_perms_to_selection and perm.name not in self.selected_permutations:
+                    continue
+                for clone in perm.clones:
+                    if clone.enabled:
+                        for override in clone.material_overrides:
+                            if override.enabled and override.source_material and override.destination_material:
+                                materials.update((override.source_material, override.destination_material))
+
+        written = set()
+        for material in sorted(materials, key=lambda mat: mat.name_full):
+            if material.library is not None or not material.nwo.RenderMaterial or not utils.get_shader_name(material):
+                continue
+            foundry_output._raise_if_cancel_requested()
+            try:
+                target = shader_build_target(material, self.corinth, self.project_game, folder, True,
+                                             preserve_tag_type=True)
+                path = (self.tags_dir / target[0]).resolve()
+                exists = path.is_file()
+                if path in written or (exists and mode == 'CREATE_ONLY'):
+                    # An unassigned material can already have a tag at its default destination.
+                    relative = utils.clean_tag_path(str(target[0]))
+                    if material.nwo.shader_path != relative:
+                        material.nwo.prev_shader_path = relative
+                        material.nwo.shader_path = relative
+                    continue
+                result = build_shader(material, self.corinth, linked_to_blender=True, target=target)
+                if result == {'FINISHED'}:
+                    written.add(path)
+                    if not exists:
+                        self.created_material_shader_paths.add(path)
+                    action = 'Updated' if exists else 'Created'
+                    print(f'--- {action} {material.nwo.shader_path}')
+            except (RuntimeError, ValueError, OSError, CalledProcessError) as error:
+                utils.print_warning(f'Skipping material {material.name}: {error}')
+
+    def can_update_material_shader(self, path):
+        mode = self.export_settings.material_export
+        return mode == 'ALWAYS_UPDATE' or (
+            mode == 'CREATE_ONLY' and (self.tags_dir / path).resolve() in self.created_material_shader_paths)
 
     def create_virtual_tree(self):
         '''Creates a tree of object relations'''

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 from math import sqrt
 
@@ -276,48 +277,60 @@ def _preview_ik_gates(clip, flags, game, *, force_weapon=False):
 
 def _graph_grips(graph_path, name, base_name, armature, weapon, usages, animation, mode_target=None):
     from ..importer import _armature_attachment_markers, _attachment_markers
-    from .preview import _tag_project
+    from .preview import _tag_project, preview_clip_sources
 
+    resolved, _ = preview_clip_sources(graph_path)
+    source = resolved.get(animation_name_key(name))
+    if source is None:
+        return None, None, False, {}, {}
     sources = {name.casefold(): marker for name, marker in _armature_attachment_markers(armature).items()}
     targets = ({name.casefold(): marker for name, marker in _armature_attachment_markers(weapon).items()}
                if weapon is not None else {})
     mode_targets = ({name.casefold(): marker for name, marker in _attachment_markers(mode_target.children_recursive).items()}
                     if mode_target is not None else {})
-    with _tag_project(graph_path), read_only_tags(), AnimationTag(path=graph_path) as graph:
+    with _tag_project(graph_path), read_only_tags(), ExitStack() as stack:
+        graph = stack.enter_context(AnimationTag(path=source.path))
         clips = graph.get_animations()
-        clip = next((clip for clip in clips if animation_name_key(clip.name.tag_name) == animation_name_key(name)), None)
-        if clip is None or not clip.has_preview_frames:
-            return None, None, False, {}, {}
+        clip = graph._preview_clip(clips, source.name)
         settings = graph.animation_import_settings()
         flags = animation if animation is not None else settings[clip.name.tag_name]
         if flags.disable_ik_chains:
             return None, None, False, {}, {}
-        chains = {definition.name: (definition, chain) for definition in graph.ik_chains()
-                  if (chain := _chain(armature, definition))}
+        def graph_chains(owner):
+            return {definition.name: (definition, chain) for definition in owner.ik_chains()
+                    if (chain := _chain(armature, definition))}
+
+        chains = graph_chains(graph)
         allow_weapon = not flags.disable_weapon_ik
         allow_grip, allow_mode = _preview_ik_gates(clip, flags, graph.game)
         if clip.animation_type not in (AnimationType.OVERLAY, AnimationType.REPLACEMENT):
             base_name = ''
-        base = next((base for base in clips if base_name and base.has_preview_frames
-                     and base.animation_type in (AnimationType.BASE, AnimationType.NONE)
-                     and animation_name_key(base.name.tag_name) == animation_name_key(base_name)), None)
-        if base is not None:
-            base_flags = settings[base.name.tag_name]
+        base = None
+        base_graph = graph
+        base_source = resolved.get(animation_name_key(base_name)) if base_name else None
+        if base_source is not None and base_source.animation_type in (AnimationType.BASE, AnimationType.NONE):
+            if base_source.path != source.path:
+                base_graph = stack.enter_context(AnimationTag(path=base_source.path))
+            base = base_graph._preview_clip(clips if base_graph is graph else base_graph.get_animations(),
+                                           base_source.name)
+            base_settings = settings if base_graph is graph else base_graph.animation_import_settings()
+            base_flags = base_settings[base.name.tag_name]
             base_grip, base_mode = _preview_ik_gates(base, base_flags, graph.game, force_weapon=flags.force_weapon_ik_on)
             allow_grip &= base_grip
             if graph.game == 'halo2':
                 allow_mode &= base_mode
             allow_weapon &= not base_flags.disable_weapon_ik
 
-        def grips_for(clip, clip_flags, *, inherit=False):
-            return _clip_grips(graph, clip, clip_flags, armature, chains, targets, sources, mode_targets, usages,
+        def grips_for(clip, clip_flags, owner=graph, *, inherit=False):
+            return _clip_grips(owner, clip, clip_flags, armature, chains if owner is graph else graph_chains(owner),
+                               targets, sources, mode_targets, usages,
                                allow_weapon=allow_weapon and (allow_grip or not inherit), allow_mode=allow_mode,
                                allow_weapon_grip=allow_grip)
 
         # Explicit weapon IK events are authored for their own clip. The state
         # gate suppresses automatic grips and inherited weapon IK during reload.
         grips = grips_for(clip, flags)
-        base_grips = {} if base is None else grips_for(base, base_flags, inherit=True)
+        base_grips = {} if base is None else grips_for(base, base_flags, base_graph, inherit=True)
         if any(grip.overlay_delta for grip in grips.values()):
             reference_grips = base_grips
             if base is None:

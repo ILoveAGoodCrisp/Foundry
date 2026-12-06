@@ -1124,11 +1124,17 @@ class NWO_HaloExportPropertiesGroup(bpy.types.PropertyGroup):
         options=set(),
     )
     
-    # build_missing_shaders: bpy.props.BoolProperty(
-    #     name="Build Missing Shader Tags on Export",
-    #     description="Builds shader/material tags (if the blender material has shader nodes) for materials without a shader/material tag path assigned",
-    #     default=True,
-    # )
+    material_export: bpy.props.EnumProperty(
+        name="Material Export",
+        description="Control how Blender materials are written to shader or material tags during asset export",
+        items=[
+            ('NONE', 'None', 'Skip exporting Blender materials'),
+            ('CREATE_ONLY', 'Create Only', 'Create missing shader or material tags'),
+            ('ALWAYS_UPDATE', 'Always Update', 'Create missing tags and update existing tags from Blender materials'),
+        ],
+        default='CREATE_ONLY',
+        options=set(),
+    )
     
     debug_composites: bpy.props.BoolProperty(
         name="Debug Composites",

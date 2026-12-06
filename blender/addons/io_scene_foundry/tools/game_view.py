@@ -1,6 +1,6 @@
 """Experimental viewport backed by an independently running TagTest."""
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import bpy
@@ -24,6 +24,7 @@ ENGINE = 'FOUNDRY_GAME_VIEW'
 SUPPORTED_GAMES = frozenset(profile[0] for profile in game_view_depth.PROFILES.values())
 GAME_NAMES = {'halo1': 'Halo 1', 'halo2': 'Halo 2', 'halo3': 'Halo 3', 'halo3odst': 'ODST', 'reach': 'Reach', 'halo4': 'Halo 4', 'halo2a': 'H2AMP'}
 _live = None
+_save_view = None
 _status = ''
 _draw_error = ''
 DEPTH_SUPPORTED = 'bl_write_viewport_depth' in bpy.types.RenderEngine.bl_rna.properties
@@ -1278,6 +1279,35 @@ def refresh_node_pose_preview(context):
             view.update_node_pose_preview(context)
 
 
+def host_is_ended(session, *, check_process=False):
+    states = {'exited', 'closed', 'error'}
+    if session.info().state in states:
+        return True
+    if check_process and hasattr(session.process, 'h'):
+        # Capture can observe the exit before the connection worker reports it.
+        try:
+            return not session.process.h or session.process.poll() is not None
+        except OSError:
+            return session.info().state in states
+    return False
+
+
+def host_ended(view):
+    global _status
+    from .game_view_launch import remember_sapien
+
+    if _live is not view:
+        return
+    if sapien_session(view.session) and remember_sapien(view) is not None:
+        message = 'Sapien closed. Resume Sapien to continue editing.'
+    else:
+        message = 'Live Game View stopped: the game connection closed'
+    try:
+        stop(message, close_host=True)
+    except (OSError, ReferenceError, RuntimeError, ValueError) as exc:
+        _status += f' • Could not finish closing Live View: {exc}'
+
+
 def tick():
     global _status
     view = _live
@@ -1285,6 +1315,9 @@ def tick():
     from .game_view_launch import owns_scene
     if not owns_scene(view.window, view.scene_uid):
         stop('Live Game View stopped: the window or scene changed', close_host=True)
+        return None
+    if host_is_ended(view.session):
+        host_ended(view)
         return None
     view.controller_window_active=bpy.context.window==view.window
     began=time.perf_counter()
@@ -1308,9 +1341,6 @@ def tick():
                 from . import game_view_play
                 if game_view_play.active(view):
                     game_view_play.stop(restore_camera=False)
-                if view.session.info().state in {'exited', 'closed', 'error'}:
-                    stop('Live Game View stopped: the game connection closed', close_host=True)
-                    return None
                 _status = 'Live View paused in this workspace'
                 return .1
             workspaces.prepare_view(bpy.context, view.window, area)
@@ -1331,8 +1361,10 @@ def tick():
     except Exception as exc:
         # A map reset may begin between the preflight check and an async camera
         # reply. Keep the renderer and its link intents alive through that race.
-        fatal = (view.session.info().state in {'exited', 'closed', 'error'}
-                 or view.loading_screen is not None and bool(view.loading_screen.error))
+        if host_is_ended(view.session, check_process=True):
+            host_ended(view)
+            return None
+        fatal = view.loading_screen is not None and bool(view.loading_screen.error)
         if not fatal and (isinstance(exc, (ConnectionError, TimeoutError))
                 or view.reconnect.poll(view.session) != (view.map, view.connections)):
             view.reconnect.pause('Waiting to reconnect')
@@ -1349,8 +1381,10 @@ def tick():
 
 @persistent
 def close_on_file_change(*_):
-    global _status
-    from .game_view_launch import cancel_pending, release_hosts
+    global _status, _save_view
+    from .game_view_launch import cancel_pending, clear_recovery, release_hosts
+    _save_view = None
+    clear_recovery()
     pending_notice = ''
     try:
         try:
@@ -1364,11 +1398,74 @@ def close_on_file_change(*_):
             if notice: _status += f' • {notice}'
 
 
+@dataclass(frozen=True)
+class BlendSaveView:
+    filepath: str
+    view: View
+    camera: tuple
+    shading: str
+    overlays: bool
+    pose_overlays: bool | None
+
+
 @persistent
-def close_before_save(*_):
-    from .game_view_launch import cancel_pending
+def prepare_file_save(filepath):
+    global _save_view
+    from .game_view_launch import cancel_pending, owns_scene
+    _save_view = None
     cancel_pending()
-    if _live is not None: stop('Live Game View stopped for file save')
+    view = _live
+    if view is None:
+        return
+    if view.sapien_sync is None or not owns_scene(view.window, view.scene_uid):
+        stop('Live Game View stopped for file save')
+        return
+    from . import game_view_play
+    from .scenario import decorator_brush
+    try:
+        if game_view_play.active(view):
+            game_view_play.stop(restore_camera=False)
+        decorator_brush.cancel_stroke(view)
+        view.performance().pause()
+        saved = BlendSaveView(filepath, view, viewport_camera(view.space), view.space.shading.type,
+                              view.space.overlay.show_overlays, view.node_pose_overlays)
+        # The blend stores the user's display settings and authored transforms.
+        # Keep the transport and writers available for the post-save viewport.
+        with bpy.context.temp_override(window=view.window):
+            view.sapien_sync.restore_previews(bpy.context)
+        view.restore_view()
+        _save_view = saved
+    except (OSError, ReferenceError, RuntimeError, ValueError) as exc:
+        stop(f'Live Game View stopped during file save. {exc}')
+
+
+@persistent
+def resume_after_file_save(filepath):
+    global _save_view
+    saved = _save_view
+    if saved is None or saved.filepath != filepath:
+        return
+    _save_view = None
+    view = saved.view
+    if view is not _live:
+        return
+    try:
+        view.display.apply()
+        view.scene.render.engine = ENGINE
+        restore_viewport_camera(view.space, saved.camera)
+        view.space.overlay.show_overlays = saved.overlays
+        view.space.shading.type = saved.shading
+        view.node_pose_overlays = saved.pose_overlays
+        view.started_at = view.last_frame = time.monotonic()
+        view.area.tag_redraw()
+    except (ReferenceError, RuntimeError, ValueError) as exc:
+        stop(f'Live Game View could not resume after file save. {exc}')
+
+
+@persistent
+def restore_attachment_previews(*_):
+    from .scenario.attachments import restore_loaded
+    restore_loaded(bpy.context)
 
 
 @persistent
@@ -2078,9 +2175,12 @@ def supported_session(session):
     return host_available and session.info().state == 'connected'
 
 
-def draw_button(layout, session, busy=False):
+def draw_button(layout, session, busy=False, *, context=None):
     from . import game_view_launch
-    if session is not None and not live_session(session) and _live is None and game_view_launch._pending is None:return
+    recovery = game_view_launch.recovery_for(context or bpy.context)
+    if (session is not None and not live_session(session) and _live is None
+            and game_view_launch._pending is None and recovery is None):
+        return
     row = layout.row(align=True)
     row.enabled = _live is not None or not busy and game_view_launch._pending is None
     if game_view_launch._pending is not None:
@@ -2090,6 +2190,8 @@ def draw_button(layout, session, busy=False):
         row.operator('nwo.game_view', text='Stop Live View', icon='PAUSE', depress=True)
         if game_view_launch.sapien_needs_reload(_live):
             row.operator('nwo.game_view_restart_sapien', icon='FILE_REFRESH')
+    elif recovery is not None:
+        row.operator('nwo.game_view_restart_sapien', text='Resume Sapien', icon='FILE_REFRESH')
     elif supported_session(session):
         label = 'Blender View' if gameplay_preview(session) else 'Editor View'
         row.operator('nwo.game_view', text=label, icon='VIEW3D').camera_source = 'BLENDER'
@@ -2099,16 +2201,16 @@ def draw_button(layout, session, busy=False):
 
 
 def draw_controls(layout, context, session, busy=False):
-    from . import haloscript_quick
+    from . import game_view_launch, haloscript_quick
     if not features.LIVE_VIEW:
         utilities = layout.row(align=True)
         utilities.operator('nwo.haloscript_resync_toggles', text='Re-sync', icon='FILE_REFRESH')
         haloscript_quick.draw_focus(utilities, session, busy)
         return
-    show_live = session is None or live_session(session) or _live is not None
+    show_live = session is None or live_session(session) or _live is not None or game_view_launch.recovery_for(context) is not None
     if show_live:
         launch = layout.row(align=True)
-        draw_button(launch, session, busy)
+        draw_button(launch, session, busy, context=context)
         launch.popover(panel='NWO_PT_GameViewSettings', text='', icon='PREFERENCES')
     from . import game_view_play
     if session is not None or game_view_play.active():
@@ -2241,7 +2343,8 @@ class NWO_PT_GameViewSettings(bpy.types.Panel):
         from . import haloscript
         try: session = haloscript._selected(context)
         except (OSError, ValueError): session = None
-        if _live is None:self.layout.operator('nwo.game_view_launch',icon='PLAY')
+        if _live is None:
+            draw_button(self.layout, None, context=context)
         elif getattr(_live, 'sapien_sync', None) is not None:
             self.layout.operator('nwo.game_view_restart_sapien', icon='FILE_REFRESH')
         draw_camera_controls(self.layout, context, session)
@@ -2403,7 +2506,10 @@ def register():
     RENDER_PT_format.COMPAT_ENGINES.add(ENGINE)
     bpy.types.WindowManager.nwo_game_placement = bpy.props.PointerProperty(type=game_view_placement.NWO_GamePlacementProperties)
     bpy.app.handlers.load_pre.append(close_on_file_change)
-    bpy.app.handlers.save_pre.append(close_before_save)
+    bpy.app.handlers.load_post.append(restore_attachment_previews)
+    bpy.app.handlers.save_pre.append(prepare_file_save)
+    bpy.app.handlers.save_post.append(resume_after_file_save)
+    bpy.app.handlers.save_post_fail.append(resume_after_file_save)
     bpy.app.handlers.depsgraph_update_post.append(note_transform_updates)
     for handlers in (bpy.app.handlers.undo_pre, bpy.app.handlers.redo_pre): handlers.append(before_undo)
     for handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post): handlers.append(after_undo)
@@ -2430,16 +2536,18 @@ def register():
 
 
 def unregister():
-    global _registered
+    global _registered, _save_view
     if not _registered:return
     _registered=False
+    _save_view = None
     from bl_ui.properties_output import RENDER_PT_format
     RENDER_PT_format.COMPAT_ENGINES.discard(ENGINE)
     if hasattr(bpy.types.WindowManager,'nwo_game_view_show_performance'):
         del bpy.types.WindowManager.nwo_game_view_show_performance
     from . import game_view_runtime
     game_view_runtime.unregister()
-    from .game_view_launch import cancel_pending, check_hosts, release_hosts
+    from .game_view_launch import cancel_pending, check_hosts, clear_recovery, release_hosts
+    clear_recovery()
     cancel_pending(close_host=True)
     stop(close_host=True)
     release_hosts()
@@ -2461,8 +2569,13 @@ def unregister():
         if bpy.app.timers.is_registered(timer): bpy.app.timers.unregister(timer)
     if close_on_file_change in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.remove(close_on_file_change)
-    if close_before_save in bpy.app.handlers.save_pre:
-        bpy.app.handlers.save_pre.remove(close_before_save)
+    if restore_attachment_previews in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(restore_attachment_previews)
+    if prepare_file_save in bpy.app.handlers.save_pre:
+        bpy.app.handlers.save_pre.remove(prepare_file_save)
+    for handlers in (bpy.app.handlers.save_post, bpy.app.handlers.save_post_fail):
+        if resume_after_file_save in handlers:
+            handlers.remove(resume_after_file_save)
     if note_transform_updates in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.remove(note_transform_updates)
     for handlers in (bpy.app.handlers.undo_pre, bpy.app.handlers.redo_pre):
