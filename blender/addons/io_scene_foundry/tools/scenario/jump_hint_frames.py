@@ -163,7 +163,7 @@ def draw_list(layout, context, draft):
             op.action, op.key = 'SELECT', ob[jump_hints.ROW]
 
 
-def draw(layout, ob, edit_mode):
+def draw(layout, ob, edit_mode, endpoint=None):
     attached = LOCAL in ob
     hint = sample(ob) if attached else None
     size = 4 if ob.nwo_jump_hint.kind == 'JUMP' else 2
@@ -175,7 +175,8 @@ def draw(layout, ob, edit_mode):
         line = box.row(align=True)
         ref = hint.references[i] if attached else -1
         name = 'World' if ref == -1 else 'Object Node' if ref >= frames.DRAFT_FRAME else f'Frame {ref}'
-        op = line.operator('nwo.attached_hint', text=f'{i + 1} · {name}', icon='CONSTRAINT')
+        op = line.operator('nwo.attached_hint', text=f'{i + 1} · {name}',
+                           icon='RADIOBUT_ON' if i == endpoint else 'CONSTRAINT', depress=i == endpoint)
         op.action, op.vertex = 'ATTACH', i
         if attached:
             op = line.operator('nwo.attached_hint', text='', icon='GREASEPENCIL')

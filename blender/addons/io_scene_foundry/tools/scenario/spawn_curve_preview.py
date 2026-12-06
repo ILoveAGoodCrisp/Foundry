@@ -73,10 +73,15 @@ def draw(layout, row):
         return
     try:
         data = influence(row).curve
-        lines = sample(data)
+        draw_data(body, data)
     except (ImportError, TypeError, ValueError, OverflowError) as exc:
         body.label(text=str(exc), icon='INFO')
         return
+    body.label(text=f'Distance {row.values[0]:.3g} to {row.values[1]:.3g} WU')
+
+
+def draw_data(layout, data):
+    lines = sample(data)
     global _icons
     if _icons is None:
         _icons = bpy.utils.previews.new()
@@ -91,13 +96,12 @@ def draw(layout, row):
         image = pixels(lines, low, high)
         icon.icon_size = icon.image_size = (WIDTH, HEIGHT)
         icon.icon_pixels_float = icon.image_pixels_float = image
-    graph = body.row()
+    graph = layout.row()
     graph.alignment = 'CENTER'
     graph.template_icon(icon_value=_icons[key].icon_id, scale=8)
-    body.label(text=f'Multiplier {low:.3g} to {high:.3g}')
-    body.label(text=f'Distance {row.values[0]:.3g} to {row.values[1]:.3g} WU')
+    layout.label(text=f'Multiplier {low:.3g} to {high:.3g}')
     if len(lines) == 2:
-        body.label(text='Range 0 solid · Range 1 dashed')
+        layout.label(text='Range 0 solid · Range 1 dashed')
 
 
 def clear():

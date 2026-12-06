@@ -1,5 +1,6 @@
-"""Edit the map-wide environment tag references in World Settings."""
+"""Edit map-wide tag references from the scenario workspace."""
 from datetime import datetime
+import json
 from pathlib import Path
 
 import bpy
@@ -7,14 +8,17 @@ import bpy
 from ...tags import scenario_world_references as tags
 from ...tags.backend import read_only_tags
 from ...tags.scenario import ScenarioDocument
+from . import ai_frame_preview, environment_profiles
 
 
 PERFORMANCE = ('game_performance', 'render_performance')
-PROPERTIES = ('screen_effect', 'ambient_occlusion', 'atmosphere', 'camera_effects', 'sound_effects', 'interpolators', *PERFORMANCE)
+ENVIRONMENT = ('screen_effect', 'ambient_occlusion', 'atmosphere', 'camera_effects', 'sound_effects', 'interpolators')
+MULTIPLAYER = ('multiplayer_object_types', 'variant_globals')
+PROPERTIES = (*ENVIRONMENT, *PERFORMANCE, *MULTIPLAYER)
 REFERENCE_FIELDS = dict(zip(PROPERTIES, tags.FIELDS, strict=True), required_resources=tags.REQUIRED_RESOURCES)
 # Preserve the enum numbers used by earlier operator presets.
 KINDS = tuple((prop, REFERENCE_FIELDS[prop][1], '', index) for index, prop in
-              enumerate((*PROPERTIES[:-len(PERFORMANCE)], 'required_resources', *PERFORMANCE)))
+              enumerate((*ENVIRONMENT, 'required_resources', *PERFORMANCE, *MULTIPLAYER)))
 
 
 def changed_groups(edit):
@@ -23,10 +27,12 @@ def changed_groups(edit):
     changed = {prop for prop, before, after in zip(PROPERTIES, edit.before.environment_tags or (), edit.after.environment_tags or ())
                if before != after}
     groups = []
-    if changed.difference(PERFORMANCE):
+    if changed.intersection(ENVIRONMENT):
         groups.append('environment tags')
     if changed.intersection(PERFORMANCE):
         groups.append('performance profiles')
+    if changed.intersection(MULTIPLAYER):
+        groups.append('multiplayer tags')
     return ' and '.join(groups)
 
 
@@ -66,7 +72,7 @@ class NWO_OT_ScenarioEnvironmentTag(bpy.types.Operator):
             return 'Choose the named sound effects available when this scenario opens'
         if properties.kind in PERFORMANCE:
             return f'Choose the {REFERENCE_FIELDS[properties.kind][1].lower()} tag used when this map opens'
-        return f'Choose a replacement for {path}' if path else 'Choose an environment tag from this project'
+        return f'Choose a replacement for {path}' if path else 'Choose a tag from this project'
 
     def invoke(self, context, event):
         from .spawn_settings import draft_for
@@ -82,7 +88,7 @@ class NWO_OT_ScenarioEnvironmentTag(bpy.types.Operator):
         return {'RUNNING_MODAL'}
 
     def execute(self, context):
-        from .spawn_settings import baseline, draft_for
+        from .spawn_settings import baseline, draft_for, tags as settings_tags
         draft = draft_for(context.scene)
         try:
             settings = baseline(draft.baseline)
@@ -92,7 +98,7 @@ class NWO_OT_ScenarioEnvironmentTag(bpy.types.Operator):
             else:
                 index = PROPERTIES.index(self.kind)
                 if index >= len(settings.environment_tags or ()):
-                    raise ValueError('Reopen Halo Mission Editing to load this environment reference.')
+                    raise ValueError('Reopen Halo Mission Editing to load this scenario reference.')
                 saved = settings.environment_tags[index]
             if saved is None:
                 raise ValueError(f'{field[1]} is unavailable in this scenario draft.')
@@ -111,15 +117,26 @@ class NWO_OT_ScenarioEnvironmentTag(bpy.types.Operator):
                         raise ValueError('Choose a tag inside the project tags folder.') from None
                 _, _, ext, code = field
                 path = tags.reference_path(selected.as_posix(), {ext: code})
-            if path != saved and (path or self.kind == 'interpolators'):
+            suggestions = None
+            needs_check = path != saved and (path or self.kind in {'interpolators', 'sound_effects'})
+            if needs_check or self.kind == 'multiplayer_object_types':
                 with read_only_tags(), ScenarioDocument(draft.source, tags_root=draft.root,
                                                          game='reach', must_exist=True) as doc:
-                    if path:
-                        tags.check_tag(doc, path, field)
-                    if self.kind == 'interpolators':
+                    if needs_check and path:
+                        tags.check_tag(doc, path, field, previous=saved)
+                    if needs_check and self.kind == 'interpolators':
                         from ...tags.scenario_interpolators import check_replacement
                         check_replacement(doc, saved, path)
+                    elif needs_check and self.kind == 'sound_effects':
+                        from ...tags.scenario_sound_effects import check_replacement
+                        check_replacement(doc, saved, path)
+                    if self.kind == 'multiplayer_object_types':
+                        suggestions = settings_tags.vehicle_set_names(doc, path)
             setattr(draft, self.kind, path)
+            if self.kind in environment_profiles.drafts(draft):
+                environment_profiles.set_edit(draft, self.kind)
+            if suggestions is not None:
+                draft.vehicle_set_names = json.dumps(suggestions)
         except (OSError, RuntimeError, ValueError) as exc:
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
@@ -130,17 +147,32 @@ def draw_reference(layout, draft, prop, original):
     row = layout.row(align=True)
     row.label(text=REFERENCE_FIELDS[prop][1])
     path = getattr(draft, prop)
-    row.operator('nwo.scenario_environment_tag', text=Path(path).stem if path else 'Choose Tag',
+    unlinked = 'Project Default' if prop == 'multiplayer_object_types' else 'Choose Tag'
+    row.operator('nwo.scenario_environment_tag', text=Path(path).stem if path else unlinked,
                  icon='FILE_FOLDER').kind = prop
-    if prop in {'ambient_occlusion', 'atmosphere'} and (path or original):
+    if prop in {'screen_effect', 'ambient_occlusion', 'atmosphere', 'camera_effects'} and (path or original):
         row.operator('nwo.inspect_scenario_environment_profile', text='', icon='VIEWZOOM').kind = prop
+        if path:
+            editor = ('nwo.browse_environment_preset_rows' if prop in environment_profiles.ROW_LABELS
+                      else 'nwo.edit_scenario_environment_profile')
+            row.operator(editor, text='', icon='GREASEPENCIL').kind = prop
+            if prop == 'screen_effect':
+                row.operator('nwo.edit_screen_falloffs', text='', icon='IPO_BEZIER')
     if path:
         clear = row.operator('nwo.scenario_environment_tag', text='', icon='X')
         clear.kind, clear.clear = prop, True
     if path != original:
         restore = row.operator('nwo.scenario_environment_tag', text='', icon='LOOP_BACK')
         restore.kind, restore.restore = prop, True
-    return path != original
+    pending = environment_profiles.drafts(draft).get(prop)
+    if pending is not None:
+        status = layout.row(align=True)
+        label = {'interpolators': 'Pending Interpolator Bank', 'sound_effects': 'Pending Sound Collection',
+                 'game_performance': 'Pending Profile', 'render_performance': 'Pending Profile'}.get(prop, 'Pending Preset')
+        status.label(text=f'{label} · {Path(pending.destination).stem}', icon='FILE')
+        discard = status.operator('nwo.edit_scenario_environment_profile', text='', icon='X')
+        discard.kind, discard.discard = prop, True
+    return bool(pending or path != original)
 
 
 class NWO_OT_InspectEnvironmentProfile(bpy.types.Operator):
@@ -149,12 +181,18 @@ class NWO_OT_InspectEnvironmentProfile(bpy.types.Operator):
     bl_description = 'Inspect the selected lighting or fog tag and compare it with the saved scenario reference'
     bl_options = {'INTERNAL'}
 
-    kind: bpy.props.EnumProperty(items=tuple(item for item in KINDS if item[0] in {'ambient_occlusion', 'atmosphere'}))
+    kind: bpy.props.EnumProperty(items=tuple(item for item in KINDS
+                                             if item[0] in {'screen_effect', 'ambient_occlusion', 'atmosphere', 'camera_effects'}))
 
     def underwater_choices(self, _context):
         return getattr(self, 'water_rows', ())
 
     water: bpy.props.EnumProperty(name='Underwater Setting', items=underwater_choices, options={'SKIP_SAVE'})
+
+    def section_choices(self, _context):
+        return getattr(self, 'sections', ())
+
+    section: bpy.props.EnumProperty(name='Section', items=section_choices, options={'SKIP_SAVE'})
 
     def invoke(self, context, _event):
         from .spawn_settings import baseline, draft_for
@@ -167,13 +205,18 @@ class NWO_OT_InspectEnvironmentProfile(bpy.types.Operator):
             if index >= len(fields) or fields[index] is None:
                 raise ValueError('This scenario layout does not include the selected environment reference.')
             self.selected, self.original = getattr(draft, self.kind), fields[index]
-            self.owner = context.scene.session_uid, draft.source, draft.root, draft.baseline
-            with read_only_tags(), ScenarioDocument(draft.source, tags_root=draft.root,
-                                                     game='reach', must_exist=True) as doc:
+            self.owner = context.scene.session_uid, draft.source, draft.root, draft.baseline, draft.environment_profiles
+            pending = environment_profiles.drafts(draft).get(self.kind)
+            self.target = pending.destination if pending else self.selected
+            with ai_frame_preview.frame_document(context.scene, Path(draft.source), Path(draft.root)) as doc:
                 field = REFERENCE_FIELDS[self.kind]
-                self.current = tags.environment_profile(doc, field, self.selected) if self.selected else {}
+                if pending is not None:
+                    preview, _ = environment_profiles.tags.project(doc, field, pending)
+                    self.current = tags.environment_profile(doc, field, self.target, tag=preview)
+                else:
+                    self.current = tags.environment_profile(doc, field, self.selected) if self.selected else {}
                 self.saved, self.saved_error = {}, ''
-                if self.original and self.original != self.selected:
+                if self.original and self.original != self.target:
                     try:
                         self.saved = tags.environment_profile(doc, field, self.original)
                     except ValueError as exc:
@@ -186,6 +229,11 @@ class NWO_OT_InspectEnvironmentProfile(bpy.types.Operator):
                     self.water_rows.append((heading, name, heading, len(self.water_rows)))
             if self.water_rows:
                 self.water = self.water_rows[0][0]
+            self.sections = []
+            if self.kind in ('camera_effects', 'screen_effect'):
+                self.sections = [(heading, heading, '', i) for i, heading in enumerate(dict.fromkeys((*self.current, *self.saved)))]
+                if self.sections:
+                    self.section = self.sections[0][0]
         except (OSError, RuntimeError, ValueError) as exc:
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
@@ -194,16 +242,22 @@ class NWO_OT_InspectEnvironmentProfile(bpy.types.Operator):
     def draw(self, context):
         from .spawn_settings import draft_for
         draft = draft_for(context.scene)
-        if (not draft or self.owner != (context.scene.session_uid, draft.source, draft.root, draft.baseline)
+        if (not draft or self.owner != (context.scene.session_uid, draft.source, draft.root, draft.baseline, draft.environment_profiles)
                 or self.selected != getattr(draft, self.kind)):
             self.layout.label(text='The scenario reference changed. Reopen the inspector.')
             return
-        self.layout.label(text=self.selected or 'The pending scenario has no override.')
-        if self.original != self.selected:
+        self.layout.label(text=self.target or 'The pending scenario has no override.')
+        if self.original != self.target:
             self.layout.label(text=f'Saved reference · {self.original or "None"}')
         if self.saved_error:
             self.layout.label(text=self.saved_error, icon='INFO')
+        if self.kind == 'screen_effect':
+            self.draw_screen_preview(context, draft)
+        if self.sections:
+            self.layout.prop(self, 'section')
         for heading in dict.fromkeys((*self.current, *self.saved)):
+            if self.sections and heading != self.section:
+                continue
             if heading.startswith('Underwater setting ') and len(self.water_rows) > 1:
                 if heading != self.water:
                     continue
@@ -225,6 +279,29 @@ class NWO_OT_InspectEnvironmentProfile(bpy.types.Operator):
                     if Path(current[name]).name == Path(saved[name]).name:
                         section.label(text=f'Pending bitmap · {current[name]}')
                         section.label(text=f'Saved bitmap · {saved[name]}')
+
+    def draw_screen_preview(self, context, draft):
+        from .. import haloscript, haloscript_toggle
+        from .world_interpolators import controller_for
+
+        controller = controller_for(context, draft)
+        if controller is None:
+            return
+        try:
+            session = haloscript._selected(context)
+        except (OSError, ValueError):
+            return
+        if session is not controller.session:
+            return
+        box = self.layout.box()
+        box.label(text='Sapien Preview')
+        controls = box.row(align=True)
+        haloscript_toggle.draw(controls, context, 'QUICK:RENDER_SCREEN_EFFECTS', 'Render Screen Effects', session)
+        haloscript_toggle.draw(controls, context, 'QUICK:SCREEN_EFFECTS_DEBUG', 'Diagnostics', session)
+        if self.section.endswith(' · Falloffs'):
+            box.label(text='Sapien’s global pass can bypass these falloffs.', icon='INFO')
+        if self.target != self.original:
+            box.label(text='Save and reload Sapien to preview the pending preset.', icon='INFO')
 
 
 class NWO_OT_InspectPerformanceThrottles(bpy.types.Operator):
@@ -413,12 +490,12 @@ def draw(layout, draft):
     if body:
         pending = []
         for prop, original in zip(PROPERTIES, saved.environment_tags or ()):
-            if prop in PERFORMANCE:
+            if prop not in ENVIRONMENT:
                 continue
             if original is not None and draw_reference(body, draft, prop, original):
                 pending.append(prop)
             if prop == 'interpolators' and original is not None and draft.interpolators:
-                body.operator('nwo.browse_scenario_interpolators', icon='FCURVE')
+                body.operator('nwo.browse_scenario_interpolators', text='Interpolator Channels', icon='FCURVE')
             if prop == 'sound_effects' and original is not None:
                 body.operator('nwo.browse_scenario_sound_effects',
                               text='Browse Effects' if draft.sound_effects else 'Browse Project Sound Effects', icon='SOUND')
@@ -432,9 +509,12 @@ def draw(layout, draft):
         if body:
             changed = False
             for prop, original in available:
-                changed |= draw_reference(body, draft, prop, original)
+                box = body.box()
+                changed |= draw_reference(box, draft, prop, original)
                 label = 'Inspect Profiles' if getattr(draft, prop) else 'Inspect Project Default'
-                body.operator('nwo.inspect_scenario_performance_throttles', text=label, icon='PRESET').kind = prop
+                row = box.row(align=True)
+                row.operator('nwo.inspect_scenario_performance_throttles', text=label, icon='PRESET').kind = prop
+                row.operator('nwo.edit_scenario_environment_profile', text='Edit Local Copy', icon='GREASEPENCIL').kind = prop
             if changed:
                 body.label(text='Save and reload Live View to use the selected profiles.', icon='INFO')
     required = saved.required_resources

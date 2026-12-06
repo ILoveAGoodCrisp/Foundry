@@ -517,6 +517,43 @@ def choose_objective(state, context):
         state.objective_index = index
 
 
+def open_direction_use(context, objective_name, task_name):
+    state = browser(context)
+    draft = context.scene.nwo_objective_draft
+    matches = [(i, row) for i, row in enumerate(draft.objectives)
+               if not row.deleted and row.name == objective_name]
+    if state is None or len(matches) != 1:
+        raise ValueError(f'Objective {objective_name!r} is missing or ambiguous in the Blender draft.')
+    oi, row = matches[0]
+    tasks = [i for i, item in enumerate(row.tasks) if not item.deleted and item.tag_name == task_name]
+    if len(tasks) != 1:
+        raise ValueError(f'Task {task_name!r} is missing or ambiguous in the Blender draft.')
+    focus_objective_target(context, oi, tasks[0], inspector='DIRECTION')
+
+
+def focus_objective_target(context, objective_index, task_index, *, inspector='TASK'):
+    state = browser(context)
+    if state is None:
+        raise ValueError('Open the scenario’s objective tree first.')
+    refresh_objective_choices(context, selected=(objective_index, task_index if task_index is not None else -1))
+    active = objective(state)
+    index = state.task_index
+    if active is None or state.objective_index != objective_index:
+        raise ValueError('The objective is unavailable in the objective tree.')
+    if task_index is not None:
+        if not 0 <= index < len(active.tasks) or active.tasks[index].index != task_index:
+            raise ValueError('The task is unavailable in the objective tree.')
+        query = state.task_query.strip().casefold()
+        if query and not visible_tasks(active.tasks, (), query)[index]:
+            state.task_query = ''
+        parent = active.tasks[index].parent_row
+        while parent >= 0:
+            state.tasks[parent].collapsed = False
+            parent = active.tasks[parent].parent_row
+    state.inspector = inspector
+    redraw(state, context)
+
+
 def load_browser(context, path, tags_root, *, reload=False, discard=False):
     global _catalog
     from . import decals,decorators,flocks,neuticles,lights
@@ -733,7 +770,7 @@ def configure_visibility(space, settings=None):
             setattr(space, prop.identifier, visibility.get(prop.identifier, True))
 
 
-def configure_workspace(window, workspace, settings=None, attempts=40):
+def configure_workspace(window, workspace, settings=None, attempts=40, *, inspector_category=None):
     context = bpy.context
     if window not in context.window_manager.windows[:] or workspace not in bpy.data.workspaces[:]:
         return None
@@ -742,7 +779,8 @@ def configure_workspace(window, workspace, settings=None, attempts=40):
         return None
     if window.workspace != workspace:
         if attempts:
-            bpy.app.timers.register(partial(configure_workspace, window, workspace, settings, attempts - 1), first_interval=0.05)
+            bpy.app.timers.register(partial(configure_workspace, window, workspace, settings, attempts - 1,
+                                            inspector_category=inspector_category), first_interval=0.05)
         return None
     if window.screen.show_fullscreen:
         return None
@@ -770,10 +808,12 @@ def configure_workspace(window, workspace, settings=None, attempts=40):
                 # A layout switch may still be completing. Do not record a
                 # finished layout when Blender could not split the inspector.
                 if attempts:
-                    bpy.app.timers.register(partial(configure_workspace, window, workspace, settings, attempts - 1),
+                    bpy.app.timers.register(partial(configure_workspace, window, workspace, settings, attempts - 1,
+                                                    inspector_category=inspector_category),
                                             first_interval=0.1)
                 return None
-        for area, category in ((left, workspaces.SCENARIO_TAB), (right, workspaces.INSPECTOR_TAB), (viewport, '')):
+        for area, category in ((left, workspaces.SCENARIO_TAB), (right, inspector_category or workspaces.INSPECTOR_TAB),
+                               (viewport, '')):
             if area is None:
                 continue
             space = area.spaces.active
@@ -803,7 +843,8 @@ def configure_workspace(window, workspace, settings=None, attempts=40):
                 frame_task(context, window.screen)
         return None
     if attempts:
-        bpy.app.timers.register(partial(configure_workspace, window, workspace, settings, attempts - 1), first_interval=0.1)
+        bpy.app.timers.register(partial(configure_workspace, window, workspace, settings, attempts - 1,
+                                        inspector_category=inspector_category), first_interval=0.1)
     return None
 
 
@@ -844,6 +885,22 @@ def configure_sidebar(window, area, category, attempts=20):
             pass
     if attempts:
         bpy.app.timers.register(partial(configure_sidebar, window, area, category, attempts - 1), first_interval=0.1)
+    return None
+
+
+def focus_scenario_inspector(window, workspace, category, attempts=25):
+    if window not in bpy.context.window_manager.windows[:] or workspace not in bpy.data.workspaces[:]:
+        return None
+    if window.workspace != workspace or workspace.get(workspaces.LAYOUT, 0) < workspaces.LAYOUT_VERSION:
+        if attempts:
+            bpy.app.timers.register(partial(focus_scenario_inspector, window, workspace, category, attempts - 1),
+                                    first_interval=0.15)
+        return None
+    viewport = workspaces.main_view(window.screen)
+    if viewport is not None:
+        inspector = next((area for area in window.screen.areas if area.type == 'VIEW_3D' and area.x > viewport.x), viewport)
+        inspector.spaces.active.show_region_ui = True
+        configure_sidebar(window, inspector, category)
     return None
 
 
@@ -918,6 +975,20 @@ class NWO_OT_ScenarioEditing(bpy.types.Operator):
     placement_identifier: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
     script_point_set: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
     script_point: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    direction_objective: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    direction_task: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    direction_point_use: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    performance_assignment: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    objective_target: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    navigation_use: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    ai_frame_use: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    ai_area_use: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    trigger_use: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    spawn_squad: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    spawn_name: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    spawn_kind: bpy.props.EnumProperty(items=(('SPAWN', 'Starting Point', ''), ('FORMATION', 'Formation', '')),
+                                       options={'HIDDEN', 'SKIP_SAVE'})
+    saved_spawn: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
     mode: bpy.props.EnumProperty(items=workspaces.MODES, default='OBJECTIVES', options={'SKIP_SAVE'})
     reload: bpy.props.BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
     discard: bpy.props.BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
@@ -928,6 +999,24 @@ class NWO_OT_ScenarioEditing(bpy.types.Operator):
             return 'Open Halo Scenario Objects and select the placement used for this baked probe'
         if properties.script_point_set:
             return 'Open the referenced script point or set in Halo Mission Editing'
+        if properties.direction_point_use:
+            return 'Open the attached point in the Halo AI Objectives direction inspector'
+        if properties.direction_objective:
+            return 'Open the referenced task in the Halo AI Objectives direction inspector'
+        if properties.performance_assignment:
+            return 'Open the referenced assignment in Halo Mission Editing'
+        if properties.objective_target:
+            return 'Open the assigned objective or task in Halo AI Objectives'
+        if properties.navigation_use:
+            return 'Open the attached navigation hint and select its point in Halo AI Navigation'
+        if properties.ai_frame_use:
+            return 'Open the attached AI cue or patrol waypoint in its authoring workspace'
+        if properties.ai_area_use:
+            return 'Open the attached AI area and select its geometry in Halo AI Navigation'
+        if properties.trigger_use:
+            return 'Open the attached box or sector in Halo Trigger Volumes'
+        if properties.spawn_squad:
+            return 'Open the referenced starting point or formation in Halo AI Placements'
         if properties.reload:
             return 'Reload the selected scenario in this workspace'
         return next(description for mode, _, description in workspaces.MODES if mode == properties.mode)
@@ -1036,6 +1125,8 @@ class NWO_OT_ScenarioEditing(bpy.types.Operator):
                     load_browser(context, path, root, reload=self.reload, discard=self.discard)
             workspaces.load_content(context, mode, str(path), reload=self.reload, discard=self.discard)
             selected = None
+            selected_collection = None
+            inspector_category = None
             if mode == 'OBJECTS' and self.placement_identifier:
                 from .object_edits import find_placement
                 selected = find_placement(context.scene, path, root, self.placement_identifier)
@@ -1043,6 +1134,39 @@ class NWO_OT_ScenarioEditing(bpy.types.Operator):
                     raise ValueError(f'Enable viewport selection and visibility for {selected.name} before editing it.')
             elif mode == 'MISSION' and self.script_point_set:
                 selected = script_points.open_use(context, path, root, self.script_point_set, self.script_point)
+            elif mode == 'MISSION' and self.performance_assignment:
+                from . import performance_task_uses
+                performance_task_uses.open_assignment(context, path, root, self.performance_assignment)
+                inspector_category = workspaces.INSPECTOR_TAB
+            elif mode == 'OBJECTIVES' and self.direction_point_use:
+                from . import frame_direction_uses
+                frame_direction_uses.open_use(context, path, root, self.direction_point_use)
+                inspector_category = workspaces.INSPECTOR_TAB
+            elif mode == 'OBJECTIVES' and self.direction_objective:
+                open_direction_use(context, self.direction_objective, self.direction_task)
+            elif mode == 'OBJECTIVES' and self.objective_target:
+                from . import performance_task_uses
+                performance_task_uses.open_objective(context, self.objective_target)
+                inspector_category = workspaces.INSPECTOR_TAB
+            elif mode == 'AI' and self.navigation_use:
+                from . import frame_hint_uses
+                selected, selected_collection = frame_hint_uses.open_use(context, path, root, self.navigation_use)
+            elif mode == 'AI' and self.ai_area_use:
+                from . import frame_navigation_uses
+                selected, selected_collection = frame_navigation_uses.open_use(context, path, root, self.ai_area_use)
+                inspector_category = workspaces.INSPECTOR_TAB
+            elif mode in {'AI', 'PLACEMENTS'} and self.ai_frame_use:
+                from . import frame_ai_uses
+                kind = 'CUE' if mode == 'PLACEMENTS' else 'PATROL'
+                selected, selected_collection = frame_ai_uses.open_use(context, path, root, self.ai_frame_use, kind)
+                inspector_category = workspaces.INSPECTOR_TAB if kind == 'CUE' else 'Patrols'
+            elif mode == 'TRIGGERS' and self.trigger_use:
+                from . import frame_trigger_uses
+                selected, selected_collection = frame_trigger_uses.open_use(context, path, self.trigger_use)
+                inspector_category = workspaces.INSPECTOR_TAB
+            elif mode == 'PLACEMENTS' and self.spawn_squad:
+                selected_collection = ai_authoring.open_spawn_use(context, self.spawn_squad, self.spawn_name,
+                                                                  self.spawn_kind, saved=self.saved_spawn)
             workspace = next((ws for ws in bpy.data.workspaces if workspaces.mode(ws) == mode), None)
             if workspace is None:
                 template = Path(__file__).resolve().parents[2] / 'blends' / 'foundry_ui.blend'
@@ -1068,7 +1192,8 @@ class NWO_OT_ScenarioEditing(bpy.types.Operator):
             version = workspace.get(workspaces.LAYOUT, 0)
             if version < workspaces.LAYOUT_VERSION:
                 settings = viewport_settings(context) if version < 3 else None
-                bpy.app.timers.register(partial(configure_workspace, context.window, workspace, settings),
+                bpy.app.timers.register(partial(configure_workspace, context.window, workspace, settings,
+                                                inspector_category=inspector_category),
                                         first_interval=0.05)
             workspace[WORKSPACE_SOURCE] = str(path)
             if mode == 'TRIGGERS':
@@ -1079,7 +1204,11 @@ class NWO_OT_ScenarioEditing(bpy.types.Operator):
                 category = selected.nwo.scenario_object_type.replace(' ', '_')
                 if not getattr(filters, category):
                     setattr(filters, category, True)
-            workspaces.switch_workspace(context.window, workspace, departing=departing, select=selected)
+            workspaces.switch_workspace(context.window, workspace, departing=departing, select=selected,
+                                        select_collection=selected_collection)
+            if inspector_category:
+                bpy.app.timers.register(partial(focus_scenario_inspector, context.window, workspace, inspector_category),
+                                        first_interval=0.25)
         except (OSError, ValueError, RuntimeError, AttributeError) as exc:
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
@@ -1434,9 +1563,11 @@ class NWO_PT_ScenarioObjectives(bpy.types.Panel):
         mode = workspaces.mode(context.workspace)
         if workspaces.SHOW_ALL in context.workspace:
             layout.prop(context.workspace, f'["{workspaces.SHOW_ALL}"]', text='Show Other Scenario Collections')
-        from .. import game_view
+        from .. import game_view, game_view_launch
         if game_view._live is not None:
-            game_view.draw_button(layout, game_view._live.session)
+            game_view.draw_button(layout, game_view._live.session, context=context)
+        elif game_view_launch.recovery_for(context) is not None:
+            game_view.draw_button(layout, None, context=context)
         if mode == 'BSP':
             clusters.draw(layout, context, context.workspace.get(WORKSPACE_SOURCE, ''))
             return
@@ -1532,7 +1663,12 @@ class NWO_PT_ScenarioObjectives(bpy.types.Panel):
         if not state.objectives:
             layout.label(text='This scenario has no objectives in its main tag.')
             return
-        layout.prop_search(state, 'objective_choice', state, 'objectives', text='Objective')
+        row = layout.row(align=True)
+        row.prop_search(state, 'objective_choice', state, 'objectives', text='Objective')
+        row.operator('nwo.find_performance_task_uses', text='', icon='VIEWZOOM').whole_objective = True
+        reassign = row.row(align=True)
+        reassign.enabled = editable(context)
+        reassign.operator('nwo.reassign_performance_task_uses', text='', icon='FILE_REFRESH').whole_objective = True
         active = objective(state)
         if active is not None:
             objective_behaviour.draw_settings(layout, context, state)
@@ -1673,6 +1809,11 @@ class NWO_PT_ScenarioTaskInspector(bpy.types.Panel):
         parent = active.tasks[item.parent_row].name if item.parent_row >= 0 else active.name
         content.label(text=f'{parent} · Priority {item.priority}', icon='OUTLINER')
         content.operator('nwo.reparent_objective_task', icon='OUTLINER')
+        links = layout.row(align=True)
+        links.operator('nwo.find_performance_task_uses', text='Find Performance Uses', icon='VIEWZOOM')
+        reassign = links.row(align=True)
+        reassign.enabled = editable(context)
+        reassign.operator('nwo.reassign_performance_task_uses', text='Reassign Uses', icon='FILE_REFRESH')
         row = content.row(align=True)
         row.prop(draft, 'gate', toggle=True)
         row.prop(draft, 'single_use', toggle=True)

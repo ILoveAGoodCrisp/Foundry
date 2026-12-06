@@ -13,7 +13,8 @@ from . import workspaces
 from . import environment
 from . import environment_assignments
 from . import terrain_painter
-from . import environment_volumes, acoustics, airprobes, boundaries, cubemap_build, cubemaps, object_probes, seam_build, skies, structure_inspection, wetness
+from . import structure_designs
+from . import environment_volumes, acoustics, airprobes, boundaries, cubemap_build, cubemaps, object_probes, seam_build, seam_clusters, skies, structure_inspection, wetness
 from .wetness_brush import NWO_OT_WetnessBrush
 from .cluster_overlay import ClusterOverlay
 from .navigation import box_lines
@@ -184,6 +185,7 @@ class NWO_ClusterBrowser(bpy.types.PropertyGroup):
     seam: bpy.props.StringProperty(name='Seam', update=display_changed)
     seam_bsp: bpy.props.StringProperty(name='BSP Filter', update=structure_inspection.populate_seams)
     seam_triangles: bpy.props.BoolProperty(name='Selected Seam Triangles', update=display_changed)
+    seam_centers: bpy.props.BoolProperty(name='Cluster Centers', update=display_changed)
     seam_preview: bpy.props.BoolProperty(name='Show Compiled Preview', update=structure_inspection.populate_seams)
     seam_issues: bpy.props.CollectionProperty(type=NWO_BspListRow)
     seam_issue: bpy.props.StringProperty(name='Placement', update=display_changed)
@@ -204,6 +206,9 @@ class NWO_ClusterBrowser(bpy.types.PropertyGroup):
         update=structure_inspection.populate_probes)
     zones: bpy.props.CollectionProperty(type=NWO_BspListRow)
     zone: bpy.props.StringProperty(name='Zone Set', update=display_changed)
+    designs: bpy.props.CollectionProperty(type=NWO_BspListRow, options={'SKIP_SAVE'})
+    design_index: bpy.props.IntProperty(default=-1, options={'SKIP_SAVE'})
+    design_zone_filter: bpy.props.StringProperty(name='Filter Zone Sets', options={'SKIP_SAVE'})
     view: bpy.props.EnumProperty(name='Display', items=(('CLUSTERS', 'Clusters', 'Select a cluster and edit its presets'),
         ('PRESETS', 'Environment Presets', 'Create and edit atmosphere, acoustics, camera FX and weather presets'),
         ('ACOUSTICS', 'Acoustics', 'Edit acoustic sectors and transition samples'),
@@ -215,13 +220,18 @@ class NWO_ClusterBrowser(bpy.types.PropertyGroup):
         ('PROBES', 'Lighting Probes', 'Inspect airprobes, cubemap points and baked object probes'),
         ('DESIGNERS', 'Designer Zones', 'Edit palette membership and streaming definitions'),
         ('ZONES', 'Zone Sets', 'Inspect BSP membership by zone set'),
-        ('TERRAIN', 'Structure Painter', 'Paint terrain blend maps from a mesh or a saved structure BSP')), default='CLUSTERS', update=display_changed)
+        ('TERRAIN', 'Structure Painter', 'Paint terrain blend maps from a mesh or a saved structure BSP'),
+        ('DESIGNS', 'Structure Designs', 'Inspect shared and local designs and edit their zone-set membership')), default='CLUSTERS', update=display_changed)
     show_surface: bpy.props.BoolProperty(name='Cluster Surface', default=True, update=display_changed)
     wetness_radius: bpy.props.FloatProperty(name='Radius (World Units)', default=1., min=.01, soft_max=10.)
     wetness_target: bpy.props.EnumProperty(name='Wetness Target', items=(
         ('CLUSTER', 'Clusters', 'Paint the vertices of a BSP cluster'),
         ('INSTANCE', 'Instances', 'Paint a BSP instance or set its single-probe exposure'),
         ('AIR', 'Airprobes', 'Inspect baked exposure and edit its scenario airprobe')), update=display_changed)
+    wetness_all_clusters: bpy.props.BoolProperty(
+        name='All Clusters in BSP', description='Paint across clusters in one stroke', update=display_changed)
+    wetness_include_instances: bpy.props.BoolProperty(
+        name='Include Instances', description='Include instances with per-vertex wetness in the brush', update=display_changed)
     wetness_instances: bpy.props.CollectionProperty(type=NWO_BspListRow)
     wetness_instance: bpy.props.IntProperty(default=0, update=display_changed)
     wetness_airprobes: bpy.props.CollectionProperty(type=NWO_BspListRow)
@@ -374,8 +384,10 @@ def edit_for(scene, path, root):
     return edit
 
 
-def stale_geometry(draft, bsp):
-    return any(tags.key(row.bsp) == tags.key(bsp.path) and row.stamp != _geometry.stamp for row in draft.changes)
+def stale_geometry(draft, bsp, stamp=None):
+    stamp = _geometry.stamp if stamp is None else stamp
+    key = tags.key(bsp.path)
+    return any(tags.key(row.bsp) == key and row.stamp != stamp for row in draft.changes)
 
 
 def change_id(bsp, cluster, field):
@@ -615,11 +627,30 @@ class NWO_OT_InspectClusterPortal(bpy.types.Operator):
 
 
 @dataclass(frozen=True)
-class PortalAssignment:
+class ClusterPreset:
     cluster: int
     baseline: int
     value: int
     label: str
+
+
+def cluster_preset(draft, bsp, cluster, field, *, stamp, checksum, count):
+    if draft.revision != _catalog.revision or stale_geometry(draft, bsp, stamp):
+        raise ValueError('Reload Cluster Data before copying a preset.')
+    record = _catalog.main.get(tags.key(bsp.path))
+    if record is None:
+        raise ValueError(f'No unique scenario cluster record for {bsp.name}.')
+    if record.checksum != checksum:
+        raise ValueError(f'Reconcile the cluster records for {bsp.name} before copying a preset.')
+    base, restriction = tags.read_assignment(_catalog, bsp.path, count, cluster, field)
+    if restriction:
+        raise ValueError(restriction)
+    pending = draft.changes.get(change_id(bsp, cluster, field))
+    value = pending.value if pending else base
+    choices = dict(tags.choices(_catalog, field))
+    if value not in choices:
+        raise ValueError('Choose a valid cluster preset before copying it.')
+    return ClusterPreset(cluster, base, value, choices[value])
 
 
 def portal_assignments(state, draft, bsp, portal):
@@ -628,24 +659,8 @@ def portal_assignments(state, draft, bsp, portal):
     sides = portal.back_cluster, portal.front_cluster
     if sides[0] == sides[1] or not all(0 <= i < count for i in sides):
         raise ValueError('Copying a preset requires two distinct clusters.')
-    if draft.revision != _catalog.revision or stale_geometry(draft, bsp):
-        raise ValueError('Reload Cluster Data before copying a preset.')
-    record = _catalog.main.get(tags.key(bsp.path))
-    if record is None or record.checksum != _geometry.checksum:
-        raise ValueError('Reconcile the cluster records with this BSP before copying a preset.')
-    field = state.portal_field
-    choices = dict(tags.choices(_catalog, field))
-    values = []
-    for cluster in sides:
-        base, restriction = tags.read_assignment(_catalog, bsp.path, count, cluster, field)
-        if restriction:
-            raise ValueError(restriction)
-        pending = draft.changes.get(change_id(bsp, cluster, field))
-        value = pending.value if pending else base
-        if value not in choices:
-            raise ValueError('Choose a valid cluster preset before copying it.')
-        values.append(PortalAssignment(cluster, base, value, choices[value]))
-    return values
+    return [cluster_preset(draft, bsp, cluster, state.portal_field, stamp=_geometry.stamp,
+                           checksum=_geometry.checksum, count=count) for cluster in sides]
 
 
 def portal_selection(state, draft, bsp, portal):
@@ -1073,19 +1088,23 @@ def clear():
 
 classes = (*environment.classes, *environment_assignments.classes, NWO_BspListRow, NWO_ClusterBrowser, NWO_ClusterChange, NWO_ClusterDraft,
            NWO_OT_ClusterAssignment, NWO_OT_FrameCluster, NWO_OT_InspectClusterPortal, NWO_OT_CopyPortalPreset,
+           *seam_clusters.classes,
+           *structure_designs.classes,
            NWO_OT_PickCluster, NWO_PT_ClusterInspector,
            structure_inspection.NWO_OT_FrameBspInspection, structure_inspection.NWO_OT_CursorToReviewedFloor,
            structure_inspection.NWO_OT_CheckStructureTags, structure_inspection.NWO_OT_FrameStructureLight,
            object_probes.NWO_OT_LoadBspObjectProbes,
-           cubemap_build.NWO_OT_BuildScenarioCubemaps,
+           cubemap_build.NWO_CubemapBuildZone, cubemap_build.NWO_OT_BuildScenarioCubemaps,
            seam_build.NWO_OT_CompileSeamPreview,
            cubemaps.NWO_OT_EditScenarioCubemaps,
            terrain_painter.NWO_OT_TerrainBlendChannel, terrain_painter.NWO_OT_SaveTerrainBlendChannel,
            terrain_painter.NWO_OT_ReloadTerrainBlendChannel, terrain_painter.NWO_OT_ReimportTerrainBitmap,
+           terrain_painter.NWO_OT_SaveTerrainPaint,
            terrain_painter.NWO_OT_FinishTerrainSurface,
            wetness.NWO_OT_InspectWetnessMask, wetness.NWO_OT_PreviewClusterWetness, wetness.NWO_OT_SetSurfaceWetness,
            wetness.NWO_OT_LoadWetnessInstances, wetness.NWO_OT_SetWetnessProbe, wetness.NWO_OT_FrameWetnessInstance,
            wetness.NWO_OT_LoadWetnessAirprobes, wetness.NWO_OT_EditWetnessAirprobe, wetness.NWO_OT_SetWetnessAirprobe,
+           wetness.NWO_MT_AirprobeGroupExposure,
            wetness.NWO_OT_DiscardWetnessEdits, wetness.NWO_OT_RetryLiveWetness, NWO_OT_WetnessBrush)
 
 

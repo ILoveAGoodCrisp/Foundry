@@ -1,5 +1,5 @@
 """Spatial preview of a selected Reach performance and its script point assignments."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from math import cos, sin
 from types import SimpleNamespace
@@ -10,6 +10,7 @@ from mathutils import Vector
 from ...coordinate_system import CoordinateSystem
 from ...tags import scenario_performance_points as refs, scenario_reference_frames as frames
 from ...tags.scenario_ai import block, value
+from ...tags.scenario_objects import object_identifier
 from ...tags.scenario_script_points import validate_reference
 from . import objective_overlay, workspaces
 
@@ -26,14 +27,52 @@ class Point:
 
 
 @dataclass(frozen=True)
+class SceneryTarget:
+    identity: str
+    saved_position: tuple | None = None
+    marker: bpy.types.Object | None = field(default=None, compare=False)
+
+
+@dataclass(frozen=True)
 class Guide:
     origin: tuple
     facing: tuple
     points: tuple[Point, ...]
     selected_point: bool
+    scenery: SceneryTarget | None = None
 
 
-def snapshot(editor, path, index):
+def scenery_target(scene, document, identity):
+    from . import object_edits, objects
+
+    if not identity:
+        return None
+    try:
+        marker = object_edits.find_placement(scene, document.system_path, document.tags_root, identity, allow_unloaded=True)
+    except ValueError:
+        return None
+    if marker is not None:
+        return SceneryTarget(marker.nwo.scenario_object_identifier, marker=marker)
+    for row in block(document.tag.root(), 'scenery'):
+        placement = object_identifier(row)
+        if placement is not None and placement.encode() == identity:
+            transform = row.field('object data').as_struct()
+            parent = transform.field('parent id')
+            if parent is None or value(parent.as_struct(), 'parent object', -1) < 0:
+                return SceneryTarget(identity, tuple(value(transform, 'position').to_array()))
+            records = objects.read_scenario_objects(document)
+            named = {i: (p, parent) for p, parent, i in records if p.unique_name}
+            for point, parent, _ in records:
+                if point.identifier == placement:
+                    try:
+                        world = objects.object_world_matrix(point, parent, named)
+                    except ValueError:
+                        return None
+                    return SceneryTarget(identity, tuple(world.translation))
+            return None
+
+
+def snapshot(editor, path, index, *, scenery=None):
     records = editor.block(path[:1])
     if not records:
         return None
@@ -54,7 +93,7 @@ def snapshot(editor, path, index):
     parent = editor.point_refs.ref(editor, root, refs.SET)
     current = editor.point_table.position(parent) if parent else None
     if current is None:
-        return Guide(position, facing, (), False)
+        return Guide(position, facing, (), False, scenery)
     slot, _ = current
     chosen = editor.point_table.position(selected) if selected else None
     applied = {ref for _, _, ref in editor.point_refs.uses(editor, row_index) if ref is not None}
@@ -91,7 +130,7 @@ def snapshot(editor, path, index):
                 saved_pos = tuple(value(saved_point, 'position').to_array())
                 anchor = table[selector] if selector >= 0 else None
         result.append(Point(f'{slot}:{ordinal}', use, saved_pos, anchor))
-    return Guide(position, facing, tuple(result), chosen is not None)
+    return Guide(position, facing, tuple(result), chosen is not None, scenery)
 
 
 def frame_draft(scene):
@@ -112,14 +151,16 @@ def imported_points(scene, owner):
 def markers(collection, signature):
     from . import script_points
     found = {}
-    for ob in collection.all_objects:
+    for ob in script_points.collection_objects(collection):
         if key := ob.get(script_points.ROW):
             found[key] = None if key in found else ob
     return found
 
 
 def point_markers(draft):
-    return markers(draft.collection, (draft.layout, draft.created, len(draft.collection.all_objects)))
+    from . import script_points
+    count = sum(len(child.objects) for child in script_points.child_collections(draft.collection))
+    return markers(draft.collection, (draft.layout, draft.created, count))
 
 
 def selected(context, *, require_enabled=False):
@@ -152,6 +193,7 @@ def positions(context, owner, guide, *, poses=None, imported=None):
     coordinates = CoordinateSystem.from_scene(context.scene.nwo)
     if imported is not None:
         objects = point_markers(imported)
+        collections = set(script_points.child_collections(imported.collection))
         live = not script_point_frames.offline(context)
         visible_frames = {}
         for point in guide.points:
@@ -159,7 +201,7 @@ def positions(context, owner, guide, *, poses=None, imported=None):
             if ob is None:
                 continue
             try:
-                if ob.name not in imported.collection.all_objects:
+                if collections.isdisjoint(ob.users_collection):
                     markers.cache_clear()
                     continue
                 frame = ob.parent.get(script_points.FRAME) if ob.parent else None
@@ -184,7 +226,32 @@ def positions(context, owner, guide, *, poses=None, imported=None):
             yield point, tuple(coordinates.position(position, world_units=True))
 
 
-def lines(guide, coordinates, projected):
+def scenery_position(scene, target, coordinates):
+    if target is None:
+        return None
+    if target.marker is not None:
+        marker = target.marker
+        try:
+            if (scene.objects.get(marker.name) == marker
+                    and marker.nwo.scenario_object_identifier == target.identity):
+                return tuple(marker.matrix_world.translation)
+        except ReferenceError:
+            pass
+    elif target.saved_position is not None:
+        return tuple(coordinates.position(target.saved_position, world_units=True))
+
+
+def scenery_lines(origin, location, radius):
+    center = Vector(location)
+    x, y, z = (Vector(axis) * radius for axis in ((1, 0, 0), (0, 1, 0), (0, 0, 1)))
+    rim = center + x, center + y, center - x, center - y
+    vertices = [origin, center]
+    for i, corner in enumerate(rim):
+        vertices.extend((corner, rim[(i + 1) % len(rim)], corner, center + z, corner, center - z))
+    return vertices
+
+
+def lines(guide, coordinates, projected, target=None):
     origin = coordinates.position(guide.origin, world_units=True)
     radius = coordinates.distance(.1, world_units=True)
     yaw, pitch = guide.facing
@@ -209,7 +276,7 @@ def lines(guide, coordinates, projected):
             batch.extend((a, b))
         if point.category >= 2:
             batch.extend((origin, location))
-    return groups
+    return (*groups, scenery_lines(origin, target, radius * 2)) if target is not None else groups
 
 
 def draw():
@@ -229,6 +296,8 @@ def draw():
             poses = projection[1]
     coordinate_system = CoordinateSystem.from_scene(context.scene.nwo)
     projected = tuple(positions(context, owner, guide, poses=poses, imported=imported))
-    overlay.draw_geometry((guide, coordinate_system, projected), lambda: lines(guide, coordinate_system, projected),
-                          (True,) * 4, ((.34, .76, 1., .95), (.72, .76, .79, .58), (.32, .79, .69, .85),
-                                        (1., .71, .24, 1.)), (2.3, 1.4, 1.8, 2.6), xray=False)
+    target = scenery_position(context.scene, guide.scenery, coordinate_system)
+    count = 4 if target is None else 5
+    overlay.draw_geometry((guide, coordinate_system, projected, target), lambda: lines(guide, coordinate_system, projected, target),
+                          (True,) * count, ((.34, .76, 1., .95), (.72, .76, .79, .58), (.32, .79, .69, .85),
+                                            (1., .71, .24, 1.), (.86, .53, 1., 1.)), (2.3, 1.4, 1.8, 2.6, 2.4), xray=False)

@@ -13,7 +13,7 @@ from ...tags import scenario_edits, scenario_floor_points, scenario_navigation, 
 from . import ai, clusters, jump_hints, navigation_edit, navigation_rebuild, objective_draft, trigger_volumes, workspaces, object_edits, ai_authoring
 from . import script_points, mission, players, zone_build, zone_sets, designer_zones, patrols, air_hints, cues, decals, decorators, flocks, neuticles, lights
 from . import airprobe_build, airprobes, boundaries, ceiling_geometry, cubemap_build, cubemaps, mission_dialogue, named_locations, performances, resource_layout, save_history, scavenger, script_sources, seam_build, skies, spawn_settings, titles, wetness, wetness_build
-from . import mission_text
+from . import mission_text, terrain_painter
 
 
 SPAWN_BINDING = ('scenario_ai_id', 'scenario_ai_native_path', 'scenario_ai_metadata', 'scenario_ai_template',
@@ -121,6 +121,7 @@ def save_scene(context, source, *, capture_rollback=False, attachment_edit=None,
     restore_wetness_binding = replaying() and wetness_build.restoring_lightmap(current().reads)
     restore_airprobe_lighting = replaying() and airprobe_build.builds.restoring(current().reads, root)
     restore_cubemap_lighting = replaying() and cubemap_build.tags.restoring(current().reads, root)
+    restore_terrain = terrain_painter.restoring_bitmaps(context.scene, root, current().reads) if replaying() else ()
     flock_edit = flocks.edit_for(context, path, root, include_unchanged=bool(boxes or removed_boxes or replaying()))
     patrol_edit = patrols.edit_for(context, path, root)
     patrols_authored = patrol_edit is not None
@@ -217,6 +218,11 @@ def save_scene(context, source, *, capture_rollback=False, attachment_edit=None,
     environment_changed = spawn_settings.world_references.changed_groups(spawn_settings_edit)
     required_resources_changed = bool(spawn_settings_edit and
                                       spawn_settings_edit.before.required_resources != spawn_settings_edit.after.required_resources)
+    map_flags_changed = ((spawn_settings_edit.before.map_flags or 0) ^ (spawn_settings_edit.after.map_flags or 0)
+                         if spawn_settings_edit else 0)
+    map_flags = spawn_settings.tags.map_flags
+    saved_settings_to_reload = ' and '.join(label for label in (
+        environment_changed, 'startup map flags' if map_flags_changed & map_flags.STARTUP_MASK else '') if label)
     if live_settings and live_settings.before != live_settings.after and controller and (controller.root / controller.source).resolve() == path:
         binding = controller.state.get('spawn_settings')
         sampler = controller.spawn_settings
@@ -224,6 +230,9 @@ def save_scene(context, source, *, capture_rollback=False, attachment_edit=None,
                                            and not sampler.error and not sampler.dirty and not controller.authoring_busy)
         if not spawn_settings_acknowledged:
             raise ValueError(sampler.error or 'Spawn settings are still syncing. Save again when they are ready.')
+        if (live_settings.before.default_vehicle_set != live_settings.after.default_vehicle_set
+                and binding.vehicle_catalogue_pending(live_settings) and 'multiplayer tags' not in environment_changed):
+            saved_settings_to_reload = ' and '.join(filter(None, (saved_settings_to_reload, 'default vehicle set')))
     location_acknowledged = False
     if location_edit and controller and not controller.failed and (controller.root / controller.source).resolve() == path:
         binding = controller.state.get('locations')
@@ -346,7 +355,8 @@ def save_scene(context, source, *, capture_rollback=False, attachment_edit=None,
             sample = jump_hints.tags.Edit(jump_hints.draft_for(context.scene).revision, {}, ())
         if controller.failed or not binding or not live_matches(binding.accepted, sample) or not binding.prepared:
             raise ValueError(controller.jumps.error or 'Hint connections are still syncing. Save again when the hint is ready.')
-        jump_connections = jump_hints.prepared_for_save(context.scene, binding.prepared)
+        if not binding.rebuild_required:
+            jump_connections = jump_hints.prepared_for_save(context.scene, binding.prepared)
     if hierarchy and controller and 'ai' in controller.state and (controller.root/controller.source).resolve() == path.resolve():
         import json
         controller.state['ai'].palette_loader.validate_ai_save(json.loads(hierarchy.after)['palettes'])
@@ -625,10 +635,14 @@ def save_scene(context, source, *, capture_rollback=False, attachment_edit=None,
                          result.resource_layout, result.resource_layout_restored, result.script_sources, result.mission_text))
     other_than_navigation_and_points = other_than_settings_and_navigation or result.spawn_settings is not None
     other_changes = bool(other_than_navigation_and_points or navigation_count or script_point_count)
-    only_required_resources = (required_resources_changed and not environment_changed and live_settings.before == live_settings.after
-                               and not (other_than_settings_and_navigation or navigation_count or script_point_count
-                                        or result.airprobes is not None or result.mission_dialogue is not None))
-    if not other_changes and result.airprobes is None and result.mission_dialogue is None:
+    only_terrain_restore = (restore_terrain and not other_changes and result.airprobes is None
+                            and result.mission_dialogue is None and not required_resources_changed
+                            and not map_flags_changed and not saved_settings_to_reload)
+    only_build_settings = ((required_resources_changed or map_flags_changed & map_flags.BUILD_MASK)
+                           and not saved_settings_to_reload and live_settings.before == live_settings.after
+                           and not (other_than_settings_and_navigation or navigation_count or script_point_count
+                                    or result.airprobes is not None or result.mission_dialogue is not None))
+    if not (other_changes or restore_terrain) and result.airprobes is None and result.mission_dialogue is None:
         return f'{path.name} is up to date.', rollback if result.rollback else None
     trigger_label = 'Triggers' if any(ob.nwo_trigger_box.kind == 'SECTOR' for ob in boxes) else 'Boxes'
     message = f'Saved {path.name} · {trigger_label} {box_count} · AI spawns {spawn_count}'
@@ -677,7 +691,7 @@ def save_scene(context, source, *, capture_rollback=False, attachment_edit=None,
     if result.script_sources:
         message += ' · Saved HaloScript source links'
     if result.well_hints:
-        message += f' · Wells and sector hints {len(result.well_hints.rows)}'
+        message += f' · Outline hints {len(result.well_hints.rows)}'
     if hint_count:
         message += f' · Navigation hints {hint_count}'
         if result.jump_hints.connections: message += ' and navigation connections'
@@ -752,6 +766,8 @@ def save_scene(context, source, *, capture_rollback=False, attachment_edit=None,
             message += ' · ' + environment_changed.capitalize()
         if required_resources_changed:
             message += ' · Cache resource list'
+        if map_flags_changed:
+            message += ' · Map flags'
         if previous.world != saved.world:
             message += ' · World settings'
         if previous.identifiers != saved.identifiers:
@@ -839,7 +855,7 @@ def save_scene(context, source, *, capture_rollback=False, attachment_edit=None,
             or neuticle_count or light_count or zone_count or designer_count or patrol_count or air_count or cue_count
             or object_count or ai_count or result.cubemaps is not None or result.boundaries is not None or scavenger_edit
             or result.ceiling_designs or title_edit or performance_count or spawn_settings_edit)
-        only_spawn_settings = spawn_settings_acknowledged and not environment_changed and not (
+        only_spawn_settings = spawn_settings_acknowledged and not saved_settings_to_reload and not (
             box_count or spawn_count or objective_count or cluster_count or navigation_count or hint_count
             or script_point_count or mission_count or player_count or decal_count or decorator_count or flock_count
             or neuticle_count or light_count or zone_count or designer_count or patrol_count or air_count or cue_count
@@ -979,16 +995,18 @@ def save_scene(context, source, *, capture_rollback=False, attachment_edit=None,
     if (result.resource_layout or result.resource_layout_restored) and view and view.scene == context.scene and not reload_view:
         message = message.removesuffix('. Reload Live View to preview.').rstrip('.')
         message += '. Reload Live View to apply the saved resource layout.'
-    if only_required_resources and not reload_view:
-        message = message.removesuffix('. Reload Live View to preview.').rstrip('.') + '. The next cache build will use the saved setting.'
-    if environment_changed and view and view.scene == context.scene and not reload_view:
+    if only_build_settings and not reload_view:
+        build_message = ('. The next lighting or cache build will use the saved settings.'
+                         if map_flags_changed & map_flags.BUILD_MASK else '. The next cache build will use the saved setting.')
+        message = message.removesuffix('. Reload Live View to preview.').rstrip('.') + build_message
+    if saved_settings_to_reload and view and view.scene == context.scene and not reload_view:
         message = message.removesuffix('. Reload Live View to preview.').rstrip('.')
-        message += f'. Reload Live View to apply the {environment_changed}.'
+        message += f'. Reload Live View to apply the {saved_settings_to_reload}.'
     if result.mission_text is not None and view and view.scene == context.scene and not reload_view:
         message = message.removesuffix('. Reload Live View to preview.').rstrip('.') + '. Reload Live View to use the saved objective text.'
     if (result.well_hints and view and view.scene == context.scene and not well_hints_need_rebuild
             and not reload_view and 'Reload Live View' not in message):
-        message += ' Reload Live View to load the saved wells and sector hints.'
+        message += ' Reload Live View to load the saved outline hints.'
     if (prepared_resources and 'sound scenery' in prepared_resources.object_blocks
             and context.scene.nwo_cluster_draft.source == str(path)
             and any(changed for name, _, _, changed in prepared_resources.merged
@@ -1051,7 +1069,20 @@ def save_scene(context, source, *, capture_rollback=False, attachment_edit=None,
     if well_hints_need_rebuild and not line_hints_need_rebuild:
         if result.well_hints:
             message = message.removesuffix('. Reload Live View to preview.')
-        message = message.rstrip('.') + '. Rebuild AI Navigation before playtesting wells or sector hints.'
+        message = message.rstrip('.') + '. Rebuild AI Navigation before playtesting the saved outline hints.'
+    deferred_terrain = None
+    if restore_terrain:
+        if only_terrain_restore:
+            message = f'Saved {path.name}'
+        message = message.rstrip('.') + f' · Restored {len(restore_terrain)} terrain blend map(s)'
+        terrain_view = navigation_rebuild.matching_view(context, path, root) if not reload_view else None
+        if terrain_view is not None and game_view.sapien_session(terrain_view.session):
+            wm = context.window_manager
+            if capture_rollback:
+                # Publish only after Blender confirms its save and no longer needs rollback.
+                deferred_terrain = (wm, terrain_view, restore_terrain)
+            else:
+                message = terrain_painter.refresh_restored(wm, terrain_view, restore_terrain, message)
     if reload_view:
         message = message.rstrip('.')
         try:
@@ -1062,8 +1093,15 @@ def save_scene(context, source, *, capture_rollback=False, attachment_edit=None,
         restore_structure = seam_build.set_staged(context.scene, path)
     if result.resource_layout:
         restore_resources = resource_layout.set_staged(context.scene, path)
-    return message, (save_history.BlendSave(rollback, merge_refresh.finish if merge_refresh is not None else lambda: None)
-                     if result.rollback else None)
+
+    def finish_save():
+        if merge_refresh is not None:
+            merge_refresh.finish()
+        if deferred_terrain is not None:
+            wm, view, bitmaps = deferred_terrain
+            wm.nwo_scenario_save_status = terrain_painter.refresh_restored(wm, view, bitmaps, message)
+
+    return message, (save_history.BlendSave(rollback, finish_save) if result.rollback else None)
 
 
 def reload_after_save(context, path, root, message):
@@ -1168,6 +1206,21 @@ class NWO_OT_SaveScenarioTag(bpy.types.Operator):
             self.view = navigation_rebuild.matching_view(context, self.path, self.root)
             controller = ai_authoring.live_controller(context)
             if controller and (controller.root/controller.source).resolve() == self.path.resolve():
+                zones = zone_sets.edit_for(context, self.path, self.root)
+                if zones and zone_build.build_for(context.scene, self.path) is None:
+                    binding = controller.state.get('zone_sets')
+                    matches = binding is not None and live_matches(binding.accepted, zones)
+                    readiness = controller.save_readiness('zone_sets', matches)
+                    if readiness.actionable:
+                        raise ValueError(readiness.message or readiness.phase.value)
+                    if readiness.phase != Phase.APPLIED:
+                        return self.wait_for_live(context, controller, 'zone_sets', 'zone sets')
+                if not self.reload_view and objective_draft.edit_for(context.scene, self.path, self.root):
+                    # Allow the live tree's last edit to publish before Save compacts
+                    # the Blender indices. Blocked edits retain the save/reload path.
+                    readiness = controller.save_readiness('objectives', False)
+                    if readiness.phase == Phase.APPLYING:
+                        return self.wait_for_live(context, controller, 'objectives', 'AI objectives')
                 for kind, editor, label in (('decorators', decorators, 'decorators'), ('decals', decals, 'decals'),
                                             ('neuticles', neuticles, 'particle emitters'), ('lights', lights, 'light volumes'),
                                             ('cues', cues, 'AI cues'), ('air_hints', air_hints, 'flying AI routes'),
@@ -1222,14 +1275,7 @@ class NWO_OT_SaveScenarioTag(bpy.types.Operator):
                     if readiness.phase != Phase.APPLIED:
                         if readiness.actionable:
                             raise ValueError(readiness.message or readiness.phase.value)
-                        self.waiting_live = kind
-                        self.live_controller = controller
-                        if self.timer is None:
-                            self.live_deadline = time.monotonic()+125
-                            self.timer = context.window_manager.event_timer_add(.1, window=context.window)
-                            context.window_manager.modal_handler_add(self)
-                        context.window_manager.nwo_scenario_save_status = f'Checking {label}… Esc to cancel saving.'
-                        return {'RUNNING_MODAL'}
+                        return self.wait_for_live(context, controller, kind, label)
             self.stop_timer(context)
             self.waiting_live = ''
             if (self.edit and self.view is not None
@@ -1255,6 +1301,16 @@ class NWO_OT_SaveScenarioTag(bpy.types.Operator):
             return self.commit(context)
         except (OSError, ValueError, RuntimeError, AttributeError) as exc:
             return self.failed(context, exc)
+
+    def wait_for_live(self, context, controller, kind, label):
+        self.waiting_live = kind
+        self.live_controller = controller
+        if self.timer is None:
+            self.live_deadline = time.monotonic() + 125
+            self.timer = context.window_manager.event_timer_add(.1, window=context.window)
+            context.window_manager.modal_handler_add(self)
+        context.window_manager.nwo_scenario_save_status = f'Checking {label}… Esc to cancel saving.'
+        return {'RUNNING_MODAL'}
 
     def commit(self, context, attachments=None):
         message, _ = save_scene(context, str(self.path), attachment_edit=self.edit,
@@ -1293,7 +1349,7 @@ class NWO_OT_SaveScenarioTag(bpy.types.Operator):
                      'Sapien Live View closed before saving.' if not controller else '')
             if not error:
                 readiness = controller.save_readiness(self.waiting_live, False)
-                if readiness.actionable:
+                if readiness.actionable and self.waiting_live != 'objectives':
                     error = readiness.message or readiness.phase.value
             if error:
                 return self.failed(context, ValueError(error))

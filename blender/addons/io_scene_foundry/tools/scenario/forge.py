@@ -338,13 +338,16 @@ class NWO_PT_ForgeCatalogue(bpy.types.Panel):
         return bool(draft and draft.forge.ready)
 
     def draw(self, context):
+        from . import multiplayer_catalogues
         from .spawn_settings import baseline
         draft = draft_for(context)
         forge = draft.forge
         can_edit = editable(draft)
         layout = self.layout
-        if draft.vehicle_set_loaded and baseline(draft.baseline).default_vehicle_set is not None:
+        saved = baseline(draft.baseline)
+        if draft.vehicle_set_loaded and saved.default_vehicle_set is not None:
             layout.prop(draft, 'default_vehicle_set')
+        multiplayer_catalogues.draw(layout, draft, saved)
         if not can_edit:
             layout.label(text='Forge catalogue is read-only for this scenario layout.', icon='INFO')
         settings = layout.column()

@@ -262,6 +262,10 @@ class NWO_OT_ScenarioDecoratorBrush(bpy.types.Operator):
             event=BrushEvent(event,'LEFTMOUSE')
             if self.precise and self.precision_pixel is None:
                 self.precision_pixel=event.mouse_x-self.view.region.x,event.mouse_y-self.view.region.y
+        if event.type == 'LEFTMOUSE' and event.value == 'PRESS' and not self.dragging and not self.released:
+            sampler = live_sampler(context)
+            if sampler is not None:
+                sampler.begin_stroke()
         if not self.timed and event.type=='LEFTMOUSE' and event.value=='PRESS' and not self.dragging and not self.released and self.adjust and getattr(event,'shift',False):
             if self.adjustment in {'SCALE_ADD','SCALE_SUBTRACT'}:
                 self.adjustment='SCALE_SUBTRACT' if self.adjustment=='SCALE_ADD' else 'SCALE_ADD'

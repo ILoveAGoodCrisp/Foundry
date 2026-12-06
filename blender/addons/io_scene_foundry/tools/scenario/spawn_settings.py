@@ -13,7 +13,8 @@ from ...tags import scenario_spawn_curves as curves
 from ...tags import scenario_spawn_settings as tags
 from ...tags.backend import read_only_tags
 from ...tags.scenario import ScenarioDocument
-from . import forge, player_representations, requisition_palette, workspaces, world_interpolators, world_references, world_sound_effects
+from . import (environment_profiles, forge, multiplayer_catalogues, multiplayer_metadata, player_representations, requisition_palette,
+               spawn_viewport, workspaces, world_interpolators, world_references, world_sound_effects)
 
 
 ROLES = tuple((str(i), label, '') for i, (_, label, _) in enumerate(tags.PLAYERS))
@@ -57,6 +58,9 @@ def dirty(scene):
 
 def changed(self, context):
     dirty(self.id_data)
+    draft = draft_for(self.id_data)
+    if draft and (draft.show_influence_guide or draft.show_world_guide):
+        spawn_viewport.redraw(self, context)
 
 
 def vehicle_set_matches(draft, _context, text):
@@ -199,8 +203,11 @@ def edit_for(context, path, root, *, include_unchanged=False, live_only=False):
     if not draft or (draft.source, draft.root) != (str(path), str(root)):
         return None
     previous = baseline(draft.baseline)
+    vehicle_catalogue = None
+    if tags.world_references.object_catalogue(previous.environment_tags) is not None and draft.environment_tags_loaded:
+        vehicle_catalogue = draft.multiplayer_object_types
     if live_only:
-        previous = replace(previous, environment_tags=None, required_resources=None)
+        previous = tags.live_settings(previous)
     height = draft.reset_height if draft.use_reset_height else None
     players = tuple(influence(row) for row in draft.players)
     objects = None
@@ -222,12 +229,19 @@ def edit_for(context, path, root, *, include_unchanged=False, live_only=False):
     if environment is not None and draft.environment_tags_loaded:
         environment = tuple(getattr(draft, name) if saved is not None else None
                             for name, saved in zip(world_references.PROPERTIES, environment))
+    profiles = ()
+    if not live_only:
+        environment, profiles = environment_profiles.apply_links(draft, world_references.PROPERTIES, environment)
     vehicle_set = draft.default_vehicle_set if previous.default_vehicle_set is not None else None
     required = draft.required_resources if previous.required_resources is not None else None
+    flags = None
+    if previous.map_flags is not None:
+        mask = tags.map_flags.LIVE_MASK if live_only else tags.map_flags.MASK
+        flags = sum(flag.mask for flag in tags.map_flags.FLAGS if flag.mask & mask and getattr(draft, flag.property))
     after = tags.validate(tags.Edit(previous, tags.Settings(height, players, objects, requisitions, catalogue, world,
                                                           campaign, representations, identifiers, vehicle_set,
-                                                          environment, required)))
-    return tags.Edit(previous, after) if include_unchanged or after != previous else None
+                                                          environment, required, flags)))
+    return tags.Edit(previous, after, vehicle_catalogue, profiles) if include_unchanged or after != previous else None
 
 
 def protects(context, path, root, reload):
@@ -255,24 +269,29 @@ def load(context, path, root, *, reload=False, discard=False):
     known_environment = (previous.environment_tags or ()) if previous and draft.environment_tags_loaded else ()
     load_environment = len(known_environment) < len(world_references.PROPERTIES)
     load_required_resources = previous is None or not draft.required_resources_loaded
+    load_scenario_type = draft.scenario_type < 0
+    load_map_flags = previous is None or not draft.map_flags_loaded
     load_scoring = previous is None or previous.campaign_scoring is None
     load_representations = previous is None or previous.player_representations is None
     if not (load_objects or load_requisitions or load_forge_compatibility or load_world or load_scoring
-            or load_representations or load_identifiers or load_vehicle_set or load_environment or load_required_resources):
+            or load_representations or load_identifiers or load_vehicle_set or load_environment or load_required_resources
+            or load_map_flags or load_scenario_type):
         return
     if not discard and protects(context, path, root, reload):
         raise ValueError('Save scenario settings or confirm discarding the edits before reloading.')
-    scope = nullcontext()
-    if current and (load_vehicle_set or load_environment or load_required_resources):
-        from . import save_history
-        from ...tags.scenario_save_history import current as active_transaction, transaction
-        if not active_transaction():
-            scope = transaction(save_history.floor_reads(context.scene, Path(path).resolve()))
+    from . import save_history
+    from ...tags.scenario_save_history import current as active_transaction, transaction
+    scope = (nullcontext() if active_transaction() else
+             transaction(save_history.floor_reads(context.scene, Path(path).resolve())))
     with scope, read_only_tags(), ScenarioDocument(path, tags_root=root, game='reach', must_exist=True) as doc:
         settings = tags.read(doc)
-        if load_vehicle_set:
-            draft.vehicle_set_names = json.dumps(tags.vehicle_set_names(doc))
-        draft.campaign_scenario = doc.scenario_type() == 0 or settings.campaign_scoring.par_score is not None
+        if load_vehicle_set or load_environment:
+            prop = 'multiplayer_object_types'
+            index = world_references.PROPERTIES.index(prop)
+            catalogue = getattr(draft, prop) if index < len(known_environment) else settings.environment_tags[index]
+            draft.vehicle_set_names = json.dumps(tags.vehicle_set_names(doc, catalogue or ''))
+        draft.scenario_type = doc.scenario_type()
+        draft.campaign_scenario = draft.scenario_type == 0 or settings.campaign_scoring.par_score is not None
         try:
             defaults = tags.default_influences(doc)
             draft.defaults_error = ''
@@ -313,6 +332,10 @@ def load(context, path, root, *, reload=False, discard=False):
     if load_required_resources:
         draft.required_resources = settings.required_resources or ''
         draft.required_resources_loaded = True
+    if load_map_flags:
+        for flag in tags.map_flags.FLAGS:
+            setattr(draft, flag.property, bool((settings.map_flags or 0) & flag.mask))
+        draft.map_flags_loaded = True
     if load_scoring:
         campaign = settings.campaign_scoring
         draft.campaign_override = campaign.par_score is not None
@@ -335,12 +358,14 @@ def load(context, path, root, *, reload=False, discard=False):
             default_vehicle_set=settings.default_vehicle_set if load_vehicle_set else previous.default_vehicle_set,
             environment_tags=settings.environment_tags if load_environment else previous.environment_tags,
             required_resources=settings.required_resources if load_required_resources else previous.required_resources,
+            map_flags=settings.map_flags if load_map_flags else previous.map_flags,
             campaign_scoring=settings.campaign_scoring if load_scoring else previous.campaign_scoring,
             player_representations=(settings.player_representations if load_representations
                                     else previous.player_representations)))
         dirty(context.scene)
         return
     draft.source, draft.root = identity
+    draft.environment_profiles = '{}'
     draft.baseline = tags.encode(settings)
     draft.use_reset_height = settings.reset_height is not None
     draft.reset_height = settings.reset_height or 0.
@@ -376,11 +401,24 @@ def accept_saved(scene, path, root, result):
     if result is None or not draft or (draft.source, draft.root) != (str(path), str(root)):
         return lambda: None
     previous = draft.baseline
+    previous_profiles = draft.environment_profiles
+    previous_refs = {}
+    for kind, edit in environment_profiles.drafts(draft).items():
+        index = world_references.PROPERTIES.index(kind)
+        if result.environment_tags is not None and result.environment_tags[index] == edit.destination:
+            previous_refs[kind] = getattr(draft, kind)
+    for kind in previous_refs:
+        edit = environment_profiles.drafts(draft)[kind]
+        setattr(draft, kind, edit.destination)
+        environment_profiles.set_edit(draft, kind)
     draft.baseline = tags.encode(result)
     dirty(scene)
 
     def restore():
         draft.baseline = previous
+        draft.environment_profiles = previous_profiles
+        for kind, reference in previous_refs.items():
+            setattr(draft, kind, reference)
         dirty(scene)
     return restore
 
@@ -433,17 +471,14 @@ class SpawnGraphParameters:
 
 class SpawnCurvePoints:
     curve_start: bpy.props.FloatProperty(name='Starting Multiplier', default=1., min=0., max=1., update=changed)
-    segments: bpy.props.CollectionProperty(type=NWO_SpawnCurveSegment)
     segment_index: bpy.props.IntProperty(min=0)
 
 
 class NWO_SpawnRangeEndpoint(SpawnGraphParameters, SpawnCurvePoints, bpy.types.PropertyGroup):
-    pass
+    segments: bpy.props.CollectionProperty(type=NWO_SpawnCurveSegment)
 
 
-class NWO_SpawnPlayerInfluence(SpawnGraphParameters, SpawnCurvePoints, bpy.types.PropertyGroup):
-    enabled: bpy.props.BoolProperty(name='Override Global Settings', update=changed)
-    values: bpy.props.FloatVectorProperty(size=5, update=changed)
+class ScalarFalloffParameters:
     falloff: bpy.props.EnumProperty(name='Falloff Function', items=falloffs, update=change_falloff)
     multiplier: bpy.props.FloatProperty(name='Multiplier', default=1., soft_min=0., soft_max=1., update=changed)
     has_imported_curve: bpy.props.BoolProperty()
@@ -456,10 +491,16 @@ class NWO_SpawnPlayerInfluence(SpawnGraphParameters, SpawnCurvePoints, bpy.types
         description='Interpolate between the two endpoints using the range argument supplied by the engine')
     range_initialized: bpy.props.BoolProperty(options={'HIDDEN'})
     graph_range_end: bpy.props.FloatProperty(name='Multiplier at Range 1', default=1., update=changed)
-    range_endpoint: bpy.props.PointerProperty(type=NWO_SpawnRangeEndpoint)
     graph_slot: bpy.props.EnumProperty(name='Range Endpoint', items=(
         ('PRIMARY', 'Range 0', 'Edit the first function'), ('SECONDARY', 'Range 1', 'Edit the second function')))
     graph_initialized: bpy.props.BoolProperty(options={'HIDDEN'})
+
+
+class NWO_SpawnPlayerInfluence(SpawnGraphParameters, SpawnCurvePoints, ScalarFalloffParameters, bpy.types.PropertyGroup):
+    enabled: bpy.props.BoolProperty(name='Override Global Settings', update=changed)
+    values: bpy.props.FloatVectorProperty(size=5, update=changed)
+    segments: bpy.props.CollectionProperty(type=NWO_SpawnCurveSegment)
+    range_endpoint: bpy.props.PointerProperty(type=NWO_SpawnRangeEndpoint)
 
 
 class NWO_SpawnObjectInfluence(bpy.types.PropertyGroup):
@@ -480,6 +521,12 @@ class NWO_CampaignTimeBonus(bpy.types.PropertyGroup):
 
 
 class NWO_SpawnSettings(bpy.types.PropertyGroup):
+    __annotations__ = {
+        flag.property: bpy.props.BoolProperty(name=flag.label, description=flag.description, update=changed)
+        for flag in tags.map_flags.FLAGS
+    }
+
+    map_flags_loaded: bpy.props.BoolProperty(options={'HIDDEN'})
     campaign_id: bpy.props.IntProperty(name='Campaign ID', update=changed)
     map_id: bpy.props.IntProperty(name='Map ID', update=changed)
     map_name: bpy.props.StringProperty(name='Map Name', update=changed,
@@ -499,8 +546,11 @@ class NWO_SpawnSettings(bpy.types.PropertyGroup):
     screen_effect: bpy.props.StringProperty()
     ambient_occlusion: bpy.props.StringProperty()
     atmosphere: bpy.props.StringProperty()
+    environment_profiles: bpy.props.StringProperty(default='{}', options={'HIDDEN'})
     camera_effects: bpy.props.StringProperty()
     sound_effects: bpy.props.StringProperty()
+    multiplayer_object_types: bpy.props.StringProperty()
+    variant_globals: bpy.props.StringProperty()
     source: bpy.props.StringProperty()
     root: bpy.props.StringProperty()
     baseline: bpy.props.StringProperty()
@@ -511,7 +561,12 @@ class NWO_SpawnSettings(bpy.types.PropertyGroup):
         description='World Z used as the aircraft altitude reference')
     altitude_cap: bpy.props.FloatProperty(name='Altitude Cap (WU)', update=changed,
         description='Reference altitude used to scale the aircraft HUD altitude gauge')
+    show_world_guide: bpy.props.BoolProperty(name='Show World Guides', update=spawn_viewport.redraw)
+    world_guide_size: bpy.props.FloatProperty(name='Guide Size (WU)', default=8., min=.1, soft_max=128.,
+        update=spawn_viewport.redraw)
+    world_guide_in_front: bpy.props.BoolProperty(name='In Front', update=spawn_viewport.redraw)
     campaign_scenario: bpy.props.BoolProperty(options={'HIDDEN'})
+    scenario_type: bpy.props.IntProperty(default=-1, options={'HIDDEN'})
     campaign_override: bpy.props.BoolProperty(name='Override Campaign Scoring', update=changed)
     campaign_par_score: bpy.props.FloatProperty(name='Par Score', soft_min=0., update=changed)
     campaign_bonuses: bpy.props.CollectionProperty(type=NWO_CampaignTimeBonus)
@@ -526,7 +581,11 @@ class NWO_SpawnSettings(bpy.types.PropertyGroup):
     use_reset_height: bpy.props.BoolProperty(name='Game Object Reset Height', update=changed)
     reset_height: bpy.props.FloatProperty(name='Height (WU)', update=changed,
         description='World Z below which supported game objects reset. A height of zero disables the check')
-    role: bpy.props.EnumProperty(name='Influence Source', items=ROLES)
+    role: bpy.props.EnumProperty(name='Influence Source', items=ROLES, update=spawn_viewport.redraw)
+    show_influence_guide: bpy.props.BoolProperty(name='Show Influence Guide',
+        description='Draw the authored radii and height offsets around the guide origin', update=spawn_viewport.redraw)
+    influence_origin_pinned: bpy.props.BoolProperty(options={'HIDDEN'})
+    influence_origin: bpy.props.FloatVectorProperty(size=3, options={'HIDDEN'})
     players: bpy.props.CollectionProperty(type=NWO_SpawnPlayerInfluence)
     object_kind: bpy.props.EnumProperty(name='Tag Type', items=OBJECT_KINDS)
     object_tables: bpy.props.CollectionProperty(type=NWO_SpawnObjectTable)
@@ -644,16 +703,49 @@ class NWO_OT_EditSpawnInfluence(bpy.types.Operator):
         return {'FINISHED'}
 
 
+CURVE_ACTIONS = (
+    ('SPLIT', 'Insert Point on Curve', 'Keep the shape of a linear or ordinary spline segment'),
+    ('SPLIT_LINEAR', 'Split into Straight Segments', 'Replace this segment with two straight segments'),
+    ('MERGE', 'Remove Point', 'Replace the two segments at the selected end point with a straight segment'),
+    ('MERGE_TANGENTS', 'Join with End Tangents', 'Remove the shared point and keep the slopes at the outer ends'),
+)
+
+
+def edit_segment(row, action, *, extended_handles=False):
+    endpoint = active_curve_endpoint(row)
+    segments = list(curve_segments(endpoint))
+    index = endpoint.segment_index
+    if not 0 <= index < len(segments):
+        raise ValueError('Select a curve segment.')
+    first = segments[index]
+    inserting = action in {'SPLIT', 'SPLIT_LINEAR'}
+    straightening = action == 'SPLIT_LINEAR' or (inserting and first.kind == 'BIASED')
+    if inserting:
+        if len(segments) == curves.LIMIT:
+            raise ValueError('The curve already has four segments.')
+        segments[index:index + 1] = curves.split_segment(first, straighten=straightening)
+    else:
+        if index + 1 == len(segments):
+            raise ValueError('Select a segment ending at an interior point.')
+        second = segments[index + 1]
+        joined = (curves.join_with_end_tangents(first, second) if action == 'MERGE_TANGENTS'
+                  else curves.Segment('LINEAR', (first.points[0], second.points[-1])))
+        segments[index:index + 2] = (joined,)
+    if straightening or action == 'MERGE':
+        if index:
+            segments[index - 1] = replace(segments[index - 1], smooth_right=False)
+        following = index + (2 if inserting else 1)
+        if following < len(segments):
+            segments[following] = replace(segments[following], smooth_left=False)
+    curves.validate_segments(segments, extended_handles=extended_handles)
+    set_curve_segments(endpoint, segments)
+
+
 class NWO_OT_EditSpawnCurve(bpy.types.Operator):
     bl_idname = 'nwo.edit_spawn_curve'
     bl_label = 'Edit Spawn Falloff Curve'
     bl_options = {'UNDO', 'INTERNAL'}
-    action: bpy.props.EnumProperty(items=(
-        ('SPLIT', 'Insert Point on Curve', 'Keep the shape of a linear or ordinary spline segment'),
-        ('SPLIT_LINEAR', 'Split into Straight Segments', 'Replace this segment with two straight segments'),
-        ('MERGE', 'Remove Point', 'Replace the two segments at the selected end point with a straight segment'),
-        ('MERGE_TANGENTS', 'Join with End Tangents', 'Remove the shared point and keep the slopes at the outer ends'),
-    ))
+    action: bpy.props.EnumProperty(items=CURVE_ACTIONS)
 
     @classmethod
     def poll(cls, context):
@@ -665,38 +757,11 @@ class NWO_OT_EditSpawnCurve(bpy.types.Operator):
 
     def execute(self, context):
         draft = draft_for(context.scene)
-        row = draft.players[int(draft.role)]
-        endpoint = active_curve_endpoint(row)
-        segments = list(curve_segments(endpoint))
-        index = endpoint.segment_index
         try:
-            if not 0 <= index < len(segments):
-                raise ValueError('Select a curve segment.')
-            first = segments[index]
-            inserting = self.action in {'SPLIT', 'SPLIT_LINEAR'}
-            straightening = self.action == 'SPLIT_LINEAR' or (inserting and first.kind == 'BIASED')
-            if inserting:
-                if len(segments) == curves.LIMIT:
-                    raise ValueError('The curve already has four segments.')
-                segments[index:index + 1] = curves.split_segment(first, straighten=straightening)
-            else:
-                if index + 1 == len(segments):
-                    raise ValueError('Select a segment ending at an interior point.')
-                second = segments[index + 1]
-                joined = (curves.join_with_end_tangents(first, second) if self.action == 'MERGE_TANGENTS'
-                          else curves.Segment('LINEAR', (first.points[0], second.points[-1])))
-                segments[index:index + 2] = (joined,)
-            if straightening or self.action == 'MERGE':
-                if index:
-                    segments[index - 1] = replace(segments[index - 1], smooth_right=False)
-                following = index + (2 if inserting else 1)
-                if following < len(segments):
-                    segments[following] = replace(segments[following], smooth_left=False)
-            curves.validate_segments(segments)
+            edit_segment(draft.players[int(draft.role)], self.action)
         except ValueError as exc:
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
-        set_curve_segments(endpoint, segments)
         return {'FINISHED'}
 
 
@@ -847,19 +912,29 @@ class NWO_PT_WorldSettings(bpy.types.Panel):
     @classmethod
     def poll(cls, context):
         draft = draft_for(context.scene)
-        return bool(workspaces.mode(context.workspace) == 'MISSION' and draft and draft.source
+        return bool(workspaces.mode(context.workspace) == 'MISSION' and draft and draft.source and draft.baseline
                     and baseline(draft.baseline).world is not None)
 
     def draw(self, context):
         draft = draft_for(context.scene)
-        for name in ('local_north', 'sea_level', 'altitude_cap'):
-            self.layout.prop(draft, name)
-        if baseline(draft.baseline).identifiers is not None:
+        saved = baseline(draft.baseline)
+        spawn_viewport.draw_world_controls(self.layout, draft)
+        if saved.identifiers is not None:
             header, body = self.layout.panel('foundry_scenario_identifiers', default_closed=True)
             header.label(text='Map Identifiers')
             if body:
                 for name in ('campaign_id', 'map_id', 'map_name', 'sound_mission_id'):
                     body.prop(draft, name)
+        if saved.map_flags is not None:
+            header, body = self.layout.panel('foundry_scenario_map_flags', default_closed=True)
+            header.label(text='Map Flags')
+            if body:
+                for timing, title in (('LIVE', 'Live Preview'), ('STARTUP', 'On Map Load'), ('BUILD', 'Build Options')):
+                    section = body.column()
+                    section.label(text=title)
+                    for flag in tags.map_flags.FLAGS:
+                        if flag.timing == timing:
+                            section.prop(draft, flag.property)
         if draft.environment_tags_loaded:
             world_references.draw(self.layout, draft)
         from .ai_authoring import live_controller
@@ -936,6 +1011,7 @@ class NWO_PT_SpawnSettings(bpy.types.Panel):
                 spawn_curve_preview.draw(layout, influence)
         elif draft.defaults_error:
             box.label(text=draft.defaults_error, icon='INFO')
+        spawn_viewport.draw_controls(layout, context, draft)
         if len(draft.object_tables) == len(tags.OBJECTS):
             self.draw_objects(layout.box(), draft)
         from .ai_authoring import live_controller
@@ -954,7 +1030,7 @@ class NWO_PT_SpawnSettings(bpy.types.Panel):
         output.prop(influence, 'curve_output', index=1, text='Output at 1')
 
     @classmethod
-    def draw_curve(cls, box, influence):
+    def draw_curve(cls, box, influence, *, operator='nwo.edit_spawn_curve', menus=True, extended_handles=False):
         cls.draw_output(box, influence)
         box.prop(influence, 'curve_ranged')
         if influence.curve_ranged:
@@ -970,17 +1046,18 @@ class NWO_PT_SpawnSettings(bpy.types.Panel):
         add = controls.row()
         add.enabled = 0 <= index < count < curves.LIMIT
         kind = endpoint.segments[index].kind if 0 <= index < count else 'LINEAR'
-        if kind == 'SPLINE':
+        if kind == 'SPLINE' and menus:
             add.menu('NWO_MT_split_spawn_spline', text='', icon='ADD')
         else:
-            add.operator('nwo.edit_spawn_curve', text='', icon='ADD').action = 'SPLIT_LINEAR' if kind == 'BIASED' else 'SPLIT'
+            add.operator(operator, text='', icon='ADD').action = 'SPLIT_LINEAR' if kind == 'BIASED' else 'SPLIT'
         remove = controls.row()
         remove.enabled = 0 <= index < count - 1
         pair = {kind, endpoint.segments[index + 1].kind} if 0 <= index < count - 1 else set()
-        if 'SPLINE' in pair and 'BIASED' not in pair:
+        if 'SPLINE' in pair and 'BIASED' not in pair and menus:
             remove.menu('NWO_MT_join_spawn_spline', text='', icon='REMOVE')
         else:
-            remove.operator('nwo.edit_spawn_curve', text='', icon='REMOVE').action = 'MERGE'
+            action = 'MERGE_TANGENTS' if 'SPLINE' in pair and 'BIASED' not in pair else 'MERGE'
+            remove.operator(operator, text='', icon='REMOVE').action = action
         if 0 <= index < count:
             segment = endpoint.segments[index]
             box.prop(segment, 'kind')
@@ -995,7 +1072,7 @@ class NWO_PT_SpawnSettings(bpy.types.Panel):
                     handle.prop(segment, name, index=0, text='Distance')
                     handle.prop(segment, name, index=1, text='Multiplier')
         try:
-            curves.validate(custom_curve(influence))
+            curves.validate(custom_curve(influence), extended_handles=extended_handles)
         except ValueError as exc:
             error = str(exc)
             box.label(text=error, icon='ERROR')
@@ -1029,7 +1106,9 @@ CLASSES = (NWO_SpawnCurveSegment, NWO_SpawnRangeEndpoint, NWO_SpawnPlayerInfluen
            NWO_CampaignTimeBonus, world_references.NWO_OT_ScenarioEnvironmentTag,
            world_references.NWO_OT_InspectEnvironmentProfile, world_references.NWO_OT_InspectPerformanceThrottles,
            world_references.NWO_OT_InspectCacheResources,
-           *world_interpolators.CLASSES, *world_sound_effects.CLASSES,
+           *world_interpolators.CLASSES, *world_sound_effects.CLASSES, *multiplayer_catalogues.classes,
+           *environment_profiles.classes,
+           multiplayer_metadata.NWO_OT_ExportMultiplayerMetadata,
            NWO_SpawnSettings, NWO_OT_SpawnInfluenceTag, NWO_OT_EditSpawnInfluence, NWO_OT_EditSpawnCurve,
            NWO_MT_SplitSpawnSpline, NWO_MT_JoinSpawnSpline, NWO_UL_SpawnCurveSegments,
            NWO_OT_EditCampaignTimeBonus, NWO_UL_CampaignTimeBonuses,
@@ -1039,15 +1118,19 @@ CLASSES = (NWO_SpawnCurveSegment, NWO_SpawnRangeEndpoint, NWO_SpawnPlayerInfluen
 
 
 def register():
-    for cls in CLASSES:
+    from . import screen_falloffs
+    for cls in (*CLASSES, *screen_falloffs.classes):
         bpy.utils.register_class(cls)
     bpy.types.Scene.nwo_spawn_settings = bpy.props.PointerProperty(type=NWO_SpawnSettings)
+    spawn_viewport.register()
 
 
 def unregister():
-    from . import spawn_curve_preview
+    from . import screen_falloffs, spawn_curve_preview
+    multiplayer_metadata.cleanup()
     spawn_curve_preview.clear()
+    spawn_viewport.unregister()
     del bpy.types.Scene.nwo_spawn_settings
-    for cls in reversed(CLASSES):
+    for cls in reversed((*CLASSES, *screen_falloffs.classes)):
         bpy.utils.unregister_class(cls)
     baseline.cache_clear()

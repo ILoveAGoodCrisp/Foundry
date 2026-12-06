@@ -317,6 +317,8 @@ def clear_editor(scene, draft):
     draft.source = draft.tags_root = draft.revision = ''
     draft.baseline, draft.removed = '{}', '[]'
     draft.well_baseline = draft.wells = draft.well_preview = ''
+    draft.includes_cookie_cutters = False
+    draft.linked_endpoint = '[]'
     _overlay.clear()
     well_hints._overlay.clear()
 
@@ -362,11 +364,13 @@ def mesh_object(draft, key, points, hint):
     return ob
 
 
-def load(context, path, root):
+def load(context, path, root, *, select=True, expected_revision=None):
     with tags.read_only_tags(), tags.ScenarioDocument(path, tags_root=root, game='reach', must_exist=True) as document:
         catalog = tags.catalog(document)
         if catalog.restriction:
             raise ValueError(catalog.restriction)
+        if expected_revision is not None and catalog.revision != expected_revision:
+            raise ValueError('Navigation hints changed. Open Reference Frame Uses again.')
         wells = well_hints.tags.catalog(document)
         frames = tags.scenario_reference_frames.catalog(document)
     _saved.pop(str(path), None)
@@ -391,7 +395,7 @@ def load(context, path, root):
             attached.append((ob, hint))
     jump_hint_frames.preview_saved(context, draft, attached)
     context.view_layer.update()
-    if len(collection.objects):
+    if select and len(collection.objects):
         navigation_edit.select_object(context, collection.objects[0])
 
 
@@ -424,6 +428,16 @@ def direction_vertices(points, both):
     return points[:2], points[2:], lines
 
 
+def linked_endpoint(draft, ob):
+    target = navigation_edit.display_data(draft.linked_endpoint)
+    if target and target[0] == ob.get(ROW) and jump_hint_frames.LOCAL in ob:
+        hint = jump_hint_frames.sample(ob)
+        _, index, binding = target
+        if index < len(hint.bindings) and hint.bindings[index] == binding:
+            return index
+    return None
+
+
 def draw_overlay(context):
     draft = draft_for(context.scene)
     if draft and draft.collection:
@@ -431,6 +445,7 @@ def draw_overlay(context):
     ob = selected(context, draft) if draft and draft.show_direction else None
     if not ob or not ob.visible_get(viewport=context.space_data):
         return
+    endpoint, radius = None, 0.
     if jump_hint_frames.LOCAL in ob:
         from . import objectives, script_point_frames
         hint = jump_hint_frames.sample(ob)
@@ -447,6 +462,9 @@ def draw_overlay(context):
             points = tuple(coordinates.position(p, world_units=True) for p in jump_hint_frames.world_points(hint, projection[1]))
         except ValueError:
             return
+        endpoint = linked_endpoint(draft, ob)
+        if endpoint is not None:
+            radius = coordinates.distance(.12, world_units=True)
     elif ob.mode == 'EDIT':
         verts = bmesh.from_edit_mesh(ob.data).verts
         if len(verts) != (4 if ob.nwo_jump_hint.kind == 'JUMP' else 2):
@@ -459,9 +477,22 @@ def draw_overlay(context):
     if jump_hint_frames.LOCAL not in ob:
         points = tuple(ob.matrix_world @ verts[i].co for i in range(len(verts)))
     both = ob.nwo_jump_hint.bidirectional
-    key = tuple(tuple(point) for point in points), both
-    _overlay.draw_geometry(key, lambda: direction_vertices(points, both), (True, True, True),
-                           ((.12, .72, 1., 1.), (.18, 1., .48, 1.), (1., .68, .18, 1.)), (3.5, 3.5, 2.5))
+    key = tuple(tuple(point) for point in points), both, endpoint, radius
+
+    def vertices():
+        mark = []
+        if endpoint is not None:
+            center = points[endpoint]
+            for axis in range(3):
+                start, end = center.copy(), center.copy()
+                start[axis] -= radius
+                end[axis] += radius
+                mark.extend((start, end))
+        return (*direction_vertices(points, both), mark)
+
+    _overlay.draw_geometry(key, vertices, (True, True, True, endpoint is not None),
+                           ((.12, .72, 1., 1.), (.18, 1., .48, 1.), (1., .68, .18, 1.), (1., 1., 1., 1.)),
+                           (3.5, 3.5, 2.5, 2.8))
 
 
 class NWO_JumpHintDraft(bpy.types.PropertyGroup):
@@ -471,12 +502,13 @@ class NWO_JumpHintDraft(bpy.types.PropertyGroup):
     baseline: bpy.props.StringProperty(default='{}')
     includes_attached_hints: bpy.props.BoolProperty(default=False, options={'HIDDEN'})
     includes_giant_rails: bpy.props.BoolProperty(default=False, options={'HIDDEN'})
+    includes_cookie_cutters: bpy.props.BoolProperty(default=False, options={'HIDDEN'})
     wells: bpy.props.StringProperty()
     well_baseline: bpy.props.StringProperty()
     well_frames: bpy.props.StringProperty(default='[]')
-    well_index: bpy.props.IntProperty(name='Well', min=0, update=well_hints.select_well)
+    well_index: bpy.props.IntProperty(name='Hint', min=0, update=well_hints.select_well)
     well_point: bpy.props.IntProperty(name='Point', min=0, update=well_hints.select_point)
-    well_visible: bpy.props.BoolProperty(name='Show Well', default=True)
+    well_visible: bpy.props.BoolProperty(name='Show Hint', default=True)
     well_closed: bpy.props.BoolProperty()
     well_preview: bpy.props.StringProperty()
     bsps: bpy.props.StringProperty(default='[]')
@@ -488,6 +520,7 @@ class NWO_JumpHintDraft(bpy.types.PropertyGroup):
     forward: bpy.props.StringProperty()
     skipped: bpy.props.IntProperty()
     show_direction: bpy.props.BoolProperty(name='Show Hint Direction', default=True)
+    linked_endpoint: bpy.props.StringProperty(default='[]', options={'HIDDEN', 'SKIP_SAVE'})
 
 
 class NWO_JumpHint(bpy.types.PropertyGroup):
@@ -508,7 +541,7 @@ class NWO_JumpHint(bpy.types.PropertyGroup):
 class NWO_OT_LoadJumpHints(bpy.types.Operator):
     bl_idname = 'nwo.load_jump_hints'
     bl_label = 'Load Navigation Hints'
-    bl_description = 'Load Reach jump and climb hints, giant rails, wells and sector outlines'
+    bl_description = 'Load Reach jump and climb hints, giant rails, wells, sector outlines and cookie cutters'
     bl_options = {'UNDO'}
 
     @classmethod
@@ -640,7 +673,8 @@ class NWO_OT_RetryHintSync(bpy.types.Operator):
     bl_label = 'Retry Hint Sync'
     bl_description = 'Apply the current Blender hint draft to Sapien again'
     bl_options = {'INTERNAL'}
-    feature: bpy.props.EnumProperty(items=(('jumps','Jump and Climb Hints',''),('air_hints','Flying AI Hints','')),
+    feature: bpy.props.EnumProperty(items=(('jumps','Jump and Climb Hints',''),('air_hints','Flying AI Hints',''),
+                                          ('outline_hints', 'Outline Hints', '')),
                                     options={'HIDDEN','SKIP_SAVE'})
 
     def execute(self, context):
@@ -666,12 +700,20 @@ def draw(layout, context):
     row.operator('nwo.delete_jump_hints', text='', icon='TRASH')
     if retryable(context,'jumps'):
         layout.operator('nwo.retry_hint_sync', icon='FILE_REFRESH').feature = 'jumps'
+    if retryable(context, 'outline_hints'):
+        layout.operator('nwo.retry_hint_sync', text='Retry Outline Hint Sync', icon='FILE_REFRESH').feature = 'outline_hints'
     layout.prop(draft, 'show_direction')
     if draft.skipped:
         layout.label(text=f'{draft.skipped} unresolved hints', icon='INFO')
     jump_hint_frames.draw_list(layout, context, draft)
     if needs_rebuild(context.scene, draft.source) or needs_rebuild(context.scene, draft.source, wells=True):
         layout.label(text='Saved hints need a navigation rebuild', icon='INFO')
+    else:
+        from .ai_authoring import live_controller
+        controller = live_controller(context)
+        writer = controller.state.get('jumps') if controller else None
+        if writer and writer.rebuild_required and writer.document.system_path == Path(draft.source):
+            layout.label(text='Save hints before rebuilding navigation', icon='INFO')
     ob = selected(context, draft)
     if ob is None:
         return
@@ -680,7 +722,7 @@ def draw(layout, context):
     layout.label(text=ob.name, icon='EDGESEL' if line_hint else 'MESH_PLANE')
     if jump_hint_frames.LOCAL not in ob and context.mode == 'OBJECT':
         layout.operator('object.editmode_toggle', text='Edit Endpoints' if line_hint else 'Edit Quad', icon='EDITMODE_HLT')
-    jump_hint_frames.draw(layout, ob, context.mode != 'OBJECT')
+    jump_hint_frames.draw(layout, ob, context.mode != 'OBJECT', linked_endpoint(draft, ob))
     layout.prop(ob.nwo_jump_hint, 'takeoff', text='Start BSP' if line_hint else 'Takeoff BSP')
     layout.prop(ob.nwo_jump_hint, 'landing', text='End BSP' if line_hint else 'Landing BSP')
     if kind == 'RAIL':

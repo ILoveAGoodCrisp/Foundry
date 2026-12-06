@@ -28,6 +28,30 @@ def draft_for(scene):
     return getattr(scene, 'nwo_script_point_draft', None)
 
 
+def child_collections(collection):
+    """Walk direct membership without Blender's recursive cache after Undo."""
+    pending = [collection]
+    visited = set()
+    while pending:
+        current = pending.pop()
+        if current in visited:
+            continue
+        visited.add(current)
+        yield current
+        pending.extend(reversed(tuple(current.children)))
+
+
+def collection_objects(collection):
+    return tuple(dict.fromkeys(ob for child in child_collections(collection) for ob in child.objects))
+
+
+def contains_point(collection, ob):
+    if ob is None or ROW not in ob:
+        return False
+    parents = set(ob.users_collection)
+    return any(child in parents for child in child_collections(collection))
+
+
 @lru_cache(maxsize=8)
 def decode(encoded):
     return {key: tags.Point(key, row['set_name'], row['name'],
@@ -178,7 +202,7 @@ def collect(context, draft):
         if sorted(c[SET] for c in children) != list(range(len(sets))):
             raise ValueError('Point-set collections changed. Undo the deletion or duplication, or reload script points.')
     seen, edits = set(), {}
-    for ob in draft.collection.all_objects:
+    for ob in collection_objects(draft.collection):
         key = ob.get(ROW)
         if key is None:
             continue
@@ -266,16 +290,16 @@ def clear_editor(scene, draft):
     draft.collection = None
     if collection:
         # Keep anything the user added or linked elsewhere; only remove our markers.
-        for ob in tuple(collection.all_objects):
+        for ob in collection_objects(collection):
             if ROW in ob and len(ob.users_collection) == 1 and not ob.library:
                 bpy.data.objects.remove(ob, do_unlink=True)
         for ob in tuple(collection.objects):
             if FRAME in ob and not ob.children and len(ob.users_collection) == 1 and not ob.library:
                 bpy.data.objects.remove(ob, do_unlink=True)
-        for child in reversed(tuple(collection.children_recursive)):
-            if child.get(COLLECTION) and not child.all_objects and child.users == 1:
+        for child in reversed(tuple(child_collections(collection))[1:]):
+            if child.get(COLLECTION) and not collection_objects(child) and child.users == 1:
                 bpy.data.collections.remove(child)
-        if not collection.all_objects and not collection.children and collection.users == 1:
+        if not collection.objects and not collection.children and collection.users == 1:
             bpy.data.collections.remove(collection)
     draft.source = draft.tags_root = draft.revision = ''
     draft.baseline = '{}'
@@ -373,7 +397,7 @@ def open_use(context, path, root, set_name, point_name):
     else:
         key = f'{index}:0'
     draft.active_set = str(index)
-    return next((ob for ob in draft.collection.all_objects if ob.get(ROW) == key), None)
+    return next((ob for ob in collection_objects(draft.collection) if ob.get(ROW) == key), None)
 
 
 def frame_helper(draft, reference):
@@ -436,7 +460,7 @@ def add_marker(context, collection, point):
 def selection(context):
     draft = draft_for(context.scene)
     ob = context.object
-    if ob and draft.collection and ob.name in draft.collection.all_objects and ROW in ob:
+    if draft.collection and contains_point(draft.collection, ob):
         return int(ob[ROW].split(':')[0])
     collection = context.collection
     if collection and collection.get(COLLECTION) == draft.source and SET in collection: return collection[SET]
@@ -471,7 +495,7 @@ def select_set(self, context):
     layer = find(context.view_layer.layer_collection)
     if layer: context.view_layer.active_layer_collection = layer
     for ob in context.selected_objects: ob.select_set(False)
-    ob = next((o for o in self.collection.all_objects if o.get(ROW, '').split(':')[0] == self.active_set), None)
+    ob = next((o for o in collection_objects(self.collection) if o.get(ROW, '').split(':')[0] == self.active_set), None)
     context.view_layer.objects.active = ob
     if ob: ob.select_set(True)
 
@@ -720,7 +744,7 @@ def draw(layout, context):
     if skipped:
         layout.label(text=f'{skipped} unresolved points omitted', icon='INFO')
     ob = context.object
-    key = ob.get(ROW) if ob and ob.name in draft.collection.all_objects else None
+    key = ob.get(ROW) if contains_point(draft.collection, ob) else None
     if key not in points:
         layout.label(text='Select a script point in the Outliner')
         return

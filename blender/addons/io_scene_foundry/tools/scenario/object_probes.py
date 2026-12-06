@@ -28,6 +28,23 @@ def selected(state, bsp):
     return None
 
 
+def assigned_airprobe(context, state, probe):
+    """Use the current placement marker when the author has imported it."""
+    from ..haloscript_transform import sample
+    from . import object_edits, objects
+
+    path, root = Path(state.source), Path(state.root)
+    marker = object_edits.find_placement(context.scene, path, root, probe.identifier.encode(), allow_unloaded=True)
+    if marker is None:
+        return probe.placement.lighting_group, probe.placement.origin
+    field = objects.placement_probe_property('reach', probe.block)
+    group = getattr(marker.nwo, field, '') if field else ''
+    if not group:
+        return '', None
+    transform = sample(context, ob=marker, selected_only=False, include_dropped=True, game='reach')
+    return group, transform.position
+
+
 def load(state, bsp):
     global _binding, _rows
     from .wetness import preview_reads
@@ -117,11 +134,13 @@ def draw_inspector(layout, probe):
         layout.label(text=f'Scenario object ID {probe.identifier.uid:08X}')
     if not probe.placement:
         layout.label(text='Multiple placements share this ID.' if probe.placements else 'No matching source placement.', icon='INFO')
-    elif probe.placement.lighting_group:
-        layout.label(text=f'Saved lighting group · {probe.placement.lighting_group}')
-        layout.operator('nwo.load_wetness_airprobes', text='Inspect Group Samples', icon='LIGHTPROBE_SPHERE').scope = 'PLACEMENT'
     else:
-        layout.label(text='Saved placement uses automatic lighting.')
+        if probe.placement.lighting_group:
+            layout.label(text=f'Saved lighting group · {probe.placement.lighting_group}')
+        else:
+            layout.label(text='Saved placement uses automatic lighting.')
+        layout.operator('nwo.load_wetness_airprobes', text='Inspect Assigned Airprobes',
+                        icon='LIGHTPROBE_SPHERE').scope = 'PLACEMENT'
     if probe.block == 'machines':
         layout.label(text=f'{len(probe.samples)} baked sample positions')
     elif probe.placement and probe.placement.origin is not None:

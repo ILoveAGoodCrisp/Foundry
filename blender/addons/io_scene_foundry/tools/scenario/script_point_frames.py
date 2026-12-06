@@ -74,7 +74,7 @@ def restore_saved(draft):
 
 def selected_point(context, draft):
     ob = context.object
-    if ob is not None and draft and draft.collection and draft.layout and ob.name in draft.collection.all_objects:
+    if draft and draft.collection and draft.layout and ui.contains_point(draft.collection, ob):
         return ob.get(ui.ROW)
 
 

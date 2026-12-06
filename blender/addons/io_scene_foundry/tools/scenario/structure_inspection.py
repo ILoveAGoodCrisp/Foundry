@@ -9,14 +9,14 @@ import bpy
 
 from ...coordinate_system import CoordinateSystem
 from ...tags import scenario_structure_inspection as tags
-from . import airprobes, cubemaps, object_probes, seam_build
+from . import airprobes, cubemaps, object_probes, seam_build, structure_designs
 from .objective_overlay import Overlay
 
 if TYPE_CHECKING:
     from ...game.sapien_structure_bindings import FloorContacts
 
 
-VIEWS = {'SEAMS': tags.read_seams, 'PROBES': tags.read_probes}
+VIEWS = {'SEAMS': tags.read_seams, 'PROBES': tags.read_probes, 'DESIGNS': tags.read_designs}
 _executor = None
 _pending, _catalogs, _errors = {}, {}, {}
 _overlay = Overlay()
@@ -77,7 +77,15 @@ def submit(view, reader, source, root):
     global _executor
     if _executor is None:
         _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='Foundry Structure Inspection')
-    _pending[view] = _executor.submit(reader, source, root)
+    track(view, _executor.submit(reader, source, root))
+
+
+def track(view, future):
+    if (previous := _pending.get(view)) is not None:
+        previous.cancel()
+    _pending[view] = future
+    _catalogs.pop(view, None)
+    _errors.pop(view, None)
     if not bpy.app.timers.is_registered(finish):
         bpy.app.timers.register(finish, first_interval=.1)
 
@@ -99,6 +107,8 @@ def finish():
                 populate_seams(state)
             elif view == 'PROBES':
                 populate_probes(state)
+            elif view == 'DESIGNS':
+                structure_designs.populate(state, _catalogs[view])
             elif view == 'STRUCTURE_TAGS':
                 state.structure_issues.clear()
                 for index, item in enumerate(_catalogs[view].issues):
@@ -118,6 +128,7 @@ def clear(state=None):
     _pending.clear()
     _catalogs.clear()
     _errors.clear()
+    structure_designs.clear()
     _seam_preview = None
     _placement_issues = ()
     _report_key = None
@@ -129,6 +140,9 @@ def clear(state=None):
         state.seam_issues.clear()
         state.seam_issue = ''
         state.probes.clear()
+        state.designs.clear()
+        state.design_index = -1
+        state.design_zone_filter = ''
 
 
 class NWO_OT_CheckStructureTags(bpy.types.Operator):
@@ -329,6 +343,9 @@ def selected_placement_issue(state):
 
 
 def draw_browser(layout, context, state):
+    if state.view == 'DESIGNS':
+        structure_designs.draw_browser(layout, state, _catalogs.get('DESIGNS'), _errors.get('DESIGNS'))
+        return
     issue = None
     if state.view == 'PROBES':
         layout.prop(state, 'probe_kind', expand=True)
@@ -376,6 +393,8 @@ def draw_browser(layout, context, state):
             if seam is not None and seam.geometry.vertices:
                 layout.prop(state, 'seam_triangles')
                 layout.operator('nwo.frame_bsp_inspection', text='Frame Seam', icon='VIEWZOOM')
+            if seam is not None and any(link.centers for link in seam.links):
+                layout.prop(state, 'seam_centers')
         else:
             filtered = state.seam_bsp and can_filter_seams(state)
             layout.label(text='No seams match the selected BSP.' if filtered else 'No compiled seams.')
@@ -407,12 +426,17 @@ def bsp_names(paths, mask):
 
 
 def draw_inspector(layout, context, state):
+    if state.view == 'DESIGNS':
+        structure_designs.draw_inspector(layout, context, state, _catalogs.get('DESIGNS'))
+        return
     if state.view == 'PROBES' and state.probe_kind == 'OBJECTS':
         from .clusters import selected_bsp
         object_probes.draw_inspector(layout, object_probes.selected(state, selected_bsp(state)))
         return
     if state.view == 'SEAMS':
+        from . import seam_clusters
         seam = selected_seam(state)
+        topology = seam_catalog(state)
         if seam is not None:
             status = 'Preview' if state.seam_preview else 'Compiled'
             layout.label(text=f'{Path(seam.path).name} · {status}', icon='LOCKED')
@@ -424,10 +448,20 @@ def draw_inspector(layout, context, state):
                 box = layout.box()
                 box.label(text=Path(link.path).stem, icon='MESH_DATA')
                 if link.clusters:
-                    for line in wrap('Clusters ' + ', '.join(map(str, link.clusters)), 55):
-                        box.label(text=line)
+                    if state.seam_preview or not link.stamp:
+                        for line in wrap('Clusters ' + ', '.join(map(str, link.clusters)), 55):
+                            box.label(text=line)
+                    else:
+                        grid = box.grid_flow(columns=2, align=True)
+                        stamp = seam_clusters.token(state, topology, seam)
+                        for index in link.clusters:
+                            op = grid.operator('nwo.open_seam_cluster', text=f'Cluster {index}', icon='FORWARD')
+                            op.bsp, op.cluster, op.seam = link.index, index, stamp
                 box.label(text=f'{link.mapped_edges} mapped edges')
-        topology = seam_catalog(state)
+            if seam_clusters.NWO_OT_CopySeamPreset.poll(context):
+                row = layout.row()
+                row.operator_context = 'INVOKE_DEFAULT'
+                row.operator('nwo.copy_seam_preset', text='Copy Preset…', icon='COPYDOWN')
         if topology and topology.notices:
             detail = layout.box()
             for notice in topology.notices:
@@ -462,7 +496,7 @@ def draw_inspector(layout, context, state):
 
 
 def seam_lines(state, selected, coordinates):
-    others, outline, mesh = [], [], []
+    others, outline, mesh, centers = [], [], [], []
     catalog = seam_catalog(state)
     for row in state.seams:
         seam = catalog.seams[row.index]
@@ -477,7 +511,11 @@ def seam_lines(state, selected, coordinates):
             edges = {tuple(sorted(pair)) for a, b, c in g.triangles for pair in ((a, b), (b, c), (c, a))}
             for a, b in sorted(edges):
                 mesh.extend((points[a], points[b]))
-    return others, outline, mesh
+            radius = coordinates.distance(.22, world_units=True)
+            for link in seam.links:
+                for _, point in link.centers:
+                    centers.extend(marker_lines(coordinates.position(point, world_units=True), radius))
+    return others, outline, mesh, centers
 
 
 def probe_lines(rows, selected, coordinates):
@@ -501,6 +539,9 @@ def marker_lines(center, size):
 
 
 def draw_overlay(context, state):
+    if state.view == 'DESIGNS':
+        structure_designs.draw_overlay(context, state, _catalogs.get(structure_designs.BOUNDARY_PREVIEW))
+        return
     if state.view == 'PROBES' and state.probe_kind == 'OBJECTS':
         from .clusters import selected_bsp
         probe = object_probes.selected(state, selected_bsp(state))
@@ -518,9 +559,9 @@ def draw_overlay(context, state):
         seam = selected_seam(state)
         key = id(catalog), state.seam_bsp, state.seam, coordinates
         _overlay.draw_geometry(key, lambda: seam_lines(state, seam, coordinates),
-                               (bool(state.seams), seam is not None, state.seam_triangles),
-                               ((.25, .8, .8, .68), (1, .6, .2, 1), (.93, .77, .47, .55)),
-                               (1.2, 3, 1), xray=state.xray)
+                               (bool(state.seams), seam is not None, state.seam_triangles, state.seam_centers),
+                               ((.25, .8, .8, .68), (1, .6, .2, 1), (.93, .77, .47, .55), (.44, .91, 1., 1.)),
+                               (1.2, 3, 1, 2.5), xray=state.xray)
         issue = selected_placement_issue(state)
         if issue is not None and (issue.position is not None or issue.edges):
             _issue_overlay.draw_geometry((issue, coordinates), lambda: issue_lines(issue, coordinates),

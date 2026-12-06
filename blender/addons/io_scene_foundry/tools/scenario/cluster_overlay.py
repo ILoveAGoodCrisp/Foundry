@@ -54,6 +54,8 @@ class ClusterOverlay:
         self.lines.clear()
         self.key = self.shader = self.batch = None
         self.pick_geometry = self.tree = self.owners = None
+        self.wetness_geometry = self.wetness_exposed = None
+        self.wetness_vertices = self.wetness_indices = None
 
     def draw(self, geometry, cluster_index, portals, portal_index, coordinates, *, surface, bounds, xray):
         cluster = geometry.clusters[cluster_index] if 0 <= cluster_index < len(geometry.clusters) else None
@@ -86,16 +88,29 @@ class ClusterOverlay:
         self.draw_batch(coordinates, xray, color=(.16, .64, 1, .32))
 
     def draw_wetness(self, surface, coordinates, *, xray=False):
-        key = id(surface), coordinates
-        if key != self.key:
+        geometry = self.wetness_geometry
+        if (geometry is None or geometry[0] is not surface.positions
+                or geometry[1] is not surface.triangles or geometry[2] != coordinates):
             rotation = np.asarray(axis_rotation(coordinates.from_halo_rotation).to_3x3(), dtype=np.float32)
             points = (surface.positions @ rotation.T) * coordinates.distance(1, world_units=True)
             if self.shader is None:
                 self.shader = surface_shader(wetness=True)
-            self.batch = batch_for_shader(self.shader, 'TRIS',
-                                          {'pos': points, 'exposure': surface.exposed.astype(np.float32)},
-                                          indices=surface.triangles)
-            self.key = key
+            vertex_format = gpu.types.GPUVertFormat()
+            vertex_format.attr_add(id='pos', comp_type='F32', len=3, fetch_mode='FLOAT')
+            self.wetness_vertices = gpu.types.GPUVertBuf(vertex_format, len(points))
+            self.wetness_vertices.attr_fill(id='pos', data=points)
+            self.wetness_indices = gpu.types.GPUIndexBuf(type='TRIS', seq=surface.triangles)
+            self.wetness_geometry = surface.positions, surface.triangles, coordinates
+            self.wetness_exposed = None
+        if self.wetness_exposed is not surface.exposed:
+            # Reuse positions and triangles as the brush updates exposure.
+            exposure_format = gpu.types.GPUVertFormat()
+            exposure_format.attr_add(id='exposure', comp_type='F32', len=1, fetch_mode='FLOAT')
+            exposure = gpu.types.GPUVertBuf(exposure_format, len(surface.exposed))
+            exposure.attr_fill(id='exposure', data=surface.exposed.astype(np.float32))
+            self.batch = gpu.types.GPUBatch(type='TRIS', buf=self.wetness_vertices, elem=self.wetness_indices)
+            self.batch.vertbuf_add(exposure)
+            self.wetness_exposed = surface.exposed
         self.draw_batch(coordinates, xray)
 
     def draw_batch(self, coordinates, xray, *, color=None):

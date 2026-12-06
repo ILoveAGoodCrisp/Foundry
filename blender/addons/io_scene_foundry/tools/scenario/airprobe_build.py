@@ -39,7 +39,9 @@ def decoded(raw, path):
                                       tuple((i, tuple(values)) for i, values in row['updates']), baked))
     return builds.Build(points, item['lightmap'], item['destination'],
                         tuple((Path(path), stamp) for path, stamp in item['checks']), tuple(samples),
-                        tuple(item['unmatched']), item.get('lighting_revision', ''))
+                        tuple(item['unmatched']), item.get('lighting_revision', ''),
+                        tuple(item['zone']) if item.get('zone') is not None else None,
+                        tuple(item.get('unlit', ())))
 
 
 def build_for(scene, path):
@@ -68,6 +70,10 @@ def accept_saved(scene, path, result):
     return restore
 
 
+class NWO_AirprobeBakeZone(bpy.types.PropertyGroup):
+    pass
+
+
 class NWO_OT_ApplyManualAirprobeLighting(bpy.types.Operator):
     bl_idname = 'nwo.apply_manual_airprobe_lighting'
     bl_label = 'Apply Manual Lighting'
@@ -80,8 +86,11 @@ class NWO_OT_ApplyManualAirprobeLighting(bpy.types.Operator):
                                    options={'HIDDEN', 'SKIP_SAVE'})
     scope: bpy.props.EnumProperty(name='BSPs', items=(
         ('SELECTED', 'Selected BSP', 'Bake the selected BSP'),
+        ('ZONE', 'Zone Set', 'Bake the lit BSPs in the selected zone set'),
         ('ALL', 'All Lit BSPs', 'Bake every BSP with saved surface lighting')), options={'SKIP_SAVE'})
     bsp: bpy.props.StringProperty(name='BSP', options={'SKIP_SAVE'})
+    zone_name: bpy.props.StringProperty(name='Zone Set', options={'SKIP_SAVE'})
+    zone_choices: bpy.props.CollectionProperty(type=NWO_AirprobeBakeZone, options={'SKIP_SAVE'})
     quality: bpy.props.EnumProperty(name='Quality', items=(
         ('draft', 'Draft', 'Draft direct lighting'),
         ('direct_only', 'Direct Only', 'Direct lighting without bounced light'),
@@ -108,9 +117,29 @@ class NWO_OT_ApplyManualAirprobeLighting(bpy.types.Operator):
 
     def invoke(self, context, event):
         if self.action == 'AUTO':
-            from . import clusters
-            self.bsp = clusters.browser(context).bsp
-            return context.window_manager.invoke_props_dialog(self, title='Bake Airprobes', confirm_text='Bake')
+            from . import clusters, zone_sets
+            state = clusters.browser(context)
+            self.bsp = state.bsp
+            self.zone_choices.clear()
+            self.zone_error = ''
+            try:
+                path, root = trigger_volumes.source_path(state.source)
+                reads = save_history.floor_reads(context.scene, path)
+                catalog = zone_sets.authored_catalog(context.scene, path, root, reads)
+                self.picker = (context.scene.session_uid, path, catalog)
+                for entry in catalog.sets:
+                    if entry.name and entry.bsps:
+                        self.zone_choices.add().name = entry.name
+                draft = zone_sets.draft_for(context.scene)
+                active = zone_sets.selected(draft) if draft and draft.source == str(path) else None
+                if self.zone_name not in self.zone_choices:
+                    if active and active.name in self.zone_choices:
+                        self.zone_name = active.name
+                    else:
+                        self.zone_name = self.zone_choices[0].name if self.zone_choices else ''
+            except (OSError, RuntimeError, ValueError) as exc:
+                self.zone_error = str(exc)
+            return context.window_manager.invoke_props_dialog(self, width=400, title='Bake Airprobes', confirm_text='Bake')
         return self.execute(context)
 
     def draw(self, context):
@@ -118,12 +147,17 @@ class NWO_OT_ApplyManualAirprobeLighting(bpy.types.Operator):
         self.layout.prop(self, 'scope', expand=True)
         if self.scope == 'SELECTED':
             self.layout.prop_search(self, 'bsp', clusters.browser(context), 'bsps')
+        elif self.scope == 'ZONE':
+            if self.zone_choices:
+                self.layout.prop_search(self, 'zone_name', self, 'zone_choices')
+            else:
+                self.layout.label(text=self.zone_error or 'No named zone sets with structure BSPs.')
         self.layout.prop(self, 'quality')
         self.layout.label(text='Baked airprobes are staged for Save Scenario Tag.')
 
     def execute(self, context):
         global _job, _executor
-        from . import clusters
+        from . import clusters, zone_sets
 
         if self.action == 'CANCEL':
             if _job is not None:
@@ -145,6 +179,7 @@ class NWO_OT_ApplyManualAirprobeLighting(bpy.types.Operator):
             self.scene, self.path, self.root = context.scene, path, root
             self.reads = save_history.floor_reads(self.scene, path)
             self.edit = airprobes.edit_for(context, path)
+            self.zone = None
             self.cancelled = Event()
             self.progress = SimpleNamespace(text='Preparing baked airprobe samples…')
             relative = Path('foundry_airprobe_build_' + uuid4().hex)
@@ -160,8 +195,19 @@ class NWO_OT_ApplyManualAirprobeLighting(bpy.types.Operator):
                     if bsp is None:
                         raise ValueError('Select a BSP to bake.')
                     selected = bsp.index
+                elif self.scope == 'ZONE':
+                    catalog = zone_sets.authored_catalog(self.scene, path, root, self.reads)
+                    picker = self.scene.session_uid, path, catalog
+                    if getattr(self, 'picker', picker) != picker:
+                        raise ValueError('The scenario or zone sets changed. Open Bake Airprobes again.')
+                    matches = [entry for entry in catalog.sets if entry.name.casefold() == self.zone_name.casefold()]
+                    if not self.zone_name or len(matches) != 1 or not matches[0].bsps:
+                        raise ValueError('Choose a unique zone set with structure BSPs.')
+                    self.zone = matches[0].name, matches[0].bsps
                 indices = (selected,) if selected is not None else tuple(clusters.selected_bsp(state, row.name).index
                                                                           for row in state.bsps)
+                if self.zone is not None:
+                    indices = tuple(index for index in indices if self.zone[1] & (1 << index))
                 project = utils.get_project_path()
                 runners = {
                     index: airprobe_farm.prepare(target, bake.bsp_name(index), self.quality, project, cancelled,
@@ -176,7 +222,8 @@ class NWO_OT_ApplyManualAirprobeLighting(bpy.types.Operator):
 
                 self.future = scenario_build_logs.submit(
                     _executor, 'Airprobe Bake', path, root, cancelled,
-                    bake.bake, path, root, self.edit, selected, relative, run, cancelled, self.reads, report_progress)
+                    bake.bake, path, root, self.edit, selected, relative, run, cancelled, self.reads, report_progress,
+                    zone=self.zone)
             else:
                 runner = utils.prepare_tool(['scenario-manually-update-air-probes', target, 'false'],
                                             force_tool=True, in_background=True)
@@ -194,7 +241,7 @@ class NWO_OT_ApplyManualAirprobeLighting(bpy.types.Operator):
             return {'CANCELLED'}
 
     def modal(self, context, event):
-        from . import clusters
+        from . import clusters, zone_sets
         if (event.type == 'ESC' and event.value == 'PRESS') or context.scene != self.scene:
             self.cancelled.set()
         if event.type != 'TIMER':
@@ -210,9 +257,15 @@ class NWO_OT_ApplyManualAirprobeLighting(bpy.types.Operator):
                     or self.reads != save_history.floor_reads(self.scene, self.path)
                     or self.edit != airprobes.edit_for(context, self.path)):
                 raise ValueError('The airprobe definitions changed during the build. Run the build again.')
+            if self.zone is not None:
+                name, mask = self.zone
+                catalog = zone_sets.authored_catalog(self.scene, self.path, self.root, self.reads)
+                if [entry.bsps for entry in catalog.sets if entry.name == name] != [mask]:
+                    raise ValueError(f'{name}: the BSP membership changed. Bake the zone set again.')
+            skipped = f' Skipped {len(result.unlit)} BSP(s) without saved surface lighting.' if result.unlit else ''
             if not result.samples:
                 remaining = f' {len(result.unmatched)} probe names still need a lighting bake.' if result.unmatched else ''
-                self.report({'INFO'}, 'The baked airprobe tables are already up to date.' + remaining)
+                self.report({'INFO'}, 'The baked airprobe tables are already up to date.' + remaining + skipped)
                 return {'CANCELLED'}
             stage_in_scene(self.scene, self.path, result)
             if result.automatic:
@@ -220,7 +273,7 @@ class NWO_OT_ApplyManualAirprobeLighting(bpy.types.Operator):
                 message = f'Airprobe bake staged for {count} BSP{"s" if count != 1 else ""}. Use Save Scenario Tag to apply.'
             else:
                 message = f'Manual lighting staged for {result.count} baked samples. Use Save Scenario Tag to apply.'
-            self.report({'INFO'}, message)
+            self.report({'INFO'}, message + skipped)
             return {'FINISHED'}
         except CancelledError as exc:
             self.report({'INFO'}, str(exc))
@@ -260,6 +313,8 @@ def draw(layout, context, path):
         column.operator('nwo.apply_manual_airprobe_lighting', icon='LIGHT').action = 'BUILD'
         return
     layout.label(text='Baked airprobes staged for save' if plan.automatic else 'Manual lighting staged for save', icon='DOT')
+    if plan.unlit:
+        layout.label(text=f'{len(plan.unlit)} BSP(s) skipped without saved surface lighting', icon='INFO')
     if plan.unmatched:
         layout.label(text=f'{len(plan.unmatched)} probe names need an initial lighting bake.', icon='INFO')
     layout.operator('nwo.apply_manual_airprobe_lighting', text='Discard Build', icon='LOOP_BACK').action = 'DISCARD'

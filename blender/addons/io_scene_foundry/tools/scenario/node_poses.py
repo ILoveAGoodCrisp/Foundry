@@ -20,6 +20,7 @@ from . import save_history
 
 
 POSE = 'foundry_scenario_node_pose'
+SAVED_POSE = 'foundry_scenario_saved_node_pose'
 EDITING = 'foundry_scenario_node_edit'
 CLEAR = ScenarioNodeOrientations((), ())
 
@@ -28,12 +29,29 @@ def definition(nwo):
     return utils.relative_path(nwo.marker_game_instance_tag_name.strip())
 
 
-def staged(nwo):
-    if data := nwo.get(POSE):
+def read_pose(nwo, property_name):
+    if data := nwo.get(property_name):
         reference, rotations, translations = json.loads(data)
         if key(reference) == key(definition(nwo)):
             return ScenarioNodeOrientations(tuple(tuple(v) if v is not None else None for v in rotations),
                                             tuple(tuple(v) if v is not None else None for v in translations))
+
+
+def staged(nwo):
+    return read_pose(nwo, POSE)
+
+
+def remember_saved(nwo, pose):
+    nwo[SAVED_POSE] = json.dumps((definition(nwo), pose.rotations, pose.translations)) if pose else ''
+
+
+def preview_pose(scene, marker):
+    pose = staged(marker.nwo)
+    if pose is not None:
+        return canonical(pose)
+    if SAVED_POSE in marker.nwo:
+        return read_pose(marker.nwo, SAVED_POSE)
+    return stored_pose(scene, marker)
 
 
 def marker_for(ob):
@@ -350,13 +368,16 @@ class NWO_OT_ScenarioNodePose(bpy.types.Operator):
                 if arm.get(EDITING):
                     raise ValueError('Finish the current node edit before clearing overrides.')
                 pose = None
-            from . import trigger_anchors, trigger_volumes
+            from . import attachments, trigger_anchors, trigger_volumes
             bindings = ()
+            attachment_previews = ()
             path = None
             source = marker.nwo.scenario_object_source_scenario
-            if pose != before and source:
-                path, _ = trigger_volumes.source_path(source)
-                bindings = trigger_anchors.node_previews(context, path, marker, definition(marker.nwo), pose)
+            if pose != before:
+                attachment_previews = attachments.node_previews(context, marker, pose)
+                if source:
+                    path, _ = trigger_volumes.source_path(source)
+                    bindings = trigger_anchors.node_previews(context, path, marker, definition(marker.nwo), pose)
             if self.action == 'APPLY':
                 self.finish(context, marker, arm, saved)
             apply_pose(arm, nodes, pose)
@@ -365,6 +386,10 @@ class NWO_OT_ScenarioNodePose(bpy.types.Operator):
                 marker.nwo[POSE] = json.dumps((definition(marker.nwo), pose.rotations, pose.translations))
                 for binding in bindings:
                     trigger_anchors.set_binding(*binding, preserve_basis=True)
+                for child, local in attachment_previews:
+                    attachments.manage(child, local)
+                if attachment_previews:
+                    context.view_layer.update()
                 from . import ai_frame_preview
                 ai_frame_preview.pose_changed(context, path)
                 from ..game_view_sapien_objects import changed

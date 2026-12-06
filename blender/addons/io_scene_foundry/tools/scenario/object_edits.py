@@ -21,6 +21,10 @@ def new_identity(context, ob, source):
     from uuid import uuid4
     from ...scenario_object_identity import ObjectIdentifier
     from ...tags.scenario_objects import native_object_type
+    from . import node_poses
+
+    if not ob.nwo.get(node_poses.POSE) and (saved_pose := ob.nwo.get(node_poses.SAVED_POSE)):
+        ob.nwo[node_poses.POSE] = saved_pose
     used = {o.nwo.scenario_object_identifier for o in markers(context.scene)}
     while True:
         identity = ObjectIdentifier(uuid4().int & 0x7fffffff, -1, native_object_type('reach', ob.nwo.scenario_object_type), 1)
@@ -39,7 +43,7 @@ def markers(scene, root=None, *, candidates=None):
             and not ob.nwo.get('runtime_read_only')]
 
 
-def find_placement(scene, path, root, encoded):
+def find_placement(scene, path, root, encoded, *, allow_unloaded=False):
     identifier = ObjectIdentifier.decode(encoded)
     matches = []
     for ob in markers(scene, root):
@@ -53,6 +57,11 @@ def find_placement(scene, path, root, encoded):
         if candidate is not None and candidate.key == identifier.key:
             matches.append(ob)
     if not matches:
+        if allow_unloaded:
+            ledger = json.loads(scene.get(LEDGER, '{}'))
+            baseline = ledger.get(str(path).casefold(), {}).get('baseline', ())
+            if not any(saved and saved.key == identifier.key for saved in map(ObjectIdentifier.decode, baseline)):
+                return None
         raise ValueError('The source placement is missing from this scene. It may have been deleted in Blender.')
     if len(matches) != 1:
         raise ValueError('More than one Blender object has this placement ID. Resolve the duplicate before selecting its source.')
@@ -142,15 +151,17 @@ def begin(context, path, root):
                         and ob.nwo.scenario_object_identifier in known]
             ledger[key] = dict(revision=tags.revision(doc), baseline=imported, layout=object_layout(doc), project_scoped=True)
     context.scene[LEDGER] = json.dumps(ledger)
-    from . import devices
+    from . import devices, performances
     devices.begin(context, path, root)
+    performances.placements_changed(context.scene, path, root)
 
 
 def accept_refresh(scene, path, root, baselines, groups):
     ledger = json.loads(scene.get(LEDGER, '{}'))
     ledger.update(baselines)
     scene[LEDGER] = json.dumps(ledger)
-    from . import devices
+    from . import devices, performances
+    performances.placements_changed(scene, path, root)
     draft = scene.nwo_device_groups
     same_source = devices.matching(scene, path) is not None
     clean = not draft.source or devices.tags.encode(devices.rows(draft)) == draft.baseline

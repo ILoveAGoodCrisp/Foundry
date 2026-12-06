@@ -39,13 +39,20 @@ _families = {}
 _hidden_regions = {}
 
 
+@dataclass(frozen=True)
+class Selection:
+    objects: tuple
+    active: tuple | None
+    collection: int | None = None
+
+
 @dataclass
 class SelectionHistory:
     location: tuple
     layer: object
     saved: dict = field(default_factory=dict)
-    pending: tuple | None = None
-    departure: tuple | None = None
+    pending: Selection | None = None
+    departure: Selection | None = None
     arrival: tuple | None = None
 
 
@@ -231,7 +238,8 @@ def return_workspace(window):
 def capture_selection(layer):
     def identity(ob):
         return (ob.session_uid, ob.name) if ob is not None else None
-    return tuple(map(identity, layer.objects.selected)), identity(layer.objects.active)
+    return Selection(tuple(map(identity, layer.objects.selected)), identity(layer.objects.active),
+                     layer.active_layer_collection.collection.session_uid)
 
 
 def observe_workspace(window):
@@ -252,7 +260,9 @@ def observe_workspace(window):
                 state.saved[old[:3]] = outgoing if outgoing is not None else capture_selection(state.layer)
             except ReferenceError:
                 pass
-            state.pending = state.saved.get(location[:3], state.saved.get(old[:3]))
+            state.pending = state.saved.get(location[:3])
+            if state.pending is None and (previous := state.saved.get(old[:3])):
+                state.pending = Selection(previous.objects, previous.active)
         if state.arrival and state.arrival[:2] == location[:2]:
             state.pending = state.arrival[2]
         state.arrival = None
@@ -261,13 +271,14 @@ def observe_workspace(window):
     return state
 
 
-def switch_workspace(window, workspace, *, departing=None, select=None):
+def switch_workspace(window, workspace, *, departing=None, select=None, select_collection=None):
     state = observe_workspace(window)
     state.arrival = None
     selection = None
-    if select is not None:
-        entry = (select.session_uid, select.name)
-        selection = ((entry,), entry)
+    if select is not None or select_collection is not None:
+        entry = (select.session_uid, select.name) if select is not None else None
+        selection = Selection((entry,) if entry else (), entry,
+                              select_collection.session_uid if select_collection is not None else None)
     if window.workspace != workspace:
         state.departure = departing if departing is not None else capture_selection(window.view_layer)
         if selection:
@@ -281,7 +292,7 @@ def restore_selection(window, area):
     state = observe_workspace(window)
     if state.pending is None:
         return
-    selected, active = state.pending
+    selection = state.pending
     state.pending = None
     layer = window.view_layer
     objects = layer.objects
@@ -304,13 +315,18 @@ def restore_selection(window, area):
             ob = by_uid.get(uid)
         return ob if ob and not ob.hide_select and ob.visible_get(view_layer=layer, viewport=space) else None
 
-    wanted = {ob for entry in selected if (ob := resolve(entry)) is not None}
+    if selection.collection is not None:
+        target = next((entry for entry in layer_rows(layer.layer_collection)
+                       if entry.collection.session_uid == selection.collection and not entry.exclude), None)
+        if target is not None:
+            layer.active_layer_collection = target
+    wanted = {ob for entry in selection.objects if (ob := resolve(entry)) is not None}
     present = set(objects.selected)
     for ob in present-wanted:
         ob.select_set(False, view_layer=layer)
     for ob in wanted-present:
         ob.select_set(True, view_layer=layer)
-    objects.active = resolve(active)
+    objects.active = resolve(selection.active)
 
 
 def draw_choices(layout, source, current):

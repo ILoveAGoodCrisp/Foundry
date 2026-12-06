@@ -63,7 +63,7 @@ def collect(context, draft):
     if sorted(c[ui.SET] for c in children) != list(range(len(desired.sets))):
         raise ValueError('Use Delete Set in the Script Points inspector, or undo the collection change.')
     seen, points = set(), dict(desired.points)
-    for ob in draft.collection.all_objects:
+    for ob in ui.collection_objects(draft.collection):
         key = ob.get(ui.ROW)
         if key is None: continue
         if key not in points or key in seen or points[key].restriction:
@@ -102,7 +102,7 @@ def commit(context, draft, before, after, selected=-1, preflight=True, frame_pre
                 performances.tags.finish(doc, staged, saved.catalog.identities)
     collections = {tags.identities(before)[c[ui.SET]][0]:c for c in draft.collection.children if ui.SET in c}
     objects = {tags.identities(before)[int(o[ui.ROW].split(':')[0])][1][int(o[ui.ROW].split(':')[1])]:o
-               for o in draft.collection.all_objects if ui.ROW in o}
+               for o in ui.collection_objects(draft.collection) if ui.ROW in o}
     kept_collections, kept_objects = set(), set()
     if frame_preview is not None:
         reference, transform = frame_preview

@@ -1,4 +1,6 @@
-"""Paint the bound Reach cluster vertices with one Blender undo step per stroke."""
+"""Paint Reach wetness vertices with one Blender undo step per stroke."""
+from bisect import bisect_right
+from functools import cached_property
 from time import monotonic
 
 import bpy
@@ -22,26 +24,39 @@ class FramePending(ValueError):
 
 
 class Patch:
-    def __init__(self, surface):
-        self.triangles = surface.triangles
-        self.tree = BVHTree.FromPolygons(surface.positions, surface.triangles, all_triangles=True)
-        self.points = KDTree(len(surface.positions))
-        self.neighbours = [set() for _ in surface.positions]
+    def __init__(self, surface, part=None):
+        if part is None:
+            self.positions, self.triangles = surface.positions, surface.triangles
+        else:
+            first_vertex, last_vertex, first_face, last_face = part
+            self.positions = surface.positions[first_vertex:last_vertex]
+            self.triangles = surface.triangles[first_face:last_face] - first_vertex
+        self.tree = BVHTree.FromPolygons(self.positions, self.triangles, all_triangles=True)
+
+    def ray_cast(self, origin, direction):
+        return self.tree.ray_cast(origin, direction)
+
+    @cached_property
+    def topology(self):
+        points = KDTree(len(self.positions))
+        neighbours = [set() for _ in self.positions]
         seams = {}
-        for index, position in enumerate(surface.positions):
+        for index, position in enumerate(self.positions):
             key = tuple(position)
             first = seams.setdefault(key, index)
             if first != index:
-                self.neighbours[index].add(first)
-                self.neighbours[first].add(index)
-            self.points.insert(position, index)
-        self.points.balance()
+                neighbours[index].add(first)
+                neighbours[first].add(index)
+            points.insert(position, index)
+        points.balance()
         for triangle in self.triangles:
             for index in triangle:
-                self.neighbours[index].update(triangle)
+                neighbours[index].update(triangle)
+        return points, neighbours
 
     def within(self, hit, face, radius):
-        nearby = {index for _, index, _ in self.points.find_range(hit, radius)}
+        points, neighbours = self.topology
+        nearby = {index for _, index, _ in points.find_range(hit, radius)}
         selected = set()
         pending = list(nearby.intersection(self.triangles[face]))
         while pending:
@@ -49,8 +64,53 @@ class Patch:
             if index in selected:
                 continue
             selected.add(index)
-            pending.extend(self.neighbours[index].intersection(nearby) - selected)
+            pending.extend(neighbours[index].intersection(nearby) - selected)
         return list(selected)
+
+
+class PartitionedPatch:
+    """Keep cluster seams connected and index packed instances when hit."""
+
+    def __init__(self, surface):
+        self.surface = surface
+        self.face_ends = tuple(part[3] for part in surface.parts)
+        positions = [surface.positions[start:end] for start, end, _, _ in surface.parts]
+        self.low = np.asarray([vertices.min(axis=0) for vertices in positions])
+        self.high = np.asarray([vertices.max(axis=0) for vertices in positions])
+        self.patches = {}
+
+    def patch(self, index):
+        if index not in self.patches:
+            self.patches[index] = Patch(self.surface, self.surface.parts[index])
+        return self.patches[index]
+
+    def ray_cast(self, origin, direction):
+        origin_data = np.asarray(origin, dtype=np.float64)
+        direction_data = np.asarray(direction, dtype=np.float64)
+        moving = direction_data != 0.
+        if not moving.any():
+            return None, None, None, None
+        outside = np.any(~moving & ((origin_data < self.low) | (origin_data > self.high)), axis=1)
+        low = (self.low[:, moving] - origin_data[moving]) / direction_data[moving]
+        high = (self.high[:, moving] - origin_data[moving]) / direction_data[moving]
+        enter = np.maximum(0., np.minimum(low, high).max(axis=1))
+        leave = np.maximum(low, high).min(axis=1)
+        candidates = np.flatnonzero(~outside & (enter <= leave))
+        closest = float('inf')
+        result = None, None, None, None
+        for index in candidates[np.argsort(enter[candidates], kind='stable')]:
+            if enter[index] > closest:
+                break
+            position, normal, face, distance = self.patch(index).ray_cast(origin, direction)
+            if face is not None and distance < closest:
+                closest = distance
+                result = position, normal, int(face) + self.surface.parts[index][2], distance
+        return result
+
+    def within(self, hit, face, radius):
+        index = bisect_right(self.face_ends, face)
+        first_vertex, _, first_face, _ = self.surface.parts[index]
+        return [first_vertex + vertex for vertex in self.patch(index).within(hit, face - first_face, radius)]
 
 
 class BrushCursor:
@@ -180,9 +240,9 @@ class NWO_OT_WetnessBrush(bpy.types.Operator):
             from ..game_view_placement import depth_frame
             try:
                 self.future = depth_frame(self.view)
-            except ValueError as exc:
-                self.report({'INFO'}, str(exc))
-                return {'CANCELLED'}
+            except ValueError:
+                # The next hover or dab retries when Live View has fresh depth.
+                pass
         self.cursor_overlay = wetness.brush_cursor = BrushCursor(self.baseline, self.window, self.viewport)
         self.hover_pixel = None
         self.next_hover = 0.
@@ -218,16 +278,8 @@ class NWO_OT_WetnessBrush(bpy.types.Operator):
 
     def hit(self, context, region, pixel):
         from .. import game_view_placement as placement
-        coordinates = CoordinateSystem.from_scene(context.scene.nwo)
-        region_view = self.viewport.spaces.active.region_3d
-        rotation = axis_rotation(coordinates.to_halo_rotation).to_3x3()
-        origin = view3d_utils.region_2d_to_origin_3d(region, region_view, pixel)
-        direction = view3d_utils.region_2d_to_vector_3d(region, region_view, pixel)
-        world_origin = rotation @ origin * coordinates.to_world_scale
-        world_direction = rotation @ direction
         visible = None
         if self.view:
-            from ...game import game_view_geometry as geometry
             from ...game.game_view_display import contains, display_rect
             from ...game.game_view_surfaces import Surfaces
             if not contains(display_rect(self.viewport, region, context.window_manager), pixel):
@@ -259,9 +311,16 @@ class NWO_OT_WetnessBrush(bpy.types.Operator):
                 # the new camera on the next dab instead of retaining stale depth.
                 self.future = self.frame = self.depth = None
                 raise FramePending(str(exc)) from exc
-            visible = Vector(self.depth.at(uv).position)
-            world_origin, world_direction = map(Vector, geometry.ray(self.frame[6], uv))
-        position, _, face, _ = self.patch.tree.ray_cast(world_origin, world_direction)
+            world_origin, world_direction, visible = map(Vector, self.depth.ray_at(uv))
+        else:
+            coordinates = CoordinateSystem.from_scene(context.scene.nwo)
+            region_view = self.viewport.spaces.active.region_3d
+            rotation = axis_rotation(coordinates.to_halo_rotation).to_3x3()
+            origin = view3d_utils.region_2d_to_origin_3d(region, region_view, pixel)
+            direction = view3d_utils.region_2d_to_vector_3d(region, region_view, pixel)
+            world_origin = rotation @ origin * coordinates.to_world_scale
+            world_direction = rotation @ direction
+        position, _, face, _ = self.patch.ray_cast(world_origin, world_direction)
         if face is not None:
             if visible is not None:
                 tolerance = min(.15, max(.01, (world_origin - visible).length * .002))

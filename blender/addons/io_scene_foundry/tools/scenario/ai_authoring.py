@@ -354,6 +354,50 @@ def inspected_formation(context):
     return inspected_spawn(context, 'FORMATION')
 
 
+def open_spawn_use(context, squad_name, spawn_name, kind, *, saved):
+    state = data(context, 'baseline' if saved else 'data')
+    if not state:
+        raise ValueError('Open the scenario in Halo AI Placements first.')
+    owners = {owner[KEY]: owner for owner in draft_collections(context)}
+
+    def squad_name_for(squad):
+        owner = owners.get(squad['key'])
+        return squad['fields']['name'] if saved or owner is None else owner.nwo_ai_group.tag_name
+
+    squads = [squad for squad in state['squads'] if squad_name_for(squad) == squad_name]
+    if len(squads) != 1:
+        raise ValueError(f'Squad {squad_name!r} is missing or ambiguous in the Blender draft.')
+    squad = squads[0]
+    if kind == 'FORMATION':
+        from . import spawn_formations
+        forms = [row for row in squad.get('formations', ()) if row['fields']['name'] == spawn_name]
+        marker = spawn_formations.marker_for(context, squad, forms[0]) if len(forms) == 1 else None
+    else:
+        rows = {row['key']: row for row in squad['points'] if not saved or row['fields']['name'] == spawn_name}
+        markers = [ob for ob in draft_points(context) if ob.nwo[KEY] in rows and ob.nwo.get('scenario_ai_kind') == kind]
+        if saved:
+            marker = markers[0] if len(rows) == len(markers) == 1 else None
+        else:
+            matches = []
+            for ob in markers:
+                row = rows[ob.nwo[KEY]]
+                name = ob.nwo_ai_point.tag_name if can_edit_start_properties(ob, squad, row) else row['fields']['name']
+                if name == spawn_name:
+                    matches.append(ob)
+            marker = matches[0] if len(matches) == 1 else None
+            if marker and sum(ob.nwo[KEY] == marker.nwo[KEY] for ob in markers) != 1:
+                marker = None
+    if marker is None:
+        raise ValueError(f'Spawn {spawn_name!r} is missing or ambiguous in the Blender draft.')
+    owner = owners.get(marker.nwo_ai_point.cell) if kind == 'SPAWN' else None
+    if owner is None:
+        owner = owners.get(squad['key'])
+    if owner is None or not owner.is_editable or not spawn_in_owner(context, owner, marker):
+        raise ValueError('The squad or cell for this spawn is unavailable in the Blender draft.')
+    owner.nwo_ai_group.inspected_spawn = marker
+    return owner
+
+
 class NWO_AIGroup(bpy.types.PropertyGroup):
     tag_name: bpy.props.StringProperty(name='Name', description='HaloScript name: up to 31 letters, digits or underscores', update=renamed)
     parent: bpy.props.EnumProperty(name='Parent Group', items=group_items, update=changed)

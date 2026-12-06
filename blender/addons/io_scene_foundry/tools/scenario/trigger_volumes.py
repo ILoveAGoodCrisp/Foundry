@@ -44,6 +44,11 @@ def store_ledger(scene, path, draft):
     scene[LEDGERS] = json.dumps(drafts, sort_keys=True)
 
 
+def saved_ledger(scene, path):
+    collection, draft = ledger(scene, path)
+    return collection, _saved.get((scene.session_uid, str(path)), draft)
+
+
 def track(scene, path, baseline, objects):
     collection, draft = ledger(scene, path)
     if not draft: draft = dict(revision=baseline, entries={})
@@ -57,8 +62,7 @@ def track(scene, path, baseline, objects):
 
 
 def deleted(scene, path):
-    _, draft = ledger(scene, path)
-    draft = _saved.get((scene.session_uid, str(path)), draft)
+    _, draft = saved_ledger(scene, path)
     present = {ob.nwo_trigger_box.identity for ob in volume_objects(scene, path)}
     return tuple(i for k, i in draft.get('entries', {}).items() if i >= 0 and k not in present)
 

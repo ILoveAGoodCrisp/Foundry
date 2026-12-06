@@ -67,6 +67,15 @@ def snapshot(draft):
                                                for k in tags.Zone.__dataclass_fields__}) for r in draft.sets))
 
 
+def authored_catalog(scene, path, root, reads):
+    draft = draft_for(scene)
+    if draft and draft.baseline and (draft.source, draft.tags_root) == (str(path), str(root)):
+        return snapshot(draft)
+    from ...tags.scenario_save_history import transaction
+    with transaction(reads):
+        return tags.read(path, root)
+
+
 def live_edit(context, draft, *, before=None):
     if context.scene.library or context.scene.override_library:raise ValueError('Edit zone sets in a local scene.')
     before = before or _saved.get(key(context.scene, draft)) or decode(draft.baseline)
@@ -252,13 +261,29 @@ class NWO_OT_ZoneMembership(bpy.types.Operator):
     bl_options = {'UNDO'}
     field: bpy.props.EnumProperty(items=tuple((s, s.title(), '') for s in tags.FIELDS))
     index: bpy.props.IntProperty(min=0, max=31)
+    zone_uid: bpy.props.StringProperty(options={'SKIP_SAVE', 'HIDDEN'})
+    source: bpy.props.StringProperty(options={'SKIP_SAVE', 'HIDDEN'})
+    revision: bpy.props.StringProperty(options={'SKIP_SAVE', 'HIDDEN'})
 
     def execute(self, context):
         if self.field == 'cinematics' and editing_in_sapien(context):
             self.report({'WARNING'}, 'Close Sapien Live View before editing cinematic zone membership.')
             return {'CANCELLED'}
-        row = selected(draft_for(context.scene))
+        draft = draft_for(context.scene)
+        if not draft or not draft.baseline:
+            return {'CANCELLED'}
+        catalog = decode(draft.baseline)
+        if self.zone_uid:
+            if (draft.source, catalog.revision) != (self.source, self.revision):
+                self.report({'WARNING'}, 'The zone-set catalog changed. Select the membership again.')
+                return {'CANCELLED'}
+            row = next((row for row in draft.sets if row.uid == self.zone_uid), None)
+        else:
+            row = selected(draft)
         if not row:return {'CANCELLED'}
+        if self.field in {'bsps', 'designs', 'cinematics'} and self.index >= len(getattr(catalog, self.field)):
+            self.report({'WARNING'}, 'This zone-set resource is no longer available.')
+            return {'CANCELLED'}
         mask = (getattr(row, self.field) & 0xffffffff) ^ (1 << self.index)
         setattr(row, self.field, mask-0x100000000 if mask >= 0x80000000 else mask)
         if self.field in {'required', 'forbidden'} and mask & (1 << self.index):
@@ -333,14 +358,17 @@ def draw_inspector(layout, context):
                                ('cinematics', 'Cinematics', cat.cinematics)):
         if not names or (field == 'cinematics' and editing_in_sapien(context)):continue
         box = layout.box();box.label(text=label)
-        for i, name in enumerate(names):
+        for i, name in enumerate(names[:32]):
             on = bool(int(getattr(row, field)) & (1 << i))
-            op = box.operator('nwo.zone_set_membership', text=name, icon='CHECKBOX_HLT' if on else 'CHECKBOX_DEHLT', depress=on)
+            line = box.row(align=True)
+            op = line.operator('nwo.zone_set_membership', text=name, icon='CHECKBOX_HLT' if on else 'CHECKBOX_DEHLT', depress=on)
             op.field, op.index = field, i
+            if field == 'designs':
+                line.operator('nwo.open_zone_set_design', text='', icon='FORWARD').index = i
     if cat.designers:
         box = layout.box();box.label(text='Designer Zones');box.prop(d, 'designer_filter', text='', icon='VIEWZOOM')
         header = box.row();header.label(text='Zone');header.label(text='Required / Forbidden')
-        for i, name in enumerate(cat.designers):
+        for i, name in enumerate(cat.designers[:32]):
             if not name:continue
             if d.designer_filter.casefold() not in name.casefold():continue
             line = box.row(align=True);line.label(text=name)

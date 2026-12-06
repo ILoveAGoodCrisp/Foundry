@@ -357,6 +357,7 @@ def register():
     bpy.utils.register_class(NWO_AirprobeProperties)
     bpy.utils.register_class(NWO_OT_AirprobeEdit)
     bpy.utils.register_class(NWO_OT_RetryAirprobeSync)
+    bpy.utils.register_class(airprobe_build.NWO_AirprobeBakeZone)
     bpy.utils.register_class(airprobe_build.NWO_OT_ApplyManualAirprobeLighting)
     bpy.types.Object.nwo_airprobe = bpy.props.PointerProperty(type=NWO_AirprobeProperties)
     bpy.app.handlers.undo_post.append(restore_browser)
@@ -370,6 +371,7 @@ def unregister():
     bpy.app.handlers.undo_post.remove(restore_browser)
     del bpy.types.Object.nwo_airprobe
     bpy.utils.unregister_class(airprobe_build.NWO_OT_ApplyManualAirprobeLighting)
+    bpy.utils.unregister_class(airprobe_build.NWO_AirprobeBakeZone)
     bpy.utils.unregister_class(NWO_OT_RetryAirprobeSync)
     bpy.utils.unregister_class(NWO_OT_AirprobeEdit)
     bpy.utils.unregister_class(NWO_AirprobeProperties)

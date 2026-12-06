@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import json
 from math import atan2, hypot
 from pathlib import Path
+from textwrap import wrap
 
 import bpy
 from bpy.app.handlers import persistent
@@ -11,6 +12,7 @@ from bpy.app.handlers import persistent
 from ...coordinate_system import CoordinateSystem, axis_rotation
 from ...game.reach_model import quote
 from ...tags import scenario_performances as tags, scenario_performance_scenery as scenery, scenario_save_history
+from ...tags import scenario_performance_actions as sync_actions
 from ...tags import scenario_performance_points as point_refs
 from ...tags import scenario_performance_tasks as task_refs
 from ...tags.backend import read_only_tags
@@ -169,8 +171,90 @@ def scenery_choices(scene, draft):
     return dict(sorted(choices.items(), key=lambda item: (item[0].casefold(), item[0])))
 
 
-def search_scenery_object(self, _context, _text):
+def search_names(self, _context, _text):
     return tuple(row.name for row in self.options)
+
+
+search_scenery_object = search_names
+
+
+def scenery_action_asset(scene, editor, path, index, name):
+    from ...tags.scenario_objects import object_identifier
+    from . import object_edits
+
+    document = editor.doc
+    identity = editor.scenery_refs.get((*path, index)) or scenery.by_name(document).get(name.casefold())
+    if not identity:
+        return None
+    marker = object_edits.find_placement(scene, document.system_path, document.tags_root, identity, allow_unloaded=True)
+    if marker is not None:
+        members = object_edits.placement_tags(scene, document.system_path, document.tags_root, candidates=(marker,),
+                                              block='scenery')
+        return members[marker][1] if marker in members else None
+    tag = document.tag.root()
+    palette = block(tag, 'scenery palette')
+    for row in block(tag, 'scenery'):
+        placement = object_identifier(row)
+        if placement is not None and placement.encode() == identity:
+            slot = value(row, 'type')
+            if 0 <= slot < len(palette):
+                return document.reference(palette[slot], 'name')
+            break
+    return None
+
+
+def actor_reference(document, role):
+    slot = value(role, 'Actor type', -1)
+    palette = block(document.tag.root(), 'character palette')
+    return document.reference(palette[slot], 'reference') if 0 <= slot < len(palette) else None
+
+
+def sync_action_assets(scene, editor, path, index):
+    row = editor.row(path, index)
+    line = editor.row(path[:3], path[3])
+    roles = block(editor.row(path[:1], path[1]), 'Actors')
+    actor = value(line, 'Actor', -1)
+    assets, problems = {}, []
+    if 0 <= actor < len(roles) and (ref := actor_reference(editor.doc, roles[actor])):
+        assets[value(roles[actor], 'Actor name') or 'Line Actor', 'Actor'] = ref
+    if path[-1] == scenery.ACTION_BLOCK and (name := value(row, scenery.FIELD)):
+        try:
+            if asset := scenery_action_asset(scene, editor, path, index, name):
+                assets[name, 'Scenery'] = asset
+        except ValueError as exc:
+            problems.append(str(exc))
+    return actor, assets, problems
+
+
+def sync_action_choices(scene, draft, field):
+    from blam_tags import TagReadError
+
+    path, index = json.loads(draft.path), draft.index
+    if len(path) != 5 or path[-1] not in sync_actions.BLOCKS:
+        return {}, ()
+    with open_editor(draft) as (editor, _):
+        row = editor.row(path, index)
+        current = value(row, sync_actions.ACTION) or ''
+        _, assets, problems = sync_action_assets(scene, editor, path, index)
+        available = []
+        for (name, kind), asset in assets.items():
+            try:
+                available.extend((action, f'{name} ({kind})') for action in sync_actions.graph_actions(asset, draft.root))
+            except (OSError, ValueError, RuntimeError, TagReadError) as exc:
+                problems.append(f'{name} ({kind}) · {exc}')
+    if field == sync_actions.STANCE and current:
+        matching = [entry for entry in available if entry[0].name.casefold() == current.casefold()]
+        if matching:
+            available = matching
+    choices = {}
+    for action, owner in available:
+        if field == sync_actions.ACTION:
+            name, detail = action.name, action.stance
+        else:
+            name, detail = action.stance, action.name
+        if name:
+            choices.setdefault(name, set()).add(' · '.join(part for part in (owner, detail, action.weapon_class) if part))
+    return {name: tuple(sorted(choices[name])) for name in sorted(choices, key=lambda name: (name.casefold(), name))}, tuple(problems)
 
 
 def line_warning(editor, path, index):
@@ -222,6 +306,7 @@ def remember(draft, editor, before, path, index):
     rows = editor.block(path)
     index = max(0, min(len(rows) - 1, index))
     fields, blocks = editor.fields(path, index) if len(rows) else ((), ())
+    scenery_target = None
     if len(rows):
         row = rows[index]
         fields = [point_field(editor, (*path, index), info) if point_refs.selector(info['name'], row.field(info['name']).type_name)
@@ -233,6 +318,7 @@ def remember(draft, editor, before, path, index):
                 if info['name'] == scenery.FIELD and info['value']:
                     info['scenery_identity'] = (editor.scenery_refs.get((*path, index))
                         or scenery.by_name(editor.doc).get(info['value'].casefold()))
+                    scenery_target = performance_viewport.scenery_target(draft.id_data, editor.doc, info['scenery_identity'])
     trail = []
     for depth in range(1, len(path), 2):
         parent, row = path[:depth], path[depth]
@@ -256,7 +342,7 @@ def remember(draft, editor, before, path, index):
                                            sleep_ranges, wait_starts, wait_total, point_set, point,
                                            editor.point_table, editor.objective_table, line_warning(editor, path, index),
                                            role_uses(editor, path, index) if len(rows) else (),
-                                           performance_viewport.snapshot(editor, path, index))
+                                           performance_viewport.snapshot(editor, path, index, scenery=scenery_target))
     if cached is None or cached.preview != preview or dependency_change:
         if sampler := live_sampler(draft):
             sampler.dirty = True
@@ -357,6 +443,14 @@ def refresh(draft):
 def points_changed(scene):
     draft = draft_for(scene)
     if draft and draft.source:
+        refresh(draft)
+
+
+def placements_changed(scene, path, root):
+    draft = draft_for(scene)
+    view = _views.get(scene.session_uid)
+    if (draft and (draft.source, draft.root) == (str(path), str(root)) and view
+            and any(info.get('scenery_identity') for info in view.fields)):
         refresh(draft)
 
 
@@ -486,7 +580,7 @@ class NWO_PerformanceDraft(bpy.types.PropertyGroup):
     index: bpy.props.IntProperty(update=select)
     error: bpy.props.StringProperty()
     show_guide: bpy.props.BoolProperty(name='Show Placement Guide',
-        description='Draw the performance origin, template facing and script point assignments in the viewport')
+        description='Draw the performance origin, facing, script points and selected scenery target in the viewport')
     wait_mode: bpy.props.EnumProperty(name='Configured Waits', items=(
         ('MINIMUM', 'Minimum', 'Lay out the minimum waits in configured line order'),
         ('MAXIMUM', 'Maximum', 'Lay out the maximum waits in configured line order'),
@@ -617,8 +711,10 @@ class NWO_OT_PerformanceEdit(bpy.types.Operator):
     # The same typed input is available to scripts and the inspector.
     payload: bpy.props.StringProperty(options={'SKIP_SAVE'})
     text: bpy.props.StringProperty()
-    scenery_object: bpy.props.StringProperty(name='Scenery Object', search=search_scenery_object,
+    scenery_object: bpy.props.StringProperty(name='Scenery Object', search=search_names,
                                              search_options={'SUGGESTION'}, options={'SKIP_SAVE'})
+    sync_entry: bpy.props.StringProperty(name='Graph Entry', search=search_names,
+                                         search_options={'SUGGESTION'}, options={'SKIP_SAVE'})
     integer: bpy.props.IntProperty()
     number: bpy.props.FloatProperty(precision=5)
     flag: bpy.props.BoolProperty()
@@ -690,11 +786,30 @@ class NWO_OT_PerformanceEdit(bpy.types.Operator):
                 self.options.add().name = name
             identity = self.info.get('scenery_identity')
             self.scenery_object = next((name for name, target in self.scenery_targets.items() if identity and target == identity), value)
+        elif self.field in {sync_actions.ACTION, sync_actions.STANCE} and json.loads(draft.path)[-1] in sync_actions.BLOCKS:
+            from blam_tags import TagReadError
+            try:
+                self.sync_choices, self.sync_problems = sync_action_choices(context.scene, draft, self.field)
+            except (OSError, ValueError, RuntimeError, IndexError, KeyError, TagReadError) as exc:
+                self.sync_choices, self.sync_problems = {}, (str(exc),)
+            self.options.clear()
+            for name in self.sync_choices:
+                self.options.add().name = name
+            self.sync_entry = value
         elif kind in {'TEXT', 'REFERENCE'}:
             self.text = json.dumps(value, ensure_ascii=False)[1:-1] if self.multiline() else value
         elif kind == 'VECTOR':
             self.vector = (*value, *([0.] * (4 - len(value))))
         elif kind == 'CHOICE':
+            if self.field == 'Actor type':
+                from blam_tags import TagReadError
+                from . import performance_participants
+                try:
+                    choices, notes = performance_participants.annotate(context.scene, draft, self.info['choices'])
+                    self.info = {**self.info, 'choices': choices}
+                    self.participant_notes = notes
+                except (OSError, ValueError, RuntimeError, IndexError, KeyError, TagReadError) as exc:
+                    self.participant_notes = (str(exc),)
             for identity, name in self.info['choices']:
                 self.options.add().name = name
                 if identity == value:
@@ -724,12 +839,28 @@ class NWO_OT_PerformanceEdit(bpy.types.Operator):
                 self.layout.label(text='Choose a mission dialogue bank with lines in Mission Dialogue.', icon='INFO')
         elif self.field == scenery.FIELD:
             self.layout.prop(self, 'scenery_object', text='')
+        elif hasattr(self, 'sync_choices'):
+            self.layout.prop(self, 'sync_entry', text='')
+            details = self.sync_choices.get(self.sync_entry, ())
+            for detail in details[:4]:
+                self.layout.label(text=detail)
+            if self.options and self.sync_entry and not details:
+                self.layout.label(text='Custom value', icon='INFO')
+            if not self.options and not self.sync_problems:
+                self.layout.label(text='Choose an actor or scenery with authored sync actions.', icon='INFO')
+            if self.sync_problems:
+                for problem in self.sync_problems:
+                    for line in wrap(problem, 62):
+                        self.layout.label(text=line, icon='INFO')
         elif self.action == 'TAG' or kind in {'TEXT', 'REFERENCE'}:
             self.layout.prop(self, 'text', text='Project Tag Path' if self.action == 'TAG' or kind == 'REFERENCE' else '')
             if self.multiline():
                 self.layout.label(text=r'Use \n for a line break and \\ for a backslash.')
         elif kind == 'CHOICE':
             self.layout.prop_search(self, 'option', self, 'options', text='')
+            for note in getattr(self, 'participant_notes', ()):
+                for line in wrap(note, 62):
+                    self.layout.label(text=line, icon='INFO')
             if self.info.get('uses'):
                 chosen = next((key for key, label in self.info['choices'] if label == self.option), None)
                 if chosen is not None and chosen != self.info['value']:
@@ -763,6 +894,8 @@ class NWO_OT_PerformanceEdit(bpy.types.Operator):
             return self.option
         if self.field == scenery.FIELD:
             return self.scenery_object
+        if hasattr(self, 'sync_choices'):
+            return self.sync_entry
         kind = self.info['kind']
         if kind == 'CHOICE':
             matches = [value for value, label in self.info['choices'] if label == self.option]
@@ -827,21 +960,37 @@ class NWO_OT_PerformanceEdit(bpy.types.Operator):
 class NWO_OT_PerformanceFramePoint(HintFrameRequest, bpy.types.Operator):
     bl_idname = 'nwo.performance_frame_point'
     bl_label = 'Frame Performance Points'
-    bl_description = 'Frame the assigned point or set, including points saved in the scenario tag'
     bl_options = {'INTERNAL'}
+
+    scenery_target: bpy.props.BoolProperty(options={'SKIP_SAVE'})
+
+    @classmethod
+    def description(cls, context, properties):
+        if properties.scenery_target:
+            return 'Frame the named scenery placement in the selected action'
+        return 'Frame the assigned point or set, including points saved in the scenario tag'
 
     @staticmethod
     def check_editor_view(context):
         from .. import game_view, game_view_play
         live = game_view._live
         if live and live.scene == context.scene and (live.camera_source != 'BLENDER' or game_view_play.active(live)):
-            raise ValueError('Switch to Editor View to frame performance points.')
+            raise ValueError('Switch to Editor View to frame a performance placement.')
 
     def execute(self, context):
-        from . import mission_preview
+        from . import mission_preview, objectives
         try:
             self.check_editor_view(context)
             active = performance_viewport.selected(context)
+            if self.scenery_target:
+                coordinates = CoordinateSystem.from_scene(context.scene.nwo)
+                target = active[1].scenery if active else None
+                position = performance_viewport.scenery_position(context.scene, target, coordinates)
+                if position is None:
+                    raise ValueError('The selected action’s scenery placement is unavailable in this scene.')
+                if not objectives.frame_points(context.screen, (position,), coordinates.distance(1., world_units=True)):
+                    raise ValueError('A 3D viewport is required.')
+                return {'FINISHED'}
             if active is None or not active[1].points:
                 raise ValueError('The assigned script points are unavailable in this scene.')
             owner, guide = active
@@ -1007,7 +1156,15 @@ class NWO_PT_MissionPerformances(bpy.types.Panel):
         if view.point_set:
             layout.operator('nwo.performance_frame_point', text='Frame Point' if view.point is not None else 'Frame Point Set', icon='VIEWZOOM')
         if view.guide is not None:
+            if view.guide.scenery is not None:
+                layout.operator('nwo.performance_frame_point', text='Frame Scenery', icon='OUTLINER_OB_EMPTY').scenery_target = True
             layout.prop(draft, 'show_guide')
+        if path[-1] == 'tasks':
+            field = next((info for info in view.fields if info['name'] == 'objective'), None)
+            if field and (target := json.loads(field['value'])) is not None:
+                op = layout.operator('nwo.scenario_editing', text='Open Assigned Task' if target[1] else 'Open Assigned Objective',
+                                     icon='FORWARD')
+                op.mode, op.scenario, op.objective_target = 'OBJECTIVES', draft.source, field['value']
         if len(path) == 3 and path[-1] == 'Actors' and draft.rows:
             uses = layout.row(align=True)
             uses.enabled = bool(view.role_uses)
@@ -1164,7 +1321,8 @@ handlers = (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post, bpy.app.hand
 
 def register():
     global _guide_draw
-    for cls in classes:
+    from . import performance_task_uses
+    for cls in (*classes, *performance_task_uses.classes):
         bpy.utils.register_class(cls)
     bpy.types.Scene.nwo_performance_draft = bpy.props.PointerProperty(type=NWO_PerformanceDraft)
     if not bpy.app.background:
@@ -1175,6 +1333,7 @@ def register():
 
 def unregister():
     global _guide_draw
+    from . import performance_task_uses
     for callbacks in handlers:
         callbacks.remove(restore_views)
     if bpy.app.timers.is_registered(restore_views):
@@ -1186,5 +1345,5 @@ def unregister():
     performance_viewport.overlay.clear()
     performance_viewport.markers.cache_clear()
     del bpy.types.Scene.nwo_performance_draft
-    for cls in reversed(classes):
+    for cls in reversed((*classes, *performance_task_uses.classes)):
         bpy.utils.unregister_class(cls)

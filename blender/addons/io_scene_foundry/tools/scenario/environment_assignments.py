@@ -125,35 +125,48 @@ class NWO_OT_EnvironmentShowUse(bpy.types.Operator):
     cluster: bpy.props.IntProperty(default=-1, options={'HIDDEN'})
 
     def execute(self, context):
-        global _navigation
-        from . import clusters
         try:
-            state, draft = current(context)
-            choice = next((row for row in state.bsps if tags.key(clusters._catalog.bsps[row.index].path) == tags.key(self.bsp)), None)
-            if choice is None:
-                raise ValueError('This BSP is no longer in the scenario')
-            _navigation = (identity(context.scene), tags.key(self.bsp), self.cluster)
-            state.view = 'CLUSTERS'
-            if state.bsp != choice.name:
-                state.bsp = choice.name
-            elif clusters._geometry is not None:
-                finish_navigation(state, clusters._geometry)
-            else:
-                clusters.bsp_changed(state, context)
+            state, _ = current(context)
+            show_cluster(context, state, self.bsp, self.cluster)
         except ValueError as exc:
-            _navigation = None
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
         return {'FINISHED'}
+
+
+def show_cluster(context, state, path, index, *, compiled_stamp=None):
+    """Open a saved or compiled cluster without moving the viewport camera."""
+    global _navigation
+    from . import clusters
+    bsp = tags.key(path)
+    choice = next((row for row in state.bsps if tags.key(clusters._catalog.bsps[row.index].path) == bsp), None)
+    if choice is None:
+        raise ValueError('This BSP is no longer in the scenario')
+    _navigation = (identity(context.scene), bsp, index, compiled_stamp)
+    state.view = 'CLUSTERS'
+    if state.bsp != choice.name:
+        state.bsp = choice.name
+    elif clusters._geometry is not None and compiled_stamp in (None, clusters._geometry.stamp):
+        finish_navigation(state, clusters._geometry)
+    else:
+        clusters.bsp_changed(state, context)
 
 
 def finish_navigation(state, geometry):
     global _navigation
     if _navigation is None:
         return
-    expected, bsp, index = _navigation
+    expected, bsp, index, compiled_stamp = _navigation
     _navigation = None
-    if state.scene is None or identity(state.scene) != expected or tags.key(geometry.path) != bsp:
+    if (state.scene is None or state.view != 'CLUSTERS' or identity(state.scene) != expected
+            or tags.key(geometry.path) != bsp):
+        return
+    if compiled_stamp is not None:
+        if geometry.stamp != compiled_stamp or not 0 <= index < len(geometry.clusters):
+            state.cluster = -1
+            state.status = 'The seam cluster changed. Reload Cluster Data before opening it.'
+        else:
+            state.cluster = index
         return
     record = snapshot(state.scene.nwo_cluster_draft)['clusters'][bsp]
     if index >= 0 and (record['checksum'] != geometry.checksum or len(record['centroids']) != len(geometry.clusters)):

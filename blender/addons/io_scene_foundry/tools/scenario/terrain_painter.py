@@ -1,5 +1,6 @@
 """Paint individual Reach terrain blend weights without changing the shader or other channels."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path, PureWindowsPath
@@ -25,6 +26,7 @@ from ...tags.scenario_volumes import fingerprint
 
 CHANNELS = tuple((key, name, '') for key, name in zip('RGBA', ('Red', 'Green', 'Blue', 'Alpha')))
 EDGES = ('LEFT', 'RIGHT', 'TOP', 'BOTTOM')
+PAINT_REGIONS = EDGES + terrain_paint_projection.CORNERS
 OWNER = 'foundry_terrain_blend_scene'
 SURFACE = 'foundry_terrain_surface_session'
 BSP_PAINT_MATERIAL = 'foundry_bsp_paint_shader'
@@ -259,6 +261,8 @@ def fixed_region(mapping, size):
 def region_label(region):
     if region in EDGES:
         return region.title() + ' Edge'
+    if region in terrain_paint_projection.CORNERS:
+        return region.replace('_', ' ').title() + ' Texel'
     labels = []
     for axis, indices in zip(('Column', 'Row'), json.loads(region[3:])):
         if indices is not None:
@@ -288,17 +292,14 @@ def edge_pixels(top_down, edge):
     if edge.startswith('UV:'):
         columns, rows = json.loads(edge[3:])
         return top_down[texel_slice(rows, top_down.shape[0]), texel_slice(columns, top_down.shape[1])]
-    if edge == 'LEFT':
-        return top_down[:, :1]
-    if edge == 'RIGHT':
-        return top_down[:, -1:]
-    if edge == 'TOP':
-        return top_down[:1]
-    if edge == 'BOTTOM':
-        return top_down[-1:]
-    if edge:
-        raise ValueError('Choose a valid side of the blend map.')
-    return top_down
+    if not edge:
+        return top_down
+    if edge not in PAINT_REGIONS:
+        raise ValueError('Choose a valid edge or corner of the blend map.')
+    sides = edge.split('_')
+    rows = slice(1) if 'TOP' in sides else slice(-1, None) if 'BOTTOM' in sides else slice(None)
+    columns = slice(1) if 'LEFT' in sides else slice(-1, None) if 'RIGHT' in sides else slice(None)
+    return top_down[rows, columns]
 
 
 def find_canvas(scene, tags, bitmap, path, channel, edge=''):
@@ -458,8 +459,27 @@ def publish_source(path, pixels, spec, stamp):
         pending.unlink(missing_ok=True)
 
 
-def save_channel(scene, state, image):
-    tags, path, bitmap = binding(scene, state, image)
+@dataclass
+class ChannelPaint:
+    pixels: np.ndarray
+    spec: object
+    stamp: bytes | None
+    weights: np.ndarray
+    channel: int
+    edge: str
+    digest: str
+    changed: bool
+    parent: bpy.types.Image | None
+    parent_rgba: np.ndarray | None = None
+    parent_changed: bool = False
+    parent_in_sync: bool = False
+
+    @property
+    def revision(self):
+        return self.stamp, self.channel, self.edge, self.digest
+
+
+def prepare_channel(scene, image, tags, path, bitmap):
     pixels, spec, stamp = read_source(tags, path, bitmap)
     index = 'RGBA'.index(image['terrain_channel'])
     edge = image.get('terrain_edge', '')
@@ -475,27 +495,39 @@ def save_channel(scene, state, image):
     if disk_hash != image['terrain_baseline'] and not (edge and disk_hash == new_hash):
         raise ValueError('The source channel changed since painting began. Reload Channel to use the current TIFF.')
     parent = find_canvas(scene, tags, bitmap, path, image['terrain_channel']) if edge else None
+    paint = ChannelPaint(pixels, spec, stamp, weights, index, edge, new_hash,
+                         stamp is None or new_hash != disk_hash, parent)
     if parent:
         if tuple(parent.size) != full_size:
             raise ValueError('The full blend canvas has changed dimensions. Reload the full channel first.')
-        parent_rgba = image_rgba(parent)
-        parent_strip = edge_pixels(parent_rgba[::-1], edge)
+        paint.parent_rgba = image_rgba(parent)
+        parent_strip = edge_pixels(paint.parent_rgba[::-1], edge)
         existing = painted_weights(parent_strip, pixels.dtype)
-        if sha256(existing.tobytes()).hexdigest() != image['terrain_parent_edge'] and not np.array_equal(existing, weights):
+        paint.parent_changed = not np.array_equal(existing, weights)
+        if paint.parent_changed and sha256(existing.tobytes()).hexdigest() != image['terrain_parent_edge']:
             raise ValueError('These texels were edited on the full blend canvas. Reload this canvas before saving.')
-        parent_in_sync = parent['terrain_baseline'] == channel_hash(pixels, index)
+        paint.parent_in_sync = parent['terrain_baseline'] == channel_hash(pixels, index)
     source[:, :, index] = weights
-    if stamp is None or new_hash != disk_hash:
-        publish_source(path, pixels, spec, stamp)
-    image['terrain_baseline'] = new_hash
-    if parent:
-        if not np.array_equal(existing, weights):
-            update_canvas_edge(parent, parent_rgba, edge, weights)
-        if parent_in_sync:
-            parent['terrain_baseline'] = channel_hash(pixels, index)
-    if edge:
-        image['terrain_parent_edge'] = new_hash
-        image['terrain_saved_edge'] = weights.tobytes().hex()
+    return paint
+
+
+def accept_channel(image, paint):
+    image['terrain_baseline'] = paint.digest
+    if paint.parent_changed:
+        update_canvas_edge(paint.parent, paint.parent_rgba, paint.edge, paint.weights)
+    if paint.parent_in_sync:
+        paint.parent['terrain_baseline'] = channel_hash(paint.pixels, paint.channel)
+    if paint.edge:
+        image['terrain_parent_edge'] = paint.digest
+        image['terrain_saved_edge'] = paint.weights.tobytes().hex()
+
+
+def save_channel(scene, state, image):
+    tags, path, bitmap = binding(scene, state, image)
+    paint = prepare_channel(scene, image, tags, path, bitmap)
+    if paint.changed:
+        publish_source(path, paint.pixels, paint.spec, paint.stamp)
+    accept_channel(image, paint)
     return path
 
 
@@ -563,6 +595,36 @@ def publish_bitmap(target, source, result):
         pending.unlink(missing_ok=True)
 
 
+def compile_channel(project, tags, bitmap, source, cancelled, *, pixels, spec):
+    if pixels is None:
+        return compile_bitmap(project, tags, bitmap, source, cancelled), None
+    with TemporaryDirectory(prefix='foundry_terrain_source_') as directory:
+        pending = Path(directory) / source.name
+        write_source(pending, pixels, spec)
+        result = compile_bitmap(project, tags, bitmap, pending, cancelled)
+        return result, pending.read_bytes()
+
+
+def publish_channel(target, source, result, target_revision, source_stamp):
+    from ...tags.scenario_resources import _commit_files
+    from ...tags.scenario_save_history import disk_revision
+
+    (compiled, bitmap_stamp, imported_stamp), tiff = result
+    if bitmap_stamp.hex() != target_revision or imported_stamp != (source_stamp if tiff is None else sha256(tiff).digest()):
+        raise ValueError('The terrain inputs changed before compilation. Save and apply the channel again.')
+    expected = {target: target_revision, source: source_stamp.hex() if source_stamp is not None else None}
+    files = [(target, compiled)]
+    if tiff is not None:
+        files.insert(0, (source, tiff))
+
+    def verify():
+        for path, stamp in expected.items():
+            if disk_revision(path) != stamp:
+                raise ValueError(f'{path.name} changed during compilation. Save and apply the channel again.')
+
+    _commit_files(files, expected=expected, verify=verify)
+
+
 def active_shader(context):
     ob = context.active_object
     if ob and ob.get(BSP_PAINT_MATERIAL):
@@ -615,7 +677,7 @@ def paint_saved_surface(context, state, geometry, shader, image, mapping):
         mapped = map_uvs(face_uvs, mapping).reshape(-1, 3, 2)
         if terrain_paint_projection.requires_projection(mapped, mapping.address):
             positions, face_uvs, enabled, edges = terrain_paint_projection.addressed_triangles(
-                positions[faces], mapped, np.ones(len(faces), bool), mapping.address)
+                positions[faces], mapped, np.ones(len(faces), bool), mapping.address, image.size, mapping.point_filter)
             positions = positions.reshape(-1, 3)
             faces = np.arange(len(positions), dtype=np.int32).reshape(-1, 3)
     start_proxy(context, image, shader, mapping, positions, faces, face_uvs, enabled, edges)
@@ -782,7 +844,8 @@ def addressed_object(context, ob, image, mapping):
     mesh.vertices.foreach_get('co', points.ravel())
     keep = visible[parents]
     positions, uvs, enabled, edges = terrain_paint_projection.addressed_triangles(
-        points[vertex_indices[keep]], coords[loop_indices[keep]], chosen[parents[keep]], mapping.address)
+        points[vertex_indices[keep]], coords[loop_indices[keep]], chosen[parents[keep]],
+        mapping.address, image.size, mapping.point_filter)
     positions = positions.reshape(-1, 3)
     faces = np.arange(len(positions), dtype=np.int32).reshape(-1, 3)
     start_proxy(context, image, active_shader(context), mapping, positions, faces, uvs, enabled, edges, ob)
@@ -801,6 +864,7 @@ def paint_surface(context, image, mapping, *, prepared=None):
         if (session.get('bitmap', image['terrain_bitmap']) != mapping.bitmap
                 or tuple(session.get('mapping', (1., 1., 0., 0.))) != mapping.scale + mapping.offset
                 or tuple(session.get('address', (0, 0))) != mapping.address
+                or session.get('point_filter', False) != mapping.point_filter
                 or not layer or not layer.active_render or layer.name != session.get('surface_uv', layer.name)):
             raise ValueError('The blend mapping changed. Finish surface painting and reopen the channel.')
         paint.canvas = image
@@ -835,6 +899,7 @@ def paint_surface(context, image, mapping, *, prepared=None):
         coordinates = map_uvs(source_uvs, mapping)
     prior = dict(object=ob, mesh=mesh, material=ob.active_material, faces=len(mesh.polygons),
                  bitmap=mapping.bitmap, mapping=mapping.scale + mapping.offset, address=mapping.address,
+                 point_filter=mapping.point_filter,
                  tags_root=image['terrain_tags'],
                  selection=np.packbits(face_flags(mesh, 'select')).tobytes().hex(),
                  face_mask=mesh.use_paint_mask, vertex_mask=mesh.use_paint_mask_vertex,
@@ -893,7 +958,7 @@ class NWO_OT_TerrainBlendChannel(bpy.types.Operator):
     bl_description = 'Paint white to add weight to this terrain channel or black to remove it'
     bl_options = {'UNDO'}
     channel: bpy.props.EnumProperty(items=CHANNELS)
-    edge: bpy.props.EnumProperty(items=(('FULL', 'Full Image', ''), *((key, key.title(), '') for key in EDGES)),
+    edge: bpy.props.EnumProperty(items=(('FULL', 'Full Image', ''), *((key, region_label(key), '') for key in PAINT_REGIONS)),
                                  options={'HIDDEN', 'SKIP_SAVE'})
     surface: bpy.props.BoolProperty(options={'SKIP_SAVE'})
     bsp_shader: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
@@ -924,7 +989,7 @@ class NWO_OT_TerrainBlendChannel(bpy.types.Operator):
                 geometry = saved_material(state, shader)
             edge = '' if self.edge == 'FULL' else self.edge
             if edge and (self.surface or not session or edge not in session.get('clamped_edges', '').split()):
-                raise ValueError('Choose an edge sampled by this terrain paint surface.')
+                raise ValueError('Choose an edge or corner sampled by this terrain paint surface.')
             mapping = resolve_blend_map(Path(state.root).resolve(), shader, surface=True) if self.surface or edge else None
             fixed = self.surface and any(mapping.fixed_axes)
             if fixed and session is not None:
@@ -932,7 +997,8 @@ class NWO_OT_TerrainBlendChannel(bpy.types.Operator):
             if geometry is not None and (fixed or not self.surface) and fingerprint(Path(state.root) / geometry.path) != geometry.stamp:
                 raise ValueError('The saved BSP changed. Reload Cluster Data before painting.')
             if edge and (session.get('bitmap') != mapping.bitmap or tuple(session['address']) != mapping.address
-                         or tuple(session['mapping']) != mapping.scale + mapping.offset):
+                         or tuple(session['mapping']) != mapping.scale + mapping.offset
+                         or session.get('point_filter', False) != mapping.point_filter):
                 raise ValueError('The terrain sampler changed. Finish surface painting and reopen its channel.')
             image = open_channel(context.scene, state.root, shader, self.channel, surface=self.surface, mapping=mapping, edge=edge)
             if self.surface and not fixed:
@@ -999,27 +1065,84 @@ def live_binding(context, tags, state):
 
 
 def refresh_bitmap(binding, bitmap):
+    return refresh_bitmaps(binding, (bitmap,))
+
+
+def refresh_bitmaps(binding, bitmaps):
     from ...game.reach_model import quote
     from ...game.scenario_sync_state import model_context
     session, expected_map, generation = binding
-    literal = quote(Path(bitmap).as_posix()).replace('/', '\\')
+    literals = tuple(quote(Path(bitmap).as_posix()).replace('/', '\\') for bitmap in bitmaps)
 
     def reload(client, deadline):
-        if session.info().connections != generation or model_context(session) != expected_map:
-            raise ValueError('The Sapien map changed before the bitmap refresh.')
-        return client.request(f'(tag_reload_force {literal})', deadline - monotonic())
+        results = []
+        for literal in literals:
+            if session.info().connections != generation or model_context(session) != expected_map:
+                raise ValueError('The Sapien map changed before the bitmap refresh.')
+            results.append(client.request(f'(tag_reload_force {literal})', deadline - monotonic()))
+        return tuple(results)
 
     return session._submit_operation(reload, timeout=8.)
 
 
-class NWO_OT_ReimportTerrainBitmap(bpy.types.Operator):
-    bl_idname = 'nwo.reimport_terrain_bitmap'
-    bl_label = 'Reimport Saved TIFF'
-    bl_description = 'Compile the last saved TIFF with Reach Tool and refresh the bitmap in the current Sapien session'
-    image_name: bpy.props.StringProperty(options={'SKIP_SAVE'})
+def restoring_bitmaps(scene, tags, reads):
+    from ...tags.scenario_save_history import disk_revision, revision
+
+    bitmaps = {path for path, payload in reads.items() if payload is not None
+               and path.suffix.casefold() == '.bitmap' and path.is_relative_to(tags)}
+    if not bitmaps:
+        return ()
+    candidates = {tags / Path(image['terrain_bitmap']) for image in bpy.data.images
+                      if image.get(OWNER) == scene and image.get('terrain_bitmap')
+                      and image.get('terrain_tags') == str(tags)}
+    if data_path := utils.get_data_path():
+        data = Path(data_path).resolve()
+        candidates.update(tags / path.relative_to(data).with_suffix('.bitmap') for path in reads
+                          if path.suffix.casefold() in {'.tif', '.tiff'} and path.is_relative_to(data))
+    return tuple(str(path.relative_to(tags)) for path in sorted(bitmaps & candidates)
+                 if disk_revision(path) != revision(reads[path]))
+
+
+def refresh_restored(wm, view, bitmaps, message):
+    try:
+        future = refresh_bitmaps((view.session, view.map, view.connections), bitmaps)
+    except (OSError, RuntimeError, ValueError) as exc:
+        return message + f'. Terrain refresh unconfirmed. {exc}'
+    status = message + '. Refreshing terrain in Sapien…'
+
+    def finish():
+        try:
+            if wm.nwo_scenario_save_status != status:
+                return None
+            if not future.done():
+                return .15
+            future.result()
+            wm.nwo_scenario_save_status = message + '. Sapien acknowledged the terrain refresh.'
+        except ReferenceError:
+            pass
+        except (OSError, RuntimeError, ValueError) as exc:
+            wm.nwo_scenario_save_status = message + f'. Terrain refresh unconfirmed. {exc}'
+        return None
+
+    bpy.app.timers.register(finish, first_interval=.15)
+    return status
+
+
+def bound_scenario(scene, tags, state):
+    if state.scene == scene and state.source:
+        path = (tags / state.source).resolve()
+        if path.is_relative_to(tags) and path.suffix.casefold() == '.scenario' and path.is_file():
+            return path
+
+
+class _TerrainBitmapBuild:
+    save_paint = False
 
     def execute(self, context):
         from ... import scenario_build_logs
+        from ...tags.scenario_save_history import disk_revision
+        from . import save_history
+
         self.scene = context.scene
         self.pool = self.timer = None
         image = bpy.data.images.get(self.image_name)
@@ -1029,16 +1152,27 @@ class NWO_OT_ReimportTerrainBitmap(bpy.types.Operator):
             state = context.window_manager.nwo_cluster_browser
             self.paths = binding(self.scene, state, image)
             tags, source, bitmap = self.paths
-            if not source.is_file():
+            self.target = checked_path(tags, bitmap)
+            compiler, options = compile_bitmap, {}
+            if self.save_paint:
+                self.scenario = bound_scenario(self.scene, tags, state)
+                if self.scenario and save_history.restore_pending(self.scene, self.scenario):
+                    raise ValueError('Use Save Scenario Tag to publish the restored Blender state before applying terrain paint.')
+                self.target_revision = disk_revision(self.target)
+                paint = prepare_channel(self.scene, image, tags, source, bitmap)
+                self.channel_revision = paint.revision
+                compiler = compile_channel
+                options = dict(pixels=paint.pixels if paint.changed else None, spec=paint.spec)
+            elif not source.is_file():
                 raise ValueError('Save the blend map TIFF before reimporting it.')
             project = Path(utils.get_project_path()).resolve()
             self.live = live_binding(context, tags, state)
             self.refresh = None
             self.cancelled = Event()
             self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='Foundry terrain reimport')
-            self.build = scenario_build_logs.submit(self.pool, 'Terrain Bitmap', tags / bitmap, tags,
-                                                    self.cancelled, compile_bitmap, project, tags, bitmap,
-                                                    source, self.cancelled)
+            self.build = scenario_build_logs.submit(self.pool, 'Terrain Bitmap', self.target, tags,
+                                                    self.cancelled, compiler, project, tags, bitmap,
+                                                    source, self.cancelled, **options)
             if bpy.app.background:
                 try:
                     return self.finish_build(context)
@@ -1053,6 +1187,8 @@ class NWO_OT_ReimportTerrainBitmap(bpy.types.Operator):
             return {'CANCELLED'}
 
     def finish_build(self, context):
+        from . import save_history
+
         result = self.build.result()
         state = context.window_manager.nwo_cluster_browser
         image = bpy.data.images.get(self.image_name)
@@ -1060,8 +1196,24 @@ class NWO_OT_ReimportTerrainBitmap(bpy.types.Operator):
                 or binding(self.scene, state, image) != self.paths):
             raise ValueError('The terrain painting target changed during compilation.')
         tags, source, bitmap = self.paths
-        publish_bitmap(checked_path(tags, bitmap), source, result)
+        if checked_path(tags, bitmap) != self.target:
+            raise ValueError('The terrain bitmap moved during compilation.')
+        if self.save_paint:
+            if bound_scenario(self.scene, tags, state) != self.scenario:
+                raise ValueError('The scenario changed during terrain compilation.')
+            paint = prepare_channel(self.scene, image, tags, source, bitmap)
+            if paint.revision != self.channel_revision:
+                raise ValueError('The canvas or TIFF changed during compilation. Save and apply the channel again.')
+            history = (save_history.record_asset_save(self.scene, self.scenario, editor_open=True)
+                       if self.scenario else nullcontext())
+            with history:
+                publish_channel(self.target, source, result, self.target_revision, paint.stamp)
+                accept_channel(image, paint)
+        else:
+            publish_bitmap(self.target, source, result)
         self.build = None
+        self.saved_message = (f'Saved and reimported {Path(bitmap).name}.' if self.save_paint
+                              else f'Reimported {Path(bitmap).name}.')
         if self.live:
             try:
                 if self.live != live_binding(context, tags, state):
@@ -1071,9 +1223,9 @@ class NWO_OT_ReimportTerrainBitmap(bpy.types.Operator):
                     return {'RUNNING_MODAL'}
                 self.refresh.result(timeout=9.)
             except (OSError, RuntimeError, ValueError) as exc:
-                self.report({'WARNING'}, f'Bitmap reimported. Sapien refresh unconfirmed. {exc}')
+                self.report({'WARNING'}, f'{self.saved_message} Sapien refresh unconfirmed. {exc}')
                 return {'FINISHED'}
-        self.report({'INFO'}, f'Reimported {Path(bitmap).name}.')
+        self.report({'INFO'}, self.saved_message)
         return {'FINISHED'}
 
     def modal(self, context, event):
@@ -1095,9 +1247,9 @@ class NWO_OT_ReimportTerrainBitmap(bpy.types.Operator):
                 return {'PASS_THROUGH'}
             try:
                 self.refresh.result()
-                self.report({'INFO'}, 'Terrain bitmap reimported. Sapien acknowledged the refresh.')
+                self.report({'INFO'}, f'{self.saved_message} Sapien acknowledged the refresh.')
             except (OSError, RuntimeError, ValueError) as exc:
-                self.report({'WARNING'}, f'Bitmap reimported. Sapien refresh unconfirmed. {exc}')
+                self.report({'WARNING'}, f'{self.saved_message} Sapien refresh unconfirmed. {exc}')
             status = {'FINISHED'}
         if status != {'RUNNING_MODAL'}:
             self.cancel(context)
@@ -1111,6 +1263,22 @@ class NWO_OT_ReimportTerrainBitmap(bpy.types.Operator):
         if self.timer is not None:
             context.window_manager.event_timer_remove(self.timer)
             self.timer = None
+
+
+class NWO_OT_ReimportTerrainBitmap(_TerrainBitmapBuild, bpy.types.Operator):
+    bl_idname = 'nwo.reimport_terrain_bitmap'
+    bl_label = 'Reimport Saved TIFF'
+    bl_description = 'Compile the last saved TIFF with Reach Tool and refresh the bitmap in the current Sapien session'
+    image_name: bpy.props.StringProperty(options={'SKIP_SAVE'})
+
+
+class NWO_OT_SaveTerrainPaint(_TerrainBitmapBuild, bpy.types.Operator):
+    bl_idname = 'nwo.save_terrain_paint'
+    bl_label = 'Save & Apply Channel'
+    bl_description = 'Compile the current paint channel, save the TIFF and bitmap together, and refresh Sapien'
+    bl_options = {'UNDO'}
+    save_paint = True
+    image_name: bpy.props.StringProperty(options={'SKIP_SAVE'})
 
 
 class NWO_OT_ReloadTerrainBlendChannel(bpy.types.Operator):
@@ -1144,6 +1312,7 @@ class NWO_OT_ReloadTerrainBlendChannel(bpy.types.Operator):
 
 
 def draw_channel_actions(layout, image):
+    layout.operator('nwo.save_terrain_paint', icon='CHECKMARK').image_name = image.name
     row = layout.row(align=True)
     edge = image.get('terrain_edge', '')
     label = f'Save {region_label(edge)} to TIFF' if edge else 'Save Blend Map TIFF'
@@ -1184,10 +1353,10 @@ def draw(layout, context):
             if edges:
                 if session.get('all_clamped'):
                     layout.label(text='This material only samples edge texels.', icon='INFO')
-                layout.label(text='Paint Clamped Edge in Image Editor')
-                edge_row = layout.row(align=True)
+                layout.label(text='Paint Edge or Corner in Image Editor')
+                edge_row = layout.grid_flow(columns=2, align=True)
                 for edge in edges:
-                    action = edge_row.operator('nwo.terrain_blend_channel', text=edge.title())
+                    action = edge_row.operator('nwo.terrain_blend_channel', text=region_label(edge))
                     action.channel, action.edge = image['terrain_channel'], edge
         layout.operator('nwo.finish_terrain_surface', icon='CHECKMARK')
         shader = active_shader(context)

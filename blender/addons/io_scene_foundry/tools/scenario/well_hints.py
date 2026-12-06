@@ -1,4 +1,4 @@
-"""Author Reach AI wells and giant/flood sector outlines in Navigation Hints."""
+"""Author Reach AI wells, sector outlines and cookie cutters in Navigation Hints."""
 import json
 from dataclasses import dataclass
 from functools import lru_cache
@@ -17,12 +17,13 @@ from . import jump_hint_frames, objective_overlay
 
 
 _overlay = objective_overlay.Overlay()
-LABELS = {'WELL':'Well', 'GIANT':'Giant Sector', 'FLOOD':'Flood Sector'}
+LABELS = {'WELL':'Well', 'GIANT':'Giant Sector', 'FLOOD':'Flood Sector', tags.COOKIE:'Cookie Cutter'}
 ACTIONS = {
-    'LOAD': 'Load Wells and Sector Hints',
-    'NEW': 'Add Well or Sector Hint',
+    'LOAD': 'Load Wells, Sectors and Cookie Cutters',
+    'NEW': 'Add Outline Hint',
     'DELETE': 'Delete Selected Hint',
     'BOTH': 'Toggle Bidirectional Well',
+    'EXTENTS': 'Edit Cookie Cutter Height and Sink',
     'ADD': 'Add Point at Cursor',
     'REMOVE': 'Remove Selected Point',
     'UP': 'Move Point Earlier',
@@ -30,6 +31,7 @@ ACTIONS = {
     'EDIT': 'Edit Point Coordinates, BSP and Normal',
     'ATTACH': 'Set Reference Frame and Keep World Pose',
     'CURSOR': 'Move Selected Point to Cursor',
+    'MOVE': 'Move Entire Hint to Cursor',
     'LOCATE': 'Frame Hint at Current Pose',
     'CHECK': 'Query Saved Giant Navigation at the Cursor’s Horizontal Position',
 }
@@ -38,7 +40,22 @@ ACTIONS = {
 def load_rows(draft, rows, table):
     draft.well_frames = encode_frames(table)
     draft.well_baseline = draft.wells = encode(rows)
+    draft.includes_cookie_cutters = True
     draft.well_index = draft.well_point = 0
+
+
+def load_missing_cutters(draft):
+    from . import ai_frame_preview
+
+    with ai_frame_preview.frame_document(draft.id_data, Path(draft.source), Path(draft.tags_root)) as doc:
+        cutters, table = tags.cookie_cutters(doc)
+    existing = decoded_frames(draft.well_frames)
+    if table[:len(existing)] != existing:
+        raise ValueError('The saved reference frame table changed. Reload Navigation Hints.')
+    draft.well_frames = encode_frames(table)
+    draft.well_baseline = encode([*json.loads(draft.well_baseline), *cutters])
+    draft.wells = encode([*json.loads(draft.wells), *cutters])
+    draft.includes_cookie_cutters = True
 
 
 def edit_for(draft, path, root):
@@ -51,14 +68,15 @@ def edit_for(draft, path, root):
 def accept(draft, saved):
     if not saved:
         return lambda: None
-    old = draft.well_baseline, draft.wells, draft.revision, draft.well_frames
+    old = draft.well_baseline, draft.wells, draft.revision, draft.well_frames, draft.includes_cookie_cutters
     draft.well_baseline = draft.wells = encode(saved.rows)
     draft.well_frames = encode_frames(saved.frames)
+    draft.includes_cookie_cutters = True
     if draft.revision == saved.previous_revision:
         draft.revision = saved.revision
 
     def restore():
-        draft.well_baseline, draft.wells, draft.revision, draft.well_frames = old
+        draft.well_baseline, draft.wells, draft.revision, draft.well_frames, draft.includes_cookie_cutters = old
     return restore
 
 
@@ -122,6 +140,7 @@ class Guide:
     closed: bool
     points: tuple
     frames: tuple
+    extents: tuple | None = None
 
 
 @lru_cache(maxsize=12)
@@ -133,7 +152,8 @@ def guide(data, index, encoded_frames):
     shape = rows[index]
     points = tuple(preview_data(shape['points'], decoded_frames(encoded_frames)))
     requested = tuple(dict.fromkeys(p[2] for p in points if p is not None and p[2] is not None))
-    return Guide(shape['id'], shape['kind'] != 'WELL', points, requested)
+    extents = (shape['z_height'], shape['z_sink']) if shape['kind'] == tags.COOKIE else None
+    return Guide(shape['id'], shape['kind'] != 'WELL', points, requested, extents)
 
 
 def active_guide(draft):
@@ -220,6 +240,24 @@ def draw_geometry(context, draft):
             previous = co
         if current.closed and len(projected) > 2 and projected[0] and projected[-1]:
             route.extend((previous, cs.position(projected[0][0], world_units=True)))
+        if current.extents and any(current.extents):
+            height, sink = current.extents
+            rims = []
+            for row in projected:
+                if row is None:
+                    rims.append(None)
+                    continue
+                (x, y, z), _ = row
+                top = cs.position((x, y, z + height), world_units=True)
+                bottom = cs.position((x, y, z - sink), world_units=True)
+                rims.append((top, bottom))
+                route.extend((top, bottom))
+            for a, b in zip(rims, rims[1:] + rims[:1]):
+                if a is not None and b is not None:
+                    if height:
+                        route.extend((a[0], b[0]))
+                    if sink:
+                        route.extend((a[1], b[1]))
         return route, normals, selected
     _overlay.draw_geometry((current, revision, draft.well_point, cs), lines, (True, True, True),
                            ((.21,.8,.74,1.),(.91,.68,.3,1.),(1.,.9,.25,1.)),(2.5,2.,4.))
@@ -227,7 +265,7 @@ def draw_geometry(context, draft):
 
 class NWO_OT_WellHint(jump_hint_frames.HintFrameRequest, bpy.types.Operator):
     bl_idname = 'nwo.well_hint'
-    bl_label = 'Edit Well or Sector Hint'
+    bl_label = 'Edit Outline Hint'
     bl_options = {'UNDO'}
     action: bpy.props.EnumProperty(items=tuple((key, label, '') for key, label in ACTIONS.items()))
     kind: bpy.props.EnumProperty(name='Hint Type',items=tuple((kind,name,'') for kind,name in LABELS.items()),default='WELL')
@@ -240,6 +278,8 @@ class NWO_OT_WellHint(jump_hint_frames.HintFrameRequest, bpy.types.Operator):
     position: bpy.props.FloatVectorProperty(name='Point Coordinates',size=3,precision=4)
     yaw: bpy.props.FloatProperty(name='Normal Yaw', subtype='ANGLE',min=-pi,max=pi)
     pitch: bpy.props.FloatProperty(name='Normal Pitch',subtype='ANGLE',min=-pi/2,max=pi/2)
+    z_height: bpy.props.FloatProperty(name='Height (WU)', default=1.0, min=0.0, precision=3)
+    z_sink: bpy.props.FloatProperty(name='Sink (WU)', default=1.0, min=0.0, precision=3)
 
     @classmethod
     def description(cls, _context, properties):
@@ -263,6 +303,13 @@ class NWO_OT_WellHint(jump_hint_frames.HintFrameRequest, bpy.types.Operator):
             if self.action == 'DELETE':
                 return context.window_manager.invoke_confirm(self, _event)
             if self.action == 'NEW':
+                self.bsp = '-1'
+                return context.window_manager.invoke_props_dialog(self)
+            if self.action == 'EXTENTS':
+                shape = json.loads(draft.wells)[draft.well_index]
+                if shape['kind'] != tags.COOKIE:
+                    raise ValueError('Select a cookie cutter first.')
+                self.z_height, self.z_sink = shape['z_height'], shape['z_sink']
                 return context.window_manager.invoke_props_dialog(self)
             if self.action in {'EDIT','ATTACH','ADD'}:
                 well = json.loads(draft.wells)[draft.well_index]
@@ -287,10 +334,12 @@ class NWO_OT_WellHint(jump_hint_frames.HintFrameRequest, bpy.types.Operator):
 
     def draw(self, _context):
         if self.action == 'NEW':
-            self.layout.prop(self,'kind')
+            self.layout.prop(self, 'kind')
+            if self.kind == tags.COOKIE:
+                self.layout.prop(self, 'bsp')
         elif self.action == 'ATTACH':
             jump_hint_frames.draw_frame_picker(self.layout, self)
-        else:
+        elif self.action != 'EXTENTS':
             if self.kind == 'WELL':
                 self.layout.prop(self,'point_type')
             self.layout.prop(self,'bsp')
@@ -298,29 +347,45 @@ class NWO_OT_WellHint(jump_hint_frames.HintFrameRequest, bpy.types.Operator):
                 self.layout.prop(self,'position')
                 self.layout.prop(self,'yaw')
                 self.layout.prop(self,'pitch')
+        if self.action == 'EXTENTS' or self.action == 'NEW' and self.kind == tags.COOKIE:
+            self.layout.prop(self, 'z_height')
+            self.layout.prop(self, 'z_sink')
 
     def execute(self, context):
         from .task_directions import cursor
         try:
             draft, token = self.selection(context)
             if getattr(self,'_opened',token) != token:
-                raise ValueError('The selected well changed while the editor was open.')
+                raise ValueError('The selected hint changed while the editor was open.')
             self._opened = token
             if self.action == 'LOAD':
                 if draft.well_baseline:
+                    if not draft.includes_cookie_cutters:
+                        load_missing_cutters(draft)
                     return {'FINISHED'}
-                from ...tags.scenario import ScenarioDocument
-                from ...tags.backend import read_only_tags
-                with read_only_tags(), ScenarioDocument(Path(draft.source), tags_root=Path(draft.tags_root), game='reach') as doc:
+                from .ai_frame_preview import frame_document
+                with frame_document(context.scene, Path(draft.source), Path(draft.tags_root)) as doc:
                     load_rows(draft, tags.catalog(doc), frames.catalog(doc))
                 return {'FINISHED'}
+            if self.action == 'NEW' and self.kind == tags.COOKIE and not draft.includes_cookie_cutters:
+                load_missing_cutters(draft)
             rows = json.loads(draft.wells)
             action = self.action
             if action == 'NEW':
-                if sum(w['kind'] == self.kind for w in rows) >= 1000:
-                    raise ValueError('Reach supports 1000 hints per type.')
+                limit = tags.COOKIE_LIMIT if self.kind == tags.COOKIE else 1000
+                if sum(w['kind'] == self.kind for w in rows) >= limit:
+                    raise ValueError(f'Reach supports {limit} {LABELS[self.kind].lower()} hints.')
                 index = sum(tags.KINDS.index(w['kind']) <= tags.KINDS.index(self.kind) for w in rows)
-                rows.insert(index,dict(id=uuid4().hex, kind=self.kind, bidirectional=False, points=[]))
+                shape = dict(id=uuid4().hex, kind=self.kind, bidirectional=False, points=[])
+                if self.kind == tags.COOKIE:
+                    x, y, z = cursor(context)
+                    bsp = int(self.bsp or '-1')
+                    shape.update(z_height=self.z_height, z_sink=self.z_sink, points=[
+                        dict(id=uuid4().hex, position=[x + dx, y + dy, z], normal=[0., pi / 2],
+                             type='', bsp=bsp, frame=-1, binding='')
+                        for dx, dy in ((-1., -1.), (1., -1.), (1., 1.), (-1., 1.))
+                    ])
+                rows.insert(index, shape)
                 draft.wells = encode(rows)
                 draft.well_index, draft.well_point = index, 0
             else:
@@ -333,11 +398,16 @@ class NWO_OT_WellHint(jump_hint_frames.HintFrameRequest, bpy.types.Operator):
                     if well['kind'] != 'WELL':
                         raise ValueError('Bidirectional is a well setting.')
                     well['bidirectional'] = not well['bidirectional']
+                elif action == 'EXTENTS':
+                    if well['kind'] != tags.COOKIE:
+                        raise ValueError('Select a cookie cutter first.')
+                    well.update(z_height=self.z_height, z_sink=self.z_sink)
                 elif action == 'ADD':
                     limit = 1000 if well['kind'] == 'WELL' else 32
                     if len(points) >= limit:
                         raise ValueError(f'This hint supports up to {limit} points.')
-                    points.append(dict(id=uuid4().hex,position=cursor(context),normal=[0.,0.],
+                    normal = [0., pi / 2] if well['kind'] == tags.COOKIE else [0., 0.]
+                    points.append(dict(id=uuid4().hex,position=cursor(context),normal=normal,
                                        type=self.point_type if well['kind'] == 'WELL' else '',
                                        bsp=int(self.bsp),frame=-1,binding=''))
                     draft.wells = encode(rows)
@@ -346,12 +416,14 @@ class NWO_OT_WellHint(jump_hint_frames.HintFrameRequest, bpy.types.Operator):
                     points[i].update(position=vector(self.position),normal=[self.yaw,self.pitch],
                                      type=self.point_type if well['kind'] == 'WELL' else '',bsp=int(self.bsp))
                 elif action == 'REMOVE':
+                    if well['kind'] == tags.COOKIE and len(points) <= 3:
+                        raise ValueError('A cookie cutter outline needs at least three points.')
                     points.pop(i)
                     draft.well_point = max(0,min(i,len(points)-1))
                 elif action in {'UP','DOWN'}:
                     other = i + (1 if action == 'DOWN' else -1)
                     if not 0 <= other < len(points):
-                        raise ValueError('The selected point is already at the end of the well.')
+                        raise ValueError('The selected point is already at the end of the outline.')
                     points[i], points[other] = points[other], points[i]
                     draft.well_point = other
                 elif action == 'CHECK':
@@ -376,7 +448,7 @@ class NWO_OT_WellHint(jump_hint_frames.HintFrameRequest, bpy.types.Operator):
                     table = (jump_hint_frames.frame_table(draft) if action == 'ATTACH' else decoded_frames(draft.well_frames))
                     self._table = table
                     self._cursor = cursor(context)
-                    if action == 'LOCATE':
+                    if action in {'LOCATE', 'MOVE'}:
                         requested = {tags.point_frame(p, table) for p in points}
                     else:
                         requested = {tags.point_frame(points[i], table)}
@@ -398,7 +470,7 @@ class NWO_OT_WellHint(jump_hint_frames.HintFrameRequest, bpy.types.Operator):
         from . import objectives
         draft, token = self.selection(context)
         if token != self._opened:
-            raise ValueError('The well selection changed. Try again.')
+            raise ValueError('The hint selection changed. Try again.')
         rows = json.loads(draft.wells)
         points = rows[draft.well_index]['points']
         table = self._table
@@ -407,15 +479,32 @@ class NWO_OT_WellHint(jump_hint_frames.HintFrameRequest, bpy.types.Operator):
             cs = CoordinateSystem.from_scene(context.scene.nwo)
             locations = [cs.position(p[0], world_units=True) for p in json.loads(draft.well_preview) if p]
             if len(locations) != len(points) or not locations:
-                raise ValueError('Load the well’s BSP and anchor objects to locate every point.')
+                raise ValueError('Load the hint’s BSP and anchor objects to locate every point.')
+            if rows[draft.well_index]['kind'] == tags.COOKIE:
+                shape = rows[draft.well_index]
+                vertical = tuple(cs.position((0., 0., z), world_units=True) for z in (shape['z_height'], -shape['z_sink']))
+                locations = [point + offset for point in locations for offset in vertical]
             if not objectives.frame_points(context.screen,locations,cs.distance(1,world_units=True)):
-                raise ValueError('A 3D view is required to frame this well.')
+                raise ValueError('A 3D view is required to frame this hint.')
+            return {'FINISHED'}
+        if self.action == 'MOVE':
+            projected = tuple(project(preview_data(points, table), poses))
+            if not projected or any(row is None for row in projected):
+                raise ValueError('Load the hint’s BSP and anchor objects to move every point.')
+            positions = [Vector(row[0]) for row in projected]
+            offset = Vector(self._cursor) - sum(positions, Vector((0., 0., 0.))) / len(positions)
+            for point, position in zip(points, positions, strict=True):
+                frame = tags.point_frame(point, table)
+                moved = position + offset
+                point['position'] = vector(poses[frame].point(moved, to_world=False) if frame else moved)
+            draft.wells = encode(rows)
+            preview(draft, points, table, poses)
             return {'FINISHED'}
         point = points[draft.well_point]
         old = tags.point_frame(point, table)
         slot, new = self._target if self.action == 'ATTACH' else (point['frame'], old)
         if any(f not in poses for f in (old,new) if f is not None):
-            raise ValueError('The well point’s anchor has no available model-node pose.')
+            raise ValueError('The point’s anchor has no available model-node pose.')
         if self.action == 'ATTACH':
             position, normal = frames.reframe(point['position'],point['normal'],poses.get(old),poses.get(new))
             point.update(frame=slot, binding=new.pack().hex() if new else '', position=vector(position), normal=list(normal))
@@ -430,14 +519,16 @@ class NWO_OT_WellHint(jump_hint_frames.HintFrameRequest, bpy.types.Operator):
 def draw(layout, draft):
     from .navigation_edit import display_data
     if not draft.well_baseline:
-        layout.operator('nwo.well_hint',text='Load Wells & Sectors').action = 'LOAD'
+        layout.operator('nwo.well_hint',text='Load Outline Hints').action = 'LOAD'
         return
     rows = display_data(draft.wells)
     box = layout.box()
     box.operator_context = 'INVOKE_DEFAULT'
     line = box.row(align=True)
-    line.prop(draft,'well_visible',text='Wells & Sector Hints',icon='HIDE_OFF' if draft.well_visible else 'HIDE_ON',toggle=True)
+    line.prop(draft,'well_visible',text='Outline Hints',icon='HIDE_OFF' if draft.well_visible else 'HIDE_ON',toggle=True)
     line.operator('nwo.well_hint',text='',icon='ADD').action = 'NEW'
+    if not draft.includes_cookie_cutters:
+        box.operator('nwo.well_hint', text='Load Cookie Cutters', icon='IMPORT').action = 'LOAD'
     if not rows:
         return
     line.operator('nwo.well_hint',text='',icon='REMOVE').action = 'DELETE'
@@ -448,17 +539,23 @@ def draw(layout, draft):
     line.prop(draft,'well_index',text=f"{LABELS[well['kind']]} (0–{len(rows)-1})")
     if well['kind'] == 'WELL':
         line.operator('nwo.well_hint',text='Bidirectional',depress=well['bidirectional']).action = 'BOTH'
+    elif well['kind'] == tags.COOKIE:
+        box.operator('nwo.well_hint', text=f"Height {well['z_height']:.3g} · Sink {well['z_sink']:.3g} WU",
+                     icon='PREFERENCES').action = 'EXTENTS'
     points = well['points']
     line = box.row(align=True)
     line.operator('nwo.well_hint',text='Add Point',icon='PIVOT_CURSOR').action = 'ADD'
     if not points or not draft.well_point < len(points):
         return
     line.operator('nwo.well_hint',text='Frame Hint',icon='VIEWZOOM').action = 'LOCATE'
+    line.operator('nwo.well_hint',text='',icon='CURSOR').action = 'MOVE'
     line = box.row(align=True)
     line.prop(draft,'well_point',text=f'Point (0–{len(points)-1})')
     for action,icon in (('UP','TRIA_UP'),('DOWN','TRIA_DOWN'),('REMOVE','X')):
         col=line.row(align=True)
         col.enabled = (action!='UP' or draft.well_point>0) and (action!='DOWN' or draft.well_point+1<len(points))
+        if action == 'REMOVE' and well['kind'] == tags.COOKIE:
+            col.enabled = len(points) > 3
         col.operator('nwo.well_hint',text='',icon=icon).action = action
     p=points[draft.well_point]
     line=box.row(align=True)

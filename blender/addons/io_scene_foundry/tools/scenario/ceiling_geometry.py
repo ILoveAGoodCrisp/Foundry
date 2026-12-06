@@ -1,4 +1,5 @@
 """Editable Blender meshes and explicit collision builds for Reach ceilings."""
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from math import atan2, degrees, hypot
@@ -153,10 +154,12 @@ def sample(context, entry):
     return values
 
 
-def import_geometry(context, draft, path, *, select_first=True):
+def import_geometry(context, draft, path, *, select_first=True, boundary=None):
     with read_only_tags(), TagDocument(path, tags_root=draft.root, game='reach', must_exist=True) as document:
         rows = tags.read(document)
         baseline = tags.signature(document)
+    if boundary is not None and not any((row.name, row.kind) == boundary for row in rows):
+        raise ValueError('Choose the structure design that contains this boundary.')
     tags.validate_source(rows)
     scene = context.scene
     entry = scene.nwo_ceiling_geometry.add()
@@ -315,7 +318,7 @@ class NWO_OT_CeilingGeometry(bpy.types.Operator):
             'ADD': 'Create an acceleration ceiling at the 3D cursor',
             'BUILD': 'Build collision for the current boundary meshes',
             'CANCEL': 'Cancel the current collision build',
-            'SELECT': 'Select meshes in this design matching the listed boundary name and type',
+            'SELECT': 'Open the chosen structure design and select the listed boundary meshes',
         }.get(properties.action, cls.bl_label)
 
     @classmethod
@@ -350,8 +353,12 @@ class NWO_OT_CeilingGeometry(bpy.types.Operator):
                 select(context, ob)
             elif self.action == 'BUILD' and entry is not None:
                 build(context, entry)
-            elif self.action == 'SELECT' and entry and entry.collection and 0 <= state.index < len(state.ceilings):
+            elif self.action == 'SELECT' and 0 <= state.index < len(state.ceilings):
                 row = state.ceilings[state.index]
+                if entry is None:
+                    entry = import_geometry(context, state, path, select_first=False, boundary=(row.boundary, row.kind))
+                if entry.collection is None:
+                    raise ValueError('Load the editable ceiling collection to select boundary meshes.')
                 selectable = set(context.selectable_objects)
                 matches = [ob for ob in entry.collection.objects
                            if ob in selectable and ob.type == 'MESH' and ob.nwo_ceiling_name == row.boundary
@@ -368,7 +375,7 @@ class NWO_OT_CeilingGeometry(bpy.types.Operator):
         return {'FINISHED'}
 
 
-def selected_face_triangles(context, coordinates, reverse):
+def selected_face_triangles(context, coordinates, reverse, offset=0.0):
     rotate = axis_rotation(coordinates.to_halo_rotation).to_3x3()
     triangles = []
     graph = context.evaluated_depsgraph_get()
@@ -379,8 +386,8 @@ def selected_face_triangles(context, coordinates, reverse):
         mesh = ob.data
         mesh.calc_loop_triangles()
         matrix = ob.evaluated_get(graph).matrix_world
-        flip = reverse != (matrix.to_3x3().determinant() < 0)
-        positions = {}
+        mirrored = matrix.to_3x3().determinant() < 0
+        positions, faces = {}, []
         for face in mesh.loop_triangles:
             polygon = mesh.polygons[face.polygon_index]
             if not polygon.select or polygon.hide:
@@ -389,8 +396,22 @@ def selected_face_triangles(context, coordinates, reverse):
             for index in indices:
                 if index not in positions:
                     position = matrix @ mesh.vertices[index].co
-                    positions[index] = tuple((rotate @ position) * coordinates.to_world_scale)
-            triangles.append(tuple(positions[i] for i in (reversed(indices) if flip else indices)))
+                    positions[index] = (rotate @ position) * coordinates.to_world_scale
+            faces.append(indices[::-1] if mirrored else indices)
+        if offset:
+            normals = defaultdict(Vector)
+            for indices in faces:
+                a, b, c = (positions[i] for i in indices)
+                normal = (b - a).cross(c - a)
+                for index in indices:
+                    normals[index] += normal
+            for index, point in positions.items():
+                normal = normals[index]
+                if not normal.length_squared:
+                    raise ValueError('Cannot offset the selected faces at a vertex with no consistent normal.')
+                positions[index] = point + normal.normalized() * offset
+        for indices in faces:
+            triangles.append(tuple(tuple(positions[i]) for i in (reversed(indices) if reverse else indices)))
     return tuple(triangles)
 
 
@@ -405,6 +426,8 @@ class NWO_OT_CeilingFromFaces(bpy.types.Operator):
         ('SLIP_SURFACE', 'Slip Surface', '')))
     reverse: bpy.props.BoolProperty(name='Reverse Face Direction',
         description='Point the boundary faces opposite the source face normals')
+    offset: bpy.props.FloatProperty(name='Offset from Source (WU)', precision=3, soft_min=-1.0, soft_max=1.0,
+        description='Move the new boundary along the source face normals in Halo world units')
 
     @classmethod
     def poll(cls, context):
@@ -425,7 +448,7 @@ class NWO_OT_CeilingFromFaces(bpy.types.Operator):
             if path is None or getattr(self, 'destination', destination) != destination:
                 raise ValueError('The selected structure design changed. Choose the boundary again.')
             cs = CoordinateSystem.from_scene(context.scene.nwo)
-            triangles = selected_face_triangles(context, cs, self.reverse)
+            triangles = selected_face_triangles(context, cs, self.reverse, self.offset)
             if not triangles:
                 raise ValueError('Select one or more visible mesh faces to copy.')
             surface = tags.Ceiling(self.kind.lower(), KINDS.index(self.kind), triangles)
@@ -589,7 +612,7 @@ class NWO_OT_InspectSlipSurface(bpy.types.Operator):
 
 
 def draw(layout, context):
-    state, _, entry = chosen(context.scene)
+    state, path, entry = chosen(context.scene)
     if not state.designs:
         return
     box = layout.box()
@@ -604,18 +627,20 @@ def draw(layout, context):
         faces.operator_context = 'INVOKE_DEFAULT'
         faces.operator('nwo.ceiling_from_faces', icon='FACESEL')
     row = box.row(align=True)
+    row.enabled = path is not None
     if entry is None:
         row.operator('nwo.ceiling_geometry', text='Edit Ceiling Geometry', icon='MESH_PLANE').action = 'EDIT'
     else:
-        if 0 <= state.index < len(state.ceilings):
-            lookup = box.row()
-            lookup.enabled = context.mode == 'OBJECT' and _job is None
-            lookup.operator('nwo.ceiling_geometry', text='Select Boundary Meshes', icon='RESTRICT_SELECT_OFF').action = 'SELECT'
         row.operator('nwo.ceiling_geometry', text='Add Ceiling', icon='ADD').action = 'ADD'
         if _job is not None:
             row.operator('nwo.ceiling_geometry', text='Cancel Build', icon='CANCEL').action = 'CANCEL'
         else:
             row.operator('nwo.ceiling_geometry', text='Build Ceiling Collision', icon='MOD_PHYSICS').action = 'BUILD'
+    if 0 <= state.index < len(state.ceilings):
+        lookup = box.row()
+        lookup.enabled = path is not None and context.mode == 'OBJECT' and _job is None
+        lookup.operator('nwo.ceiling_geometry', text='Select Boundary Meshes' if entry else 'Edit Selected Boundary',
+                        icon='RESTRICT_SELECT_OFF').action = 'SELECT'
     ob = context.object
     if ob and ob.type == 'MESH' and entry and entry.collection and ob.name in entry.collection.objects:
         box.prop(ob, 'nwo_ceiling_name')
@@ -639,12 +664,19 @@ def invalidate_overlay(scene, graph):
         _outline.key = None
 
 
-def draw_overlay(context, *, xray):
-    global _outline_owner
+def visible_edit_mesh(context):
     ob = context.object
     _, _, entry = chosen(context.scene)
-    if not (ob and ob.type == 'MESH' and ob.visible_get() and entry and entry.collection
+    if (ob and ob.type == 'MESH' and ob.visible_get() and entry and entry.collection
             and ob.name in entry.collection.objects):
+        return ob
+    return None
+
+
+def draw_overlay(context, *, xray):
+    global _outline_owner
+    ob = visible_edit_mesh(context)
+    if ob is None:
         _outline_owner = None
         return False
     _outline_owner = ob.session_uid, ob.data.session_uid

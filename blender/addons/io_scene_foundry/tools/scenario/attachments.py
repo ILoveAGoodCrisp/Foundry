@@ -14,9 +14,11 @@ from ...tags.scenario_attachments import PARENT
 from ...tags import scenario_map_variant_parents as forge
 from ...tags.scenario_attachment_markers import Catalog
 from ...tags.scenario_objects import object_fields
+from . import node_poses
 
 MANAGED = 'scenario_marker_attachment'
 CHOICE = 'scenario_attachment_choice'
+AUTHORED_LOCAL = 'scenario_attachment_authored_local'
 _catalogs = {}
 
 
@@ -56,7 +58,9 @@ def signature(ob):
     parent = ob.parent
     return json.dumps((parent.nwo.scenario_object_identifier, parent.name,
         parent.nwo.marker_game_instance_tag_name, parent.nwo.marker_game_instance_tag_variant_name,
-        ob.nwo.marker_game_instance_tag_name, ob.nwo.marker_game_instance_tag_variant_name, choices(ob)), sort_keys=True)
+        ob.nwo.marker_game_instance_tag_name, ob.nwo.marker_game_instance_tag_variant_name, choices(ob),
+        parent.nwo.get(node_poses.POSE), parent.nwo.get(node_poses.SAVED_POSE),
+        ob.nwo.get(node_poses.POSE), ob.nwo.get(node_poses.SAVED_POSE)), sort_keys=True)
 
 
 def bind_pose(position, rotation, label):
@@ -86,20 +90,30 @@ def node_matrix(data, node, pose=None):
     return result
 
 
-def marker_matrix(data, name):
+def marker_matrix(data, name, pose=None):
     if not name: return Matrix.Identity(4)
     entries = data['markers'].get(name)
     if not entries: raise ValueError(f'Attachment marker {name!r} does not exist')
     # Marker scale is its display size. The bind pose works without geometry.
     node, position, rotation, _, _, _ = entries[0]
-    return node_matrix(data, node) @ bind_pose(position, rotation, f'Attachment marker {name!r}')
+    return node_matrix(data, node, pose) @ bind_pose(position, rotation, f'Attachment marker {name!r}')
 
 
-def local_preview(context, ob, values=None):
+def local_preview(context, ob, values=None, *, poses=None):
     values = values or choices(ob)
     source = catalog(context, ob)
-    parent = marker_matrix(source.get(ob.parent.nwo.marker_game_instance_tag_name), values['parent marker']) if values['parent marker'] else Matrix.Identity(4)
-    child = marker_matrix(source.get(ob.nwo.marker_game_instance_tag_name), values['connection marker']) if values['connection marker'] else Matrix.Identity(4)
+    poses = {} if poses is None else poses
+
+    def anchor(owner, name):
+        if not name:
+            return Matrix.Identity(4)
+        if owner not in poses:
+            poses[owner] = node_poses.preview_pose(context.scene, owner)
+        data = source.get(owner.nwo.marker_game_instance_tag_name)
+        return marker_matrix(data, name, poses[owner])
+
+    parent = anchor(ob.parent, values['parent marker'])
+    child = anchor(ob, values['connection marker'])
     result = parent @ child.inverted()
     result.translation *= 100
     return import_transform.marker_matrix(result, context.scene.nwo)
@@ -109,6 +123,7 @@ def manage(ob, matrix):
     if 'sapien_attachment_locks' not in ob:
         ob['sapien_attachment_locks'] = tuple(ob.lock_location) + tuple(ob.lock_rotation) + tuple(ob.lock_scale)
     ob.nwo[MANAGED] = True
+    ob.nwo[AUTHORED_LOCAL] = tuple(value for row in matrix for value in row)
     ob.matrix_basis = Matrix.Identity(4)
     ob.matrix_parent_inverse = matrix
     ob.lock_location = ob.lock_rotation = ob.lock_scale = (True, True, True)
@@ -118,6 +133,7 @@ def manage(ob, matrix):
 def release(ob):
     ob.nwo.pop(MANAGED, None)
     ob.nwo.pop(CHOICE, None)
+    ob.nwo.pop(AUTHORED_LOCAL, None)
     locks = ob.pop('sapien_attachment_locks', None)
     if locks is not None:
         ob.lock_location, ob.lock_rotation, ob.lock_scale = locks[:3], locks[3:6], locks[6:9]
@@ -130,15 +146,74 @@ def validate_basis(ob):
         if ob.constraints: raise ValueError(f'{ob.name}: remove transform constraints before authoring its attachment')
 
 
+def authored_local(ob):
+    values = ob.nwo.get(AUTHORED_LOCAL)
+    if values is not None and len(values) == 16:
+        return Matrix(tuple(values[i:i + 4] for i in range(0, 16, 4)))
+
+
+def set_preview(ob, matrix, *, tolerance=1e-5):
+    if any(abs(a - b) > tolerance for row, other in zip(matrix, ob.matrix_parent_inverse) for a, b in zip(row, other)):
+        ob.matrix_parent_inverse = matrix
+        return True
+    return False
+
+
+def restore_markers(scene, *, identities=None, context=None):
+    """Discard sampled transforms and retain the authored marker choices."""
+    updated = False
+    poses = {}
+    for ob in scene.objects:
+        if ob.type != 'EMPTY' or not ob.nwo.get(MANAGED) or not ob.is_editable or ob.override_library:
+            continue
+        if (identities is not None and ob.nwo.scenario_object_identifier not in identities) or not attached(ob):
+            continue
+        try:
+            validate_basis(ob)
+        except ValueError:
+            continue
+        if context is not None and (AUTHORED_LOCAL not in ob.nwo or ob.nwo.get(CHOICE) != signature(ob)):
+            try:
+                manage(ob, local_preview(context, ob, poses=poses))
+            except (OSError, ValueError, RuntimeError):
+                pass  # Keep the last authored binding when a tag is unavailable.
+            else:
+                updated = True
+                continue
+        if (local := authored_local(ob)) is not None:
+            updated = set_preview(ob, local, tolerance=0.) or updated
+    return updated
+
+
+def restore_loaded(context):
+    for scene in bpy.data.scenes:
+        if scene.library is None and scene.override_library is None:
+            updated = restore_markers(scene, context=context if scene == context.scene else None)
+            if updated and scene == context.scene and context.view_layer:
+                context.view_layer.update()
+
+
 def prepare(context, markers):
     """Refresh derived bind poses only when the authored marker choices change."""
     updated = False
+    poses = {}
     for ob in markers:
         if not attached(ob): continue
         if ob.nwo.get(MANAGED): validate_basis(ob)
-        if not ob.nwo.get(MANAGED) or ob.nwo.get(CHOICE) != signature(ob):
-            manage(ob, local_preview(context, ob)); updated = True
+        if not ob.nwo.get(MANAGED) or AUTHORED_LOCAL not in ob.nwo or ob.nwo.get(CHOICE) != signature(ob):
+            manage(ob, local_preview(context, ob, poses=poses)); updated = True
     if updated: context.view_layer.update()
+
+
+def node_previews(context, marker, pose):
+    """Resolve affected attachments before changing any authored node state."""
+    poses = {marker: pose}
+    result = []
+    for ob in (marker, *marker.children):
+        if attached(ob):
+            validate_basis(ob)
+            result.append((ob, local_preview(context, ob, poses=poses)))
+    return result
 
 
 def draw(layout, context, ob):
@@ -286,6 +361,22 @@ class Preview:
         self.request = {}
         self.candidates = ()
         self.targets = ()
+        # An earlier undo checkpoint can still contain a runtime transform.
+        self.sampled = set()
+
+    def restore(self, context, scene):
+        if self.sampled:
+            self.applying = True
+            try:
+                active = context if context.scene == scene else None
+                updated = restore_markers(scene, identities=self.sampled, context=active)
+                if updated and active and active.view_layer:
+                    active.view_layer.update()
+            finally:
+                self.applying = False
+        self.request.clear()
+        self.candidates = self.targets = ()
+        self.next_tick = 0.
 
     def sample(self, context, now):
         c = self.controller
@@ -306,7 +397,7 @@ class Preview:
         return tuple(self.request)
 
     def consume(self, context, data):
-        if not data: return
+        if not self.targets or (not data and not self.sampled): return
         from ..game_view_scene import same_matrix
 
         c = self.controller
@@ -317,7 +408,7 @@ class Preview:
             identity = ob.nwo.scenario_object_identifier
             raw = data.get(identity)
             requested = self.request.get(identity)
-            if raw is None or requested is None or raw[15] == 0xffffffff: continue
+            if requested is None: continue
             if not attached(ob) or not ob.nwo.get(MANAGED): continue
             if requested[:2] != (ob.session_uid, signature(ob)): continue
             # Sapien sampled a world pose. Applying it against a newer Blender
@@ -326,12 +417,16 @@ class Preview:
             if c.changed_objects and parent_move_pending(ob, c.changed_objects): continue
             try: validate_basis(ob)
             except ValueError: continue
+            if raw is None or raw[15] == 0xffffffff:
+                if identity in self.sampled and (local := authored_local(ob)) is not None:
+                    updates.append((ob, None, local))
+                continue
             scale = raw[0] * raw[13]
             matrix = Matrix(((raw[1]*scale,raw[4]*scale,raw[7]*scale,raw[10]*100),
                              (raw[2]*scale,raw[5]*scale,raw[8]*scale,raw[11]*100),
                              (raw[3]*scale,raw[6]*scale,raw[9]*scale,raw[12]*100),(0,0,0,1)))
             world = import_transform.marker_matrix(matrix, context.scene.nwo)
-            updates.append((ob, world))
+            updates.append((ob, world, None))
         if not updates: return
         # Parents precede children so nested attachments share one coherent
         # snapshot. The graph update is explicitly excluded from authoring.
@@ -341,12 +436,20 @@ class Preview:
             return count
         self.applying = True
         try:
-            worlds = {ob: world for ob, world in updates}
+            worlds = {}
             changed = False
-            for ob, world in sorted(updates, key=lambda item: depth(item[0])):
-                local = worlds.get(ob.parent, ob.parent.matrix_world).inverted() @ world
-                if any(abs(a-b)>1e-5 for row, other in zip(local,ob.matrix_parent_inverse) for a,b in zip(row,other)):
-                    ob.matrix_parent_inverse = local
+            for ob, world, local in sorted(updates, key=lambda item: depth(item[0])):
+                parent_world = worlds.get(ob.parent, ob.parent.matrix_world)
+                identity = ob.nwo.scenario_object_identifier
+                runtime = local is None
+                if runtime:
+                    local = parent_world.inverted() @ world
+                else:
+                    world = parent_world @ local
+                worlds[ob] = world
+                if set_preview(ob, local, tolerance=1e-5 if runtime else 0.):
+                    if runtime:
+                        self.sampled.add(identity)
                     changed = True
             if changed: context.view_layer.update()
         finally: self.applying = False

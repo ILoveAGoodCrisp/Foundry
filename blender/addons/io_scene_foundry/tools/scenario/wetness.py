@@ -1,6 +1,7 @@
 from dataclasses import replace
 from functools import lru_cache
 import json
+from math import dist
 from pathlib import Path
 import bpy
 from bpy.app.handlers import persistent
@@ -35,6 +36,8 @@ def clear_preview():
 def preview_key(state, bsp):
     if state.wetness_target == 'AIR':
         index = state.wetness_airprobe
+    elif state.wetness_target == 'CLUSTER' and state.wetness_all_clusters:
+        index = ('ALL', state.wetness_include_instances)
     else:
         index = state.wetness_instance if state.wetness_target == 'INSTANCE' else state.cluster
     return state.scene.session_uid, state.source, state.root, bsp.path, state.wetness_target, index
@@ -119,8 +122,11 @@ def cache_airprobes(scene, state, bsp, rows, mask, group=None):
             exposure = {True: 'Exposed', False: 'Sheltered', None: 'No wetness data'}[probe.exposed]
             label = f'Sample {i + 1}' if group else probe.name or f'Airprobe {probe.index}'
             state.wetness_airprobes.add().name = f'{label} · {exposure}'
-        state.wetness_airprobe = next((i for i, probe in enumerate(rows) if old and
-                                      (probe.name, probe.position) == (old.name, old.position)), 0)
+        selection = 0
+        if old is not None:
+            matches = [i for i, probe in enumerate(rows) if (probe.name, probe.position) == (old.name, old.position)]
+            selection = next((i for i in matches if rows[i].index == old.index), matches[0] if len(matches) == 1 else 0)
+        state.wetness_airprobe = selection
     _airprobes = key, rows, group, mask
 
 
@@ -167,10 +173,10 @@ def desired_surface(surface, edit):
     if (surface.bitmap, surface.stamp, surface.layout) != (edit.bitmap, edit.stamp, edit.layout):
         raise ValueError('The wetness data changed on disk. Reopen the original mask or discard the staged changes.')
     exposure = surface.exposed.copy()
-    for sample, value in edit.samples:
-        index = sample - surface.offset
-        if 0 <= index < len(exposure):
-            exposure[index] = value
+    if edit.samples:
+        changes = np.asarray(edit.samples, dtype=np.int64)
+        slots, present = surface.sample_slots(changes[:, 0])
+        exposure[slots] = changes[present, 1]
     return replace(surface, exposed=exposure)
 
 
@@ -178,7 +184,11 @@ def load_preview(scene, state, bsp):
     global _surface, _baseline, _preview_key, _brush_patch
     path, root = Path(state.source), Path(state.root)
     with transaction(preview_reads(scene, path, root)):
-        selection = {'instance': state.wetness_instance} if state.wetness_target == 'INSTANCE' else {'cluster': state.cluster}
+        if state.wetness_target == 'INSTANCE':
+            selection = {'instance': state.wetness_instance}
+        else:
+            selection = {'cluster': state.cluster, 'all_clusters': state.wetness_all_clusters,
+                         'include_instances': state.wetness_include_instances}
         base = scenario_wetness.read(path, root, bsp.path, **selection)
     edit = next((row for row in edit_for(scene, path, root) if row.bsp == bsp.path), None)
     _surface = desired_surface(base, edit) if edit and edit.samples else base
@@ -190,8 +200,8 @@ def load_preview(scene, state, bsp):
 def brush_patch():
     global _brush_patch
     if _brush_patch is None:
-        from .wetness_brush import Patch
-        _brush_patch = Patch(_baseline)
+        from .wetness_brush import Patch, PartitionedPatch
+        _brush_patch = PartitionedPatch(_baseline) if _baseline.parts else Patch(_baseline)
     return _brush_patch
 
 
@@ -224,9 +234,10 @@ def stage_stroke(scene, state, bsp, exposure):
     masks = changes.setdefault(state.source, {'root': state.root, 'masks': {}})['masks']
     row = masks.setdefault(bsp.path, {})
     before = dict(row.get('samples', ()))
-    start, stop = base.offset, base.offset + len(base.exposed)
-    after = {sample: value for sample, value in before.items() if not start <= sample < stop}
-    after.update((int(index) + start, bool(exposure[index])) for index in np.flatnonzero(exposure != base.exposed))
+    _, present = base.sample_slots(np.fromiter(before, dtype=np.int64, count=len(before)))
+    after = {sample: value for (sample, value), inside in zip(before.items(), present) if not inside}
+    changed = np.flatnonzero(exposure != base.exposed)
+    after.update(zip(base.samples[changed].tolist(), exposure[changed].tolist()))
     if after == before:
         return False
     row.update(bitmap=base.bitmap, stamp=base.stamp, layout=base.layout, samples=sorted(after.items()))
@@ -379,7 +390,11 @@ def draw_inspector(layout, state, bsp):
     layout.prop(state, 'wetness_target', expand=True)
     instance = selected_instance(state, bsp)
     if state.wetness_target == 'CLUSTER':
-        layout.template_list('UI_UL_list', 'foundry_wetness_clusters', state, 'clusters', state, 'cluster', rows=5)
+        layout.prop(state, 'wetness_all_clusters')
+        if state.wetness_all_clusters:
+            layout.prop(state, 'wetness_include_instances')
+        else:
+            layout.template_list('UI_UL_list', 'foundry_wetness_clusters', state, 'clusters', state, 'cluster', rows=5)
     elif state.wetness_target == 'AIR':
         probes = baked_airprobes(state, bsp)
         if probes is None:
@@ -396,6 +411,10 @@ def draw_inspector(layout, state, bsp):
                 row = layout.row(align=True)
                 row.operator('nwo.frame_wetness_instance', text='Frame Airprobe', icon='VIEWZOOM')
                 row.operator('nwo.edit_wetness_airprobe', icon='GREASEPENCIL')
+                if group and len(probes) > 1:
+                    layout.operator('nwo.frame_wetness_instance', text='Frame Group', icon='VIEWZOOM').group = True
+                elif not group and 0 <= state.wetness_airprobe < len(probes) and probes[state.wetness_airprobe].name:
+                    layout.operator('nwo.load_wetness_airprobes', text='Show Selected Group', icon='FILTER').scope = 'SELECTED_GROUP'
                 if _airprobes[3] is not None and 0 <= state.wetness_airprobe < len(probes):
                     probe = probes[state.wetness_airprobe]
                     mask = _airprobes[3]
@@ -416,6 +435,8 @@ def draw_inspector(layout, state, bsp):
                     restore = controls.row(align=True)
                     restore.enabled = probe.exposed != mask.airprobes.rows[probe.index].exposed
                     restore.operator('nwo.set_wetness_airprobe', text='', icon='LOOP_BACK').mode = 'RESTORE'
+                    if group and len(probes) > 1:
+                        layout.menu('NWO_MT_AirprobeGroupExposure', icon='MOD_MASK')
                 layout.prop(state, 'xray')
         layout.operator('nwo.load_bsp_object_probes', text='Inspect Object Lighting Probes', icon='LIGHTPROBE_SPHERE')
     elif instance is None:
@@ -594,7 +615,7 @@ class NWO_OT_InspectWetnessMask(bpy.types.Operator):
 class NWO_OT_PreviewClusterWetness(bpy.types.Operator):
     bl_idname = 'nwo.preview_cluster_wetness'
     bl_label = 'Preview Surface Wetness'
-    bl_description = 'Show exposure values on the selected cluster or instance'
+    bl_description = 'Show exposure values for the chosen clusters or instance'
 
     hide: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
 
@@ -606,7 +627,7 @@ class NWO_OT_PreviewClusterWetness(bpy.types.Operator):
         if not (bsp and state.view == 'WETNESS'):
             return False
         if state.wetness_target == 'CLUSTER':
-            return state.cluster >= 0
+            return state.wetness_all_clusters or state.cluster >= 0
         instance = selected_instance(state, bsp)
         return instance is not None and instance.probe is None
 
@@ -761,7 +782,16 @@ class NWO_OT_LoadWetnessAirprobes(bpy.types.Operator):
     bl_description = 'Read airprobe positions and exposure from the selected BSP’s lightmap and wetness data'
 
     scope: bpy.props.EnumProperty(items=(('CURRENT', 'Current Group', ''), ('PLACEMENT', 'Placement Group', ''),
+                                         ('SELECTED_GROUP', 'Selected Sample Group', ''),
                                          ('ALL', 'All BSP Airprobes', '')), options={'HIDDEN', 'SKIP_SAVE'})
+
+    @classmethod
+    def description(cls, context, properties):
+        if properties.scope == 'PLACEMENT':
+            return 'Open the assigned group and select the nearest baked sample in this BSP'
+        if properties.scope == 'SELECTED_GROUP':
+            return 'Show all baked samples that share the selected airprobe’s name'
+        return cls.bl_description
 
     def execute(self, context):
         from . import clusters, object_probes
@@ -770,17 +800,33 @@ class NWO_OT_LoadWetnessAirprobes(bpy.types.Operator):
         if bsp is None:
             return {'CANCELLED'}
         group = None
+        origin = None
         if self.scope == 'PLACEMENT':
             if state.view != 'PROBES' or state.probe_kind != 'OBJECTS':
                 return {'CANCELLED'}
             selected = object_probes.selected(state, bsp)
-            if not selected or not selected.placement or not selected.placement.lighting_group:
+            if not selected or not selected.placement:
                 return {'CANCELLED'}
-            group = selected.placement.lighting_group
+            try:
+                group, origin = object_probes.assigned_airprobe(context, state, selected)
+            except (OSError, ValueError, RuntimeError) as exc:
+                self.report({'ERROR'}, str(exc))
+                return {'CANCELLED'}
+            if not group:
+                self.report({'INFO'}, 'The placement uses automatic lighting.')
+                return {'CANCELLED'}
         elif state.view != 'WETNESS' or state.wetness_target != 'AIR':
             return {'CANCELLED'}
         elif self.scope == 'ALL':
             group = ''
+        elif self.scope == 'SELECTED_GROUP':
+            rows = baked_airprobes(state, bsp)
+            if not rows or not 0 <= state.wetness_airprobe < len(rows):
+                return {'CANCELLED'}
+            group = rows[state.wetness_airprobe].name
+            if not group:
+                self.report({'INFO'}, 'The selected sample has no airprobe group name.')
+                return {'CANCELLED'}
         try:
             load_airprobes(context.scene, state, bsp, group=group)
         except (OSError, ValueError, RuntimeError) as exc:
@@ -791,8 +837,12 @@ class NWO_OT_LoadWetnessAirprobes(bpy.types.Operator):
         if self.scope == 'PLACEMENT':
             state.view = 'WETNESS'
             state.wetness_target = 'AIR'
-            if not _airprobes[1]:
+            rows = _airprobes[1]
+            if not rows:
                 self.report({'INFO'}, f'No baked samples for {group!r} in {bsp.name}.')
+            elif origin is not None:
+                state.wetness_airprobe = min(range(len(rows)),
+                                             key=lambda i: (dist(origin, rows[i].position), -rows[i].index))
         clusters.redraw()
         return {'FINISHED'}
 
@@ -808,9 +858,12 @@ class NWO_OT_SetWetnessAirprobe(bpy.types.Operator):
                                         ('ENABLE', 'Use Baked Exposure', 'Use the airprobe exposure samples for this BSP'),
                                         ('DISABLE', 'Use Default Exposure', 'Use Reach’s default airprobe exposure for this BSP')),
                                  options={'SKIP_SAVE'})
+    group: bpy.props.BoolProperty(name='Edit Group', options={'HIDDEN', 'SKIP_SAVE'})
 
     @classmethod
     def description(cls, context, properties):
+        if properties.group:
+            return 'Change the exposure of every baked sample in the displayed airprobe group'
         return cls.bl_rna.properties['mode'].enum_items[properties.mode].description
 
     def execute(self, context):
@@ -820,7 +873,10 @@ class NWO_OT_SetWetnessAirprobe(bpy.types.Operator):
         rows = baked_airprobes(state, bsp)
         if not rows or not 0 <= state.wetness_airprobe < len(rows) or _airprobes[3] is None:
             return {'CANCELLED'}
-        selected, loaded = rows[state.wetness_airprobe], _airprobes[3]
+        selected, group, loaded = rows[state.wetness_airprobe], _airprobes[2], _airprobes[3]
+        if self.group and (not group or self.mode in {'ENABLE', 'DISABLE'}):
+            return {'CANCELLED'}
+        indices = tuple(probe.index for probe in rows) if self.group else (selected.index,)
         path, root = Path(state.source), Path(state.root)
         try:
             with transaction(preview_reads(context.scene, path, root)):
@@ -842,12 +898,12 @@ class NWO_OT_SetWetnessAirprobe(bpy.types.Operator):
             use_baked = self.mode == 'ENABLE'
             enabled = None if use_baked == (mask.airprobes.offset == 0) else use_baked
         else:
-            index = selected.index
             value = self.mode == 'EXPOSED'
-            if self.mode == 'RESTORE' or value == rows[index].exposed:
-                after.pop(index, None)
-            else:
-                after[index] = value
+            for index in indices:
+                if self.mode == 'RESTORE' or value == rows[index].exposed:
+                    after.pop(index, None)
+                else:
+                    after[index] = value
         if after == before and enabled is enabled_before:
             return {'CANCELLED'}
         changes = drafts(context.scene)
@@ -859,6 +915,18 @@ class NWO_OT_SetWetnessAirprobe(bpy.types.Operator):
         cache_airprobes(context.scene, state, bsp, rows, mask)
         clusters.redraw()
         return {'FINISHED'}
+
+
+class NWO_MT_AirprobeGroupExposure(bpy.types.Menu):
+    bl_idname = 'NWO_MT_AirprobeGroupExposure'
+    bl_label = 'Group Exposure'
+
+    def draw(self, context):
+        layout = self.layout
+        layout.operator_context = 'EXEC_DEFAULT'
+        for mode, label in (('EXPOSED', 'Expose Group'), ('SHELTERED', 'Shelter Group'), ('RESTORE', 'Restore Saved Group')):
+            op = layout.operator('nwo.set_wetness_airprobe', text=label)
+            op.mode, op.group = mode, True
 
 
 class NWO_OT_EditWetnessAirprobe(bpy.types.Operator):
@@ -918,6 +986,14 @@ class NWO_OT_FrameWetnessInstance(bpy.types.Operator):
     bl_idname = 'nwo.frame_wetness_instance'
     bl_label = 'Frame Instance'
 
+    group: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    @classmethod
+    def description(cls, context, properties):
+        if properties.group:
+            return 'Fit the viewport to all baked samples in the displayed airprobe group'
+        return 'Fit the viewport to the selected instance or airprobe'
+
     def execute(self, context):
         from . import clusters
         from .objectives import frame_points
@@ -926,6 +1002,8 @@ class NWO_OT_FrameWetnessInstance(bpy.types.Operator):
         bsp = clusters.selected_bsp(state) if state else None
         instance = selected_instance(state, bsp)
         probes = baked_airprobes(state, bsp)
+        if self.group and (not probes or not _airprobes[2]):
+            return {'CANCELLED'}
         if instance is None and not (probes and 0 <= state.wetness_airprobe < len(probes)):
             return {'CANCELLED'}
         coordinates = CoordinateSystem.from_scene(context.scene.nwo)
@@ -933,7 +1011,7 @@ class NWO_OT_FrameWetnessInstance(bpy.types.Operator):
         if live is not None and live.window == context.window and live.camera_source == 'GAME':
             live.set_camera_source('BLENDER')
         if probes:
-            bounds = (probes[state.wetness_airprobe].position,)
+            bounds = tuple(probe.position for probe in probes) if self.group else (probes[state.wetness_airprobe].position,)
         elif _preview_key == preview_key(state, bsp):
             bounds = _surface.positions.min(axis=0), _surface.positions.max(axis=0)
         else:

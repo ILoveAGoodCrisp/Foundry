@@ -232,22 +232,27 @@ def apply_object_properties(nwo, point, game):
                 raise ValueError(f'{point.block}: cannot import {field.path}: {value!r}') from exc
     nwo.marker_game_instance_tag_variant_name = next(
         (value for path, value in point.options.items() if path[-1] == 'variant name'), '')
+    if game == 'reach':
+        from .node_poses import remember_saved
+        remember_saved(nwo, point.node_orientations)
+
+
+def object_world_matrix(point, parent_index, named, ancestors=()):
+    yaw, pitch, roll = point.rotation
+    local = Matrix.LocRotScale(Vector(point.position), Euler((roll, -pitch, yaw), 'ZYX'),
+        Vector.Fill(3, -point.scale if point.mirrored else point.scale))
+    if parent_index in named:
+        if parent_index in ancestors:
+            raise ValueError('Scenario object attachments contain a parent cycle')
+        parent, grandparent = named[parent_index]
+        return object_world_matrix(parent, grandparent, named, (*ancestors, parent_index)) @ local
+    return local
 
 
 def object_import_matrix(point, parent_index, named, game):
-    def native_world(point, parent_index, ancestors=()):
-        yaw, pitch, roll = point.rotation
-        local = Matrix.LocRotScale(Vector(point.position), Euler((roll, -pitch, yaw), 'ZYX'),
-            Vector.Fill(3, -point.scale if point.mirrored else point.scale))
-        if parent_index in named:
-            if parent_index in ancestors:
-                raise ValueError('Scenario object attachments contain a parent cycle')
-            parent, grandparent = named[parent_index]
-            return native_world(parent, grandparent, (*ancestors, parent_index)) @ local
-        return local
     # The marker conversion already changes both world and local axes. The
     # model preview (source or compiled) uses the same scene convention.
-    world = native_world(point, parent_index)
+    world = object_world_matrix(point, parent_index, named)
     world.translation *= 100
     return import_transform.marker_matrix(world)
 
