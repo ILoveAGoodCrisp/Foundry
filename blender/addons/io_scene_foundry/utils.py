@@ -7150,9 +7150,43 @@ def test_point_bvh(bvhs, point):
     
     return False
 
+def enable_viewport_disabled_collections(scene) -> list[bpy.types.Collection]:
+    """Turn off Disable in Viewports on every collection for an export, so their objects get evaluated.
+    Includes linked and instanced collections. Excluded collections stay excluded.
+    Returns the collections changed, for restore_viewport_disabled_collections."""
+    changed = []
+    seen = set()
+    todo = list(scene.collection.children_recursive)
+    todo += [ob.instance_collection for ob in scene.objects
+             if ob.instance_type == 'COLLECTION' and ob.instance_collection is not None]
+    while todo:
+        coll = todo.pop()
+        if coll.as_pointer() in seen:
+            continue
+        seen.add(coll.as_pointer())
+        if coll.hide_viewport:
+            coll.hide_viewport = False
+            changed.append(coll)
+        todo += list(coll.children)
+        # instancers inside an instanced collection place collections of their own
+        todo += [ob.instance_collection for ob in coll.objects
+                 if ob.instance_type == 'COLLECTION' and ob.instance_collection is not None]
+    return changed
+
+
+def restore_viewport_disabled_collections(collections) -> None:
+    """Put Disable in Viewports back on the collections enable_viewport_disabled_collections turned it off for."""
+    for coll in collections:
+        try:
+            coll.hide_viewport = True
+        except ReferenceError:
+            pass
+
+
 class DepsgraphRead:
     def __init__(self):
         self.hidden_objects = {}
+        self.disabled_collections = []
         self.local_view = None
         self.marker_instancers = []
     
@@ -7164,8 +7198,9 @@ class DepsgraphRead:
             ob.instance_type = 'NONE'
         
         self.local_views = exit_local_view(bpy.context)
+        self.disabled_collections = enable_viewport_disabled_collections(bpy.context.scene)
         bpy.context.view_layer.update()
-        
+
         for ob in bpy.context.view_layer.objects:
             hidden, viewport_hidden = ob.hide_get(), ob.hide_viewport
             if hidden or viewport_hidden:
@@ -7182,7 +7217,9 @@ class DepsgraphRead:
                 ob.hide_set(True)
             if viewport_hidden:
                 ob.hide_viewport = True
-            
+        restore_viewport_disabled_collections(self.disabled_collections)
+        self.disabled_collections = []
+
         set_local_view(bpy.context, self.local_views)
         
         for ob in self.marker_instancers:
