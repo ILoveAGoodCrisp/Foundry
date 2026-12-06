@@ -2880,6 +2880,9 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         col2.alignment = "RIGHT"
         col2.prop(nwo, "export_this", text="Export")
         custom_properties_drawn = False
+        if ob.type == "CURVE" or (ob.type == "MESH" and ob.get("hwt_river_curve")):
+            from ...tools.water.river_ui import draw_object_section as draw_river_from_curve
+            draw_river_from_curve(box, self.context, ob)
 
         if not nwo.export_this:
             box.label(text="Object is excluded from export")
@@ -3996,6 +3999,10 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
 
         if not utils.has_mesh_props(ob) or (h4 and not nwo.proxy_instance and utils.poll_ui(('scenario',)) and nwo.mesh_type == "_connected_geometry_mesh_type_structure"):
             return
+
+        if ob.type == "MESH" and ob.nwo.mesh_type == "_connected_geometry_mesh_type_water_surface" and game != "halo2":
+            from ...tools.water.foundry_panel import draw_section as draw_water_generator
+            draw_water_generator(self.box.box(), self.context, ob)
 
         if utils.has_face_props(ob):
             self.draw_expandable_box(self.box.box(), self.scene_nwo, "mesh_properties", ob=ob)
@@ -5320,6 +5327,7 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
             col.operator('nwo.object_imposter_generate', text='Object Imposter', icon_value=get_icon_id('imposter'))
         if utils.supports_game_feature('wetness'):
             col.operator('nwo.generate_wetness_data', text='Generate Wetness Data', icon='MOD_FLUIDSIM')
+        col.operator('hwt.river_tool', text='River From Curve', icon='MOD_OCEAN')
         project = utils.get_project(self.scene_nwo.scene_project)
         # if project is not None and project.game == 'halo1':
         #     col.operator('nwo.export_halo1_decal_placements', icon='EXPORT')

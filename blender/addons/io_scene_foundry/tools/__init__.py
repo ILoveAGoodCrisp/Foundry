@@ -370,6 +370,8 @@ def register():
     objectives.register()
     from . import game_view
     game_view.register()
+    from .texture_paint import ui as texture_paint_ui
+    texture_paint_ui.register()
         
     bpy.types.Scene.nwo_shader_build = bpy.props.PointerProperty(
         type=NWO_ShaderPropertiesGroup,
@@ -384,6 +386,8 @@ def register():
     )
     
 def unregister():
+    from .texture_paint import ui as texture_paint_ui
+    texture_paint_ui.unregister()
     current_preview.unregister()
     lightmap_charts.unregister()
     from . import tagtest_profiles
