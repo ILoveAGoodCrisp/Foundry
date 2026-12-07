@@ -981,6 +981,11 @@ def draw_foundry_preferences(layout, prefs, context=None, show_save_button=False
         row.prop(prefs, "load_animation_snapshots")
         row = box.row(align=True)
         row.prop(prefs, "ignore_final_frame")
+    box = _settings_box(layout, "Texture Painting & Water", prefs, 'settings_texture_expanded')
+    if box is not None:
+        from .tools.texture_paint.prefs import draw_preferences as draw_texture_preferences
+        draw_texture_preferences(box, prefs)
+
     box = _settings_box(layout, "Advanced", prefs, 'settings_advanced_expanded')
     if box is not None:
         from .utils import get_project
@@ -1123,6 +1128,15 @@ class FoundryPreferences(AddonPreferences):
     settings_animation_expanded: BoolProperty(default=False)
     settings_interface_expanded: BoolProperty(default=False)
     settings_advanced_expanded: BoolProperty(default=False)
+    settings_texture_expanded: BoolProperty(default=False)
+
+    # Texture painting & water tools (tools/texture_paint, tools/terrain, tools/water)
+    texture_import_after_export: BoolProperty(
+        name="Import with Tool after Export", default=True,
+        description="After saving a painted .tif, write its bitmap tag and import it with Tool")
+    texture_undo_memory_mb: bpy.props.IntProperty(
+        name="Undo Memory (MB)", default=1024, min=64, soft_max=8192,
+        description="Most memory texture painting undo may use across all textures; the oldest strokes are dropped beyond this")
 
     apply_materials : BoolProperty(
         name="Apply Materials on Setting Mesh Type",
