@@ -49,6 +49,47 @@ def ensure_controller(armature, *, add_shape=True):
     return name
 
 
+class NWO_OT_AddBipedController(bpy.types.Operator):
+    bl_idname = 'nwo.add_biped_controller'
+    bl_label = 'Add Biped Controller'
+    bl_description = 'Generate and assign a pedestal movement control with a custom shape'
+    bl_options = {'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        nwo = context.scene.nwo
+        armature = nwo.main_armature
+        if (armature is None or armature.type != 'ARMATURE' or not armature.is_editable
+                or not armature.data.is_editable or armature.hide_select
+                or armature.name not in context.view_layer.objects
+                or not armature.visible_get(view_layer=context.view_layer)):
+            cls.poll_message_set('Assign a visible, editable armature in Model Skeleton')
+            return False
+        project = utils.get_project(nwo.scene_project)
+        if project is None or project.game not in GAMES:
+            return False
+        controller = controller_bone(armature)
+        if controller is not None and controller.custom_shape is not None:
+            cls.poll_message_set('The assigned Biped Controller already has a custom shape')
+            return False
+        return True
+
+    def execute(self, context):
+        armature = context.scene.nwo.main_armature
+        view_layer = context.view_layer
+        active = view_layer.objects.active
+        selected = armature.select_get(view_layer=view_layer)
+        mode = context.mode
+        try:
+            ensure_controller(armature)
+        finally:
+            view_layer.objects.active = active
+            armature.select_set(selected, view_layer=view_layer)
+            if context.mode != mode:
+                utils.restore_mode(mode)
+        return {'FINISHED'}
+
+
 def movement_matrices(movement, frame_count, *, current_heading=True, fixed_axes=False):
     """One initial identity followed by the native movement deltas, in cm."""
     from ..tags.animation_resource import FrameInfoType
