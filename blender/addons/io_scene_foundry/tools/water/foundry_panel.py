@@ -58,6 +58,14 @@ def _draw_panel(layout, context, cls, kids, nested):
         _draw_panel(body, context, k, kids, True)
 
 
+def _is_physics_water(ob):
+    """Water Type Physics, or a physics volume the generator made."""
+    try:
+        return str(ob.nwo.water_type) == "PHYSICS" or bool(ob.get("hwt_physics_source"))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def draw_section(layout, context, ob):
     """Our part of Foundry's Object tab for one water object."""
     if not getattr(ob, OPEN_PROP, False):
@@ -72,6 +80,12 @@ def draw_section(layout, context, ob):
     op.object, op.open = ob.name, False
     if not hasattr(context.scene, "hwt"):
         layout.label(text="The water tools aren't registered: restart Blender", icon="ERROR")
+        return
+    if _is_physics_water(ob):
+        # a physics-only water mesh: the generator's tools are for water surfaces
+        box = layout.box()
+        box.label(text="Select water surface mesh(es)", icon="INFO")
+        box.operator("hwt.select_water", icon="RESTRICT_SELECT_OFF")
         return
     kids = _children()
     for root in kids.get("", ()):

@@ -5,7 +5,6 @@ import sys
 import time
 
 import bpy
-from bpy.props import BoolProperty, IntProperty, StringProperty
 
 # tools/texture_paint -> the Foundry package (bl_ext.<repo>.io_scene_foundry)
 FOUNDRY_PKG = __package__.rsplit(".", 2)[0]
@@ -23,33 +22,10 @@ GAME_LABELS = {g[0]: g[2] for g in GAMES}
 FOUNDRY_GAMES = {"halo3": "H3EK", "halo3odst": "ODSTEK", "reach": "HREK", "halo4": "H4EK", "halo2a": "H2AMPEK"}
 
 
-def _cmd_prop(label):
-    return StringProperty(name="Import Command", default="bitmap_single",
-                          description="Tool verb used to import a single bitmap for %s. "
-                                      "Tool is run as: tool <command> <data-relative path>" % label)
-
-
-def preference_properties():
-    """Properties added to Foundry's preferences (FoundryPreferences), all prefixed texture_."""
-    props = {}
-    props["texture_import_after_export"] = BoolProperty(
-        name="Import with Tool after Export", default=True,
-        description="After writing a painted .tif, run Tool to import it into the engine")
-    props["texture_undo_memory_mb"] = IntProperty(
-        name="Undo Memory (MB)", default=1024, min=64, soft_max=8192,
-        description="Most memory texture painting undo may use across all textures; the oldest strokes are "
-                    "dropped beyond this")
-    return props
-
-
 def draw_preferences(layout, p):
     """The Texture Painting & Water box of Foundry's preferences."""
     layout.prop(p, "texture_import_after_export")
     layout.prop(p, "texture_undo_memory_mb")
-    col = layout.column(align=True)
-    col.scale_y = 0.8
-    col.label(text="Bitmaps export through Foundry's bitmap exporter", icon="INFO")
-    col.label(text="(Tool / Tool Fast as set under Halo Tools)")
 
 
 def _addon_prefs(context=None):
@@ -68,7 +44,7 @@ def _addon_prefs(context=None):
 class Kit:
     """What to export to.  Falsy when no usable Foundry project is selected (see .error)."""
 
-    def __init__(self, game="", project="", tool="", data="", cmd="bitmap_single", import_after_export=True,
+    def __init__(self, game="", project="", tool="", data="", import_after_export=True,
                  error="", tags="", foundry_game=""):
         self.tags = tags
         self.foundry_game = foundry_game
@@ -76,7 +52,6 @@ class Kit:
         self.project = project
         self.tool = tool
         self.data = data
-        self.cmd = cmd
         self.import_after_export = import_after_export
         self.error = error
 
@@ -195,10 +170,9 @@ def kit(context=None):
     if not game:
         return Kit(project=name, tool=tool, data=data, import_after_export=after,
                    error="'%s' is a %s project, which these tools don't support" % (name, fg or "unknown"))
-    cmd = "reimport-bitmaps-single"   # informational: Foundry's exporter picks the Tool command
     tags = getattr(proj, "tags_directory", "") or (os.path.join(root, "tags") if root else "")
     return Kit(game=game, project=name, tool=os.path.normpath(tool) if tool else "",
-               data=os.path.normpath(data) if data else "", cmd=cmd, import_after_export=after,
+               data=os.path.normpath(data) if data else "", import_after_export=after,
                tags=os.path.normpath(tags) if tags else "", foundry_game=fg)
 
 
@@ -209,10 +183,6 @@ def get(context=None):
 
 def tool_path(p, game=None):
     return p.tool if p is not None else ""
-
-
-def tool_command(p, game=None):
-    return p.cmd if p is not None else "bitmap_single"
 
 
 def data_dir(p, game=None):

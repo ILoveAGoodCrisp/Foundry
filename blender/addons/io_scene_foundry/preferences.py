@@ -1133,7 +1133,7 @@ class FoundryPreferences(AddonPreferences):
     # Texture painting & water tools (tools/texture_paint, tools/terrain, tools/water)
     texture_import_after_export: BoolProperty(
         name="Import with Tool after Export", default=True,
-        description="After writing a painted .tif, run Tool to import it into the engine")
+        description="After saving a painted .tif, write its bitmap tag and import it with Tool")
     texture_undo_memory_mb: bpy.props.IntProperty(
         name="Undo Memory (MB)", default=1024, min=64, soft_max=8192,
         description="Most memory texture painting undo may use across all textures; the oldest strokes are dropped beyond this")

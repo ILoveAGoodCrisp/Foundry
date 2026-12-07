@@ -8,6 +8,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 LOG_TEXT = "HBP Tool Log"
+LOG_LINES = 200
 
 status = ""        # one-line status for the panel
 status_error = False
@@ -69,6 +70,9 @@ def _write_log(lines):
     import bpy
     txt = bpy.data.texts.get(LOG_TEXT) or bpy.data.texts.new(LOG_TEXT)
     txt.write("\n".join(lines) + "\n\n")
+    if len(txt.lines) > LOG_LINES + 50:      # keep the log to its last LOG_LINES lines
+        keep = [ln.body for ln in txt.lines][-LOG_LINES:]
+        txt.from_string("\n".join(keep))
 
 
 def _redraw():
@@ -76,7 +80,7 @@ def _redraw():
     wm = bpy.context.window_manager
     for win in wm.windows:
         for a in win.screen.areas:
-            if a.type == "VIEW_3D":
+            if a.type in {"VIEW_3D", "PROPERTIES"}:   # sidebar and Foundry's Object tab show the status
                 a.tag_redraw()
 
 

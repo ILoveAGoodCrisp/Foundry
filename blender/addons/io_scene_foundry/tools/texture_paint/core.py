@@ -631,7 +631,7 @@ def value_noise(x, y, scale, seed=0, octaves=3):
     return total / norm
 
 
-def water_channels(depth, near, impact, noise, p):
+def water_channels(depth, near, impact, noise, p, downstream=None):
     """Global shape RGBA (0..1 floats) from per-texel measurements.
 
     depth:  water depth below the surface (scene units; 0 at/inside the bank)
@@ -639,6 +639,8 @@ def water_channels(depth, near, impact, noise, p):
     impact: 0..1, how directly the flow runs into that geometry (0 if no flow)
     noise:  0..1 breakup noise
     p:      dict of parameters (see keys below)
+    downstream: optional distance down the river from its start (scene units; inf = unknown), for the
+            displacement / choppiness start multipliers
     R displacement, G choppiness, B foam, A opacity.
     """
     depth = np.maximum(np.asarray(depth, dtype=np.float64), 0.0)
@@ -647,10 +649,23 @@ def water_channels(depth, near, impact, noise, p):
     prox = 1.0 - smoothstep(0.0, max(p["foam_width"], 1e-6), near)
     calm = 1.0 - smoothstep(0.0, max(p["calm_width"], 1e-6), near)
 
-    disp = p["disp_strength"] * smoothstep(0.0, p["disp_full_depth"], depth)
+    def start_boost(key):
+        m = float(p.get(key, 0.0))
+        if downstream is None or m <= 0.0:
+            return 0.0
+        d = np.asarray(downstream, dtype=np.float64)
+        fade = 1.0 - smoothstep(0.0, max(float(p.get(key + "_length", 20.0)), 1e-6), np.where(np.isfinite(d), d, 1e30))
+        return m * fade
+
+    # start multiplier: pushes the strength toward full at the river's start, fading downstream
+    strength = p["disp_strength"]
+    strength = strength + (1.0 - strength) * start_boost("disp_start")
+    disp = strength * smoothstep(0.0, p["disp_full_depth"], depth)
     disp = disp * (1.0 - p["disp_calm"] * calm)
 
     chop = p["chop_base"] + p["chop_boost"] * np.maximum(prox, impact * p["flow_influence"])
+    b = start_boost("chop_start")
+    chop = chop + (1.0 - np.clip(chop, 0.0, 1.0)) * b
 
     foam = np.maximum(prox, impact * p["flow_influence"]) * p["foam_opacity"]
     if p["foam_breakup"] > 0:

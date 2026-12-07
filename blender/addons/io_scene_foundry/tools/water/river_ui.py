@@ -83,7 +83,7 @@ def river_physics(curve, context=None):
     s = _RiverPhysics(curve.hwt_river, ctx.scene.hwt)
     _building = True
     try:
-        _n, notes = physics.build_volumes(ctx, tgt, s, axis="+U")
+        _n, notes = physics.build_volumes(ctx, tgt, s, axis=str(tgt.get(water.RIVER_AXIS_KEY, "+U")))
     except Exception as ex:  # noqa: BLE001
         notes = ["Physics volumes failed: %s" % ex]
     finally:
@@ -283,9 +283,13 @@ def terrain_sampler(context, curve, splines, force=False):
 # ----------------------------------------------------------------------------
 
 def _params(rs):
+    s = getattr(bpy.context.scene, "hwt", None)
+    # Halo 4 lays UV0 out along +Y by default (its UV edge fades work across X)
+    axis = water.uv0_axis(s) if (s is not None and water.h4_project()) else "U"
     return river.Params(width=rs.width, offset=rs.offset, height_mode=rs.height_mode, downhill=rs.downhill,
                         smooth=rs.smooth, reverse=rs.reverse, spacing=rs.spacing, across=rs.across,
-                        uv_tile=rs.uv_tile, probe=rs.probe)
+                        uv_tile=rs.uv_tile, probe=rs.probe, axis=axis,
+                        across_unit=bool(s is not None and water.edge_fade_uvs(s)))
 
 
 COLLECTION_KEY = "hwt_river_collection"
@@ -421,6 +425,7 @@ def rebuild(curve, discard=False, context=None, force_terrain=False):
         _write_attr(me, A_SPLINE, "INT", out["spline"], "value")
         me.update()
         tgt[CURVE_KEY] = curve.name
+        tgt[water.RIVER_AXIS_KEY] = "+" + p.axis
         tgt["hwt_river_nv"] = len(me.vertices)
         tgt["hwt_river_nf"] = len(me.polygons)
         tgt["hwt_river_dims"] = [int(x) for d in out["dims"] for x in d]
@@ -468,12 +473,13 @@ def setup_water_uvs(curve, context=None):
     ctx = _ctx(context)
     p = prefs.get(ctx)
     game = p.game if p else "H3EK"
-    if game not in water.WATER_GAMES:
+    if game not in water.ALL_GAMES:
         return None
     s = ctx.scene.hwt
     _building = True
     try:
-        inter = water.Interaction(ctx, s, [tgt])
+        uv_depth = game not in ("HREK",) + water.VERTEX_GAMES   # only H3/ODST store depth in UVs
+        inter = water.Interaction(ctx, s, [tgt] if uv_depth else [])
         notes = water.setup_uvs(ctx, s, game, [tgt], inter)
     finally:
         _building = False
@@ -517,17 +523,17 @@ class HWT_RiverSettings(bpy.types.PropertyGroup):
     live: BoolProperty(name="Live Update", default=True, update=_settings_changed,
                        description="Rebuild the water mesh whenever the curve or these settings change")
     physics: BoolProperty(name="Physics Volumes", default=False, update=_physics_toggled,
-                          description="Also build water physics volumes for the river (convex boxes along the "
-                                      "flow that push objects downstream), rebuilt when the curve settles. "
-                                      "Turning it on sets the river mesh's Water Type to Surface")
+                          description="Build physics volumes along the river, rebuilt when the curve "
+                                      "settles. Turning it on sets the river mesh's Water Type to "
+                                      "Surface")
     auto_uvs: BoolProperty(name="Update Water UVs", default=True,
-                           description="After the curve stops changing, run Setup Water UVs on the river mesh "
-                                       "(depth in UV1, UV2, global shape UVs)")
+                           description="Run Setup Water UVs on the river mesh after the curve stops "
+                                       "changing")
     width: FloatProperty(name="Width", default=10.0, min=0.01, update=_settings_changed, **DIST,
                          description="River width; each curve point's radius multiplies it (Alt+S)")
     offset: FloatProperty(name="Offset", default=0.3, update=_settings_changed, **DIST,
-                          description="Water height above the terrain (or above the curve in Curve Height mode); "
-                                      "each point can add its own offset")
+                          description="Water height above the terrain (above the curve in Curve Height "
+                                      "mode). Each point can add its own offset")
     height_mode: EnumProperty(name="Height From", default="LOWEST", update=_settings_changed, items=[
         ("LOWEST", "Riverbed", "Lowest terrain across the middle of the river, plus offset"),
         ("CENTRE", "Centre", "Terrain right under the curve, plus offset"),
@@ -544,13 +550,13 @@ class HWT_RiverSettings(bpy.types.PropertyGroup):
     across: IntProperty(name="Faces Across", default=8, min=1, max=256, update=_settings_changed,
                         description="Number of faces across the river")
     uv_tile: FloatProperty(name="UV0 Tile", default=10.0, min=0.01, update=_settings_changed, **DIST,
-                           description="Scene units per UV0 tile (UV0 runs along +U downstream)")
+                           description="Scene units per UV0 tile (UV0 runs along +X downstream)")
     probe: FloatProperty(name="Ray Start", default=10.0, min=0.0, update=_settings_changed, **DIST,
-                         description="Look for the terrain starting this far above the curve "
-                                     "(keeps overhangs and bridges out)")
+                         description="Look for the terrain starting this far above the curve, so "
+                                     "overhangs and bridges are ignored")
     terrain: PointerProperty(name="Terrain", type=bpy.types.Collection, update=_settings_changed,
-                             description="Only use objects in this collection as terrain "
-                                         "(empty = all visible meshes that aren't water)")
+                             description="Only use objects in this collection as terrain. Empty: all "
+                                         "visible meshes that aren't water")
     material: PointerProperty(name="Material", type=bpy.types.Material,
                               description="Unused: add a material to the river mesh yourself")
     status: StringProperty(name="Status", default="")
@@ -580,7 +586,7 @@ def _report_build(op, ok, msg):
 
 
 class HWT_OT_river_make(bpy.types.Operator):
-    """Turn the active curve into a river: builds a water mesh along it that follows the curve"""
+    """Build a water mesh along the active curve that follows it as you edit"""
     bl_idname = "hwt.river_make"
     bl_label = "Make River From Curve"
     bl_options = {"REGISTER", "UNDO"}
@@ -635,7 +641,7 @@ class HWT_OT_river_rebuild(bpy.types.Operator):
     bl_options = {"REGISTER", "UNDO"}
 
     discard: BoolProperty(name="Discard Edits", default=False, options={"SKIP_SAVE"},
-                          description="Throw away hand edits to the water mesh")
+                          description="Throw away hand edits to the water mesh and rebuild from scratch")
 
     @classmethod
     def poll(cls, context):
@@ -781,8 +787,7 @@ def draw_object_section(layout, context, ob):
 
 
 class HWT_OT_river_tool(bpy.types.Operator):
-    """Turn the active curve into a river, or add a new river curve at the 3D cursor. The river's
-    settings then show in Foundry's Object tab for its curve"""
+    """Turn the active curve into a river, or add a new river curve at the 3D cursor; change curve settings in Object Properties"""
     bl_idname = "hwt.river_tool"
     bl_label = "River From Curve"
     bl_options = {"REGISTER", "UNDO"}

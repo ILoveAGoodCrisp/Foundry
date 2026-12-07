@@ -97,6 +97,8 @@ class Params:
     across = 8              # faces across the river
     uv_tile = 10.0          # scene units per UV0 tile
     probe = 10.0            # rays start this far above the curve
+    axis = "U"              # UV0 flow axis: "U" (+X) or "V" (+Y, Halo 4)
+    across_unit = False     # axis "V": X runs 0-1 from bank to bank (Halo 4 edge fades)
 
     def __init__(self, **kw):
         for k, v in kw.items():
@@ -177,12 +179,19 @@ def build(splines, p, terrain=None):
         g = np.concatenate([grid_xy, np.repeat(z[:, None, None], cols, axis=1)], axis=2)
         verts.append(g.reshape(-1, 3))
 
-        # UV0: +U downstream, V across (left of the flow = +V), no seams
+        # UV0: +U downstream, V across (left of the flow = +V), no seams; axis "V" turns that
+        # 90 degrees (+V downstream, left of the flow = -U)
         down = (length - s) if p.reverse else s
-        across_d = cfrac[None, :] * width[:, None] * 0.5 * (-1.0 if p.reverse else 1.0)
+        sign = -1.0 if p.reverse else 1.0
+        across_d = cfrac[None, :] * width[:, None] * 0.5 * sign
         tile = max(p.uv_tile, 1e-6)
-        u = np.repeat((down / tile)[:, None], cols, axis=1)
-        v = across_d / tile + 0.5
+        along = np.repeat((down / tile)[:, None], cols, axis=1)
+        if p.axis == "V":
+            a = (np.broadcast_to(cfrac[None, :] * 0.5 * sign, across_d.shape) if p.across_unit
+                 else across_d / tile)
+            u, v = 0.5 - a, along
+        else:
+            u, v = along, across_d / tile + 0.5
         uvs.append(np.stack([u, v], axis=2).reshape(-1, 2))
 
         params.append(np.stack([np.repeat(par, cols), np.tile(cfrac, rows)], axis=1))

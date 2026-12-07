@@ -27,6 +27,14 @@ Global shape texture
     A  bank alpha: Reach only, with bankalpha = from_shape_texture_alpha (it also
        damps refraction distortion near banks).  H3/ODST never read A; their bank
        alpha comes from UV1 depth (bankalpha = depth) or the watercolor alpha.
+
+Halo 4 water surface (H4 water.material_shader)
+    UV0  texcoord: wave / foam tiling, flow, alpha_map; the X edge fades
+    No global shape texture.  Wave intensity is per vertex: Foundry exports the
+    first color attribute as colorSet1 and Tool stores it as the water scale
+    (position.w).  The shader uses waterIntensity = 1 - wscl to scale choppiness
+    and ripples and to fade the water, so red 0 = full waves, 1 = calm.  Bungie's
+    Valhalla river: red 1 on the bank vertices, 0 in the channel, G = B = 0.
 """
 
 import math
@@ -37,10 +45,13 @@ import numpy as np
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 
-from ..texture_paint import core, prefs, session, tiff_io, toolrun
+from ..texture_paint import core, prefs, session, tiff_io
 from . import uvstraighten
 
-WATER_GAMES = ("H3EK", "ODSTEK", "HREK")
+WATER_GAMES = ("H3EK", "ODSTEK", "HREK")     # global shape / water color textures
+VERTEX_GAMES = ("H4EK",)                       # wave intensity in a vertex color
+ALL_GAMES = WATER_GAMES + VERTEX_GAMES
+INTENSITY_ATTR = "Color"
 CHANNEL_NAMES = ("Displacement", "Choppiness", "Foam", "Opacity")
 JMS_PER_WU = 100.0
 MASK_ATTR = "hwt_straighten"   # FACE int attribute: 1 = straighten this face's UV0
@@ -50,7 +61,33 @@ _SKIP_MESH_TYPES = ("water", "portal", "seam", "boundary", "cookie", "fog", "obb
                     "soft_kill", "streaming", "lightmap_only", "lightmap_region", "lightmap_exclude")
 
 
+def vertex_game(game):
+    """True for games whose water takes its wave intensity from vertex color (Halo 4)."""
+    return game in VERTEX_GAMES
+
+
+def h4_project(context=None):
+    """True when the current Foundry project is a Halo 4 one."""
+    try:
+        p = prefs.get(context or bpy.context)
+        return vertex_game(p.game if p else "")
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def uv0_axis(s):
+    """"U" or "V": the UV0 flow axis setting (Halo 4 projects have their own, +Y by default)."""
+    return s.uv0_flow_axis_h4 if h4_project() else s.uv0_flow_axis
+
+
+def edge_fade_uvs(s):
+    """Halo 4 Edge Fade UVs: UV0 X runs 0-1 across the river, centred on 0.5 (needs flow along +Y)."""
+    return h4_project() and bool(getattr(s, "uv0_edge_fade", False)) and uv0_axis(s) == "V"
+
+
 def layout(game):
+    if vertex_game(game):
+        return {"visual": 0, "count": 1, "names": ("UVMap",)}
     if game == "HREK":
         return {"visual": 0, "shape": 1, "count": 2, "names": ("UVMap", "water_global_shape")}
     return {"visual": 0, "local": 1, "extra": 2, "shape": 3, "count": 4,
@@ -96,10 +133,40 @@ def is_shape_input(name):
     return name.lower().startswith("global_shape_texture")
 
 
+_MATERIAL_WATER = {}   # .material path -> True when its material shader is a water shader
+
+
+def _material_shader_is_water(path):
+    """Halo 4 .material: does it use a water material shader?  Read once with Foundry's tag API,
+    falling back to the material's own name."""
+    key = path.lower()
+    if key in _MATERIAL_WATER:
+        return _MATERIAL_WATER[key]
+    result = "water" in os.path.basename(key)
+    try:
+        from ...tags.shader import MaterialMetadataTag
+        try:
+            from ...tags.backend import read_only_tags
+        except Exception:  # noqa: BLE001
+            from contextlib import nullcontext as read_only_tags
+        with read_only_tags(), MaterialMetadataTag(path=path) as tag:
+            ref = str(tag.reference(tag.tag.root(), "material shader") or "")
+        if ref:
+            stem = os.path.splitext(os.path.basename(ref.replace("\\", "/")))[0].lower()
+            result = "water" in stem
+    except Exception:  # noqa: BLE001
+        pass
+    _MATERIAL_WATER[key] = result
+    return result
+
+
 def is_water_material(m):
     if m is None:
         return False
-    if _shader_path(m).lower().endswith(".shader_water"):
+    path = _shader_path(m)
+    if path.lower().endswith(".shader_water"):
+        return True
+    if path.lower().endswith(".material") and _material_shader_is_water(path):
         return True
     return water_group_node(m) is not None
 
@@ -398,6 +465,7 @@ def straighten_uv0(obj, s, world, loop_vert, layer0):
 
     notes = []
     changed = False
+    axis, unit = uv0_axis(s), edge_fade_uvs(s)
     for piece in pieces:
         piece_mask = np.zeros(npoly, dtype=bool)
         piece_mask[piece] = True
@@ -413,7 +481,7 @@ def straighten_uv0(obj, s, world, loop_vert, layer0):
             isl_mask = np.zeros(npoly, dtype=bool)
             isl_mask[isl] = True
             uv, info = uvstraighten.straighten(world, tv[isl_mask[tp]], tile=s.uv0_tile_size, flip=s.uv0_flip,
-                                               axis=s.uv0_flow_axis, context_points=world)
+                                               axis=axis, context_points=world, across_unit=unit)
             if uv is None:
                 notes.append("%s: couldn't straighten %d face(s): %s" % (obj.name, len(isl), info.get("reason", "")))
                 continue
@@ -422,11 +490,13 @@ def straighten_uv0(obj, s, world, loop_vert, layer0):
             hits[verts] += 1.0
             fixed[verts] = True
             ok_faces += len(isl)
-            along, across = ((info["u_scale"], info["v_scale"]) if s.uv0_flow_axis == "U"
+            along, across = ((info["u_scale"], info["v_scale"]) if axis == "U"
                              else (info["v_scale"], info["u_scale"]))
             notes.append("%s: straightened %d faces (%s): %.0f long x %.1f wide, %.2f / %.2f units per UV "
-                         "along / across, flows along +%s" % (obj.name, len(isl), scope, info["length"],
-                                                              info["width"], along, across, s.uv0_flow_axis))
+                         "along / across, flows along +%s%s" % (obj.name, len(isl), scope, info["length"],
+                                                                info["width"], along, across,
+                                                                {"U": "X", "V": "Y"}.get(axis, axis),
+                                                                ", X 0-1 bank to bank" if unit else ""))
         if not ok_faces:
             continue
         fixed_uv[fixed] /= hits[fixed][:, None]  # a vertex touching two islands gets their average
@@ -455,6 +525,12 @@ def setup_uvs(context, s, game, objs, inter):
     # shared top-down space so several meshes can share one global shape texture
     all_xy = np.concatenate([_mesh_arrays(o)[0][:, :2] for o in objs])
     lo_all, hi_all = all_xy.min(axis=0), all_xy.max(axis=0)
+    horizon = None   # Halo 4 Horizon Fade UVs: the XY where UV0 is (0.5, 0.5)
+    if vertex_game(game) and getattr(s, "uv0_horizon", False):
+        if s.uv0_horizon_center == "CURSOR":
+            horizon = np.array(context.scene.cursor.location)[:2]
+        else:
+            horizon = (lo_all + hi_all) * 0.5
 
     for obj in objs:
         me = obj.data
@@ -475,10 +551,15 @@ def setup_uvs(context, s, game, objs, inter):
             tile = max(s.uv0_tile_size, 1e-6)
             _set_uv(layers[0], world[loop_vert][:, :2] / tile)
             notes.append("%s: no UV0, made a top-down one (%.3g units per tile)" % (obj.name, tile))
-        if s.uv0_straighten != "OFF":
+        if horizon is not None:
+            tile = max(s.uv0_tile_size, 1e-6)
+            _set_uv(layers[0], (world[loop_vert][:, :2] - horizon) / tile + 0.5)
+            notes.append("%s: top-down horizon fade UV0, X 0.5 at the %s (%.3g units per tile)" % (
+                obj.name, "3D cursor" if s.uv0_horizon_center == "CURSOR" else "selection centre", tile))
+        elif s.uv0_straighten != "OFF":
             notes.extend(straighten_uv0(obj, s, world, loop_vert, layers[0]))
 
-        if game != "HREK":
+        if game != "HREK" and not vertex_game(game):   # H3/ODST: UV1 depth, UV2 copy
             depth, _near, _t = inter.measure(world, s, want_near=False)
             x = np.full(len(world), float(s.uv1_displacement))
             if s.uv1_reduce_shallow:
@@ -486,9 +567,11 @@ def setup_uvs(context, s, game, objs, inter):
             y = depth * jms_per_unit * s.uv1_depth_scale
             uv1 = np.stack([x, y], axis=1)[loop_vert]
             _set_uv(layers[lay["local"]], uv1)
-            if s.uv2_mode == "COPY_UV0" or lay["extra"] in created:
-                _set_uv(layers[lay["extra"]], _get_uv(layers[0], nl))
+            _set_uv(layers[lay["extra"]], _get_uv(layers[0], nl))  # UV2 is always a copy of UV0
 
+        if "shape" not in lay:   # Halo 4: UV0 only
+            me.update()
+            continue
         shape_idx = lay["shape"]
         keep = False
         if shape_idx not in created and s.shape_uv_keep:
@@ -512,7 +595,114 @@ def check_layout(obj, game):
     n = len(obj.data.uv_layers)
     if n < lay["count"]:
         return False, "%d of %d UV maps" % (n, lay["count"])
+    if vertex_game(game):
+        return intensity_status(obj)
     return True, "%d UV maps" % n
+
+
+# ----------------------------------------------------------------------------
+# Halo 4 wave intensity (vertex color red = water scale)
+# ----------------------------------------------------------------------------
+
+def _color_order(me):
+    """Color attributes in the order Foundry exports them (tension / pca_mask aren't vertex colors)."""
+    return [a.name for a in me.color_attributes if a.name.lower() not in ("tension", "pca_mask")]
+
+
+def intensity_status(obj):
+    """-> (ok, message) about an object's wave intensity vertex color."""
+    me = obj.data
+    if me.color_attributes.get(INTENSITY_ATTR) is None:
+        return False, "no wave intensity"
+    order = _color_order(me)
+    if order and order[0] != INTENSITY_ATTR:
+        return False, "%s isn't the first color attribute" % INTENSITY_ATTR
+    return True, "wave intensity set"
+
+
+def intensity_attribute(me):
+    """The wave intensity color attribute, made (all full waves) if missing. -> (attribute, notes)."""
+    notes = []
+    attr = me.color_attributes.get(INTENSITY_ATTR)
+    if attr is None:
+        attr = me.color_attributes.new(INTENSITY_ATTR, "FLOAT_COLOR", "POINT")
+        rgba = np.zeros((len(attr.data), 4), dtype=np.float32)
+        rgba[:, 3] = 1.0
+        attr.data.foreach_set("color", rgba.ravel())
+    order = _color_order(me)
+    if order and order[0] != INTENSITY_ATTR:
+        notes.append("%s: '%s' isn't the first color attribute, so it may not export as colorSet1 "
+                     "(remove or apply the ones above it)" % (me.name, INTENSITY_ATTR))
+    try:
+        me.color_attributes.active_color = attr
+        me.color_attributes.render_color_index = [a.name for a in me.color_attributes].index(attr.name)
+    except Exception:  # noqa: BLE001
+        pass
+    return attr, notes
+
+
+def intensity_params(s):
+    """The displacement inputs of core.water_channels, from the wave intensity settings."""
+    p = channel_params(s)
+    p.update(disp_strength=s.wi_strength, disp_full_depth=s.wi_full_depth, disp_calm=s.wi_calm,
+             calm_width=s.wi_calm_width, disp_start=s.wi_start, disp_start_length=s.wi_start_length)
+    return p
+
+
+def _vertex_downstream(obj, s, world, loop_vert):
+    """Each vertex's distance down the river from the mesh's upstream start (inf where unknown), or None."""
+    me = obj.data
+    axis = flow_axis(s, obj)
+    if axis == "NONE" or not len(me.uv_layers):
+        return None
+    me.calc_loop_triangles()
+    nt = len(me.loop_triangles)
+    if not nt:
+        return None
+    tl = np.empty(nt * 3, dtype=np.int64)
+    me.loop_triangles.foreach_get("loops", tl)
+    tl = tl.reshape(-1, 3)
+    uv0 = _get_uv(me.uv_layers[0], len(loop_vert))
+    nv = len(world)
+    ti = np.full(nv, -1, dtype=np.int64)
+    corner = np.zeros(nv, dtype=np.int64)
+    v = loop_vert[tl].ravel()
+    ti[v] = np.repeat(np.arange(nt), 3)
+    corner[v] = np.tile(np.arange(3), nt)
+    out = np.full(nv, np.inf)
+    has = ti >= 0
+    if has.any():
+        tris = [(world[loop_vert[tl]], None, uv0[tl], axis)]
+        out[has] = downstream_distance(tris, ti[has], np.eye(3)[corner[has]])
+    return out
+
+
+def generate_intensity(context, s, objs, inter):
+    """Write each Halo 4 water mesh's wave intensity into its vertex color red. -> (done, notes)."""
+    params = intensity_params(s)
+    done, notes = [], []
+    for obj in objs:
+        me = obj.data
+        n = len(me.vertices)
+        if not n:
+            continue
+        world, loop_vert = _mesh_arrays(obj)
+        depth, near, _toward = inter.measure(world, s)
+        start = _vertex_downstream(obj, s, world, loop_vert) if params["disp_start"] > 0.0 else None
+        zero = np.zeros(n)
+        intensity = core.water_channels(depth, near, zero, zero, params, downstream=start)[:, 0]
+        wscl = (1.0 - intensity).astype(np.float32)
+        attr, attr_notes = intensity_attribute(me)
+        notes.extend(attr_notes)
+        rgba = np.empty(len(attr.data) * 4, dtype=np.float32)
+        attr.data.foreach_get("color", rgba)
+        rgba = rgba.reshape(-1, 4)
+        rgba[:, 0] = wscl if attr.domain == "POINT" else wscl[loop_vert]
+        attr.data.foreach_set("color", rgba.ravel())
+        me.update()
+        calm = 100.0 * float((wscl > 0.5).mean())
+        done.append("%s (%d vertices, %.0f%% mostly calm)" % (obj.name, n, calm))
+    return done, notes
 
 
 # ----------------------------------------------------------------------------
@@ -524,6 +714,8 @@ def channel_params(s):
         foam_width=s.foam_width, calm_width=s.calm_width,
         disp_strength=s.disp_strength, disp_full_depth=s.disp_full_depth, disp_calm=s.disp_calm,
         chop_base=s.chop_base, chop_boost=s.chop_boost, flow_influence=s.flow_influence,
+        disp_start=getattr(s, "disp_start", 0.0), disp_start_length=getattr(s, "disp_start_length", 20.0),
+        chop_start=getattr(s, "chop_start", 0.0), chop_start_length=getattr(s, "chop_start_length", 20.0),
         foam_opacity=s.foam_opacity, foam_strength=s.foam_strength, foam_breakup=s.foam_breakup,
         foam_shallow_depth=s.foam_shallow_depth, foam_shallow=s.foam_shallow,
         foam_bank_fade=getattr(s, "foam_bank_fade", 0.0),
@@ -531,7 +723,8 @@ def channel_params(s):
     )
 
 
-RIVER_CURVE_KEY = "hwt_river_curve"   # set on River From Curve meshes (their UV0 always flows along +U)
+RIVER_CURVE_KEY = "hwt_river_curve"   # set on River From Curve meshes (their UV0 is already straight)
+RIVER_AXIS_KEY = "hwt_river_axis"     # "+U" / "+V": the flow axis a River From Curve mesh was built with
 
 
 def flow_axis(s, obj=None):
@@ -541,17 +734,15 @@ def flow_axis(s, obj=None):
     if float(getattr(s, "flow_influence", 1.0)) <= 0.0:
         return "NONE"
     if obj is not None and callable(getattr(obj, "get", None)) and obj.get(RIVER_CURVE_KEY):
-        return "+U"
-    axis = s.uv0_flow_axis
+        return str(obj.get(RIVER_AXIS_KEY, "+U"))
+    axis = uv0_axis(s)
     if s.uv0_straighten == "OFF" and s.uv0_flip:
         return "-" + axis
     return "+" + axis
 
 
-def _flow_dirs(world_tri, uv0_tri, axis):
-    """Per-triangle horizontal flow direction from the UV0 gradient (N,2), or None."""
-    if axis == "NONE":
-        return None
+def _uv_jacobian(world_tri, uv0_tri):
+    """Per-triangle dP/du and dP/dv (N,3,2) from world positions and UV0."""
     e = np.stack([world_tri[:, 1] - world_tri[:, 0], world_tri[:, 2] - world_tri[:, 0]], axis=2)  # N,3,2
     t = np.stack([uv0_tri[:, 1] - uv0_tri[:, 0], uv0_tri[:, 2] - uv0_tri[:, 0]], axis=2)          # N,2,2
     det = t[:, 0, 0] * t[:, 1, 1] - t[:, 0, 1] * t[:, 1, 0]
@@ -561,12 +752,41 @@ def _flow_dirs(world_tri, uv0_tri, axis):
     inv[ok, 0, 1] = -t[ok, 0, 1] / det[ok]
     inv[ok, 1, 0] = -t[ok, 1, 0] / det[ok]
     inv[ok, 1, 1] = t[ok, 0, 0] / det[ok]
-    j = np.einsum("nij,njk->nik", e, inv)  # N,3,2: columns dP/du, dP/dv
+    return np.einsum("nij,njk->nik", e, inv)  # N,3,2: columns dP/du, dP/dv
+
+
+def _flow_dirs(world_tri, uv0_tri, axis):
+    """Per-triangle horizontal flow direction from the UV0 gradient (N,2), or None."""
+    if axis == "NONE":
+        return None
+    j = _uv_jacobian(world_tri, uv0_tri)
     col = 1 if axis in ("+V", "-V") else 0
     sign = -1.0 if axis.startswith("-") else 1.0
     f = j[:, :2, col] * sign
     length = np.linalg.norm(f, axis=1, keepdims=True)
     return np.where(length > 1e-12, f / np.maximum(length, 1e-12), 0.0)
+
+
+def downstream_distance(tris, ti, bary):
+    """Distance (scene units) of each sample down the river from its mesh's upstream start, measured
+    along UV0's flow direction; inf where a mesh has no flow direction."""
+    out = np.full(len(ti), np.inf)
+    off = 0
+    for world, _shape_uv, uv0, axis in tris:
+        n = len(world)
+        if axis != "NONE" and n:
+            sel = (ti >= off) & (ti < off + n)
+            if sel.any():
+                col = 1 if axis in ("+V", "-V") else 0
+                sign = -1.0 if axis.startswith("-") else 1.0
+                coord = sign * uv0[:, :, col]                       # N,3 along the flow
+                here = np.einsum("mk,mk->m", bary[sel], coord[ti[sel] - off])
+                per_uv = np.linalg.norm(_uv_jacobian(world, uv0)[:, :, col], axis=1)
+                per_uv = per_uv[np.isfinite(per_uv) & (per_uv > 0)]
+                scale = float(np.median(per_uv)) if len(per_uv) else 0.0
+                out[sel] = np.maximum(here - coord.min(), 0.0) * scale
+        off += n
+    return out
 
 
 def resize_bilinear(img, w, h):
@@ -585,11 +805,68 @@ def resize_bilinear(img, w, h):
             + img[y1][:, x0] * (1 - ax) * ay + img[y1][:, x1] * ax * ay)
 
 
+# bankalpha option -> where Generate puts the bank alpha ("WHITE" = both alphas filled white)
+BANKALPHA_TARGET = {"paint": "COLOR", "from_shape_texture_alpha": "SHAPE", "depth": "WHITE", "none": "WHITE"}
+
+
+def _bankalpha_from_tag(material):
+    """The bankalpha option of the material's shader_water tag, read with Foundry's tag API, or None."""
+    path = _shader_path(material)
+    if not path or not path.lower().endswith(".shader_water"):
+        return None
+    try:
+        from ...tags.shader_converter import ShaderTag
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        from ...tags.backend import read_only_tags
+    except Exception:  # noqa: BLE001
+        from contextlib import nullcontext as read_only_tags
+    try:
+        with read_only_tags(), ShaderTag(path=path, hide_prints=True, raise_on_error=False) as shader:
+            if not getattr(shader, "valid", False) or shader.block_options is None:
+                return None
+            shader._get_info(shader.definition.Path)
+            categories = list(shader.category_parameters or {})
+            if "bankalpha" not in categories:
+                return None
+            index = categories.index("bankalpha")
+            names = list(shader.category_parameters["bankalpha"])
+            value = shader._option_value_from_index(index)
+            return names[value] if 0 <= value < len(names) else (names[0] if names else None)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _bankalpha_from_node(material):
+    """The bankalpha menu on the material's Foundry water node, or None."""
+    node = water_group_node(material)
+    sock = node.inputs.get("bankalpha") if node is not None else None
+    if sock is not None and getattr(sock, "type", "") == "MENU":
+        try:
+            return str(sock.default_value)
+        except Exception:  # noqa: BLE001
+            return None
+    return None
+
+
+def bankalpha_option(material):
+    """-> (option name or None, where it came from) for a water material: its shader_water tag first,
+    then the bankalpha menu of its Foundry water node."""
+    option = _bankalpha_from_tag(material)
+    if option:
+        return option, "tag"
+    option = _bankalpha_from_node(material)
+    if option:
+        return option, "material node"
+    return None, "not found"
+
+
 def generate_shape(context, s, game, objs, inter, progress=None):
     """Fill each water material's global shape texture from the scene. -> (done, notes)."""
     lay = layout(game)
     notes = []
-    to_color = getattr(s, "opacity_target", "SHAPE") == "COLOR"
+    target_mode = getattr(s, "opacity_target", "SHAPE")
     jobs = {}  # image name -> {"image", "tris": [(world[N,3,3], shape_uv[N,3,2], uv0[N,3,2])]}
     for obj in objs:
         me = obj.data
@@ -626,6 +903,7 @@ def generate_shape(context, s, game, objs, inter, progress=None):
             job = jobs.setdefault(img.name, {"image": img, "tris": [], "colors": {}, "materials": set()})
             job["tris"].append((world[loop_vert[loops]], shape_uv[loops], uv0[loops], flow_axis(s, obj)))
             job["materials"].add(slot.material.name)
+            job.setdefault("material", slot.material)
             if wc_img is not None:
                 job["colors"][wc_img.name] = wc_img
 
@@ -667,7 +945,10 @@ def generate_shape(context, s, game, objs, inter, progress=None):
             impact = facing * reach
         noise = core.value_noise(pts[:, 0], pts[:, 1], s.foam_breakup_scale, seed=s.noise_seed)
 
-        vals = core.water_channels(depth, near, impact, noise, params)
+        start = None
+        if params["disp_start"] > 0.0 or params["chop_start"] > 0.0:
+            start = downstream_distance(job["tris"], ti, bary)
+        vals = core.water_channels(depth, near, impact, noise, params, downstream=start)
         grid = np.zeros((ah, aw, 4))
         mask = np.zeros((ah, aw), dtype=bool)
         grid[ys, xs] = vals
@@ -687,12 +968,23 @@ def generate_shape(context, s, game, objs, inter, progress=None):
         colors = list(job["colors"].values())
         if 3 not in chans:
             colors = []          # opacity not generated: leave every alpha as it is
-        opacity_in_color = to_color and bool(colors)
-        if to_color and not colors and 3 in chans:
-            notes.append("%s: no water color texture (Create one at the top of the Water tab); opacity stayed in "
-                         "the global shape alpha" % ", ".join(sorted(job["materials"])))
+        where = target_mode
+        tag_note = ""
+        if where == "TAG" and 3 in chans:
+            option, source = bankalpha_option(job["material"])
+            if option:
+                where = BANKALPHA_TARGET.get(option, "WHITE")
+                tag_note = "; bankalpha %s (from %s)" % (option, source)
+            else:
+                where = "SHAPE"
+                notes.append("%s: couldn't read bankalpha from its shader_water tag; bank alpha went in the "
+                             "global shape alpha" % job["material"].name)
+        opacity_in_color = where == "COLOR" and bool(colors)
+        if where == "COLOR" and not colors and 3 in chans:
+            notes.append("%s: no water color texture (Create one at the top of the Water tab); bank alpha stayed "
+                         "in the global shape alpha" % ", ".join(sorted(job["materials"])))
         out = np.clip(np.round(grid * 255.0), 0, 255).astype(np.uint8)
-        if opacity_in_color:
+        if opacity_in_color or (where == "WHITE" and 3 in chans):
             out[..., 3] = 255
         for c in range(4):
             if c not in chans:
@@ -752,6 +1044,9 @@ def generate_shape(context, s, game, objs, inter, progress=None):
         if changed:
             session.record_stroke(changed)  # one undo step for both textures
         cover = 100.0 * len(ys) / (aw * ah)
+        extra += tag_note
+        if where == "WHITE":
+            extra += "; alphas filled white"
         if len(chans) < 4:
             extra += "; generated %s only" % "".join("RGBA"[c] for c in chans)
         if kept:

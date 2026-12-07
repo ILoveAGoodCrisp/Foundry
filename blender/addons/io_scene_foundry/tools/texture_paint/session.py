@@ -105,6 +105,38 @@ def release_display(name):
                 slot[0] = None   # stays allocated for the next texture of that size
 
 
+def _read_compressed_fast(path):
+    """LZW / PackBits TIFFs (as most image editors save them) decode slowly in Python, so let
+    Blender's own TIFF loader read those and take its exact 8-bit values.  -> uint8 [H, W, 4] with
+    row 0 = top, like tiff_io.read_tiff_rgba, or None to use the Python reader."""
+    h = tiff_io.read_header(path)
+    if (h is None or h["compression"] not in tiff_io.SLOW_COMPRESSION or any(b != 8 for b in h["bps"])
+            or h["photometric"] not in (1, 2) or 1 in h["extra"]):   # associated (premultiplied) alpha
+        return None
+    img = None
+    try:
+        img = bpy.data.images.load(path, check_existing=False)
+        img.colorspace_settings.name = "Non-Color"
+        img.alpha_mode = "CHANNEL_PACKED"
+        w, hh = img.size
+        if (w, hh) != (h["width"], h["height"]) or img.is_float:
+            return None
+        px = np.empty(w * hh * 4, dtype=np.float32)
+        img.pixels.foreach_get(px)
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        if img is not None:
+            try:
+                bpy.data.images.remove(img)
+            except Exception:  # noqa: BLE001
+                pass
+    rgba = np.round(px.reshape(hh, w, 4) * 255.0).astype(np.uint8)
+    if tiff_io.rgba_channels(h) < 4:
+        rgba[..., 3] = 0          # no alpha in the file: same as the Python reader
+    return np.ascontiguousarray(np.flipud(rgba))
+
+
 class PaintTarget:
     def __init__(self, image, kind="BLEND"):
         self.kind = kind
@@ -121,7 +153,9 @@ class PaintTarget:
             with open(self.filepath, "rb") as f:
                 magic = f.read(4)
             if magic[:2] in (b"II", b"MM"):
-                rgba, _info = tiff_io.read_tiff_rgba(self.filepath)
+                rgba = _read_compressed_fast(self.filepath)
+                if rgba is None:
+                    rgba, _info = tiff_io.read_tiff_rgba(self.filepath)
             else:
                 # e.g. a PNG renamed to .tif: Blender still reads it by content, so start from
                 # Blender's pixels; saving writes a real TIFF in its place.
@@ -1064,7 +1098,7 @@ def _rename_key(old, new):
             entry[:] = [new if n == old else n for n in entry]
 
 
-def relocate_image(image, new_path, keep_original=False):
+def relocate_image(image, new_path, keep_original=False, overwrite=False):
     """Rename / move a texture's file on disk and point the image at it.
 
     Unsaved paint stays in the painter and is shown again; a file that doesn't
@@ -1079,7 +1113,7 @@ def relocate_image(image, new_path, keep_original=False):
                            else ".tif")
     if old_path and os.path.normcase(old_path) == os.path.normcase(new_path):
         return True, ""
-    if os.path.exists(new_path):
+    if os.path.exists(new_path) and not overwrite:
         return False, "%s already exists" % new_path
     folder = os.path.dirname(new_path)
     try:
@@ -1087,7 +1121,10 @@ def relocate_image(image, new_path, keep_original=False):
         if old_path and os.path.isfile(old_path) and keep_original:
             shutil.copy2(old_path, new_path)
         elif old_path and os.path.isfile(old_path):
-            shutil.move(old_path, new_path)
+            if os.path.exists(new_path):
+                os.replace(old_path, new_path)
+            else:
+                shutil.move(old_path, new_path)
             ob = os.path.splitext(old_path)[0] + "_original_backup" + os.path.splitext(old_path)[1]
             if os.path.isfile(ob):  # keep the backup next to its texture
                 nb = os.path.splitext(new_path)[0] + "_original_backup" + os.path.splitext(new_path)[1]

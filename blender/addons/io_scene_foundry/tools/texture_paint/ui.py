@@ -2,7 +2,6 @@
 Registered by tools/__init__.py."""
 
 import os
-import sys
 
 import bpy  # noqa: E402
 from bpy.app.handlers import persistent  # noqa: E402
@@ -21,10 +20,10 @@ def _op(layout, idname, **kw):
 
 
 LAYER_ITEMS = [
-    ("0", "1 · Red", "Material 0 (blend map red channel)"),
-    ("1", "2 · Green", "Material 1 (blend map green channel)"),
-    ("2", "3 · Blue", "Material 2 (blend map blue channel)"),
-    ("3", "4 · Alpha", "Material 3 (blend map alpha channel)"),
+    ("0", "1 · Red", "material_0 (blend map red channel)"),
+    ("1", "2 · Green", "material_1 (blend map green channel)"),
+    ("2", "3 · Blue", "material_2 (blend map blue channel)"),
+    ("3", "4 · Alpha", "material_3 (blend map alpha channel)"),
 ]
 
 
@@ -58,16 +57,17 @@ class HBP_Settings(bpy.types.PropertyGroup):
     layer: EnumProperty(name="Layer", items=LAYER_ITEMS, default="0",
                         description="Terrain material layer to paint (keys 1-4 while painting)")
     opacity: IntProperty(name="Opacity", default=50, min=0, max=100, subtype="PERCENTAGE",
-                         description="Sapien opacity. Each stroke adds this much to the layer (building up over "
-                                     "repeated strokes) and caps the other layers at 100% minus the new value")
+                         description="Sapien opacity: each stroke adds this much to the layer and caps "
+                                     "the other layers at 100% minus its new value")
     size_mode: EnumProperty(name="Size", items=[
-        ("VIEW", "View", "Radius in screen pixels; brush is projected from the view like Blender's texture paint"),
-        ("TEXTURE", "Texture", "Radius in blend map texels; always a perfect circle on the texture, like Sapien"),
+        ("VIEW", "View", "Radius in screen pixels, projected from the view like Blender's texture paint"),
+        ("TEXTURE", "Texture", "Radius in texels of the painted texture; always a perfect circle on the texture, like Sapien"),
     ], default="VIEW")
     radius_px: IntProperty(name="Radius", default=50, min=1, max=4000, subtype="PIXEL",
-                           description="Brush radius in screen pixels ( [ and ] while painting )")
+                           description="Brush radius in screen pixels ([ and ] while painting)")
     radius_tex: FloatProperty(name="Radius", default=41.0, min=0.5, max=8192.0, precision=1,
-                              description="Brush radius in blend map texels ( [ and ] while painting )")
+                              description="Brush radius in texels of the painted texture ([ and ] while "
+                                          "painting)")
 
     brush_shape: EnumProperty(name="Brush", items=[
         ("CIRCLE", "Circle", "Round brush. With Constant falloff this is Sapien's hard-edged brush"),
@@ -79,21 +79,23 @@ class HBP_Settings(bpy.types.PropertyGroup):
                             update=_brush_changed,
                             description="Part of the radius that stays at full opacity before the falloff starts")
     blur_all_channels: BoolProperty(name="Blur All Channels", default=False,
-                                    description="Shift-blur all four layers instead of only the selected one")
+                                    description="Shift-blur all four channels instead of only the "
+                                                "selected one")
     blur_strength: IntProperty(name="Blur Strength", default=50, min=1, max=100, subtype="PERCENTAGE",
-                               description="How far each blur dab moves texels toward the blurred result")
+                               description="How much each blur dab moves texels toward the blurred "
+                                           "result")
     blur_radius: IntProperty(name="Blur Radius", default=2, min=1, max=64, subtype="PIXEL",
-                             description="Size of the blur kernel in blend map texels (larger = smoother)")
+                             description="Size of the blur in texels (larger = smoother)")
     bitmaps_dir: StringProperty(name="Bitmaps Folder", default="", subtype="DIR_PATH",
-                                description="Used only when there's no 'bitmaps' folder next to the .blend "
-                                            "(set when you're asked to choose one)")
+                                description="Export folder, used only when there's no 'bitmaps' folder "
+                                            "next to the .blend")
     tool: EnumProperty(name="Tool", default="PAINT", items=[
-        ("PAINT", "Paint", "Left-drag paints (Alt+drag smears)", "BRUSH_DATA", 0),
-        ("SMEAR", "Smear", "Left-drag smears, dragging the texture along the stroke (like Blender's Smear)",
+        ("PAINT", "Paint", "Left-drag paints", "BRUSH_DATA", 0),
+        ("SMEAR", "Smear", "Left-drag smears the texture along the stroke, like Blender's Smear",
          "BRUSH_SMEAR", 1),
-    ], description="What a plain left-drag does. Alt+drag always smears, Shift+drag always blurs")
+    ], description="What a plain left-drag does. Shift+drag always blurs and Alt+drag always smears")
     smear_strength: IntProperty(name="Smear Strength", default=50, min=1, max=100, subtype="PERCENTAGE",
-                                description="How much each smear dab pulls texels along the stroke")
+                                description="How much each smear dab drags texels along the stroke")
     smear_all_channels: BoolProperty(name="Smear All Channels", default=True,
                                      description="Smear all four channels together instead of only the "
                                                  "selected one")
@@ -111,7 +113,8 @@ class HBP_Settings(bpy.types.PropertyGroup):
                               description="Falloff distance in blend map texels, measured in from the border")
     brush_image: PointerProperty(name="Brush Image", type=bpy.types.Image, update=_brush_changed,
                                  poll=lambda self, img: session.is_brush_image(img),
-                                 description="Brush stamp. Load brushes with the folder button")
+                                 description="Image used as the brush stamp (add images with the folder "
+                                             "button)")
     brush_channel: EnumProperty(name="Mask From", items=[
         ("AUTO", "Auto", "Use alpha if the image has transparency, otherwise luminance"),
         ("ALPHA", "Alpha", "Use the image's alpha channel"),
@@ -121,7 +124,7 @@ class HBP_Settings(bpy.types.PropertyGroup):
                                description="Invert the brush mask (for black-on-white brush images)")
 
     angle: FloatProperty(name="Angle", default=0.0, subtype="ANGLE", min=-6.2832, max=6.2832,
-                         description="Brush rotation")
+                         description="Brush stamp rotation")
     angle_jitter: FloatProperty(name="Random Angle", default=0.0, subtype="ANGLE", min=0.0, max=3.14159,
                                 description="Randomly rotate each dab by up to this much")
     follow_stroke: BoolProperty(name="Follow Stroke", default=False,
@@ -134,9 +137,8 @@ class HBP_Settings(bpy.types.PropertyGroup):
                                     description="Tablet pressure scales radius")
     paint_across_seams: BoolProperty(
         name="Paint Across UV Seams", default=False,
-        description="The brush also paints the surface on the other side of UV seams (and onto "
-                    "neighbouring objects with their own UVs or textures), as if the surface were "
-                    "one piece.  Surfaces facing away from where you paint are left alone")
+        description="Strokes continue across UV seams and onto neighbouring objects, as if the surface "
+                    "were one piece. Faces turned away from the painted spot are skipped")
 
     keep_backup: BoolProperty(name="Backup Original", default=True,
                               description="Before the first save, copy the original .tif to "

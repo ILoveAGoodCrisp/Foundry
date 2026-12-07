@@ -32,13 +32,15 @@ class HWC_Settings(bpy.types.PropertyGroup):
     opacity: IntProperty(name="Strength", default=100, min=0, max=100, subtype="PERCENTAGE",
                          description="How strongly each stroke applies the colour")
     accumulate: BoolProperty(name="Accumulate", default=False,
-                             description="Let paint keep building up while dragging over the same spot in one "
-                                         "stroke (off: a stroke never goes past Strength, like Blender)")
+                             description="Let paint keep building up when you drag over the same spot "
+                                         "in one stroke. Off: one stroke never goes past Strength, like "
+                                         "Blender")
     lock_alpha: BoolProperty(name="Lock Alpha", default=False,
-                             description="Painting, blurring and smearing leave the texture's alpha alone "
-                                         "(Erase / Add Alpha still change it)")
+                             description="Painting, blurring and smearing leave the alpha unchanged "
+                                         "(Erase Alpha and Add Alpha still change it)")
     keep_backup: BoolProperty(name="Backup Original", default=True,
-                              description="Before the first save, copy the original .tif to <name>_original_backup.tif")
+                              description="Before the first save, copy the original .tif to "
+                                          "<name>_original_backup.tif (never overwritten)")
     resolution: EnumProperty(name="New Texture Width", default="512", items=prefs.width_items(COLOR_SIZES))
     resolution_y: EnumProperty(name="New Texture Height", default="SAME", items=prefs.height_items(COLOR_SIZES))
 

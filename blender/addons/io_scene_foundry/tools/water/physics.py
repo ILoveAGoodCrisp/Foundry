@@ -21,7 +21,9 @@ import math
 
 import numpy as np
 
-SOURCE_KEY = "hwt_physics_source"
+SOURCE_KEY = "hwt_physics_source"        # on a volume: the name of the water it was made from
+VOLUME_ID_KEY = "hwt_physics_source_id"  # on a volume: the water's id (survives renaming the water)
+WATER_ID_KEY = "hwt_water_id"            # on a water surface: its id
 MARK_ATTR = "hwt_physics"       # FACE int attribute on the water mesh: 1 = flowing, 2 = still, 3 = no physics
 PHYSICS_MESH_TYPE = "_connected_geometry_mesh_type_water_surface"
 
@@ -856,16 +858,72 @@ def physics_collection(context, water_obj):
     return coll
 
 
-def remove_volumes(source_name):
+def _objects_with_id(uid):
+    import bpy
+    return [o for o in bpy.data.objects if o.get(WATER_ID_KEY) == uid] if uid else []
+
+
+def all_volumes():
+    """Every generated physics volume in the file, and how many objects carry each water id:
+    one pass over the file's objects, for volumes_of."""
+    import bpy
+    vols, ids = [], {}
+    for o in bpy.data.objects:
+        if o.get(SOURCE_KEY):
+            vols.append(o)
+        uid = o.get(WATER_ID_KEY)
+        if uid:
+            ids[uid] = ids.get(uid, 0) + 1
+    return vols, ids
+
+
+def _belongs(vol, water, uid, shared):
+    vid = vol.get(VOLUME_ID_KEY)
+    if vid:
+        # a duplicated water shares its original's id until it generates its own volumes
+        return vid == uid and (not shared or vol.get(SOURCE_KEY) == water.name)
+    return vol.get(SOURCE_KEY) == water.name        # volumes from before ids were stored
+
+
+def volumes_of(water, scan=None):
+    """The generated physics volumes made from this water surface (scan: an all_volumes() result)."""
+    vols, ids = scan if scan is not None else all_volumes()
+    uid = water.get(WATER_ID_KEY)
+    shared = ids.get(uid, 0) > 1 if uid else False
+    return [v for v in vols if _belongs(v, water, uid, shared)]
+
+
+def volume_source(vol):
+    """The water surface a generated volume was made from (found even after the water is renamed), or None."""
+    import bpy
+    if vol is None or not vol.get(SOURCE_KEY):
+        return None
+    name = vol.get(SOURCE_KEY)
+    cands = _objects_with_id(vol.get(VOLUME_ID_KEY))
+    if cands:
+        return next((o for o in cands if o.name == name), cands[0])
+    return bpy.data.objects.get(name)
+
+
+def _claim_id(water):
+    """Give the water an id of its own (new, or after it was duplicated) for its volumes."""
+    import uuid
+    uid = water.get(WATER_ID_KEY)
+    if not uid or len(_objects_with_id(uid)) > 1:
+        uid = uuid.uuid4().hex
+        water[WATER_ID_KEY] = uid
+    return uid
+
+
+def remove_volumes(water):
     import bpy
     n = 0
-    for o in list(bpy.data.objects):
-        if o.get(SOURCE_KEY) == source_name:
-            me = o.data
-            bpy.data.objects.remove(o)
-            if me is not None and me.users == 0:
-                bpy.data.meshes.remove(me)
-            n += 1
+    for o in volumes_of(water):
+        me = o.data
+        bpy.data.objects.remove(o)
+        if me is not None and me.users == 0:
+            bpy.data.meshes.remove(me)
+        n += 1
     return n
 
 
@@ -899,7 +957,8 @@ def build_volumes(context, water_obj, s, axis=None):
         set_bottom(b, g, st)
         misses += int(b["ground_hits"] == 0)
 
-    removed = remove_volumes(water_obj.name)
+    removed = remove_volumes(water_obj)
+    uid = _claim_id(water_obj)
     forward = _scene_forward(context)
     mat = _direction_material()
     cols = [physics_collection(context, water_obj)]
@@ -922,6 +981,7 @@ def build_volumes(context, water_obj, s, axis=None):
         for c in cols:
             c.objects.link(ob)
         ob[SOURCE_KEY] = water_obj.name
+        ob[VOLUME_ID_KEY] = uid
         ob.display_type = "WIRE" if s.phys_wire else "SOLID"
         _set_foundry(ob, b, s, forward, notes)
         made.append(ob)

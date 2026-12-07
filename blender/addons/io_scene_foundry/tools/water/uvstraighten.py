@@ -185,13 +185,15 @@ def _end_segment(p, loop, i0, dist, width):
 
 
 def straighten(points, tris, tile=10.0, flip=False, min_aspect=2.5, axis="U", context_points=None,
-               max_stretch=4.0):
+               max_stretch=4.0, across_unit=False):
     """points [N,3] world positions, tris [M,3] -> (uv [N,2] or None, info dict).
 
     axis:            "U" = flow runs along +U (Bungie's layout), "V" = along +V
     context_points:  other water vertices, used to tell downstream on a flat river
     max_stretch:     give up (return None) if texture scale varies more than this
                      between the 10th and 90th percentile faces
+    across_unit:     axis "V" only: U runs 0-1 from bank to bank (0.5 in the middle)
+                     instead of tile-sized, for Halo 4's UV edge / refraction fades
 
     The patch must be one connected piece. Returns None (with info["reason"])
     if it doesn't look like a river or would stretch too much.
@@ -369,11 +371,15 @@ def straighten(points, tris, tile=10.0, flip=False, min_aspect=2.5, axis="U", co
     if (np.sign(det) * np.sign(nz)).sum() < 0:
         u = -u
 
-    uv = np.stack([u, v], axis=1) / max(tile, 1e-9)
+    if across_unit and axis == "V":
+        uv = np.stack([u / np.maximum(wv, 1e-9) + 0.5, v / max(tile, 1e-9)], axis=1)
+    else:
+        uv = np.stack([u, v], axis=1) / max(tile, 1e-9)
     uv = _unfold(p, tris, uv, ei, ej)
     info.update(quality(p, tris, uv))
-    stretch = max(info["v_scale_p90"] / max(info["v_scale_p10"], 1e-12),
-                  info["u_scale_p90"] / max(info["u_scale_p10"], 1e-12))
+    stretch = info["v_scale_p90"] / max(info["v_scale_p10"], 1e-12)
+    if not (across_unit and axis == "V"):   # bank-to-bank X follows the river's width on purpose
+        stretch = max(stretch, info["u_scale_p90"] / max(info["u_scale_p10"], 1e-12))
     info["stretch"] = stretch
     if stretch > max_stretch:
         info["reason"] = ("too much stretching (%.0fx); it may be a river joined to a lake or basin, "

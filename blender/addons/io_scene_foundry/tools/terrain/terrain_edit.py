@@ -317,7 +317,7 @@ class HBP_OT_terrain_set_texture(_NodeTarget, bpy.types.Operator):
 
 
 class HBP_OT_terrain_add_tiling(_NodeTarget, bpy.types.Operator):
-    """Add a tiling node (Foundry's Texture Tiling) in front of this texture"""
+    """Add a Texture Tiling node in front of this texture"""
     bl_idname = "hbp.terrain_add_tiling"
     bl_label = "Add Tiling"
     bl_options = {"REGISTER", "UNDO", "INTERNAL"}
@@ -332,8 +332,7 @@ class HBP_OT_terrain_add_tiling(_NodeTarget, bpy.types.Operator):
 
 
 class HBP_OT_terrain_write_tag(bpy.types.Operator):
-    """Have Foundry write this material's .shader_terrain tag from its nodes (bitmap tags are made for
-any new TIFFs first)"""
+    """Write this material's .shader_terrain tag from its nodes (new TIFFs get bitmap tags first)"""
     bl_idname = "hbp.terrain_write_tag"
     bl_label = "Write Shader Tag"
     bl_options = {"REGISTER"}

@@ -158,7 +158,7 @@ def read_tiff(path):
     spp = t.get(277, (1,))[0]
     bps = t.get(258, (8,))
     if any(b != 8 for b in bps):
-        raise TiffError("Only 8 bits per channel blend maps are supported (found %s)" % (bps,))
+        raise TiffError("Only 8 bits per channel textures are supported (found %s)" % (bps,))
     comp = t.get(259, (1,))[0]
     planar = t.get(284, (1,))[0]
     predictor = t.get(317, (1,))[0]
@@ -223,6 +223,38 @@ def read_tiff(path):
 
     info = {"width": w, "height": h, "channels": img.shape[-1], "compression": comp}
     return img, info
+
+
+SLOW_COMPRESSION = {5, 32773}   # LZW and PackBits are decoded in Python (Deflate uses zlib)
+
+
+def read_header(path):
+    """The first image's layout without decoding it: dict(width, height, spp, bps, compression,
+    photometric, extra) or None if the file isn't a TIFF this module reads."""
+    try:
+        with open(path, "rb") as f:
+            buf = f.read(1 << 16)
+        bo = {b"II": "<", b"MM": ">"}.get(buf[:2])
+        if bo is None:
+            return None
+        magic, ifd_off = struct.unpack_from(bo + "HI", buf, 2)
+        if magic != 42:
+            return None
+        if ifd_off + 2 > len(buf):
+            with open(path, "rb") as f:
+                buf = f.read()
+        t = _read_ifd(buf, ifd_off, bo)
+        return dict(width=t[256][0], height=t[257][0], spp=t.get(277, (1,))[0], bps=tuple(t.get(258, (8,))),
+                    compression=t.get(259, (1,))[0], photometric=t.get(262, (2,))[0],
+                    extra=tuple(t.get(338, ())))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def rgba_channels(header):
+    """How many of R, G, B, A the file really has once greyscale is expanded (alpha missing: 3)."""
+    spp = header["spp"]
+    return min(4, spp + 2) if header["photometric"] in (0, 1) else min(4, spp)
 
 
 def read_tiff_rgba(path):

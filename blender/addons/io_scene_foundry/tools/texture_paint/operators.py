@@ -8,7 +8,7 @@ import bmesh
 import bpy
 import gpu
 import numpy as np
-from bpy.props import CollectionProperty, StringProperty
+from bpy.props import BoolProperty, CollectionProperty, StringProperty
 from gpu_extras.batch import batch_for_shader
 
 from ..water import color_ui, water
@@ -144,7 +144,7 @@ def prompt_missing(op, context, kind):
 
 
 class HBP_OT_paint(bpy.types.Operator):
-    """Paint into the blend map of the material under the cursor (Sapien structure-painter rules)"""
+    """Paint the blend map of the terrain material under the cursor"""
     bl_idname = "hbp.paint"
     bl_label = "Start Painting"
 
@@ -851,6 +851,26 @@ def core_blend_label(mode):
     return next((it[1] for it in core.BLEND_MODES if it and it[0] == mode), mode.title())
 
 
+def _copy_conflicts(context, mode, folder):
+    """File names an export would copy over: textures stored outside the export folder whose name is
+    already taken there."""
+    out = []
+    for img in _export_candidates(context, mode):
+        t = session.targets.get(img.name)
+        cur = t.filepath if t else session.image_abspath(img)
+        if cur and prefs.inside(cur, folder):
+            continue
+        name = os.path.basename(cur) if cur else img.name
+        dest = os.path.normpath(os.path.join(folder, name))
+        stem, ext = os.path.splitext(dest)
+        if ext.lower() not in session.TIFF_EXTS:
+            ext = os.path.splitext(cur)[1] if cur and os.path.splitext(cur)[1].lower() in session.TIFF_EXTS else ".tif"
+            dest = stem + ext
+        if os.path.exists(dest) and not (cur and os.path.normcase(cur) == os.path.normcase(dest)):
+            out.append(os.path.basename(dest))
+    return out
+
+
 def _export_candidates(context, mode="BLEND"):
     """Modified images of this kind, plus every one used by the selected meshes."""
     s = settings_of(context, mode)
@@ -989,12 +1009,14 @@ def foundry_export(context, image, path, kind, uncompressed=False):
 
 
 class HBP_OT_export(bpy.types.Operator):
-    """Save the textures into the bitmaps folder next to the .blend (bitmaps/terrain or bitmaps/water),
-then run the Foundry project's Tool to import them"""
+    """Save the modified textures to the export folder, write their bitmap tags and import them with Tool (if Import with Tool after Export is on)"""
     bl_idname = "hbp.export"
     bl_label = "Export"
 
     mode: StringProperty(default="BLEND", options={"HIDDEN", "SKIP_SAVE"})
+    overwrite: BoolProperty(default=False, options={"HIDDEN", "SKIP_SAVE"},
+                            description="Replace files already in the export folder")
+    conflicts: StringProperty(default="", options={"HIDDEN", "SKIP_SAVE"})
 
     @classmethod
     def poll(cls, context):
@@ -1006,7 +1028,26 @@ then run the Foundry project's Tool to import them"""
             # no bitmaps folder next to the .blend: ask where it is, then export
             bpy.ops.hbp.pick_bitmaps("INVOKE_DEFAULT", mode=self.mode)
             return {"CANCELLED"}
+        folder = prefs.export_folder(context, self.mode)
+        clashes = _copy_conflicts(context, self.mode, folder) if folder and not self.overwrite else []
+        if clashes:
+            # a texture from elsewhere would be copied over a file already in the export folder: ask first
+            self.conflicts = "\n".join(clashes)
+            self.overwrite = True
+            return context.window_manager.invoke_props_dialog(
+                self, width=420, title="Overwrite existing files?", confirm_text="Overwrite")
         return self.execute(context)
+
+    def draw(self, context):
+        col = self.layout.column(align=True)
+        col.label(text="These files are already in the export folder:", icon="ERROR")
+        names = [n for n in self.conflicts.split("\n") if n]
+        for n in names[:8]:
+            col.label(text="    " + n)
+        if len(names) > 8:
+            col.label(text="    ...and %d more" % (len(names) - 8))
+        col.separator()
+        col.label(text="Overwrite them with the textures being exported?")
 
     def execute(self, context):
         s = settings_of(context, self.mode)
@@ -1034,7 +1075,8 @@ then run the Foundry project's Tool to import them"""
                 cur = t.filepath
             if not prefs.inside(cur, folder):
                 name = os.path.basename(cur) if cur else img.name
-                ok, msg = session.relocate_image(img, os.path.join(folder, name), keep_original=True)
+                ok, msg = session.relocate_image(img, os.path.join(folder, name), keep_original=True,
+                                                 overwrite=self.overwrite)
                 if not ok:
                     self.report({"ERROR"}, "%s: %s (not exported)" % (img.name, msg))
                     continue
@@ -1080,7 +1122,7 @@ then run the Foundry project's Tool to import them"""
 
 
 class HBP_OT_pick_bitmaps(bpy.types.Operator):
-    """Choose the bitmaps folder for this .blend (used when there's no 'bitmaps' folder next to it)"""
+    """Choose the export folder for this .blend (used when there's no 'bitmaps' folder next to it)"""
     bl_idname = "hbp.pick_bitmaps"
     bl_label = "Choose Bitmaps Folder"
     bl_options = {"REGISTER"}
@@ -1115,7 +1157,7 @@ class HBP_OT_pick_bitmaps(bpy.types.Operator):
             self.report({"WARNING"}, "%s is outside the %s data folder, so Tool can't import from it" % (d, p.game))
         session.redraw_views()
         if self.mode:
-            return bpy.ops.hbp.export("EXEC_DEFAULT", mode=self.mode)
+            return bpy.ops.hbp.export("INVOKE_DEFAULT", mode=self.mode)
         return {"FINISHED"}
 
 
@@ -1143,7 +1185,7 @@ def _safe_name(name):
 
 
 class HBP_OT_create_blend_map(pathchoice.PathChoice, bpy.types.Operator):
-    """Create a new blend map .tif for this material and add it to the material's node tree"""
+    """Create a blend map .tif for this material and wire it into its terrain node"""
     bl_idname = "hbp.create_blend_map"
     bl_label = "Create Blend Map"
     bl_options = {"REGISTER"}
@@ -1155,10 +1197,10 @@ class HBP_OT_create_blend_map(pathchoice.PathChoice, bpy.types.Operator):
     resolution: bpy.props.EnumProperty(name="Width", items=RESOLUTIONS, default="1024")
     resolution_y: bpy.props.EnumProperty(name="Height", items=prefs.height_items(SIZES), default="SAME")
     fill_layer: bpy.props.EnumProperty(name="Fill With", default="0", items=[
-        ("0", "Layer 1 (Red)", "Start fully painted with material 0"),
-        ("1", "Layer 2 (Green)", "Start fully painted with material 1"),
-        ("2", "Layer 3 (Blue)", "Start fully painted with material 2"),
-        ("3", "Layer 4 (Alpha)", "Start fully painted with material 3"),
+        ("0", "Layer 1 (Red)", "Start fully painted with material_0"),
+        ("1", "Layer 2 (Green)", "Start fully painted with material_1"),
+        ("2", "Layer 3 (Blue)", "Start fully painted with material_2"),
+        ("3", "Layer 4 (Alpha)", "Start fully painted with material_3"),
     ])
 
     def invoke(self, context, event):
@@ -1250,7 +1292,7 @@ def make_blend_map(context, mat, filepath, size, fill_layer=0):
 
 
 class HBP_OT_fill_faces(bpy.types.Operator):
-    """Fill the selected faces with the active layer; falloff runs in from the border of each selected group"""
+    """Fill the selected faces with the active layer, fading in from the border of each selected group"""
     bl_idname = "hbp.fill_faces"
     bl_label = "Fill Selected Faces"
 
@@ -1364,7 +1406,7 @@ class HBP_OT_fill_faces(bpy.types.Operator):
 
 
 class HBP_OT_init_falloff(bpy.types.Operator):
-    """Create the editable custom falloff curve"""
+    """Create the custom falloff curve so it can be edited"""
     bl_idname = "hbp.init_falloff_curve"
     bl_label = "Create Falloff Curve"
     bl_options = {"INTERNAL"}
@@ -1416,8 +1458,8 @@ class HBP_OT_copy_texture(bpy.types.Operator):
     check_existing: bpy.props.BoolProperty(default=True, options={"HIDDEN"})
     use_copy: bpy.props.BoolProperty(
         name="Use the Copy", default=True, options={"SKIP_SAVE"},
-        description="Switch the material to the copy, so painting and Export go to the new file. "
-                    "The original file is left as it is on disk")
+        description="Switch the material to the copy, so painting and Export use the new file. The "
+                    "original file isn't changed")
 
     def invoke(self, context, event):
         img = bpy.data.images.get(self.image)
@@ -1623,7 +1665,7 @@ class HBP_OT_add_brushes(bpy.types.Operator):
 
 
 class HBP_OT_refresh(bpy.types.Operator):
-    """Forget cached brush masks (use after editing a brush image)"""
+    """Reload the brush images (use after editing one outside Blender)"""
     bl_idname = "hbp.refresh_brushes"
     bl_label = "Refresh Brushes"
 

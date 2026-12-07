@@ -11,10 +11,10 @@ from ..texture_paint import pathchoice, prefs, session, toolrun
 from . import water
 
 CHANNEL_ITEMS = [
-    ("0", "Displace", "Red: how strongly waves displace the mesh"),
-    ("1", "Chop", "Green: how choppy the waves are"),
-    ("2", "Foam", "Blue: foam mask"),
-    ("3", "Opacity", "Alpha: water opacity mask"),
+    ("0", "Displace", "Red: wave displacement"),
+    ("1", "Chop", "Green: wave choppiness"),
+    ("2", "Foam", "Blue: foam"),
+    ("3", "Opacity", "Alpha: bank alpha (water opacity)"),
 ]
 
 # brush/blur/stroke properties are copied from the blend painter's settings at registration
@@ -24,6 +24,8 @@ BRUSH_KEYS = ("size_mode", "radius_px", "radius_tex", "brush_shape", "falloff", 
               "tool", "smear_strength", "smear_all_channels")
 
 DIST = dict(subtype="DISTANCE", unit="LENGTH")
+FLOW_AXIS_ITEMS = [("U", "+X", "Water flows along +X, banks along Y"),
+                   ("V", "+Y", "Water flows along +Y, banks along X")]
 SHAPE_SIZES = (256, 512, 1024, 2048, 4096)
 
 
@@ -36,202 +38,259 @@ class HWT_Settings(bpy.types.PropertyGroup):
     opacity: IntProperty(name="Strength", default=50, min=0, max=100, subtype="PERCENTAGE",
                          description="How far each stroke moves the channel toward Value")
     show_mask_overlay: BoolProperty(name="Show Marked Faces", default=True,
-                                    description="In Edit Mode, tint the faces marked for UV0 straightening red")
+                                    description="In Edit Mode, tint faces marked for UV0 straightening "
+                                                "red")
     keep_backup: BoolProperty(name="Backup Original", default=True,
-                              description="Before the first save, copy the original .tif to <name>_original_backup.tif")
+                              description="Before the first save, copy the original .tif to "
+                                          "<name>_original_backup.tif (never overwritten)")
     uncompressed: BoolProperty(
         name="Uncompressed Bitmap", default=False,
-        description="Import the global shape as uncompressed 24-bit Color + 8-bit Alpha instead of DXT5. "
-                    "DXT5 compresses the color channels together, so displacement, choppiness and foam can "
-                    "bleed into each other slightly; uncompressed keeps them exact but is 4x the size. "
-                    "Applies on the next Export")
+        description="Export the global shape as uncompressed 24-bit color + 8-bit alpha instead of "
+                    "DXT5, so the channels don't bleed into each other. 4x the size")
 
     # ---- scene analysis
     interaction_collection: PointerProperty(
         name="Interacts With", type=bpy.types.Collection,
-        description="Geometry the water touches (terrain, rocks, banks). Empty = every visible mesh near the water")
+        description="Geometry the water is measured against (terrain, rocks, banks). Empty: every "
+                    "visible mesh near the water")
     probe_height: FloatProperty(name="Bank Probe Height", default=1.0, min=0.0, **DIST,
-                                description="Depth rays start this far above the water, so banks just above the "
-                                            "surface count as zero depth (keep below bridges and overhangs)")
+                                description="Depth rays start this far above the water, so banks just "
+                                            "above the surface count as zero depth. Keep it below "
+                                            "bridges and overhangs")
     vertical_weight: FloatProperty(name="Shoreline Focus", default=4.0, min=1.0, max=20.0,
-                                   description="How much more vertical distance counts than horizontal when "
-                                               "measuring distance to obstacles. Higher keeps foam and chop on "
-                                               "banks and rocks that break the surface, not over shallow beds")
+                                   description="How much more vertical distance counts than horizontal "
+                                               "when finding the nearest obstacle. Higher keeps foam "
+                                               "and chop on banks and rocks at the surface, not over "
+                                               "shallow beds")
     max_depth: FloatProperty(name="Max Depth", default=30.0, min=0.01, **DIST,
-                             description="Depth limit, also used where nothing is found below the water")
+                             description="Depth limit; also the depth wherever nothing is found below "
+                                         "the water")
 
     # ---- UV setup
     uv0_tile_size: FloatProperty(name="UV0 Tile Size", default=10.0, min=0.001, **DIST,
-                                 description="World size of one UV0 unit when straightening (or when the mesh has "
-                                             "no UV0). Bungie's Valhalla river uses about 9.8 m")
+                                 description="World size of one UV0 tile when straightening, or when "
+                                             "the mesh has no UV0")
     uv0_straighten: EnumProperty(name="Straighten UV0", default="AUTO", items=[
-        ("OFF", "Off", "Leave UV0 alone"),
-        ("AUTO", "Auto", "Marked faces if any are marked (Edit Mode), otherwise the whole mesh"),
-        ("MARKED", "Marked", "Only faces marked for straightening in Edit Mode"),
-        ("ALL", "All", "Every connected river-shaped part of the mesh"),
-    ], description="Lay UV0 out along the river: V follows the flow, U runs bank to bank, with as little "
-                   "stretching as possible. Parts that aren't river-shaped (lakes) are left as they were")
-    uv0_flow_axis: EnumProperty(name="Flow Along", default="U", items=[
-        ("U", "+U", "Water flows along +U, banks along V (how Bungie laid out the Valhalla river)"),
-        ("V", "+V", "Water flows along +V, banks along U"),
-    ])
+        ("OFF", "Off", "Leave UVs as-is"),
+        ("AUTO", "Auto", "Straighten UVs along the chosen flow direction"),
+        ("MARKED", "Marked", "Straighten UVs along the chosen flow direction"),
+        ("ALL", "All", "Straighten UVs along the chosen flow direction"),
+    ], description="Auto: marked faces if any are marked in Edit Mode, otherwise the whole mesh. "
+                   "Marked: only marked faces. All: every river-shaped part. Lake-shaped parts are left "
+                   "as they are")
+    uv0_flow_axis: EnumProperty(name="Flow Along", default="U", items=FLOW_AXIS_ITEMS)
+    uv0_flow_axis_h4: EnumProperty(name="Flow Along", default="V", items=FLOW_AXIS_ITEMS,
+                                   description="Halo 4 projects: the UV0 direction the water flows in. +Y "
+                                               "matches Bungie's rivers and the material's UV edge fades")
+    uv0_edge_fade: BoolProperty(name="Edge Fade UVs", default=False,
+                                description="Fit UV0 X to 0-1 from bank to bank (0.5 in the middle), so the "
+                                            "material's UV edge / refraction fade fades the water at the banks. "
+                                            "Set its edge_fade_start_u / edge_fade_end_u between 0 and 1 (e.g. "
+                                            "0.6 and 1.0). UV0 Tile Size then only sets the length along Y")
+    uv0_horizon: BoolProperty(name="Horizon Fade UVs", default=False,
+                              description="Lakes and oceans: replace UV0 with a top-down layout whose X is 0.5 "
+                                          "at the centre, so the material's UV edge fade fades the water out "
+                                          "toward the horizon along X (like Bungie's ca_gore water). It fades "
+                                          "fully at edge_fade_end_u x UV0 Tile Size / 2 from the centre")
+    uv0_horizon_center: EnumProperty(name="Centre", default="SELECTION", items=[
+        ("SELECTION", "Selection", "Centre of the selected water meshes"),
+        ("CURSOR", "3D Cursor", "The 3D cursor: put it in the middle of the play area"),
+    ], description="Where UV0 X is 0.5, the point the horizon fade is measured from")
     uv0_flip: BoolProperty(name="Reverse Flow", default=False,
-                           description="Flip the flow direction. Straightening lays UV0 out downstream by default "
-                                       "(from the higher end of the water surface to the lower, or toward lower "
-                                       "water nearby) and this lays it out the other way. With Straighten Off, "
-                                       "it means the existing UV0 flows toward -U/-V")
-    uv1_displacement: FloatProperty(name="Displacement (UV1 X)", default=317.76, min=0.0, soft_max=2000.0,
-                                    description="Wave displacement scale stored in UV1 X (JMS units). "
-                                                "Bungie's Valhalla water uses 317.76")
+                           description="Flip the flow direction. Straightening runs downstream by "
+                                       "default (toward the lower end of the water); with Straighten "
+                                       "Off, it means the existing UV0 flows toward -X/-Y")
+    uv1_displacement: FloatProperty(name="Displacement (UV1 X)", default=300.0, min=0.0, soft_max=2000.0,
+                                    description="Wave displacement scale written to UV1 X (JMS units)")
     uv1_reduce_shallow: BoolProperty(name="Calm Shallow Water", default=False,
-                                     description="Scale UV1 X down toward 0 where the water is shallow")
+                                     description="Fade UV1 X down to 0 where the water is shallow")
     uv1_shallow_depth: FloatProperty(name="Full Waves Depth", default=1.5, min=0.001, **DIST,
-                                     description="Depth at which UV1 X reaches its full value")
+                                     description="Depth at which UV1 X reaches the full Displacement")
     uv1_depth_scale: FloatProperty(name="Depth Scale (UV1 Y)", default=1.0, min=0.0, soft_max=10.0,
-                                   description="Multiplier on the measured depth written to UV1 Y. Higher = "
-                                               "water turns opaque closer to the bank (bankalpha: depth)")
-    uv2_mode: EnumProperty(name="UV2", default="COPY_UV0", items=[
-        ("COPY_UV0", "Copy UV0", "Fill UV2 with a copy of UV0"),
-        ("KEEP", "Keep", "Leave an existing UV2 alone (a new one is still filled from UV0)"),
-    ])
+                                   description="Multiplier on the measured depth written to UV1 Y. "
+                                               "Higher makes water turn opaque closer to the bank "
+                                               "(bankalpha: depth)")
     shape_uv_keep: BoolProperty(name="Keep Existing If Inside 0-1", default=True,
-                                description="Don't re-project global shape UVs that already fit in 0-1")
+                                description="Don't re-project global shape UVs that already fit inside "
+                                            "0-1")
     shape_uv_shared: BoolProperty(name="Shared Space for Selection", default=True,
-                                  description="Project all selected water meshes into one 0-1 space so they can "
-                                              "share a texture without overlapping")
+                                  description="Project all selected water meshes into one 0-1 space so "
+                                              "they can share one texture without overlapping")
     shape_uv_margin: FloatProperty(name="Margin", default=0.01, min=0.0, max=0.25, subtype="FACTOR",
-                                   description="Border kept empty around the global shape UVs")
+                                   description="Empty border kept around the global shape UVs")
+
+    # ---- Halo 4 wave intensity (vertex color red)
+    wi_strength: FloatProperty(name="Strength", default=1.0, min=0.0, max=1.0, subtype="FACTOR",
+                               description="Wave intensity in deep open water (red 0 = full waves, 1 = calm)")
+    wi_full_depth: FloatProperty(name="Full Depth", default=0.3, min=0.001, **DIST,
+                                 description="Depth at which the waves reach full intensity; shallower water "
+                                             "and banks are calmer")
+    wi_calm: FloatProperty(name="Obstacle Calm", default=0.5, min=0.0, max=1.0, subtype="FACTOR",
+                           description="How much the waves calm right next to rocks and banks")
+    wi_calm_width: FloatProperty(name="Calm Width", default=1.0, min=0.0, **DIST,
+                                 description="Distance from rocks and banks over which the waves recover")
+    wi_start: FloatProperty(name="Start Multiplier", default=0.0, min=0.0, max=1.0, subtype="FACTOR",
+                            description="Pushes the waves toward full intensity at the river's upstream "
+                                        "start, fading out over Start Length. Needs a flow direction "
+                                        "(Flow Influence above 0)")
+    wi_start_length: FloatProperty(name="Start Length", default=20.0, min=0.001, **DIST,
+                                   description="How far down the river the Start Multiplier reaches")
 
     # ---- generation
     resolution: EnumProperty(name="Width", default="512", items=prefs.width_items(SHAPE_SIZES))
     resolution_y: EnumProperty(name="Height", default="SAME", items=prefs.height_items(SHAPE_SIZES))
     analysis_budget: IntProperty(name="Analysis Samples", default=262144, min=4096, max=4194304,
-                                 description="Most texels measured against the scene; larger textures are "
-                                             "analysed at a lower resolution and upscaled")
+                                 description="Most texels measured against the scene. Larger textures "
+                                             "are measured at a lower resolution and upscaled")
     disp_strength: FloatProperty(name="Displacement Strength", default=1.0, min=0.0, max=1.0, subtype="FACTOR",
-                                 description="Red channel in open water")
+                                 description="Displacement (red) in open water")
     disp_full_depth: FloatProperty(name="Full Depth", default=1.5, min=0.001, **DIST,
-                                   description="Depth where displacement reaches full strength")
+                                   description="Depth at which displacement reaches full strength")
     disp_calm: FloatProperty(name="Calm Near Obstacles", default=0.5, min=0.0, max=1.0, subtype="FACTOR",
                              description="How much displacement drops right next to rocks and banks")
     calm_width: FloatProperty(name="Calm Width", default=1.0, min=0.0, **DIST,
-                              description="Distance from obstacles over which displacement recovers")
+                              description="Distance from rocks and banks over which displacement "
+                                          "recovers")
+    disp_start: FloatProperty(name="Start Multiplier", default=0.0, min=0.0, max=1.0, subtype="FACTOR",
+                              description="Pushes displacement toward full at the river's upstream "
+                                          "start, fading out over Start Length. Needs a flow direction "
+                                          "(Flow Influence above 0)")
+    disp_start_length: FloatProperty(name="Start Length", default=20.0, min=0.001, **DIST,
+                                     description="Distance down the river over which the displacement "
+                                                 "boost fades out")
     chop_base: FloatProperty(name="Choppiness Base", default=0.5, min=0.0, max=1.0, subtype="FACTOR",
-                             description="Green channel in open water")
+                             description="Choppiness (green) in open water")
     chop_boost: FloatProperty(name="Choppiness Boost", default=0.5, min=0.0, max=1.0, subtype="FACTOR",
-                              description="Extra choppiness added next to obstacles and where the flow hits them")
+                              description="Extra choppiness next to rocks and banks, and where the flow "
+                                          "runs into them")
+    chop_start: FloatProperty(name="Start Multiplier", default=0.0, min=0.0, max=1.0, subtype="FACTOR",
+                              description="Pushes choppiness toward full at the river's upstream start, "
+                                          "fading out over Start Length. Needs a flow direction (Flow "
+                                          "Influence above 0)")
+    chop_start_length: FloatProperty(name="Start Length", default=20.0, min=0.001, **DIST,
+                                     description="Distance down the river over which the choppiness "
+                                                 "boost fades out")
     foam_opacity: FloatProperty(name="Foam Opacity", default=1.0, min=0.0, max=1.0, subtype="FACTOR",
-                                description="Blue channel at its strongest")
+                                description="Foam (blue) at its strongest, next to rocks and banks")
     foam_strength: FloatProperty(name="Foam Strength", default=1.5, min=0.0, soft_max=4.0,
-                                 description="Multiplies the whole foam channel (clamped to white); "
-                                             "in-game foam reads weaker than in Blender, so above 1 is usual")
+                                 description="Multiplies the whole foam channel (clamped to white). "
+                                             "Foam reads weaker in game than in Blender, so above 1 is "
+                                             "usual")
     foam_width: FloatProperty(name="Foam Width", default=2.0, min=0.0, **DIST,
                               description="How far foam reaches out from rocks and banks")
     foam_bank_fade: FloatProperty(name="Bankalpha Influence Fade", default=0.0, min=0.0, max=1.0,
                                   subtype="FACTOR",
-                                  description="How much the foam fades out with the bankalpha (the opacity "
-                                              "toward the banks / shallows). 0 = no influence from bankalpha, "
-                                              "1 = full influence (foam x bankalpha)")
+                                  description="How much foam fades out along with the bank alpha. 0: "
+                                              "not at all, 1: foam is multiplied by the bank alpha")
     foam_breakup: FloatProperty(name="Foam Breakup", default=0.5, min=0.0, max=1.0, subtype="FACTOR",
-                                description="Break foam into patches with noise")
+                                description="Break the foam into patches with noise")
     foam_breakup_scale: FloatProperty(name="Breakup Size", default=4.0, min=0.01, **DIST,
                                       description="Size of the foam patches")
     foam_shallow: FloatProperty(name="Shallow Foam", default=0.3, min=0.0, max=1.0, subtype="FACTOR",
-                                description="Foam over very shallow water, even away from obstacles")
+                                description="Foam over very shallow water, even away from rocks and "
+                                            "banks")
     foam_shallow_depth: FloatProperty(name="Shallow Depth", default=0.3, min=0.0, **DIST,
-                                      description="Depth below which water counts as shallow for foam")
-    opacity_target: EnumProperty(name="Opacity In", default="SHAPE", items=[
-        ("SHAPE", "Global Shape Alpha", "Put the generated opacity in the global shape texture's alpha; the water "
-                                        "color texture's alpha is filled white"),
-        ("COLOR", "Water Color Alpha", "Put the generated opacity in the water color texture's alpha; the global "
-                                       "shape texture's alpha is filled white"),
-    ], description="Which texture's alpha channel receives the generated opacity")
+                                      description="Water shallower than this counts as shallow for "
+                                                  "Shallow foam")
+    opacity_target: EnumProperty(name="Bank Alpha In", default="TAG", items=[
+        ("TAG", "Use Tag Setting", "Follow the shader_water tag's bankalpha option: paint = water color alpha, "
+                                   "from_shape_texture_alpha = global shape alpha, depth or none = both alphas "
+                                   "filled white"),
+        ("SHAPE", "Global Shape Alpha", "Bank alpha goes in the global shape's alpha; the water color's alpha is "
+                                        "filled white"),
+        ("COLOR", "Water Color Alpha", "Bank alpha goes in the water color's alpha; the global shape's alpha is "
+                                       "filled white"),
+    ], description="Which texture's alpha receives the generated bank alpha")
     opacity_level: FloatProperty(name="Water Opacity", default=1.0, min=0.0, max=1.0, subtype="FACTOR",
-                                 description="Alpha channel in deep water")
+                                 description="Bank alpha in deep water")
     opacity_shore_fade: FloatProperty(name="Shore Fade", default=1.0, min=0.0, max=1.0, subtype="FACTOR",
-                                      description="How transparent the water gets at the bank (1 = clear)")
+                                      description="How transparent the water gets at the bank. 1: fully "
+                                                  "clear at the edge")
     opacity_full_depth: FloatProperty(name="Opaque Depth", default=2.0, min=0.001, **DIST,
-                                      description="Depth where the water reaches full opacity")
+                                      description="Depth at which the water reaches full bank alpha")
     flow_influence: FloatProperty(
         name="Flow Influence", default=1.0, min=0.0, max=1.0, subtype="FACTOR",
-        description="How much the river flow (from UV0) adds foam and chop on the upstream side of obstacles "
-                    "when generating the global shape. 0 = still water")
+        description="How much the river flow (from UV0) adds foam and chop where it runs into rocks and "
+                    "banks. 0: still water, and the start multipliers turn off")
     gen_r: BoolProperty(name="Displacement (Red)", default=True,
-                        description="Generate the red channel (wave displacement). Off: Generate leaves it as it is")
+                        description="Generate the displacement (red) channel. Off: Generate leaves it "
+                                    "unchanged")
     gen_g: BoolProperty(name="Choppiness (Green)", default=True,
-                        description="Generate the green channel (choppiness). Off: Generate leaves it as it is")
+                        description="Generate the choppiness (green) channel. Off: Generate leaves it "
+                                    "unchanged")
     gen_b: BoolProperty(name="Foam (Blue)", default=True,
-                        description="Generate the blue channel (foam). Off: Generate leaves it as it is")
-    gen_a: BoolProperty(name="Opacity (Alpha)", default=True,
-                        description="Generate opacity (the global shape alpha, or the water color alpha when "
-                                    "opacity goes there). Off: Generate leaves it as it is")
+                        description="Generate the foam (blue) channel. Off: Generate leaves it "
+                                    "unchanged")
+    gen_a: BoolProperty(name="Bank Alpha", default=True,
+                        description="Generate the bank alpha. Off: Generate leaves both textures' alpha "
+                                    "unchanged")
     preserve_strokes: BoolProperty(
         name="Preserve Painted Strokes", default=True,
-        description="Keep strokes painted by hand in the global shape (and in the water color alpha when "
-                    "opacity goes there): Generate lays them back over the newly generated texture. "
-                    "Off: Generate replaces everything and forgets the strokes")
+        description="Lay strokes painted by hand back over each newly generated texture. Off: Generate "
+                    "replaces everything and forgets the strokes")
     smooth_radius: IntProperty(name="Smoothing", default=2, min=0, max=32, subtype="PIXEL",
                                description="Blur the generated texture by this many texels")
-    noise_seed: IntProperty(name="Seed", default=0, min=0)
+    noise_seed: IntProperty(name="Seed", default=0, min=0, description="Seed for the foam breakup noise")
 
     # ---- physics volumes
     phys_flow: EnumProperty(name="Flow", default="AUTO", items=[
-        ("AUTO", "From UV0 Setup", "The flow direction the UV setup uses (Flow Along / Reverse Flow); "
-                                   "rivers made from curves always flow along +U"),
-        ("+U", "+U", "Water flows toward increasing UV0 U"),
-        ("-U", "-U", "Water flows toward decreasing UV0 U"),
-        ("+V", "+V", "Water flows toward increasing UV0 V"),
-        ("-V", "-V", "Water flows toward decreasing UV0 V"),
+        ("AUTO", "From UV0 Setup", "The UV setup's Flow Along / Reverse Flow; rivers made from curves always "
+                                   "flow along +X"),
+        ("+U", "+X", "Water flows toward increasing UV0 X"),
+        ("-U", "-X", "Water flows toward decreasing UV0 X"),
+        ("+V", "+Y", "Water flows toward increasing UV0 Y"),
+        ("-V", "-Y", "Water flows toward decreasing UV0 Y"),
     ])
     phys_current: BoolProperty(name="Unmarked Faces Flow", default=True,
-                               description="Water on faces without a Flow / Still mark pushes objects along the "
-                                           "flow (off: unmarked faces are still water, no current)")
+                               description="Unmarked faces get a current along the flow. Off: unmarked "
+                                           "faces are still water")
     phys_max_volumes: IntProperty(name="Max Volumes", default=16, min=1, soft_max=64,
-                                  description="Most volumes per water mesh. The fewest that fit the water are "
-                                              "used; if that's more than this, the closest-fitting merges are "
-                                              "forced. Overlapping volumes cost performance, so keep it low "
-                                              "(Bungie's Valhalla river uses 14)")
+                                  description="Most volumes per water mesh. The fewest that fit are "
+                                              "used, merging further if needed. Overlapping volumes "
+                                              "cost performance, so keep it low")
     phys_max_turn: FloatProperty(name="Max Turn per Volume", default=0.5235988, min=0.0349, max=1.5708,
                                  subtype="ANGLE",
-                                 description="How much the flow may turn within one volume (each volume pushes "
-                                             "in one direction). Higher: fewer volumes on bends")
+                                 description="How far the flow may turn inside one volume (each volume "
+                                             "pushes in one direction). Higher: fewer volumes on bends")
     phys_max_false: FloatProperty(name="Max Dry Land", default=0.1, min=0.0, max=1.0, subtype="FACTOR",
-                                  description="Share of a volume's footprint that may be land (or much lower "
-                                              "water) below its top, which the game would treat as underwater. "
-                                              "Higher: fewer, looser volumes")
+                                  description="Share of a volume's footprint that may be dry land or "
+                                              "much lower water, which the game would treat as "
+                                              "underwater. Higher: fewer, looser volumes")
     phys_velocity: FloatProperty(name="Flow Velocity", default=1.0, min=0.0, max=6.0, subtype="FACTOR",
-                                 description="Reach's flow velocity for every volume (Foundry's Water Volume "
-                                             "Flow Velocity). H3/ODST currents are unit vectors")
+                                 description="Reach: flow velocity of every volume (Foundry's Water "
+                                             "Volume Flow Velocity). Not used by H3/ODST")
     phys_slope_current: BoolProperty(name="Tilt Current Down Drops", default=True,
-                                     description="H3/ODST: where the water drops steeply along the flow, tilt "
-                                                 "the current down the slope (sets the current angle), as "
-                                                 "Bungie's volumes do on drops")
+                                     description="H3/ODST: tilt the current down the slope where the "
+                                                 "water drops steeply along the flow")
     phys_slope_min: FloatProperty(name="Drop Steeper Than", default=0.0872665, min=0.0, max=1.4, subtype="ANGLE",
-                                  description="Water sloping more than this along the flow counts as a drop")
+                                  description="Water sloping more than this along the flow counts as a "
+                                              "drop")
     phys_length: FloatProperty(name="Fixed Length", default=0.0, min=0.0, **DIST,
-                               description="0 = automatic: as few volumes as fit the water. Otherwise every "
-                                           "volume is about this long (still at most Max Volumes)")
+                               description="0: automatic, as few volumes as fit. Otherwise each volume "
+                                           "is about this long (still at most Max Volumes)")
     phys_bank: FloatProperty(name="Into Banks", default=2.0, min=0.0, **DIST,
-                             description="How far the sides reach past the water's edge, into the banks, so "
-                                         "the volume meets the terrain with no gap")
+                             description="How far volumes reach past the water's edge into the banks, "
+                                         "so they meet the terrain with no gap")
     phys_overlap: FloatProperty(name="Overlap", default=1.0, min=0.0, **DIST,
-                                description="Extra length at each end so neighbouring volumes overlap (bends "
-                                            "add more on their own)")
+                                description="Extra length at each end so neighbouring volumes overlap "
+                                            "(bends add more)")
     phys_max_gap: FloatProperty(name="Max Above Water", default=0.5, min=0.01, **DIST,
-                                description="A volume's top must stay convex, so over a drop it sits above the "
-                                            "lower water; where it would be higher than this, the volume is split")
+                                description="Over a drop, a volume's top (which must stay convex) sits "
+                                            "above the lower water; where it would be higher than this, "
+                                            "the volume is split")
     phys_top: FloatProperty(name="Above Surface", default=0.01, min=-1.0, soft_max=1.0, **DIST,
-                            description="Top of the volume above the water surface")
+                            description="Height of the volume's top above the water surface")
     phys_bed: FloatProperty(name="Below Terrain", default=1.0, min=0.0, **DIST,
-                            description="Bottom of the volume below the lowest terrain under it")
+                            description="How far the volume's bottom goes below the lowest terrain "
+                                        "under it")
     phys_depth: FloatProperty(name="Depth Without Terrain", default=10.0, min=0.01, **DIST,
-                              description="Where no terrain is found under a volume, its bottom is this far "
-                                          "below the water")
+                              description="Where no terrain is found under a volume, its bottom is this "
+                                          "far below the water")
     show_physics_marks: BoolProperty(name="Show Flow Marks", default=True,
-                                     description="In Edit Mode, tint faces marked as flowing (green), still "
-                                                 "(blue) or no physics (orange) for the physics volumes")
-    phys_wire: BoolProperty(name="Show as Wire", default=True,
-                            description="Display the volumes as wireframes so the water stays visible")
+                                     description="In Edit Mode, tint faces marked as flow (green), "
+                                                 "still (blue) or no physics (orange)")
+    phys_wire: BoolProperty(name="Show as Wire", default=False,
+                            description="Show the volumes as wireframes so the water stays visible")
 
 
 # ----------------------------------------------------------------------------
@@ -244,8 +303,8 @@ def _game(context):
 
 
 def _check(op, context):
-    if _game(context) not in water.WATER_GAMES:
-        op.report({"ERROR"}, "The water tool supports H3EK, ODSTEK and HREK")
+    if _game(context) not in water.ALL_GAMES:
+        op.report({"ERROR"}, "The water tool supports H3EK, ODSTEK, HREK and H4EK")
         return None
     if context.mode != "OBJECT":
         op.report({"ERROR"}, "Switch to Object Mode first")
@@ -257,11 +316,77 @@ def _check(op, context):
     return objs
 
 
+def draw_uv_settings(layout, context):
+    """The UV setup options, shown in Setup Water UVs' popup."""
+    s = context.scene.hwt
+    game = _game(context)
+    if water.vertex_game(game):
+        layout.label(text="Halo 4: UV0 only (wave intensity is a vertex color)")
+    elif game == "HREK":
+        layout.label(text="Reach: UV0 visual, UV1 global shape (0-1)")
+    else:
+        layout.label(text="UV0 visual · UV1 disp./depth · UV2 · UV3 shape")
+        col = layout.column(align=True)
+        col.prop(s, "uv1_displacement")
+        col.prop(s, "uv1_depth_scale")
+        col.prop(s, "uv1_reduce_shallow")
+        if s.uv1_reduce_shallow:
+            col.prop(s, "uv1_shallow_depth")
+        # depth measurement (UV1 Y); Reach doesn't store depth in its UVs
+        col = layout.column(align=True)
+        col.label(text="Depth measurement", icon="MOD_DISPLACE")
+        col.prop(s, "interaction_collection")
+        col.prop(s, "probe_height")
+        col.prop(s, "max_depth")
+    box = layout.box()
+    box.label(text="UV0: river flow", icon="FORCE_WIND")
+    horizon = water.vertex_game(game) and s.uv0_horizon
+    if water.vertex_game(game):
+        row = box.row(align=True)
+        row.prop(s, "uv0_horizon")
+        sub = row.row(align=True)
+        sub.active = s.uv0_horizon
+        sub.prop(s, "uv0_horizon_center", text="")
+    row = box.row()
+    row.active = not horizon
+    row.prop(s, "uv0_straighten", expand=True)
+    box.prop(s, "uv0_tile_size")
+    h4 = water.vertex_game(game)
+    row = box.row(align=True)
+    row.prop(s, "uv0_flow_axis_h4" if h4 else "uv0_flow_axis", expand=True)
+    box.prop(s, "uv0_flip")
+    if h4:
+        sub = box.row()
+        sub.active = s.uv0_flow_axis_h4 == "V" and s.uv0_straighten != "OFF" and not horizon
+        sub.prop(s, "uv0_edge_fade")
+    box.prop(s, "flow_influence", slider=True)
+    if s.uv0_straighten != "OFF":
+        box.label(text="Mark faces in Edit Mode to limit it", icon="INFO")
+    else:
+        box.label(text="Flow Along / Reverse describe the existing UV0", icon="INFO")
+    if water.vertex_game(game):
+        return
+    col = layout.column(align=True)
+    col.label(text="Global shape UVs (top-down 0-1)")
+    col.prop(s, "shape_uv_keep")
+    col.prop(s, "shape_uv_shared")
+    col.prop(s, "shape_uv_margin", slider=True)
+
+
 class HWT_OT_setup_uvs(bpy.types.Operator):
-    """Create and fill the UV maps the selected water meshes need (depth, displacement, global shape)"""
+    """Create and fill the UV maps the selected water meshes need: UV0 flow, depth and displacement (H3/ODST), and the global shape UVs"""
     bl_idname = "hwt.setup_uvs"
     bl_label = "Setup Water UVs"
     bl_options = {"REGISTER", "UNDO"}
+
+    def invoke(self, context, event):
+        if _check(self, context) is None:
+            return {"CANCELLED"}
+        return context.window_manager.invoke_props_dialog(self, width=340, title="Setup Water UVs",
+                                                          confirm_text="Setup UVs")
+
+    def draw(self, context):
+        draw_uv_settings(self.layout, context)
 
     def execute(self, context):
         objs = _check(self, context)
@@ -269,19 +394,24 @@ class HWT_OT_setup_uvs(bpy.types.Operator):
             return {"CANCELLED"}
         s = context.scene.hwt
         t0 = time.time()
-        inter = water.Interaction(context, s, objs)
+        # Reach and Halo 4 store no depth in their UVs, so they need no depth measurement
+        uv_depth = _game(context) not in ("HREK",) + water.VERTEX_GAMES
+        inter = water.Interaction(context, s, objs if uv_depth else [])
         notes = water.setup_uvs(context, s, _game(context), objs, inter)
         for n in notes:
             self.report({"INFO"}, n)
-        if inter.bvh is None and _game(context) != "HREK":
+        if inter.bvh is None and uv_depth:
             self.report({"WARNING"}, "No geometry found near the water: depth set to Max Depth everywhere")
-        self.report({"INFO"}, "Set up UVs on %d water mesh(es) using %d nearby object(s), %d tris (%.1fs)" % (
-            len(objs), inter.object_count, inter.tri_count, time.time() - t0))
+        if not uv_depth:
+            self.report({"INFO"}, "Set up UVs on %d water mesh(es) (%.1fs)" % (len(objs), time.time() - t0))
+        else:
+            self.report({"INFO"}, "Set up UVs on %d water mesh(es) using %d nearby object(s), %d tris (%.1fs)" % (
+                len(objs), inter.object_count, inter.tri_count, time.time() - t0))
         return {"FINISHED"}
 
 
 class HWT_OT_generate(bpy.types.Operator):
-    """Generate the global shape texture from the geometry the water touches (depth, banks, rocks, flow)"""
+    """Generate the global shape from the geometry around the water: depth, banks, rocks and flow"""
     bl_idname = "hwt.generate"
     bl_label = "Generate Global Shape"
 
@@ -294,6 +424,9 @@ class HWT_OT_generate(bpy.types.Operator):
     def execute(self, context):
         objs = _check(self, context)
         if objs is None:
+            return {"CANCELLED"}
+        if water.vertex_game(_game(context)):
+            self.report({"ERROR"}, "Halo 4 water has no global shape: use Generate Wave Intensity")
             return {"CANCELLED"}
         if not generated_channels(context.scene.hwt):
             self.report({"ERROR"}, "All channels are turned off: turn on at least one to generate")
@@ -321,19 +454,170 @@ class HWT_OT_generate(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class HWT_OT_generate_intensity(bpy.types.Operator):
+    """Write the wave intensity of the selected Halo 4 water into its vertex color red, from the depth, banks, rocks and flow around it"""
+    bl_idname = "hwt.generate_intensity"
+    bl_label = "Generate Wave Intensity"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        objs = _check(self, context)
+        if objs is None:
+            return {"CANCELLED"}
+        s = context.scene.hwt
+        t0 = time.time()
+        inter = water.Interaction(context, s, objs)
+        done, notes = water.generate_intensity(context, s, objs, inter)
+        for n in notes:
+            self.report({"WARNING"}, n)
+        if not done:
+            self.report({"ERROR"}, "Nothing generated")
+            return {"CANCELLED"}
+        if inter.bvh is None:
+            self.report({"WARNING"}, "No geometry found near the water: full waves everywhere")
+        self.report({"INFO"}, "Wave intensity for %s from %d object(s) in %.1fs" % (
+            ", ".join(done), inter.object_count, time.time() - t0))
+        return {"FINISHED"}
+
+
+def _brush_color_targets(context):
+    """Where Vertex Paint's brush color lives (unified settings or the brush), newest Blender first."""
+    ts = context.tool_settings
+    vp = getattr(ts, "vertex_paint", None)
+    out = []
+    for ups in (getattr(vp, "unified_paint_settings", None), getattr(ts, "unified_paint_settings", None)):
+        if ups is not None and getattr(ups, "use_unified_color", False):
+            out.append(ups)
+    brush = getattr(vp, "brush", None)
+    if brush is not None:
+        out.append(brush)
+    return out
+
+
+class HWT_OT_paint_intensity(bpy.types.Operator):
+    """Paint the wave intensity vertex color in Vertex Paint mode"""
+    bl_idname = "hwt.paint_intensity"
+    bl_label = "Paint Wave Intensity"
+    bl_options = {"REGISTER", "UNDO"}
+
+    color: EnumProperty(items=[("NONE", "Keep Brush Color", ""),
+                               ("CALM", "Calm", "Paint red: calm water (banks, still pools)"),
+                               ("WAVES", "Full Waves", "Paint black: full waves")],
+                        default="NONE", options={"SKIP_SAVE"})
+
+    @classmethod
+    def description(cls, context, props):
+        if props.color == "CALM":
+            return "Set the brush to red: calm water (banks, still pools)"
+        if props.color == "WAVES":
+            return "Set the brush to black: full waves"
+        return ("Paint the selected Halo 4 water's wave intensity in Vertex Paint mode: "
+                "red calms the water, black gives full waves")
+
+    @classmethod
+    def poll(cls, context):
+        return water.is_water_object(context.active_object)
+
+    def execute(self, context):
+        ob = context.active_object
+        _attr, notes = water.intensity_attribute(ob.data)
+        for n in notes:
+            self.report({"WARNING"}, n)
+        if context.mode != "PAINT_VERTEX":
+            if context.mode != "OBJECT":
+                bpy.ops.object.mode_set(mode="OBJECT")
+            ob.select_set(True)
+            bpy.ops.object.mode_set(mode="VERTEX_PAINT")
+            _show_intensity(context)
+        if self.color != "NONE":
+            rgb = (1.0, 0.0, 0.0) if self.color == "CALM" else (0.0, 0.0, 0.0)
+            ok = False
+            for target in _brush_color_targets(context):
+                try:
+                    target.color = rgb
+                    ok = True
+                    break
+                except Exception:  # noqa: BLE001
+                    continue
+            if not ok:
+                self.report({"WARNING"}, "Couldn't set the brush color: set it to %s yourself" % (
+                    "red" if self.color == "CALM" else "black"))
+        return {"FINISHED"}
+
+
+_saved_shading = {}   # 3D view area pointer -> (shading type, solid color type), restored by Done Painting
+
+
+def _view3d_spaces(context):
+    for window in context.window_manager.windows:
+        for area in window.screen.areas:
+            if area.type == "VIEW_3D":
+                yield area, area.spaces.active
+
+
+def _show_intensity(context):
+    """Solid shading coloured by the active color attribute, remembering each 3D view's shading."""
+    _saved_shading.clear()
+    for area, space in _view3d_spaces(context):
+        shading = space.shading
+        _saved_shading[area.as_pointer()] = (shading.type, shading.color_type)
+        try:
+            shading.type = "SOLID"
+            shading.color_type = "VERTEX"   # "Attribute" in the UI
+        except Exception:  # noqa: BLE001
+            pass
+        area.tag_redraw()
+
+
+def _restore_shading(context):
+    for area, space in _view3d_spaces(context):
+        saved = _saved_shading.get(area.as_pointer())
+        if saved is None:
+            continue
+        try:
+            space.shading.color_type = saved[1]
+            space.shading.type = saved[0]
+        except Exception:  # noqa: BLE001
+            pass
+        area.tag_redraw()
+    _saved_shading.clear()
+
+
+class HWT_OT_paint_intensity_done(bpy.types.Operator):
+    """Leave Vertex Paint and put the viewport shading back the way it was"""
+    bl_idname = "hwt.paint_intensity_done"
+    bl_label = "Done Painting"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        if context.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        _restore_shading(context)
+        return {"FINISHED"}
+
+
 def _safe_name(name):
     keep = "".join(c if c.isalnum() or c in "_-" else "_" for c in name.lower())
     return keep.strip("_") or "water"
 
 
 CHANNEL_NAMES = {"gen_r": "Displacement (Red)", "gen_g": "Choppiness (Green)", "gen_b": "Foam (Blue)",
-                 "gen_a": "Opacity (Alpha)"}
+                 "gen_a": "Bank Alpha"}
 
 
 def _channel_header(box, s, key, icon):
     row = box.row(align=True)
     row.prop(s, key, text="")
     row.label(text=CHANNEL_NAMES[key], icon=icon)
+
+
+def _channel_box(parent, s, key, icon, align=True):
+    """One channel's box (toggle + name), returning the column for its settings."""
+    box = parent.box()
+    _channel_header(box, s, key, icon)
+    col = box.column(align=align)
+    col.active = getattr(s, key)
+    return col
 
 
 def generated_channels(s):
@@ -359,8 +643,7 @@ def _stroke_targets(context):
 
 
 class HWT_OT_clear_strokes(bpy.types.Operator):
-    """Forget the record of hand-painted strokes on the selected water's textures, so the next Generate
-    replaces them (the painted pixels stay until then; undo brings the record back)"""
+    """Forget the record of hand-painted strokes on the selected water's textures, so the next Generate replaces them. The pixels stay until then"""
     bl_idname = "hwt.clear_strokes"
     bl_label = "Forget Painted Strokes"
 
@@ -500,8 +783,16 @@ class HWT_OT_straighten_mask(bpy.types.Operator):
         return {"FINISHED"}
 
 
+def _volume_source(context):
+    """The water surface an auto-generated physics volume (the active object) was made from, or None."""
+    from . import physics
+    ob = getattr(context, "object", None)
+    src = physics.volume_source(ob) if callable(getattr(ob, "get", None)) else None
+    return src if src is not None and src.name in context.view_layer.objects else None
+
+
 class HWT_OT_select_water(bpy.types.Operator):
-    """Select every water surface mesh in the scene"""
+    """Select the water surface the active physics volume was generated from, or every water surface in the scene"""
     bl_idname = "hwt.select_water"
     bl_label = "Select Water Surfaces"
     bl_options = {"REGISTER", "UNDO"}
@@ -510,7 +801,22 @@ class HWT_OT_select_water(bpy.types.Operator):
     def poll(cls, context):
         return context.mode == "OBJECT"
 
+    @classmethod
+    def description(cls, context, props):
+        if _volume_source(context) is not None:
+            return "Select the water surface this physics volume was generated from"
+        return "Select every water surface mesh in the scene"
+
     def execute(self, context):
+        src = _volume_source(context)
+        if src is not None:
+            for o in context.selected_objects:
+                o.select_set(False)
+            src.hide_set(False)
+            src.select_set(True)
+            context.view_layer.objects.active = src
+            self.report({"INFO"}, "Selected %s" % src.name)
+            return {"FINISHED"}
         found = [o for o in context.view_layer.objects if o.visible_get() and water.is_water_object(o)]
         if not found:
             self.report({"WARNING"}, "No water surfaces found")
@@ -532,7 +838,7 @@ def physics_axis(s):
     if s.phys_flow != "AUTO":
         return s.phys_flow
     axis = water.flow_axis(s)
-    return axis if axis != "NONE" else "+" + s.uv0_flow_axis   # still water still needs an along axis
+    return axis if axis != "NONE" else "+" + water.uv0_axis(s)   # still water still needs an along axis
 
 
 def _physics_sources(context):
@@ -541,17 +847,15 @@ def _physics_sources(context):
     out = []
     for o in context.selected_objects:
         get = getattr(o, "get", None)
-        src = get(physics.SOURCE_KEY) if callable(get) else None
-        if src:
-            o = bpy.data.objects.get(src)
+        if callable(get) and get(physics.SOURCE_KEY):
+            o = physics.volume_source(o)
         if water.is_water_object(o) and o not in out:
             out.append(o)
     return out
 
 
 class HWT_OT_physics_generate(bpy.types.Operator):
-    """Build water physics volumes for the selected water: convex boxes following the flow, reaching into
-the banks and below the terrain, each with its current set along the flow (replaces earlier ones)"""
+    """Build physics volumes for the selected water: boxes along the flow that push objects downstream. Replaces earlier ones"""
     bl_idname = "hwt.physics_generate"
     bl_label = "Generate Physics Volumes"
     bl_options = {"REGISTER", "UNDO"}
@@ -567,12 +871,20 @@ the banks and below the terrain, each with its current set along the flow (repla
             return False
         return context.mode == "OBJECT"
 
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self, width=340, title="Generate Physics Volumes",
+                                                          confirm_text="Generate")
+
+    def draw(self, context):
+        draw_physics_settings(self.layout, context.scene.hwt)
+
     def execute(self, context):
         from . import physics, river_ui
         s = context.scene.hwt
         total = 0
         for o in _physics_sources(context):
-            axis = "+U" if (o.get(river_ui.CURVE_KEY) and s.phys_flow == "AUTO") else physics_axis(s)
+            axis = (str(o.get(water.RIVER_AXIS_KEY, "+U")) if (o.get(river_ui.CURVE_KEY) and s.phys_flow == "AUTO")
+                    else physics_axis(s))
             n, notes = physics.build_volumes(context, o, s, axis=axis)
             total += n
             for msg in notes:
@@ -661,7 +973,7 @@ class HWT_OT_physics_remove(bpy.types.Operator):
 
     def execute(self, context):
         from . import physics
-        n = sum(physics.remove_volumes(o.name) for o in _physics_sources(context))
+        n = sum(physics.remove_volumes(o) for o in _physics_sources(context))
         self.report({"INFO"}, "Removed %d physics volume(s)" % n)
         return {"FINISHED"}
 
@@ -723,8 +1035,8 @@ def _tool_header(layout, context):
     p = prefs.get(context)
     if not p:
         layout.label(text=p.error, icon="ERROR")
-    elif p.game not in water.WATER_GAMES:
-        layout.label(text="Water textures are for H3EK, ODSTEK and HREK projects", icon="ERROR")
+    elif p.game not in water.ALL_GAMES:
+        layout.label(text="The water tool is for H3EK, ODSTEK, HREK and H4EK projects", icon="ERROR")
     return p
 
 
@@ -755,7 +1067,7 @@ class HWT_PT_main(_WaterPanel, bpy.types.Panel):
         seen = set()
         for o in objs[:6]:
             col = box.column(align=True)
-            if game in water.WATER_GAMES:
+            if game in water.ALL_GAMES:
                 ok, msg = water.check_layout(o, game)
                 col.label(text="%s  (%s)" % (o.name, msg), icon="CHECKMARK" if ok else "ERROR")
             else:
@@ -766,6 +1078,8 @@ class HWT_PT_main(_WaterPanel, bpy.types.Panel):
                     continue
                 seen.add(m.name)
                 col.label(text="   " + m.name, icon="MATERIAL")
+                if water.vertex_game(game):
+                    continue    # Halo 4 water has no generated textures
                 for kind, img in material_textures(context, m):
                     label = KIND_LABELS[kind]
                     if img is None:
@@ -815,102 +1129,66 @@ class _ObjectModeOnly:
 
 
 class HWT_PT_setup(_ObjectModeOnly, _WaterPanel, bpy.types.Panel):
-    bl_label = "1. UV Setup"
+    bl_label = "UV Setup"
     bl_parent_id = "HWT_PT_main"
 
     def draw(self, context):
-        layout = self.layout
-        s = context.scene.hwt
-        game = _game(context)
-        if game == "HREK":
-            layout.label(text="Reach: UV0 visual, UV1 global shape (0-1)")
-        else:
-            layout.label(text="UV0 visual · UV1 disp./depth · UV2 · UV3 shape")
-            col = layout.column(align=True)
-            col.prop(s, "uv1_displacement")
-            col.prop(s, "uv1_depth_scale")
-            col.prop(s, "uv1_reduce_shallow")
-            if s.uv1_reduce_shallow:
-                col.prop(s, "uv1_shallow_depth")
-            layout.prop(s, "uv2_mode")
-        box = layout.box()
-        box.label(text="UV0: river flow", icon="FORCE_WIND")
-        box.row().prop(s, "uv0_straighten", expand=True)
-        box.prop(s, "uv0_tile_size")
-        row = box.row(align=True)
-        row.prop(s, "uv0_flow_axis", expand=True)
-        box.prop(s, "uv0_flip")
-        box.prop(s, "flow_influence", slider=True)
-        if s.uv0_straighten != "OFF":
-            box.label(text="Mark faces in Edit Mode to limit it", icon="INFO")
-        else:
-            box.label(text="Flow Along / Reverse describe the existing UV0", icon="INFO")
-        col = layout.column(align=True)
-        col.label(text="Global shape UVs (top-down 0-1)")
-        col.prop(s, "shape_uv_keep")
-        col.prop(s, "shape_uv_shared")
-        col.prop(s, "shape_uv_margin", slider=True)
-        col = layout.column()
+        col = self.layout.column()
         col.scale_y = 1.3
         col.operator("hwt.setup_uvs", icon="UV")
 
 
 class HWT_PT_generate(_ObjectModeOnly, _WaterPanel, bpy.types.Panel):
-    bl_label = "2. Generate Global Shape"
+    bl_label = "Generate Global Shape"
     bl_parent_id = "HWT_PT_main"
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode != "EDIT_MESH" and not water.vertex_game(_game(context))
 
     def draw(self, context):
         layout = self.layout
         s = context.scene.hwt
 
-        box = layout.box()
-        _channel_header(box, s, "gen_r", "MOD_WAVE")
-        col = box.column(align=True)
-        col.active = s.gen_r
-        col.prop(s, "disp_strength", slider=True)
-        col.prop(s, "disp_full_depth")
-        col.prop(s, "disp_calm", slider=True)
-        col.prop(s, "calm_width")
+        # channels in two columns: displacement | choppiness, foam | opacity
+        top = layout.split(factor=0.5)
+        col = _channel_box(top, s, "gen_r", "MOD_WAVE")
+        col.prop(s, "disp_strength", text="Strength", slider=True)
+        col.prop(s, "disp_full_depth", text="Full Depth")
+        col.prop(s, "disp_calm", text="Obstacle Calm", slider=True)
+        col.prop(s, "calm_width", text="Calm Width")
+        col.separator()
+        col.prop(s, "disp_start", text="Start Multiplier", slider=True)
+        sub = col.column(align=True)
+        sub.active = s.disp_start > 0.0
+        sub.prop(s, "disp_start_length", text="Start Length")
 
-        box = layout.box()
-        _channel_header(box, s, "gen_g", "FORCE_TURBULENCE")
-        col = box.column(align=True)
-        col.active = s.gen_g
-        col.prop(s, "chop_base", slider=True)
-        col.prop(s, "chop_boost", slider=True)
+        col = _channel_box(top, s, "gen_g", "FORCE_TURBULENCE")
+        col.prop(s, "chop_base", text="Base", slider=True)
+        col.prop(s, "chop_boost", text="Boost", slider=True)
+        col.separator()
+        col.prop(s, "chop_start", text="Start Multiplier", slider=True)
+        sub = col.column(align=True)
+        sub.active = s.chop_start > 0.0
+        sub.prop(s, "chop_start_length", text="Start Length")
 
-        box = layout.box()
-        _channel_header(box, s, "gen_b", "MATFLUID")
-        col = box.column(align=True)
-        col.active = s.gen_b
-        col.prop(s, "foam_opacity", slider=True)
-        col.prop(s, "foam_strength")
-        col.prop(s, "foam_width")
-        col.prop(s, "foam_breakup", slider=True)
-        col.prop(s, "foam_breakup_scale")
-        col.prop(s, "foam_shallow", slider=True)
-        col.prop(s, "foam_shallow_depth")
-        col.prop(s, "foam_bank_fade", slider=True)
+        bottom = layout.split(factor=0.5)
+        col = _channel_box(bottom, s, "gen_b", "MATFLUID")
+        col.prop(s, "foam_opacity", text="Opacity", slider=True)
+        col.prop(s, "foam_strength", text="Strength")
+        col.prop(s, "foam_width", text="Width")
+        col.prop(s, "foam_breakup", text="Breakup", slider=True)
+        col.prop(s, "foam_breakup_scale", text="Breakup Size")
+        col.prop(s, "foam_shallow", text="Shallow", slider=True)
+        col.prop(s, "foam_shallow_depth", text="Shallow Depth")
+        col.prop(s, "foam_bank_fade", text="Bank Fade", slider=True)
 
-        box = layout.box()
-        _channel_header(box, s, "gen_a", "MOD_OPACITY")
-        box = box.column()
-        box.active = s.gen_a
-        box.prop(s, "opacity_target", text="")
-        hint = box.column(align=True)
-        hint.scale_y = 0.7
-        if s.opacity_target == "COLOR":
-            hint.label(text="Global shape alpha will be filled white", icon="INFO")
-        elif _game(context) == "HREK":
-            hint.label(text="Used when the shader's bankalpha is", icon="INFO")
-            hint.label(text="   from_shape_texture_alpha")
-        else:
-            hint.label(text="H3/ODST shaders don't read this channel;", icon="INFO")
-            hint.label(text="   bank opacity comes from UV1 depth")
-        col = box.column(align=True)
-        col.prop(s, "opacity_level", slider=True)
-        col.prop(s, "opacity_shore_fade", slider=True)
-        col.prop(s, "opacity_full_depth")
+        col = _channel_box(bottom, s, "gen_a", "MOD_OPACITY", align=False)
+        col.prop(s, "opacity_target", text="")
+        sub = col.column(align=True)
+        sub.prop(s, "opacity_level", text="Opacity", slider=True)
+        sub.prop(s, "opacity_shore_fade", text="Shore Fade", slider=True)
+        sub.prop(s, "opacity_full_depth", text="Opaque Depth")
 
         missing_warning(layout, context, "WATER")
         row = layout.row(align=True)
@@ -924,6 +1202,34 @@ class HWT_PT_generate(_ObjectModeOnly, _WaterPanel, bpy.types.Panel):
         col.operator("hwt.generate", icon="SHADERFX")
         if not generated_channels(s):
             layout.label(text="Turn on at least one channel", icon="ERROR")
+
+
+class HWT_PT_intensity(_ObjectModeOnly, _WaterPanel, bpy.types.Panel):
+    bl_label = "Generate Wave Intensity"
+    bl_parent_id = "HWT_PT_main"
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode != "EDIT_MESH" and water.vertex_game(_game(context))
+
+    def draw(self, context):
+        layout = self.layout
+        s = context.scene.hwt
+        box = layout.box()
+        box.label(text="Wave Intensity (vertex color red)", icon="MOD_WAVE")
+        col = box.column(align=True)
+        col.prop(s, "wi_strength", slider=True)
+        col.prop(s, "wi_full_depth")
+        col.prop(s, "wi_calm", slider=True)
+        col.prop(s, "wi_calm_width")
+        col.separator()
+        col.prop(s, "wi_start", slider=True)
+        sub = col.column(align=True)
+        sub.active = s.wi_start > 0.0
+        sub.prop(s, "wi_start_length")
+        col = layout.column()
+        col.scale_y = 1.3
+        col.operator("hwt.generate_intensity", icon="SHADERFX")
 
 
 class HWT_PT_scene(_WaterPanel, bpy.types.Panel):
@@ -946,6 +1252,25 @@ class HWT_PT_scene(_WaterPanel, bpy.types.Panel):
         layout.prop(s, "smooth_radius")
         layout.prop(s, "analysis_budget")
         layout.prop(s, "noise_seed")
+
+
+class HWT_PT_intensity_scene(_WaterPanel, bpy.types.Panel):
+    bl_label = "Scene"
+    bl_parent_id = "HWT_PT_intensity"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context):
+        layout = self.layout
+        s = context.scene.hwt
+        layout.prop(s, "interaction_collection")
+        conv = prefs.scene_convention(context)
+        col = layout.column(align=True)
+        col.label(text="Units: %s" % conv["label"], icon="EMPTY_ARROWS")
+        if conv["source"] != "Foundry":
+            col.label(text="   Foundry not found: assuming Blender Scale", icon="ERROR")
+        layout.prop(s, "probe_height")
+        layout.prop(s, "max_depth")
+        layout.prop(s, "vertical_weight")
 
 
 def _helpers():
@@ -1026,8 +1351,8 @@ def _set_file_name(self, value):
 
 IMAGE_NAME_PROP = StringProperty(
     name="File Name", get=_get_file_name, set=_set_file_name,
-    description="The texture's file name (without .tif). Changing it renames the file on disk; "
-                "Tool will import it as a bitmap with the new name on the next export")
+    description="The texture's file name, without .tif. Changing it renames the file on disk; the next "
+                "Export imports it under the new name")
 
 
 # --- operators ----------------------------------------------------------------
@@ -1083,12 +1408,33 @@ def draw_color_paint(layout, s):
     hint.label(text="X swap colours · S sample texture colour", icon="INFO")
 
 
+def draw_intensity_paint(layout, context):
+    """Halo 4: paint the wave intensity with Blender's Vertex Paint."""
+    if context.mode != "PAINT_VERTEX":
+        col = layout.column()
+        col.scale_y = 1.5
+        col.operator("hwt.paint_intensity", icon="VPAINT_HLT")
+        return
+    box = layout.box()
+    box.label(text="Painting wave intensity (red)", icon="BRUSH_DATA")
+    row = box.row(align=True)
+    for color, label, icon in (("CALM", "Calm (Red)", "MOD_SMOOTH"),
+                               ("WAVES", "Full Waves (Black)", "MOD_WAVE")):
+        op = row.operator("hwt.paint_intensity", text=label, icon=icon)
+        if op is not None:
+            op.color = color
+    layout.operator("hwt.paint_intensity_done", icon="CHECKMARK")
+
+
 class HWT_PT_paint(_ObjectModeOnly, _WaterPanel, bpy.types.Panel):
-    bl_label = "3. Paint"
+    bl_label = "Paint"
     bl_parent_id = "HWT_PT_main"
 
     def draw(self, context):
         layout = self.layout
+        if water.vertex_game(_game(context)):
+            draw_intensity_paint(layout, context)
+            return
         if session.modal_running and session.paint_mode not in {"WATER", "COLOR"}:
             layout.label(text="Blend painting is running (Esc first)", icon="INFO")
             return
@@ -1097,16 +1443,13 @@ class HWT_PT_paint(_ObjectModeOnly, _WaterPanel, bpy.types.Panel):
                 missing_warning(layout, context, mode)
             row = layout.row(align=True)
             row.scale_y = 1.5
-            for mode, label, icon in (("WATER", "Global Shape", "MOD_OCEAN"), ("COLOR", "Water Color", "COLOR")):
+            for mode, label, icon in (("WATER", "Paint Global Shape", "MOD_OCEAN"),
+                                      ("COLOR", "Paint Water Color", "COLOR")):
                 sub = row.row(align=True)
                 sub.active = texture_ready(context, mode)
                 op = sub.operator("hbp.paint", text=label, icon=icon)
                 if op is not None:
                     op.mode = mode
-            hint = layout.column(align=True)
-            hint.scale_y = 0.7
-            hint.label(text="Pick what to paint; its brush settings", icon="INFO")
-            hint.label(text="   show here while painting")
             return
 
         mode = session.paint_mode
@@ -1187,8 +1530,12 @@ def _short_dir(path, keep=38):
 
 
 class HWT_PT_export(_ObjectModeOnly, _WaterPanel, bpy.types.Panel):
-    bl_label = "4. Export & Paths"
+    bl_label = "Export & Paths"
     bl_parent_id = "HWT_PT_main"
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode != "EDIT_MESH" and not water.vertex_game(_game(context))
 
     def draw(self, context):
         layout = self.layout
@@ -1204,55 +1551,47 @@ class HWT_PT_export(_ObjectModeOnly, _WaterPanel, bpy.types.Panel):
             row.alert = True
             row.label(text="No bitmaps folder next to the .blend", icon="ERROR")
             row.operator("hbp.pick_bitmaps", text="Choose...", icon="FILE_FOLDER")
-        for kind, img, mat in texs:
-            t = session.targets.get(img.name)
-            box = layout.box()
-            col = box.column(align=True)
-            row = col.row(align=True)
-            row.label(text="%s  (%s)%s" % (KIND_LABELS[kind], mat, "  modified" if t and t.unsaved else ""),
-                      icon="MOD_OCEAN" if kind == "WATER" else "COLOR")
-            sub = row.row(align=True)
-            sub.enabled = bool(t and t.unsaved) and not session.modal_running
-            op = sub.operator("hbp.revert", text="", icon="FILE_REFRESH")
-            if op is not None:
-                op.image = img.name
-            sub = row.row(align=True)
-            sub.enabled = not session.modal_running
-            op = sub.operator("hbp.copy_texture", text="", icon="DUPLICATE")
-            if op is not None:
-                op.image, op.material, op.kind = img.name, mat, kind
-            row = col.row(align=True)
-            row.enabled = not session.modal_running
-            row.prop(img, "hwt_file_name", text="")
-            path = session.image_abspath(img)
-            row = col.row(align=True)
-            row.label(text=_short_dir(path) or "(not saved yet)", icon="FILE_FOLDER")
-            if folder and path and not prefs.inside(path, folder):
-                hint = col.row()
-                hint.scale_y = 0.7
-                hint.label(text="Export saves a copy in bitmaps/water", icon="INFO")
-        if session.texture_message:
-            layout.label(text=session.texture_message, icon="INFO")
-
-        col = layout.column(align=True)
-        col.scale_y = 1.2
+        # one group per texture kind, side by side: Export above its Revert
+        groups = layout.split(factor=0.5)
         for kind in ("WATER", "COLOR"):
             unsaved = session.unsaved_targets(kind)
+            col = groups.column(align=True)
             row = col.row(align=True)
+            row.scale_y = 1.2
             row.alert = bool(unsaved)
             op = row.operator("hbp.export", icon="EXPORT", text="Export %s%s" % (
-                KIND_LABELS[kind], " (%d modified)" % len(unsaved) if unsaved else ""))
+                KIND_LABELS[kind], " (%d)" % len(unsaved) if unsaved else ""))
             if op is not None:
                 op.mode = kind
-        row = layout.row(align=True)
-        for kind in ("WATER", "COLOR"):
-            op = row.operator("hbp.revert", text="Revert %s" % KIND_LABELS[kind], icon="FILE_REFRESH")
+            op = col.operator("hbp.revert", text="Revert %s" % KIND_LABELS[kind], icon="FILE_REFRESH")
             if op is not None:
                 op.mode = kind
 
         if toolrun.status:
             layout.label(text=toolrun.status, icon="ERROR" if toolrun.status_error else
                          ("SORTTIME" if toolrun.busy() else "CHECKMARK"))
+
+
+def _draw_texture_name(layout, img, mat, kind, folder):
+    """A water texture's name, file name and folder, with Create Copy."""
+    t = session.targets.get(img.name)
+    col = layout.box().column(align=True)
+    row = col.row(align=True)
+    row.label(text="%s%s" % (mat, "  (modified)" if t and t.unsaved else ""), icon="MATERIAL")
+    sub = row.row(align=True)
+    sub.enabled = not session.modal_running
+    op = sub.operator("hbp.copy_texture", text="", icon="DUPLICATE")
+    if op is not None:
+        op.image, op.material, op.kind = img.name, mat, kind
+    row = col.row(align=True)
+    row.enabled = not session.modal_running
+    row.prop(img, "hwt_file_name", text="")
+    path = session.image_abspath(img)
+    col.label(text=_short_dir(path) or "(not saved yet)", icon="FILE_FOLDER")
+    if folder and path and not prefs.inside(path, folder):
+        hint = col.row()
+        hint.scale_y = 0.7
+        hint.label(text="Export saves a copy in bitmaps/water", icon="INFO")
 
 
 class HWT_PT_texture_settings(_WaterPanel, bpy.types.Panel):
@@ -1263,13 +1602,20 @@ class HWT_PT_texture_settings(_WaterPanel, bpy.types.Panel):
     def draw(self, context):
         layout = self.layout
         s, c = context.scene.hwt, context.scene.hwc
-        for label, st in (("Global Shape", s), ("Water Color", c)):
+        texs = scene_textures(context)
+        folder = prefs.export_folder(context, "WATER")
+        for kind, st in (("WATER", s), ("COLOR", c)):
             box = layout.box()
-            box.label(text=label)
+            box.label(text=KIND_LABELS[kind], icon="MOD_OCEAN" if kind == "WATER" else "COLOR")
+            for k, img, mat in texs:
+                if k == kind:
+                    _draw_texture_name(box, img, mat, kind, folder)
             prefs.draw_size(box, st, text="New Texture")
             box.prop(st, "keep_backup")
             if st is s:
                 box.prop(s, "uncompressed")
+        if session.texture_message:
+            layout.label(text=session.texture_message, icon="INFO")
 
 
 class HWT_PT_quick(bpy.types.Panel):
@@ -1337,7 +1683,7 @@ class HWT_PT_physics_marks(_WaterPanel, bpy.types.Panel):
 
 
 class HWT_PT_physics(_ObjectModeOnly, _WaterPanel, bpy.types.Panel):
-    bl_label = "5. Physics Volumes"
+    bl_label = "Physics Volumes"
     bl_parent_id = "HWT_PT_main"
     bl_options = {"DEFAULT_CLOSED"}
 
@@ -1348,9 +1694,9 @@ class HWT_PT_physics(_ObjectModeOnly, _WaterPanel, bpy.types.Panel):
         srcs = _physics_sources(context)
         if not srcs:
             layout.label(text="Select a water surface (or one of its volumes)", icon="INFO")
+        scan = physics.all_volumes() if srcs else ([], {})     # one pass over the file's objects
         for o in srcs[:4]:
-            n = sum(1 for v in getattr(bpy.data, "objects", ())
-                    if callable(getattr(v, "get", None)) and v.get(physics.SOURCE_KEY) == o.name)
+            n = len(physics.volumes_of(o, scan))
             layout.label(text="%s: %s" % (o.name, ("%d volume(s)" % n) if n else "no volumes yet"),
                          icon="MOD_FLUIDSIM")
         blocked = [o for o in srcs if physics.blocks_generation(o)]
@@ -1365,19 +1711,19 @@ class HWT_PT_physics(_ObjectModeOnly, _WaterPanel, bpy.types.Panel):
                 box.label(text="Water Type is Both or Physics on: %s" % ", ".join(o.name for o in blocked[:3]))
             body = layout.column()
             body.enabled = False
-        draw_physics_settings(body, s)
         row = body.row(align=True)
         row.scale_y = 1.3
         row.operator("hwt.physics_generate", icon="MOD_FLUIDSIM")
         row.operator("hwt.physics_remove", text="", icon="TRASH")
 
 
-operator_classes = (HWT_OT_clear_strokes, HWT_OT_physics_generate, HWT_OT_physics_mark, HWT_OT_physics_remove, HWT_OT_setup_uvs, HWT_OT_generate, HWT_OT_create_shape, HWT_OT_straighten_mask,
+operator_classes = (HWT_OT_generate_intensity, HWT_OT_paint_intensity, HWT_OT_paint_intensity_done, HWT_OT_clear_strokes, HWT_OT_physics_generate, HWT_OT_physics_mark, HWT_OT_physics_remove, HWT_OT_setup_uvs, HWT_OT_generate, HWT_OT_create_shape, HWT_OT_straighten_mask,
                     HWT_OT_select_water, HWT_OT_paint_switch)
 # The water generator's sections.  They aren't registered as sidebar panels: Foundry's Object tab
 # draws them for Water mesh objects (foundry_panel.draw_section).  Only the right-click brush
 # popover is a real panel.
-embedded_panels = (HWT_PT_main, HWT_PT_mask, HWT_PT_setup, HWT_PT_generate, HWT_PT_scene, HWT_PT_paint,
+embedded_panels = (HWT_PT_main, HWT_PT_mask, HWT_PT_setup, HWT_PT_generate, HWT_PT_scene, HWT_PT_intensity,
+                   HWT_PT_intensity_scene, HWT_PT_paint,
                    HWT_PT_brush, HWT_PT_blur, HWT_PT_smear, HWT_PT_stroke, HWT_PT_export, HWT_PT_texture_settings,
                    HWT_PT_physics, HWT_PT_physics_marks)
 panel_classes = (HWT_PT_quick,)

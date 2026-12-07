@@ -228,8 +228,8 @@ class HBP_NewTerrainSettings(bpy.types.PropertyGroup):
         name="Shader Folder", subtype="DIR_PATH",
         description="Tags folder the .shader_terrain is written to (empty: this asset's shaders folder)")
     write_tag: BoolProperty(name="Write Shader Tag", default=True,
-                            description="Have Foundry write the .shader_terrain tag now (imports any TIFFs "
-                                        "that don't have bitmap tags yet with Tool)")
+                            description="Write the .shader_terrain tag when the material is created "
+                                        "(TIFFs without bitmap tags are imported with Tool first)")
     blend_resolution: EnumProperty(name="Blend Map Width", items=RESOLUTIONS, default="1024")
     blend_resolution_y: EnumProperty(name="Blend Map Height", items=prefs.height_items(SIZES), default="SAME")
     blend_path_mode: EnumProperty(name="Blend Map Path", items=[
@@ -561,7 +561,7 @@ def _copy_nwo(a, b):
 # ----------------------------------------------------------------------------
 
 class HBP_OT_terrain_from_tag(bpy.types.Operator):
-    """Pick a .shader_terrain tag; Foundry imports it as a material and it goes on the active object"""
+    """Import a .shader_terrain tag as a material and put it on the active object"""
     bl_idname = "hbp.terrain_from_tag"
     bl_label = "Use Shader Terrain Tag"
     bl_options = {"REGISTER", "UNDO"}
@@ -623,8 +623,7 @@ class HBP_OT_terrain_from_tag(bpy.types.Operator):
 
 
 class HBP_OT_terrain_new_shader(bpy.types.Operator):
-    """Make a new terrain material and .shader_terrain: pick textures for material_0-3, set the terrain
-options, and a blend map is created and wired for you"""
+    """Open the form for a new terrain material and .shader_terrain tag: textures, terrain options and a blend map"""
     bl_idname = "hbp.terrain_new_shader"
     bl_label = "New Terrain Shader"
 
@@ -712,7 +711,7 @@ class HBP_OT_terrain_pick_texture(bpy.types.Operator):
 
 
 class HBP_OT_terrain_clear_texture(bpy.types.Operator):
-    """Clear this texture"""
+    """Remove this texture from the form"""
     bl_idname = "hbp.terrain_clear_texture"
     bl_label = "Clear"
     bl_options = {"INTERNAL"}
@@ -725,7 +724,7 @@ class HBP_OT_terrain_clear_texture(bpy.types.Operator):
 
 
 class HBP_OT_terrain_create(bpy.types.Operator):
-    """Create the terrain material, its blend map and (optionally) its .shader_terrain tag"""
+    """Create the terrain material and its blend map, and write its .shader_terrain tag if Write Shader Tag is on"""
     bl_idname = "hbp.terrain_create"
     bl_label = "Create Terrain Material"
     bl_options = {"REGISTER", "UNDO"}
