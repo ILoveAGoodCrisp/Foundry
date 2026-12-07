@@ -2,7 +2,7 @@
 from concurrent.futures import CancelledError
 from contextlib import contextmanager
 from pathlib import Path
-from shutil import copyfile
+from shutil import copyfile, copytree
 from tempfile import TemporaryDirectory
 from time import monotonic
 
@@ -11,7 +11,7 @@ from .. import scenario_build_logs
 
 
 @contextmanager
-def working_directory(project, root, prefix):
+def working_directory(project, root, prefix, *, private_shaders=False):
     from _winapi import CreateJunction
 
     with TemporaryDirectory(prefix=prefix, dir=project) as temporary:
@@ -19,11 +19,26 @@ def working_directory(project, root, prefix):
         links = []
         try:
             for folder in ('tags', 'bin', 'MCC', 'maps', 'bink', 'fmod'):
+                if folder == 'tags' and private_shaders:
+                    continue
                 source = root if folder == 'tags' else project / folder
                 if source.is_dir():
                     link = working / folder
                     CreateJunction(str(source), str(link))
                     links.append(link)
+            if private_shaders:
+                tags = working / 'tags'
+                tags.mkdir()
+                for source in root.iterdir():
+                    target = tags / source.name
+                    if source.is_dir():
+                        if source.name.casefold() == 'shaders':
+                            copytree(source, target)
+                        else:
+                            CreateJunction(str(source), str(target))
+                            links.append(target)
+                    elif source.is_file():
+                        copyfile(source, target)
             for filename in ('project.root', 'steam_appid.txt'):
                 source = project / filename
                 if source.is_file():
@@ -38,7 +53,7 @@ def working_directory(project, root, prefix):
 
 
 @contextmanager
-def open_scenario(executable, working, scenario, cancelled, *, multiplayer=False):
+def open_scenario(executable, working, scenario, cancelled, *, multiplayer=False, memory_patches=()):
     init = remote_farm.init_text('reach', scenario)
     if multiplayer:
         init = 'game_multiplayer sandbox\n' + init
@@ -46,7 +61,7 @@ def open_scenario(executable, working, scenario, cancelled, *, multiplayer=False
         (working / filename).write_text(init, encoding='ascii')
     if cancelled.is_set():
         raise CancelledError('The TagTest job was cancelled.')
-    patches = game_runtime_patches.background_patch_records(executable, 'reach', 'tag_test')
+    patches = [*game_runtime_patches.background_patch_records(executable, 'reach', 'tag_test'), *memory_patches]
     session = reach_remote.launch([str(executable)], working, game='reach', start_hidden=True, close_with_parent=True,
                                   memory_patches=patches)
     try:
