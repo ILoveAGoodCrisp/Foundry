@@ -5,7 +5,6 @@ from pathlib import Path
 import bpy
 
 from ... import utils
-from ...auto_bsp import AutoBSPAssigner
 from ...coordinate_system import CoordinateSystem, placement_matrix
 from ...exceptions import ExportCancelled
 from ...game_instance import unique_game_instance_name
@@ -34,7 +33,6 @@ def gather_markers(context):
 
     with utils.DepsgraphRead():
         depsgraph = context.evaluated_depsgraph_get()
-        assigner = AutoBSPAssigner(context, settings, True, collection_map, depsgraph=depsgraph)
         for inst in depsgraph.object_instances:
             original = (inst.instance_object if inst.is_instance else inst.object).original
             nwo = original.nwo
@@ -54,14 +52,6 @@ def gather_markers(context):
             collection = collection_map.get(parent.nwo.export_collection)
             region = collection.region if collection and collection.region else nwo.region_name
             world = inst.matrix_world.copy()
-            if assigner.enabled:
-                proxy = utils.ExportObject()
-                proxy.ob, proxy.name, proxy.type, proxy.nwo = original, original.name, original.type, nwo
-                proxy.matrix_world = world
-                proxy.collection_region = collection.region if collection else ''
-                region = assigner.region_for_object(proxy)
-                if region is None:
-                    continue
             region = region if region in regions else default_region
 
             matrix = placement_matrix(world, convention.to_world_scale, convention.to_halo_rotation, marker=True)
