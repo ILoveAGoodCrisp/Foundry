@@ -19,6 +19,8 @@ def reach_socket(target, port):
         names.append(key + '.rgb')
     if key in {'Primary Color', 'Secondary Color', 'Tertiary Color', 'Quaternary Color'}:
         names.append(key.split()[0].lower() + '_change_color')
+    elif key.endswith('_change_color'):
+        names.append(key.split('_')[0].title() + ' Color')
     for aliases in PARAMETER_ALIASES:
         if key in aliases:
             names.extend(aliases)
@@ -225,10 +227,36 @@ def transfer_options(mapping, builder):
             builder.diagnostics.append(Diagnostic('native_option', f'{port.name}: {value} -> {choice}'))
 
 
+def _lighting_controls(inputs, model):
+    """Read active H3 controls without treating unused sockets as authored tag rows."""
+    from ...tags.reach_lighting import LIGHTING_PARAMETERS
+
+    controls = {}
+    for key in LIGHTING_PARAMETERS:
+        source_key = key
+        if model == 'car_paint' and key not in {'env_roughness_scale', 'fresnel_curve_steepness'}:
+            source_key += '1' if key == 'environment_map_specular_contribution' else '0'
+        port = inputs.port(source_key)
+        if port is None or port.is_linked:
+            continue
+        if key != 'env_roughness_scale' and inputs.preferred and port.identifier not in inputs.preferred:
+            continue
+        controls[key] = list(port.default_value) if port.type == 'RGBA' else port.default_value
+    return controls
+
+
+def remember_lighting_controls(source):
+    """Distinguish subsequent Blender edits from defaults supplied by the H3 preview."""
+    import json
+    inputs = Inputs(source, category='material_model')
+    source['foundry_h3_lighting_controls'] = json.dumps(_lighting_controls(inputs, inputs.get('material_model', '')))
+
+
 def transfer_lighting(source, target, builder):
+    import json
+    from ...tags.reach_lighting import apply_upgraded_lighting, upgrade_lighting
     from .common import signal
-    # Duplicate sockets belong to different lighting models. Use the active
-    # H3 implementation for every occurrence of each corresponding Reach input.
+
     inputs = Inputs(source, category='material_model')
     model = inputs.get('material_model', '')
     if model == 'glass':
@@ -236,6 +264,8 @@ def transfer_lighting(source, target, builder):
     if model == 'car_paint':
         for key in ('specular_tint', 'fresnel_color', 'use_material_texture'):
             set_value(builder, target, key, inputs.get(key + '0'))
+    # Keep links for animated parameters, including duplicate sockets belonging
+    # to different implementations of the material model.
     for old, new in (
             ('diffuse_coefficient', 'diffuse_contribution'),
             ('specular_coefficient', 'specular_coefficient'),
@@ -247,17 +277,39 @@ def transfer_lighting(source, target, builder):
             source_key += '1' if old == 'environment_map_specular_contribution' else '0'
         if port := inputs.port(source_key):
             set_value(builder, target, new, signal(port))
-    roughness = inputs.get('roughness0' if model == 'car_paint' else 'roughness', .5)
-    if model in {'two_lobe_phong', 'single_lobe_phong', 'two_lobe_phong_tint_map'}:
-        power = inputs.get(('normal_specular_power', 'specular_power'), 32.)
-        if isinstance(power, (int, float)):
-            roughness = (2. / (max(0., power) + 2.)) ** .5
-        for old, new in (('normal_specular_tint', 'normal_specular_color'),
-                         ('glancing_specular_tint', 'glancing_specular_color')):
-            if port := inputs.port(old):
-                set_value(builder, target, new, signal(port))
-    for key in ('point_light_roughness', 'wide_roughness', 'wide_specular_roughness'):
-        set_value(builder, target, key, roughness)
+
+    destination = target.inputs.get('material_model')
+    if (name(source) not in {'foundry_h3.shader', 'foundry_h3odst.shader'} or destination is None
+            or destination.default_value not in {'diffuse_only', 'two_lobe_phong', 'cook_torrance', 'organism'}):
+        # Other families have their own parameter layouts and upgrade versions.
+        roughness = inputs.get('roughness0' if model == 'car_paint' else 'roughness', .5)
+        if model in {'two_lobe_phong', 'single_lobe_phong', 'two_lobe_phong_tint_map'}:
+            power = inputs.get(('normal_specular_power', 'specular_power'), 32.)
+            if isinstance(power, (int, float)):
+                roughness = (2. / (max(0., power) + 2.)) ** .5
+            for old, new in (('normal_specular_tint', 'normal_specular_color'),
+                             ('glancing_specular_tint', 'glancing_specular_color')):
+                if port := inputs.port(old):
+                    set_value(builder, target, new, signal(port))
+        for key in ('point_light_roughness', 'wide_roughness', 'wide_specular_roughness'):
+            set_value(builder, target, key, roughness)
+        return
+
+    values = json.loads(source.get('foundry_h3_lighting', '{}'))
+    original = json.loads(source.get('foundry_h3_lighting_controls', '{}')) if 'foundry_h3_lighting' in source else {}
+    controls = _lighting_controls(inputs, model)
+    for key, value in controls.items():
+        if value != original.get(key) or model in {'single_lobe_phong', 'car_paint'}:
+            values[key] = value
+            if key == 'fresnel_curve_steepness':
+                values.pop('legacy_exponent', None)
+    if model == 'single_lobe_phong':
+        # A single lobe uses the same tint and roughness at either angle.
+        if 'specular_tint' in values:
+            values['normal_specular_tint'] = values['glancing_specular_tint'] = values['specular_tint']
+        values.pop('normal_specular_power', None)
+        values.pop('glancing_specular_power', None)
+    apply_upgraded_lighting(target, upgrade_lighting(values, destination.default_value))
 
 
 def read(material, source, *, source_game='reach'):
@@ -442,6 +494,19 @@ def write(plan, builder):
             set('environment_map.rgb', reflection.outputs['Color'])
         set('env_tint_color', d.reflection_color)
         set('environment_map_specular_contribution', d.reflection_intensity)
+    if plan.target_game == 'reach' and not glass:
+        # These are already Reach units. Mark fresh semantic and fallback graphs
+        # for the same versioned angle writer used by native H3 conversions.
+        from ...tags.reach_lighting import apply_upgraded_lighting
+        apply_upgraded_lighting(target, dict(
+            normal_color=d.specular_color, glancing_color=d.glancing_specular_color,
+            exponent=5., roughness=roughness, analytical_roughness=roughness,
+            glancing_roughness=roughness,
+            analytical_specular_contribution=target.inputs['point_specular_contribution'].default_value,
+            area_specular_contribution=target.inputs['wide_specular_contribution'].default_value,
+            environment_map_specular_contribution=0. if d.reflection is None else d.reflection_intensity,
+            specular_coefficient=1., normal_specular_power=power, glancing_specular_power=power,
+        ))
     if d.emission is not None:
         bind(builder, target, 'self_illum_map.rgb', d.emission, 1., color=True, usage='Self-Illum Map')
         set('self_illum_color', WHITE)

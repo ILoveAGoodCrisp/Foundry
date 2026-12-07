@@ -1,21 +1,34 @@
 """Recover a static, editable surface when a full shader translation fails."""
 from importlib import import_module
+import re
 
 from ... import utils
 from ..material_bitmap_mapping import _uv_transform
 from ..shader_nodes import connected_nodes, constant_input
 from . import finish_conversion
-from .common import WHITE, mul
+from .common import WHITE, mul, channel
 from .graph import GraphBuilder
-from .model import GAME_PROFILES, ConversionResult, Diagnostic, MaterialDescription, Status
+from .model import GAME_PROFILES, ConversionResult, Diagnostic, MaterialDescription, Status, expression
 
 
 _BASE = ('base_map', 'color_map', 'base_color', 'diffuse_map', 'alpha_blend_map',
-         'base_map_m_0', 'r_color', 'albedo', 'color', 'detail_map')
-_NORMAL = ('bump_map', 'normal_map', 'normal', 'bump_map_m_0', 'r_normal')
+         'base_map_m_0', 'r_color', 'albedo', 'color', 'layer_color', 'detail_map')
+_NORMAL = ('bump_map', 'normal_map', 'normal', 'bump_map_m_0', 'r_normal', 'layer_normal')
 _EMISSION = ('self_illum_map', 'selfillum_map', 'selfillum_mod_map', 'emission_color')
 _ALPHA = ('alpha_test_map', 'alpha', 'opacity_map', 'alpha_blend_map')
-_MAP_NAMES = set(_BASE + _NORMAL + _EMISSION + _ALPHA)
+_MASK = ('specular_mask_texture', 'specular_mask_mult_texture', 'specular_map')
+_MAP_NAMES = set(_BASE + _NORMAL + _EMISSION + _ALPHA + _MASK)
+
+
+def _map_role(name):
+    # Compiled material groups use both layer0_coMap and layer_0_normal_map.
+    # Prefer the lowest authored layer when the destination has a single slot.
+    key = name.casefold().removesuffix('.rgb').replace(' ', '_')
+    layer = re.fullmatch(r'layer_?(\d+)_(co_?map|color_map|diffuse_map|base_map|normal_map|bump_map|nm_?map)', key)
+    if layer:
+        role = 'layer_normal' if layer[2] in {'normal_map', 'bump_map', 'nmmap', 'nm_map'} else 'layer_color'
+        return role, int(layer[1])
+    return key, 0
 
 
 def _image(nodes):
@@ -42,15 +55,17 @@ def _surface_inputs(tree):
     textures = {}
     colors = {}
     controls = {}
+    layers = {}
     for node in connected_nodes(tree):
         if not any(port.type == 'SHADER' for port in node.outputs):
             continue
         for port in node.inputs:
-            key = port.name.casefold().removesuffix('.rgb').replace(' ', '_')
-            if key == 'alpha_test_map.a':
-                key = 'alpha_test_map'
+            key, layer = _map_role(port.name)
+            if key.removesuffix('.a') in _MASK + ('alpha_test_map',):
+                key = key.removesuffix('.a')
             if key in {'alpha_test', 'alpha_tested', 'blend_mode', 'self_illumination',
-                       'emission_strength', 'material_is_two_sided', 'two_sided'}:
+                       'emission_strength', 'material_is_two_sided', 'two_sided', 'specular_mask',
+                       'material_model', 'specular_coefficient', 'normal_specular_power'}:
                 controls.setdefault(key, constant_input(port))
             if port.type == 'RGBA' and key not in colors:
                 value = constant_input(port)
@@ -58,17 +73,21 @@ def _surface_inputs(tree):
                     colors[key] = (value, value, value, 1.)
                 elif value is not None:
                     colors[key] = tuple(value)
-            if key in textures or key not in _MAP_NAMES or not port.is_linked:
+            if layer >= layers.get(key, float('inf')) or key not in _MAP_NAMES or not port.is_linked:
                 continue
             image = _image(link.from_node for link in port.links)
             if image is not None:
                 textures[key] = image
+                layers[key] = layer
         if node.type == 'GROUP' and node.node_tree and node.node_tree.get('foundry_source_compiled'):
             for sample in node.node_tree.nodes:
-                key = sample.get('foundry_material_parameter', '').casefold()
+                key, layer = _map_role(sample.get('foundry_material_parameter', ''))
                 if (sample.type == 'TEX_IMAGE' and key in _MAP_NAMES
-                        and not sample.get('foundry_preview_only') and _image([sample])):
-                    textures.setdefault(key, sample)
+                        and not sample.get('foundry_preview_only') and not sample.get('foundry_source_alpha')
+                        and _image([sample])):
+                    if layer < layers.get(key, float('inf')):
+                        textures[key] = sample
+                        layers[key] = layer
     if not textures:
         # A custom shader may use arbitrary socket names.
         image = _image(connected_nodes(tree))
@@ -80,7 +99,15 @@ def _surface_inputs(tree):
 def _sample(builder, source, diagnostics):
     """Sample the bitmap independently of unsupported runtime coordinate nodes."""
     node = builder.tree.nodes.new('ShaderNodeTexImage')
-    node.image = source.image
+    node.image = source.image.get('foundry_bitmap_export_source') or source.image
+    space = source.get('foundry_source_color_space_id')
+    if space:
+        # Compiled previews perform gamma decoding within their shader group.
+        from ...bitmap_color_space import bitmap_color_space_id, set_bitmap_color_space
+        if bitmap_color_space_id(node.image) != space:
+            node.image = node.image.copy()
+            builder.images.append(node.image)
+            set_bitmap_color_space(node.image, space)
     node.extension = source.extension
     node.interpolation = source.interpolation
     try:
@@ -104,6 +131,9 @@ def build_fallback(material, source_game, target_game, project, reason, *, layou
                               family='surface', strategy='static_fallback')
     result.diagnostics.append(Diagnostic('simplified_surface', f'Used a simplified surface. {reason}'))
     textures, colors, controls = _surface_inputs(tree) if had_nodes else ({}, {}, {})
+    if 'layer_color' in textures or 'layer_normal' in textures:
+        result.diagnostics.append(Diagnostic('surface_layer',
+            'Used the first available colour and normal layers. Mesh-dependent blending is omitted.'))
     base = next((textures[key] for key in _BASE if key in textures), None)
     normal = next((textures[key] for key in _NORMAL if key in textures), None)
     emission = next((textures[key] for key in _EMISSION if key in textures), None)
@@ -138,6 +168,31 @@ def build_fallback(material, source_game, target_game, project, reason, *, layou
             sample = _sample(builder, base, result.diagnostics)
             description.base_color = mul(sample.outputs['Color'], tint)
             description.opacity = sample.outputs['Alpha']
+        # Keep independent lighting inputs even if a different branch forced
+        # the surface fallback. In particular, diffuse alpha often masks metal.
+        mask_mode = controls.get('specular_mask')
+        if mask_mode == 'specular_mask_from_diffuse':
+            description.specular_mask = description.opacity
+        elif mask_mode in {'specular_mask_from_texture', 'specular_mask_mult_diffuse',
+                           'specular_mask_from_color_texture'}:
+            key = 'specular_mask_mult_texture' if mask_mode == 'specular_mask_mult_diffuse' else 'specular_mask_texture'
+            if key in textures:
+                mask = _sample(builder, textures[key], result.diagnostics)
+                description.specular_mask = (channel(mask.outputs['Color']) if mask_mode == 'specular_mask_from_color_texture'
+                                             else mask.outputs['Alpha'])
+                if mask_mode == 'specular_mask_mult_diffuse':
+                    description.specular_mask = expression('MULTIPLY', description.opacity, description.specular_mask)
+        elif source_game in {'halo4', 'halo2a'} and 'specular_map' in textures:
+            mask = _sample(builder, textures['specular_map'], result.diagnostics)
+            description.specular_mask = channel(mask.outputs['Color'])
+        if controls.get('material_model') == 'diffuse_only':
+            description.specular_intensity = 0.
+        elif isinstance(controls.get('specular_coefficient'), (float, int)):
+            description.specular_intensity = controls['specular_coefficient']
+        if isinstance(controls.get('normal_specular_power'), (float, int)):
+            description.specular_power = controls['normal_specular_power']
+        description.specular_color = colors.get('normal_specular_tint', colors.get('specular_tint', WHITE))
+        description.glancing_specular_color = colors.get('glancing_specular_tint', description.specular_color)
         if alpha is not None and alpha != base:
             description.opacity = _sample(builder, alpha, result.diagnostics).outputs['Alpha']
         if normal is not None:

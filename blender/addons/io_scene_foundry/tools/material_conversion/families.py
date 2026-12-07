@@ -1,5 +1,4 @@
 """Declared family policies and explicit approximations; never guess from sockets alone."""
-from collections import Counter
 from dataclasses import dataclass
 from .model import Diagnostic, MaterialDescription, UnsupportedMaterial, expression as expr
 from .common import (Inputs, WHITE, BLACK, NORMAL, PREFIXES, name, mul, channel, mix,
@@ -73,6 +72,9 @@ def direct(source, source_game, target_game, builder, *, project=None):
             root = getattr(project, 'tags_directory', None)
             if root and not find_shader_tag(root, source_shader(target.node_tree)):
                 raise UnsupportedMaterial('The destination kit has no matching material_shader tag')
+            native = source.get('foundry_transferred_parameters') or source.get('foundry_native_parameters')
+            if native:
+                target['foundry_transferred_parameters'] = native
             if 'foundry_material_blend_mode' in source:
                 target['foundry_material_blend_mode'] = source['foundry_material_blend_mode']
         return target
@@ -81,14 +83,8 @@ def direct(source, source_game, target_game, builder, *, project=None):
     if source_game in MODERN and target_game in MODERN:
         suffix = name(source).split('.', 1)[-1]
         target = new_group(builder, target_game, PREFIXES[target_game] + suffix)
-        identical = Counter((s.name, s.type) for s in source.inputs) == Counter((s.name, s.type) for s in target.inputs)
-        if identical and {source_game, target_game} <= {'halo3', 'halo3odst'}:
-            notes = set()
-            Mapping(builder.tree, source, target, notes, builder.baker).matching_inputs()
-            if notes:
-                raise UnsupportedMaterial('; '.join(notes))
-            return target
-        if family(source) in {'water', 'terrain', 'decal', 'skin', 'hologram', 'foliage'}:
+        siblings = {source_game, target_game} == {'halo3', 'halo3odst'}
+        if siblings or family(source) in {'water', 'terrain', 'decal', 'skin', 'hologram', 'foliage'}:
             from .graph import put
             from ...rendering.material_shader_library import parameter_key
             notes = set()
@@ -111,6 +107,19 @@ def direct(source, source_game, target_game, builder, *, project=None):
                 if socket.type == 'MENU' and not socket.default_value:
                     continue  # The source resource has no control for this option.
                 destination = next((s for s in target.inputs if key(s) == key(socket)), None)
+                if siblings and destination is None:
+                    from .modern import reach_socket
+                    destination = reach_socket(target, socket)
+                    if socket.name == 'misc' and destination is None:
+                        target['foundry_h3_misc'] = socket.default_value
+                        continue
+                    # Some groups expose only one channel of a shared sampler.
+                    # The linked sibling carries the same image and transform.
+                    if destination is None and socket.name.endswith(('.rgb', '.a')):
+                        base, channel = socket.name.rsplit('.', 1)
+                        other = source.inputs.get(base + ('.a' if channel == 'rgb' else '.rgb'))
+                        if other is not None and reach_socket(target, other) is not None and (other.is_linked or not socket.is_linked):
+                            continue
                 if destination is not None:
                     from .common import signal
                     put(builder.tree, destination, signal(socket))
@@ -132,6 +141,23 @@ def direct(source, source_game, target_game, builder, *, project=None):
                     builder.tree.nodes.remove(target)
                     return None
                 notes.add(socket.name)
+            if siblings:
+                # A source may expose only alpha while the destination writes
+                # the bitmap from its RGB socket (or vice versa).
+                from .common import signal
+                for port in target.inputs:
+                    if port.is_linked or not port.name.endswith(('.rgb', '.a')):
+                        continue
+                    base, channel = port.name.rsplit('.', 1)
+                    other = source.inputs.get(base + ('.a' if channel == 'rgb' else '.rgb')) or source.inputs.get(base)
+                    if other is None or not other.is_linked:
+                        continue
+                    sample = signal(other)
+                    if getattr(sample, 'node', None) and sample.node.type == 'TEX_IMAGE':
+                        builder.tree.links.new(sample.node.outputs['Color' if channel == 'rgb' else 'Alpha'], port)
+                if source.get('h3_dependent_textures'):
+                    target['h3_dependent_textures'] = source['h3_dependent_textures']
+                return target
             builder.strategy = 'native_family'
             builder.diagnostics.append(Diagnostic('native_family',
                 f'{family(source).title()} keeps the destination native family and shared controls; game-specific lighting and runtime behaviour use destination defaults'))

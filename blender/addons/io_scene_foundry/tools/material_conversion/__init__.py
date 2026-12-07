@@ -18,7 +18,8 @@ ERROR_KEY = 'foundry_material_conversion_error'
 def reset_conversion_metadata(material, source=None):
     """Keep reports and native settings in sync when replacing an entire graph."""
     for key in (REPORT_KEY, ERROR_KEY, 'foundry_material_source_game', 'foundry_material_target_game',
-                'foundry_material_source_shader_path', 'foundry_material_conversion_notes', 'foundry_h3_render_settings'):
+                'foundry_material_source_shader_path', 'foundry_material_conversion_notes', 'foundry_h3_render_settings',
+                'foundry_source_physics_material'):
         if source is not None and key in source:
             material[key] = source[key]
         elif key in material:
