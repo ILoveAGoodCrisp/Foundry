@@ -4,7 +4,6 @@ from pathlib import Path
 import time
 import bpy
 from ..tags.prefab import ScenarioStructureBspMetadataTag
-from ..auto_bsp import AutoBSPAssigner
 from .. import utils
 
 class BlamPrefab:
@@ -56,18 +55,9 @@ def gather_prefabs(context):
         return nwo.marker_type == '_connected_geometry_marker_type_game_instance' and nwo.marker_game_instance_tag_name.lower().endswith(".prefab")
     
     collection_map = utils.create_parent_mapping(context)
-    scene_settings = utils.get_scene_props()
-    export_settings = utils.get_export_props()
     proxies = {}
     with utils.DepsgraphRead():
         depsgraph = context.evaluated_depsgraph_get()
-        auto_bsp_assigner = AutoBSPAssigner(
-            context,
-            scene_settings,
-            export_settings.export_structure,
-            collection_map,
-            depsgraph=depsgraph,
-        )
 
         for inst in depsgraph.object_instances:
             obj = inst.object
@@ -100,11 +90,6 @@ def gather_prefabs(context):
                 region = collection.region
             else:
                 region = nwo.region_name
-
-            if auto_bsp_assigner.uses_auto_assignment(proxy):
-                region = auto_bsp_assigner.region_for_object(proxy)
-                if region is None:
-                    continue
 
             proxies[proxy] = region
 
