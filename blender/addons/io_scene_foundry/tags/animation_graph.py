@@ -3,10 +3,12 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
+from functools import partial
 from math import degrees, radians
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast
 
+from .. import utils
 from ..animation_events import HALO1_FRAME_EVENT_SLOTS, canonical_frame_event
 from .animation_compression import export_animation_compression, import_animation_compression
 from .backend import RelativeTagPath, TagDocument, TagPathInput, TagReference
@@ -200,6 +202,21 @@ class AnimationBlendScreen:
     up_pitch_per_frame: float
     down_pitch_frame_count: int
     up_pitch_frame_count: int
+
+
+def _animation_source_graph_path(name: str, *, game: str) -> str:
+    """Resolve a clip name to the comparable form of its authored graph path."""
+    if game != 'halo1':
+        parsed = utils.AnimationName(name, game=game, warn_invalid=False)
+        if parsed.valid:
+            tokens = [parsed.mode, parsed.weapon_class, parsed.weapon_type,
+                      parsed.set, parsed.state]
+            if parsed.direction:
+                tokens.extend((parsed.direction, parsed.region))
+            if parsed.destination_state:
+                tokens.extend(('2', parsed.destination_mode, parsed.destination_state))
+            return normalized_animation_graph_path(':'.join(tokens))
+    return normalized_animation_graph_path(name)
 
 
 class AnimationGraphTag(BlenderTag, TagDocument):
@@ -461,7 +478,8 @@ class AnimationGraphTag(BlenderTag, TagDocument):
         return name_to_paths
 
     def animation_renames(self) -> list[tuple[str, str]]:
-        return renames_from_paths(self.animation_state_paths())
+        source_path = partial(_animation_source_graph_path, game=self.game)
+        return renames_from_paths(self.animation_state_paths(), canonical_source_path=source_path)
 
     def generate_renames(
             self, contains: str = '', convert_names=False,
@@ -472,10 +490,12 @@ class AnimationGraphTag(BlenderTag, TagDocument):
             for animation in self.scene_nwo.animations
         }
         paths = self.animation_state_paths()
-        renames = renames_from_paths(paths)
+        source_path = partial(_animation_source_graph_path, game=self.game)
+        renames = renames_from_paths(paths, canonical_source_path=source_path)
         rename_pairs = set(renames)
         prefix_size = 3 if self.game in {'halo2', 'halo3', 'halo3odst'} else 4
-        copies = copies_from_paths(paths, prefix_size=prefix_size) if self.game != 'halo1' else []
+        copies = (copies_from_paths(paths, prefix_size=prefix_size, canonical_source_path=source_path)
+                  if self.game != 'halo1' else [])
         covered_renames: set[tuple[str, str]] = set()
         existing_copies = {
             (animation_name_key(item.source_name), animation_name_key(item.name))
@@ -516,14 +536,18 @@ class AnimationGraphTag(BlenderTag, TagDocument):
 
         # Copies are established before reconciling either existing or new
         # renames, so re-importing also removes aliases now supplied by a copy.
+        rename_game = (target_game or self.game) if convert_names else self.game
         covered_by_source: dict[str, set[str]] = {}
         for source_name, rename in covered_renames:
             source = (convert_animation_name_for_project(
                 source_name, self.game, target_game) if convert_names else source_name)
             destination = (convert_animation_name_for_project(
                 rename, self.game, target_game) if convert_names else rename)
-            covered_by_source.setdefault(animation_name_key(source), set()).add(
-                animation_name_key(destination))
+            destination_key = animation_name_key(destination)
+            covered = covered_by_source.setdefault(animation_name_key(source), set())
+            covered.add(destination_key)
+            if destination_key and ':' not in destination_key and rename_game in REACH_PLUS_GAMES:
+                covered.add(f'any:{destination_key}')
         existing_by_source: dict[str, set[str]] = {}
         for source_name in paths:
             source = (convert_animation_name_for_project(
@@ -534,7 +558,10 @@ class AnimationGraphTag(BlenderTag, TagDocument):
             animation = blender_animations.get(source_key)
             if animation is None or source_key in existing_by_source:
                 continue
-            seen = {source_key, animation_name_key(normalized_animation_graph_path(source))}
+            canonical = animation_name_key(_animation_source_graph_path(source, game=rename_game))
+            seen = {source_key, canonical, animation_name_key(normalized_animation_graph_path(source))}
+            if canonical and ':' not in canonical and rename_game in REACH_PLUS_GAMES:
+                seen.add(f'any:{canonical}')
             covered = covered_by_source.get(source_key, set())
             remove_indices = []
             for index, entry in enumerate(animation.animation_renames):
@@ -567,9 +594,22 @@ class AnimationGraphTag(BlenderTag, TagDocument):
             existing = existing_by_source[source_key]
             converted_rename = converted_rename.replace(' ', ':')
             key = animation_name_key(converted_rename)
-            if not key or key in existing:
+            if not key:
                 continue
-            animation.animation_renames.add().name = converted_rename.replace(':', ' ')
+            old_key = None
+            if ':' not in key and rename_game in REACH_PLUS_GAMES:
+                # Keep a graph prefix so Tool can resolve a root state.
+                old_key, key = key, f'any:{key}'
+                converted_rename = f'any:{converted_rename}'
+            if key in existing:
+                continue
+            item = None
+            if old_key in existing:
+                item = next((entry for entry in animation.animation_renames
+                             if animation_name_key(entry.name) == old_key), None)
+            if item is None:
+                item = animation.animation_renames.add()
+            item.name = converted_rename.replace(':', ' ')
             existing.add(key)
             applied += 1
             print(f'renamed "{converted_source}" ==> "{converted_rename}"')
@@ -2096,8 +2136,10 @@ class AnimationGraphTag(BlenderTag, TagDocument):
             self.tag_has_changes = True
 
     def update_vehicle_suspension(
-            self, updates: dict[str, VehicleSuspensionUpdate]) -> None:
-        updates = {name.replace(' ', ':'): update for name, update in updates.items()}
+            self, updates: dict[str, VehicleSuspensionUpdate]) -> set[str]:
+        """Apply sampled depths and return the names missing from the suspension table."""
+        updates = {animation_name_key(name): update for name, update in updates.items()}
+        matched = set()
         if self.game == 'halo1':
             # CE suspension entries reference local animations rather than labels.
             # Their mass-point indices are authored in physics and must be preserved.
@@ -2111,20 +2153,24 @@ class AnimationGraphTag(BlenderTag, TagDocument):
                         raise ValueError(
                             f'{self.path}: suspension animation index {index} is '
                             f'outside the {len(names)} local animations')
-                    update = updates.get(names[index].replace(' ', ':'))
+                    name = animation_name_key(names[index])
+                    update = updates.get(name)
                     if update is None:
                         continue
+                    # CE adds signed offsets to the vehicle's physics ground depth.
                     self.required_field(element, 'full extension ground depth').set(
-                        update.extension_depth)
+                        -update.extension_depth)
                     self.required_field(element, 'full compression ground depth').set(
-                        update.compression_depth)
+                        -update.compression_depth)
+                    matched.add(name)
                     self.tag_has_changes = True
-            return
+            return updates.keys() - matched
         content = self.required_field(self.tag.root(), 'content').as_struct()
         if content is None:
             raise TypeError(f'{self.path}: content is not a structure')
         for element in self.block(content, 'vehicle suspension'):
-            update = updates.get(str(self.value(element, 'label')).replace(' ', ':'))
+            name = animation_name_key(str(self.value(element, 'label')))
+            update = updates.get(name)
             if update is None:
                 continue
             self.required_field(element, 'marker name').set(update.marker_name)
@@ -2139,7 +2185,9 @@ class AnimationGraphTag(BlenderTag, TagDocument):
                     update.destroyed_extension_depth)
                 self.required_field(element, 'destroyed full compression ground_depth').set(
                     update.destroyed_compression_depth)
+            matched.add(name)
             self.tag_has_changes = True
+        return updates.keys() - matched
 
     def copy_skeleton_from(self, source: AnimationGraphTag) -> None:
         """Replace this graph's skeleton with another graph's compatible block."""

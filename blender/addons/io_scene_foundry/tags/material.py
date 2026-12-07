@@ -2,6 +2,7 @@
 
 from enum import Enum, IntEnum
 import os
+import json
 from pathlib import Path
 from typing import cast
 from mathutils import Vector
@@ -67,6 +68,31 @@ class MaterialParameter:
             case 4:
                 self.default = convert_argb(element.SelectField("color").Data)
             
+def _color_function(element):
+    for function in element.SelectField('function parameters').Elements:
+        if function.struct.field('type').value == 'color':
+            return function.SelectField('function').Value.data_field
+    return None
+
+
+def _native_parameters(elements):
+    """Keep fields that the shared H4/H2A node interface cannot represent."""
+    from .metadata import argb_components
+    result = {}
+    for element in elements:
+        row = element.struct
+        name = parameter_key(row.field('parameter name').value)
+        kind = row.field('parameter type').value
+        if kind == 'bitmap':
+            result[name] = dict(flags=row.field('bitmap flags').value, filter=row.field('bitmap filter mode').value)
+        elif kind == 'color':
+            field = _color_function(element)
+            data = field.value if field is not None else b''
+            if len(data) == 32 and data[:3] == bytes((1, 0x24, 2)):
+                result[name] = dict(argb=argb_components(row.field('color').value), curve=data.hex())
+    return result
+
+
 class MaterialTag(ShaderTag):
     tag_ext = 'material'
     scale_u = 'scale u'
@@ -249,6 +275,7 @@ class MaterialTag(ShaderTag):
                 if parameter_name is not None:
                     name_type_node_dict[parameter_name] = ['bitmap', source]
 
+        native = json.loads(self.group_node.get('foundry_transferred_parameters', '{}'))
         for name, value in name_type_node_dict.items():
             param_type, source = value
             if source is None:
@@ -259,7 +286,21 @@ class MaterialTag(ShaderTag):
             if element:
                 mapping = self._setup_function_parameters(source, element, param_type)
                 self._finalize_material_parameters(mapping, element)
-                
+                original = native.get(parameter_key(name), {})
+                if param_type == 'bitmap' and 'filter' in original:
+                    element.SelectField('bitmap flags').Data = original['flags']
+                    element.SelectField('bitmap filter mode').Data = original['filter']
+                elif param_type == 'color' and 'argb' in original:
+                    # The raw colour and function are independent. Preserve the raw
+                    # value while the author has left the colour function unchanged.
+                    curve = bytes.fromhex(original['curve'])
+                    field = _color_function(element)
+                    # Constant curves use the first two stops. The editor also
+                    # serializes unused stop positions beyond those colours.
+                    if field is not None and len(field.value) == 32 and curve[:20] == field.value[:20]:
+                        field.set(curve)
+                        element.SelectField('color').Data = RealArgbColor(*original['argb'])
+
         return True
                 
     def _build_basic(self, map: dict):
@@ -482,6 +523,7 @@ class MaterialTag(ShaderTag):
         group_node = nodes.new(type='ShaderNodeGroup')
         group_node.node_tree = node_tree
         group_node['foundry_material_shader_path'] = shader_path
+        group_node['foundry_native_parameters'] = json.dumps(_native_parameters(self.block_parameters.Elements))
         
         material_parameters = {}
         material_parameters_true = {}

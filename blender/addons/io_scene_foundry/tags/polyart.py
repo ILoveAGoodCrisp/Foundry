@@ -252,6 +252,12 @@ def export_polyart(context: bpy.types.Context, asset_path: str | Path):
     written = []
     for region, tag_path, vertices, indices, template in outputs:
         with PolyArtTag(path=tag_path) as polyart:
+            if template:
+                from .imported_templates import foreign_origin, initialize_document
+                owner = regions.get(region)
+                if foreign_origin(owner, "template_polyart_asset", polyart.game):
+                    initialize_document(owner, polyart, "polyart_asset")
+                    template = ""
             polyart._write_geometry(vertices, indices, template)
             written.append(polyart.tag_path.RelativePathWithExtension)
             print(

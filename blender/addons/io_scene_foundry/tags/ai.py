@@ -6,6 +6,8 @@ from .backend import TagDocument, TagReference
 
 
 AI_TAG_EXTENSIONS = ('.actor', '.actor_variant', '.character')
+AI_TAG_FAMILIES = frozenset(('actor', 'actor_variant', 'character', 'style'))
+AI_UNIT_FAMILIES = frozenset(('biped', 'vehicle', 'creature', 'giant'))
 
 
 @dataclass(frozen=True)
@@ -45,7 +47,7 @@ class AIUnitDocument(TagDocument):
         root = self.tag.root()
         unit = self.reference(root, 'unit')
         if unit is not None:
-            if unit.Extension not in {'biped', 'vehicle', 'creature', 'giant'}:
+            if unit.Extension not in AI_UNIT_FAMILIES:
                 raise ValueError(f'{self.path}: unsupported unit tag {unit.RelativePathWithExtension}')
             if not self.path_exists(unit):
                 raise FileNotFoundError(unit.Filename)

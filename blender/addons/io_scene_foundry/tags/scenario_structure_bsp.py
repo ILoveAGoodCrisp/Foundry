@@ -315,15 +315,6 @@ class ScenarioStructureBspTag(ScenarioStructureBspMetadataTag):
             # H2 has already used the same explicit surface mapping path as H3.
             # Joining clusters must not reclassify these faces geometrically.
             merge_render_collision=merge_render_collision and self.game != 'halo2')
-        if self.game == 'halo2':
-            # Tool's non-Precise processing can move already compiled BSP
-            # surfaces. Apply the normal editable property after joining, so it
-            # covers collision faces too and keeps instance mesh sharing intact.
-            meshes = {ob.data for ob in objects if ob.type == 'MESH' and ob.data.nwo.mesh_type in {
-                '_connected_geometry_mesh_type_structure', '_connected_geometry_mesh_type_poop'}}
-            for mesh in meshes:
-                utils.add_face_prop(mesh, 'precise_position').precise_position = True
-                utils.calc_face_prop_counts(mesh)
         return objects, game_objects
 
     def _halo2_surface_data(self, mesh_records, instances, materials):
@@ -776,13 +767,23 @@ class ScenarioStructureBspTag(ScenarioStructureBspMetadataTag):
                         objects.extend(create_helpers(self, collection))
                 if self.game == 'halo2':
                     from .bsp_import_geometry import recover_folded_patch_boundaries, repair_collision_triangulation
-                    for mesh in {ob.data for ob in classic_objects if ob.type == 'MESH'}:
+                    from .geometry_precision import mark_local_mesh_precise
+
+                    meshes = {ob.data for ob in classic_objects if ob.type == 'MESH'}
+                    units_per_world = import_transform.distance(1)
+                    for mesh in meshes:
                         weld_classic_vertices(mesh)
                         recover_folded_patch_boundaries(mesh, 0.025 * import_transform.scale_factor())
                         repair_collision_triangulation(mesh, 0.025 * import_transform.scale_factor())
                         utils.calc_face_prop_counts(mesh)
+                        if mesh.nwo.mesh_type == '_connected_geometry_mesh_type_poop':
+                            # Check the shared definition in local space once for all placements.
+                            mark_local_mesh_precise(mesh, units_per_world)
                 if not for_cinematic:
                     objects.extend(self._create_tag_portals(collection, structure_objects=classic_objects))
+                if self.game == 'halo2':
+                    from .bsp_precise import mark_compiled_world_precise
+                    mark_compiled_world_precise(objects, self.game, units_per_world)
             if always_get_structure_collision:
                 bvh = self.scenario_import_bvh(sky_index)
             from .bsp_import_geometry import discard_import_working_data
@@ -1495,15 +1496,19 @@ class ScenarioStructureBspTag(ScenarioStructureBspMetadataTag):
                 native_world, native_structure_collision, collision_materials, scale, rotation)
             if oriented:
                 utils.print_step(f'Stabilized the starting corner of {oriented} narrow seam triangle(s)')
-        # Guarded strips and seam contacts carry an explicit ordinary-processing choice.
-        # Fill the other native world faces and portals only after construction,
-        # so shared contacts use consistent precision without replacing choices.
+        if native_portals:
+            # Classify the retained corners after removing vertices that Tool
+            # introduced when it clipped structure and water to portal planes.
+            from .bsp_portal_cuts import dissolve_portal_cuts
+            count = dissolve_portal_cuts(objects, native_portals, import_transform.distance(1),
+                                         import_transform.rotation_matrix().to_3x3())
+            if count:
+                utils.print_step(f'Removed {count} portal cut vertex(es) from structure and water')
         if self.game in {'halo3', 'halo3odst', 'reach'} and not for_cinematic:
             from .bsp_precise import mark_compiled_world_precise
-            mark_compiled_world_precise(
-                [ob for ob in objects if ob.type == 'MESH' and ob.data.nwo.mesh_type in {
-                    '_connected_geometry_mesh_type_structure', '_connected_geometry_mesh_type_portal'}],
-                self.game, units_per_world=import_transform.distance(1))
+            world_objects = [ob for ob in objects if ob.type == 'MESH' and ob.data.nwo.mesh_type in {
+                '_connected_geometry_mesh_type_structure', '_connected_geometry_mesh_type_portal'}]
+            mark_compiled_world_precise(world_objects, self.game, units_per_world=import_transform.distance(1))
         if adjust_reach_structure:
             from .bsp_collision_recovery import repair_structure_slivers
             from .reach_geometry import preserve_two_sided_sealers
@@ -1526,14 +1531,6 @@ class ScenarioStructureBspTag(ScenarioStructureBspMetadataTag):
             count = repair_collision_triangulation(compiled_shell.data, 0.025 * import_transform.scale_factor())
             if count:
                 utils.print_step(f'Repaired {count} narrow compiled collision triangulation(s)')
-        if native_portals:
-            # Tool clips structure and water along every portal, and clips them
-            # again on export. Remove the clip vertices that can go unnoticed.
-            from .bsp_portal_cuts import dissolve_portal_cuts
-            count = dissolve_portal_cuts(objects, native_portals, import_transform.distance(1),
-                                         import_transform.rotation_matrix().to_3x3())
-            if count:
-                utils.print_step(f'Removed {count} portal cut vertex(es) from structure and water')
         return objects, game_objects, bvh
     
     def _import_prefabs(self, parent_collection):

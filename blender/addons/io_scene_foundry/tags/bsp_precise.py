@@ -4,6 +4,7 @@ import numpy as np
 from mathutils import Vector
 
 from .. import utils, face_attributes
+from .geometry_precision import mark_precise_faces, nearby_vertex_faces
 
 
 MAX_STRIP_WIDTH = .05  # world units; about 15 cm
@@ -254,26 +255,15 @@ def guard_narrow_seam_contacts(structure, seams, units_per_world):
 
 
 def mark_compiled_world_precise(objects, game, units_per_world=100):
-    """Set the editable default only on uncovered world and portal faces.
-
-    The compiled BSP does not retain the source material's Precise flag.
-    Vertex proximity is not a substitute: compiled splits and intersections
-    also produce close positions. Preserve explicit face choices, including the
-    standard-processing choice made by the import-time strip guard.
-    The caller supplies world/portal objects, excluding instance definitions.
-    Portals need the same default as the structure they meet; their optimizer
-    otherwise moves boundaries away from the preserved world geometry.
-    """
-    if game not in {'halo3', 'halo3odst', 'reach'}:
+    """Check vertex distances across world meshes and portals in BSP space."""
+    if game not in {'halo2', 'halo3', 'halo3odst', 'reach'}:
         return
-    meshes = {ob.data for ob in objects if ob.type == 'MESH' and ob.data.nwo.mesh_type in {
-        '_connected_geometry_mesh_type_structure', '_connected_geometry_mesh_type_collision',
-        '_connected_geometry_mesh_type_portal'}}
-    for mesh in meshes:
-        uncovered = np.ones(len(mesh.polygons), dtype=bool)
-        for prop in mesh.nwo.face_props:
-            if prop.type == 'precise_position':
-                uncovered &= ~face_attributes.mask(mesh, prop)
+    world_mesh_types = {'_connected_geometry_mesh_type_structure',
+                        '_connected_geometry_mesh_type_collision',
+                        '_connected_geometry_mesh_type_portal'}
+    placements = ((ob.data, ob.matrix_world) for ob in objects
+                  if ob.type == 'MESH' and ob.data.nwo.mesh_type in world_mesh_types)
+    for mesh, mask in nearby_vertex_faces(placements, units_per_world).items():
         if game == 'reach' and mesh.nwo.mesh_type == '_connected_geometry_mesh_type_structure':
             sky_slots = {i for i, mat in enumerate(mesh.materials) if mat is not None and mat.name.startswith('+sky')}
             if sky_slots:
@@ -286,7 +276,5 @@ def mark_compiled_world_precise(objects, game, units_per_world=100):
                 minimum_area = 100 * units_per_world ** 2
                 for face in mesh.polygons:
                     if face.material_index in sky_slots and face.area > minimum_area and solid[face.index]:
-                        uncovered[face.index] = False
-        if uncovered.any():
-            utils.add_face_prop(mesh, 'precise_position', uncovered).precise_position = True
-            utils.calc_face_prop_counts(mesh)
+                        mask[face.index] = False
+        mark_precise_faces(mesh, mask)

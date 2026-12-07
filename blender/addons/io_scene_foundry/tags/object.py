@@ -224,6 +224,22 @@ class ObjectDocument(TagDocument):
         return [(self.value(seat, 'label'), self.value(seat, 'marker name'))
                 for seat in self.block(unit, 'seats')]
 
+    def get_unit_camera_tracks(self) -> list[TagReference]:
+        """Return the distinct camera tracks referenced by the unit and its seats."""
+        unit = self.tag.root() if self.game == 'halo1' else self.nested(self.tag.root(), 'unit')
+        seats = self.block(unit, 'seats') if unit.field('seats') is not None else ()
+        references = {}
+        for owner in (unit, *seats):
+            camera_field = owner.field('unit camera')
+            camera = camera_field.as_struct() if camera_field is not None else owner
+            if camera is None or camera.field('camera tracks') is None:
+                continue
+            for track in self.block(camera, 'camera tracks'):
+                reference = self.reference(track, 'track', skip_unsupported=True)
+                if reference is not None and reference.Extension == 'camera_track':
+                    references.setdefault(reference.RelativePathWithExtension.casefold(), reference)
+        return list(references.values())
+
     def get_seat_names(self):
         return [label for label, marker in self.get_vehicle_seats()]
 

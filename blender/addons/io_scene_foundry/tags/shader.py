@@ -47,6 +47,8 @@ class ShaderMetadataTag(BlenderTag, TagDocument):
         material = field.value
         if material:
             return material
+        if root.field('render_method') is None:
+            return ''
         render_method = self._render_method()
         reference_field = render_method.field('reference')
         if reference_field is None:

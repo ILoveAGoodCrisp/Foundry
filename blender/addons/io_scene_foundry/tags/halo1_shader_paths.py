@@ -4,42 +4,56 @@ from pathlib import Path
 from shutil import copy2
 from tempfile import TemporaryDirectory
 
-from blam_tags import RealArgbColor, RealRgbColor
+from blam_tags import Point2d, RealRgbColor
 
 from .backend import TagDocument
 
 
-INVALID_SHADER_PATH = Path('shaders/invalid_foundry.shader_transparent_generic')
+LEGACY_INVALID_SHADER_PATH = Path('shaders/invalid_foundry.shader_transparent_generic')
+# Tool matches by basename. Keep the previous tag available for compiled assets.
+INVALID_SHADER_PATH = Path('shaders/invalid_foundry_env.shader_environment')
+INVALID_BITMAP_PATH = INVALID_SHADER_PATH.with_suffix('.bitmap')
 
 
 def ensure_invalid_shader(tags_root):
-    """Use a grey, opaque generic shader valid for both BSPs and models."""
+    """Provide one opaque 50% grey environment shader for BSPs and models."""
+    if not (Path(tags_root) / INVALID_BITMAP_PATH).is_file():
+        _create_invalid_bitmap(tags_root)
     path = Path(tags_root) / INVALID_SHADER_PATH
     if not path.is_file():
-        with TagDocument(path, tags_root=tags_root, game='halo1') as shader:
-            root = shader.tag.root()
-            channel = 80 / 255
-            radiosity = shader.required_field(root, 'radiosity').as_struct()
-            shader.required_field(radiosity, 'tint color').set(
-                RealRgbColor(channel, channel, channel))
-            shader.required_field(radiosity, 'flags').set_flag('transparent lit', True)
-            properties = shader.required_field(root, 'properties').as_struct()
-            shader.required_field(properties, 'framebuffer blend function').set('alpha blend')
-            stages = shader.block(root, 'stages')
-            stage = stages[stages.add()]
-            color = RealArgbColor(1., channel, channel, channel)
-            for name in ('color0 animation lower bound', 'color0 animation upper bound'):
-                shader.required_field(stage, name).set(color)
-            shader.required_field(stage, 'color0 animation function').set('one')
-            shader.required_field(stage, 'input a').set('constant color 0')
-            shader.required_field(stage, 'input b').set('vertex color 0 diffuse light')
-            shader.required_field(stage, 'input a alpha').set('one')
-            shader.required_field(stage, 'input b alpha').set('one')
-            # Output 1 is scratch register 0, the final color/alpha output.
-            shader.required_field(stage, 'output ab').set(1)
-            shader.required_field(stage, 'output ab alpha').set(1)
-            shader.tag_has_changes = True
+        with TagDocument(INVALID_SHADER_PATH, tags_root=tags_root, game='halo1') as shader:
+            if shader.tag_is_new:
+                root = shader.tag.root()
+                diffuse = shader.required_field(root, 'diffuse').as_struct()
+                radiosity = shader.required_field(root, 'radiosity').as_struct()
+                white = RealRgbColor(1.0, 1.0, 1.0)
+                shader.set_reference(diffuse, 'base map', INVALID_BITMAP_PATH)
+                shader.required_field(diffuse, 'material color').set(white)
+                shader.required_field(radiosity, 'tint color').set(white)
     return path
+
+
+def _create_invalid_bitmap(tags_root):
+    with TagDocument(INVALID_BITMAP_PATH, tags_root=tags_root, game='halo1') as bitmap:
+        if not bitmap.tag_is_new:
+            return
+        root = bitmap.tag.root()
+        bitmap.required_field(root, 'encoding format').set('32-bit')
+        bitmap.required_field(root, 'usage').set('default')
+        # Packed BGRA pixels for the 4x4 base image and its 2x2 and 1x1 mipmaps.
+        bitmap.required_field(root, 'processed pixel data').set(bytes((128, 128, 128, 255)) * 21)
+        sequences = bitmap.block(root, 'sequences')
+        bitmap.required_field(sequences[sequences.add()], 'bitmap count').set(1)
+        images = bitmap.block(root, 'bitmaps')
+        image = images[images.add()]
+        bitmap.required_field(image, 'signature').set(bitmap.api.parse_group_tag('bitm'))
+        bitmap.required_field(image, 'width').set(4)
+        bitmap.required_field(image, 'height').set(4)
+        bitmap.required_field(image, 'depth').set(1)
+        bitmap.required_field(image, 'format').set('X8R8G8B8')
+        bitmap.required_field(image, 'flags').set_flag('power of two dimensions', True)
+        bitmap.required_field(image, 'registration point').set(Point2d(2, 2))
+        bitmap.required_field(image, 'mipmap count').set(2)
 
 
 @contextmanager

@@ -65,18 +65,27 @@ class CameraTrackTag(CameraTrackDocument):
             
         return control_points
     
-    def to_blender_animation(self, context: bpy.types.Context, animation_scale=1, *, camera=None):
+    def to_blender_animation(self, context: bpy.types.Context, animation_scale=1, *, camera=None,
+                             reference_collection=None):
         control_points = self.get_control_points()
         if not control_points:
             utils.print_warning(f'Camera track has no control points: {self.path}')
             return camera, None
         track_name = os.path.splitext(os.path.basename(self.path))[0]
-        camera_ob = camera if camera is not None else utils.get_camera_track_camera(context)
+        camera_ob = None
+        if reference_collection is None:
+            camera_ob = camera if camera is not None else utils.get_camera_track_camera(context)
         if camera_ob is None:
             camera_name = 'camera_' + track_name
             camera_data = bpy.data.cameras.new(camera_name)
-            camera_ob = bpy.data.objects.new('camera', camera_data)
-            context.scene.collection.objects.link(camera_ob)
+            if reference_collection is None:
+                camera_ob = bpy.data.objects.new('camera', camera_data)
+                context.scene.collection.objects.link(camera_ob)
+            else:
+                camera_ob = bpy.data.objects.new(camera_name, camera_data)
+                camera_ob['foundry_reference_camera_track'] = True
+                camera_ob.nwo.export_this = False
+                reference_collection.objects.link(camera_ob)
             camera_ob.rotation_euler = [radians(90), 0, radians(-90)]
         action = bpy.data.actions.new(track_name)
         if not camera_ob.animation_data:
@@ -84,14 +93,21 @@ class CameraTrackTag(CameraTrackDocument):
         camera_ob.data.display_size = 50 * import_transform.scale_factor()
         camera_ob.data.clip_end = 1000
         camera_ob.animation_data.action = action
+        camera_ob.rotation_mode = 'QUATERNION'
         
+        previous_rotation = None
         for idx, control_point in enumerate(control_points):
             loc = Vector(control_point.position_to_xyz()) * 100
             game_orientation_matrix = Quaternion(control_point.orientation_to_wxyz()).to_matrix()
             final_matrix = game_orientation_matrix @ camera_correction_matrix
             rot = final_matrix.to_quaternion()
-            camera_ob.rotation_mode = 'QUATERNION'
             camera_ob.matrix_world = import_transform.object_matrix(Matrix.LocRotScale(loc, rot, Vector.Fill(3, 1)))
+            # Keep the keyed local rotations on the shorter arc after matrix decomposition.
+            local_rotation = camera_ob.rotation_quaternion.copy()
+            if previous_rotation is not None:
+                local_rotation.make_compatible(previous_rotation)
+            camera_ob.rotation_quaternion = local_rotation
+            previous_rotation = local_rotation
             camera_ob.keyframe_insert(data_path='rotation_quaternion', frame=idx + 1)
             camera_ob.keyframe_insert(data_path='location', frame=idx + 1)
             
@@ -109,13 +125,14 @@ class CameraTrackTag(CameraTrackDocument):
                     kfp.interpolation = 'BEZIER'
                     kfp.easing = 'AUTO'
                     
-        animation = self.scene_nwo.animations.add()
-        animation.name = action.name
-        animation.frame_start = int(action.frame_start)
-        animation.frame_end = int(action.frame_end)
-        track = animation.action_tracks.add()
-        track.object = camera_ob
-        track.action = action
+        if reference_collection is None:
+            animation = self.scene_nwo.animations.add()
+            animation.name = action.name
+            animation.frame_start = int(action.frame_start)
+            animation.frame_end = int(action.frame_end)
+            track = animation.action_tracks.add()
+            track.object = camera_ob
+            track.action = action
         
         return camera_ob, action
 

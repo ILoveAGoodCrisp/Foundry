@@ -96,10 +96,13 @@ class LightTag(BlenderTag, TagDocument):
     def _convert(self, primary_scale, secondary_scale, attachment, color_function, intensity_function):
         root = self.tag.root()
         is_spot_light = enum_index(self.value(root, 'type'), ('sphere', 'frustum')) == 1
+        # Some Reach tags still store the Halo 3 light layout.
+        maximum_distance = (root.field('maximum distance')
+                            if root.field('attenuation start distance') is None else None)
         h3_falloff_values = None
-        if self.game in {'halo3', 'halo3odst'}:
+        if maximum_distance is not None:
             h3_falloff_values = h3_falloff(
-                self.value(root, 'maximum distance'),
+                maximum_distance.value,
                 self.value(root, 'distance diffusion'),
                 self.value(root, 'angular smoothness'))
         data = bpy.data.lights.new(self.tag_path.ShortName, type='SPOT' if is_spot_light else 'POINT')
@@ -165,7 +168,8 @@ class LightTag(BlenderTag, TagDocument):
             if gobo_info.image:
                 gobo_image = gobo_info.image
 
-        utils.make_halo_light(data, primary_scale, secondary_scale, color_node, strength_node, gobo_image, game=self.game)
+        preview_game = 'halo3' if h3_falloff_values is not None and self.game == 'reach' else self.game
+        utils.make_halo_light(data, primary_scale, secondary_scale, color_node, strength_node, gobo_image, game=preview_game)
         
         return data
     

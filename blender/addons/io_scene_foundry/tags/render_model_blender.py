@@ -7,7 +7,7 @@ from mathutils import Color, Matrix, Vector
 
 from ..tools.rigging import HaloRig, ensure_imported_control_shapes
 
-from ..constants import HALO_FACTOR
+from ..constants import HALO_FACTOR, face_prop_game_supported
 from ..game_capabilities import LEGACY_GAMES
 
 from .connected_geometry import CompressionBounds, InstancePlacement, MarkerGroup, Material, Mesh, Node, Region, RenderArmature
@@ -469,6 +469,12 @@ class RenderModelTag(RenderModelMetadataTag):
         if self.game == 'halo4' or (self.game == 'halo2a' and self.scene_nwo.asset_type == 'cinematic'):
             from .source_shapes_blender import reconstruct_objects
             objects = reconstruct_objects(objects)
+        if objects and face_prop_game_supported('precise_position', self.game):
+            from .geometry_precision import mark_local_mesh_precise
+
+            units_per_world = import_transform.distance(1)
+            for mesh in {ob.data for ob in objects if ob.type == 'MESH'}:
+                mark_local_mesh_precise(mesh, units_per_world)
         
         return objects
 

@@ -517,7 +517,13 @@ class ShaderTag(BlenderTag, TagDocument):
     def write_tag(self, blender_material, linked_to_blender, material_shader=''):
         self.blender_material = blender_material
         self.material_shader = material_shader
-        if (self.game == 'reach' and self.tag_is_new
+        physics = blender_material.get('foundry_source_physics_material')
+        if (physics and self.tag_is_new and blender_material.get('foundry_material_target_game') == self.game
+                and self.game in {'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'}):
+            field = self._native_root.SelectField('StringId:physics material name' if self.corinth else 'StringId:material name')
+            if field is not None:
+                field.SetStringData(physics)
+        if (self.game in {'halo3', 'halo3odst', 'reach'} and self.tag_is_new
                 and blender_material.get('foundry_material_source_game') in {'halo3', 'halo3odst'}
                 and blender_material.get('foundry_h3_render_settings')):
             from .halo3_shader_io import apply_reach_render_settings
@@ -776,6 +782,10 @@ class ShaderTag(BlenderTag, TagDocument):
             case ParameterType.BITMAP:
                 return "bitmap", "bitmap"
             case ParameterType.COLOR | ParameterType.ARGB_COLOR:
+                # Reach ignores RGB parameters written as ARGB, even when the
+                # colour function itself contains the correct values.
+                if self.game in {'halo3', 'halo3odst', 'reach'} and parameter_type == ParameterType.COLOR:
+                    return "color", "color"
                 return "color", self.color_parameter_type
             case ParameterType.REAL:
                 return "real", "real"
@@ -920,6 +930,17 @@ class ShaderTag(BlenderTag, TagDocument):
             if scrolling_node is not None:
                 parameter_nodes.append((scrolling_node, list(scrolling_node.inputs)))
 
+        converted_lighting = (
+            self.game == 'reach' and self.system_path.suffix.lower() == '.shader'
+            and self.group_node.get('foundry_reach_lighting')
+            and selected_options.get('material_model') in {'two_lobe_phong', 'cook_torrance', 'organism', 'diffuse_only'}
+        )
+        lighting_defaults = {}
+        if converted_lighting:
+            import json
+            from . import reach_shader_io
+            lighting_defaults = json.loads(self.group_node.get('foundry_reach_lighting_defaults', '{}'))
+
         parameter_nodes.append((self.group_node, self._group_parameter_inputs(selected_options)))
 
         seen_parameters = set()
@@ -943,11 +964,18 @@ class ShaderTag(BlenderTag, TagDocument):
                 if type_tokens is None:
                     continue
                 source_type, tag_type = type_tokens
-                if self.game == 'reach' and parameter_name == 'specular_color_by_angle':
-                    from .reach_shader_io import write_converted_specular_curve
-                    if write_converted_specular_curve(self, input_socket, tag_type):
-                        seen_parameters.add(parameter_name)
-                        continue
+                if converted_lighting and reach_shader_io.write_converted_lighting_parameter(
+                        self, parameter_name, input_socket, lighting_defaults):
+                    seen_parameters.add(parameter_name)
+                    continue
+                if (self.game == 'reach' and not converted_lighting and parameter_name == 'specular_color_by_angle'
+                        and not input_socket.is_linked
+                        and self.blender_material.get('foundry_material_source_game') in {'halo3', 'halo3odst'}
+                        and self._Element_from_field_value(self.block_parameters, 'parameter name', parameter_name) is not None):
+                    # A converted graph without angle authoring data cannot
+                    # reproduce a saved curve from its single colour socket.
+                    seen_parameters.add(parameter_name)
+                    continue
 
                 source = self._source_from_input_and_parameter_type(input_socket, source_type, source_node)
                 if source is None:
@@ -970,6 +998,8 @@ class ShaderTag(BlenderTag, TagDocument):
                                 self._setup_function_parameters(value, element, 'alpha')
                     seen_parameters.add(parameter_name)
 
+        if converted_lighting:
+            reach_shader_io.finish_converted_lighting(self)
         return True
     
     def _get_basic_mapping(self, blender_material, *, strict=True):
@@ -1537,6 +1567,11 @@ class ShaderTag(BlenderTag, TagDocument):
                             return mapping
                     if self.group_node is None:
                         return mapping
+                    # Parallax offsets are evaluated by the engine. Following the shared
+                    # preview group can pick up a sibling detail or height map's scale.
+                    vector = source.inputs.get('Vector')
+                    if vector and vector.is_linked and vector.links[0].from_node.get('h3_parallax_vector'):
+                        return mapping
                     scale_node, is_texture_tiling = utils.find_mapping_node(source, self.group_node)
                     if source.get('h3_sampling_offset'):
                         from .halo3_sampling import authored_mapping
@@ -1713,6 +1748,8 @@ class ShaderTag(BlenderTag, TagDocument):
         self.sequence_drivers = {}
         self.has_rotating_bitmaps = False
         self.generated_uvs = generated_uvs
+        if self.game in {'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'}:
+            blender_material['foundry_source_physics_material'] = self.get_global_material()
         self.decal_bitmap_index = (blender_material.get('halo1_decal_bitmap_index', 0)
                                    if decal_bitmap_index is None else decal_bitmap_index)
         if self.game == 'halo1':
@@ -3446,23 +3483,34 @@ class ShaderTag(BlenderTag, TagDocument):
                 
     def _value_from_parameter(self, parameter: OptionParameter, value_type: AnimatedParameterType):
         default_value = parameter.default
-        for element in self.block_parameters.Elements:
-            if element.Fields[0].GetStringData() == parameter.name:
-                match parameter.type:
-                    case 2:
-                        default_value = element.SelectField("real").Data
-                    case 3:
-                        default_value = element.SelectField(r"int\bool").Data
-                    case 4:
-                        default_value = bool(element.SelectField(r"int\bool").Data)
+        # A tag can retain both RGB and ARGB rows after switching options.
+        # Prefer the active declaration, but keep a lone older tint usable.
+        color_type = None
+        if self.game in {'halo3', 'halo3odst', 'reach'}:
+            color_type = {1: 'color', 5: 'argb color'}.get(parameter.type)
+        element = None
+        for candidate in self.block_parameters.Elements:
+            if candidate.Fields[0].GetStringData() != parameter.name:
+                continue
+            if element is None:
+                element = candidate
+            if color_type is None or candidate.SelectField('parameter type').GetStringData() == color_type:
+                element = candidate
                 break
-        else:
+        if element is None:
             if not self.corinth and self.reference.Path:
                 with ShaderTag(path=self.reference.Path) as shader:
                     return shader._value_from_parameter(parameter, value_type)
-            else:
-                return default_value
-            
+            return default_value
+
+        match parameter.type:
+            case 2:
+                default_value = element.SelectField("real").Data
+            case 3:
+                default_value = element.SelectField(r"int\bool").Data
+            case 4:
+                default_value = bool(element.SelectField(r"int\bool").Data)
+
         for element in element.SelectField(self.function_parameters).Elements:
             if element.Fields[0].Value != value_type.value:
                 continue

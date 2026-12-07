@@ -257,12 +257,44 @@ def animation_name_key(name: str) -> str:
     return ':'.join((name or '').replace(':', ' ').split()).casefold()
 
 
+def animation_rename_token_error(name: str, *, game: str) -> str | None:
+    """Check required graph tokens without restricting custom labels."""
+    key = animation_name_key(name)
+    if not key:
+        return 'destination name is empty'
+    if game != 'reach':
+        return None
+
+    tokens = key.split(':')
+    # Reach stops reading the graph path at the first var-prefixed token.
+    variant = next((index for index, token in enumerate(tokens) if token.startswith('var')), len(tokens))
+    tokens = tokens[:variant]
+    is_transition = '2' in tokens
+    if is_transition:
+        separator = len(tokens) - 1 - tokens[::-1].index('2')
+        if separator == 0 or len(tokens) - separator != 3:
+            return 'a transition needs a source state and a destination mode and state'
+        tokens = tokens[:separator]
+    if not tokens:
+        return 'the destination needs a graph path'
+
+    if tokens[-1] in DAMAGE_STATES:
+        return f'{tokens[-1]} needs a direction and a body region'
+    if len(tokens) >= 2 and tokens[-2] in DAMAGE_STATES and tokens[-1] in DIRECTIONS:
+        return f'{tokens[-2]} {tokens[-1]} needs a body region'
+    if len(tokens) == 1 and not is_transition:
+        return 'the destination needs a graph path'
+    return None
+
+
 def renames_from_paths(
-        name_to_paths: Mapping[str, Iterable[str]]) -> list[tuple[str, str]]:
+        name_to_paths: Mapping[str, Iterable[str]],
+        *, canonical_source_path: Callable[[str], str] = normalized_animation_graph_path,
+        ) -> list[tuple[str, str]]:
     """Return distinct noncanonical graph paths for each animation."""
     renames: list[tuple[str, str]] = []
     for animation_name, paths in name_to_paths.items():
-        canonical_source = animation_name_key(normalized_animation_graph_path(animation_name))
+        canonical_source = animation_name_key(canonical_source_path(animation_name))
         seen: set[str] = set()
         for path in paths:
             rename = normalized_animation_graph_path(path)
@@ -276,6 +308,7 @@ def renames_from_paths(
 def copies_from_paths(
         name_to_paths: Mapping[str, Iterable[str]],
         *, prefix_size: int = 4,
+        canonical_source_path: Callable[[str], str] = normalized_animation_graph_path,
         ) -> list[tuple[str, str, frozenset[tuple[str, str]]]]:
     """Find complete hierarchy copies among graph aliases.
 
@@ -290,14 +323,14 @@ def copies_from_paths(
     canonical: dict[tuple[str, ...], str] = {}
     paths_by_name: dict[str, set[tuple[str, ...]]] = defaultdict(set)
     for name, graph_paths in name_to_paths.items():
-        normalized_name = normalized_animation_graph_path(name)
+        canonical_name = animation_name_key(canonical_source_path(name))
         for path in graph_paths:
             tokens = tuple(token for token in path.replace(' ', ':').split(':') if token)
             if len(tokens) <= prefix_size:
                 continue
             paths[tokens].add(name)
             paths_by_name[name].add(tokens)
-            if normalized_animation_graph_path(path) == normalized_name:
+            if animation_name_key(normalized_animation_graph_path(path)) == canonical_name:
                 canonical[tokens] = name
 
     source_groups: dict[tuple[str, ...], dict[tuple[str, ...], set[str]]] = defaultdict(dict)

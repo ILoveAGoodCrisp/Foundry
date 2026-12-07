@@ -306,6 +306,8 @@ def bitmap_to_image(path: str | Path, always_extract_bitmaps=False, *, frame_ind
     else:
         image.nwo.filepath = utils.relative_path(info.image_path)
     image['foundry_source_bitmap_path'] = utils.relative_path(path)
+    from .imported_templates import remember_templates
+    remember_templates(image, utils.get_project(), tags_dir, {".bitmap": utils.relative_path(path)})
     image['foundry_bitmap_shape'] = array_shape
     if water_format:
         image['foundry_water_format'] = water_format

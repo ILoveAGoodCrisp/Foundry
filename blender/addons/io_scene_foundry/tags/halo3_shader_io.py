@@ -69,6 +69,8 @@ def apply_options(shader):
             continue
         socket = option_socket(shader, category)
         value = canonical(socket.default_value) if socket is not None and socket.type == 'MENU' else None
+        if category == 'misc' and socket is None:
+            value = shader.group_node.get('foundry_h3_misc')
         choice = next((name for name in names if canonical(name) == value), None)
         if choice is not None:
             while shader.block_options.Elements.Count <= index:
@@ -134,6 +136,9 @@ def to_nodes(shader,material):
     prefix = 'foundry_h3odst.' if shader.game == 'halo3odst' else 'foundry_h3.'
     node=shader._add_group_node(tree,tree.nodes,prefix+family)
     if node.node_tree is None:raise RuntimeError('Missing H3 node library group: '+family)
+    if family == 'shader':
+        from .reach_shader_io import read_h3_lighting
+        node['foundry_h3_lighting'] = json.dumps(read_h3_lighting(shader.render_method.struct))
     choices=group_choices(node.node_tree);unsupported=json.loads(node.node_tree.get('h3_unsupported_options','{}'))
     preview={}
     for category,choice in selected.items():
@@ -212,6 +217,9 @@ def to_nodes(shader,material):
     out=tree.nodes.new('ShaderNodeOutputMaterial');tree.links.new(node.outputs['Shader'],out.inputs['Surface'])
     from .connected_material import add_change_color_attributes
     add_change_color_attributes(shader,tree,node,decal=family=='shader_decal')
+    if 'foundry_h3_lighting' in node:
+        from ..tools.material_conversion.modern import remember_lighting_controls
+        remember_lighting_controls(node)
     return node
 
 

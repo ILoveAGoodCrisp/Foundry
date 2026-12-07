@@ -72,55 +72,146 @@ def populate(shader,tree,node):
     populate_specular_curve(shader, node)
 
 
-def write_converted_specular_curve(shader, socket, tag_type):
-    """Supply Reach's angle curve from the separate H3 Cook-Torrance colours."""
+def read_h3_lighting(render_method):
+    """Keep explicit overrides, including dormant Phong values used by Reach's upgrader."""
+    from .reach_lighting import LIGHTING_PARAMETERS
+    values = {}
+    for parameter in render_method.field('parameters').as_block():
+        name = parameter.field('parameter name').value
+        if name not in LIGHTING_PARAMETERS:
+            continue
+        if parameter.field('parameter type').value == 'real':
+            values[name] = parameter.field('real').value
+            if name == 'fresnel_curve_steepness':
+                values['legacy_exponent'] = values[name]
+        for row in parameter.field('animated parameters').as_block():
+            data = row.field('function').as_struct().field('data').value
+            if len(data) < 8:
+                continue
+            kind = row.field('type').value
+            if kind == 'color':
+                values[name] = [channel / 255. for channel in data[6:3:-1]]
+            elif kind == 'value':
+                values[name] = struct.unpack_from('<f', data, 4)[0]
+    return values
+
+
+def _angle_bytes(normal, grazing, exponent, legacy_exponent=None):
+    # Reach upgrades the H3 scalar and its authored function into separate
+    # records. The angle editor uses the middle record, even if the first is zero.
+    if legacy_exponent is None:
+        legacy_exponent = exponent
+    def color(rgb):
+        return bytes(max(0, min(255, round(c * 255))) for c in reversed(rgb[:3])) + bytes(1)
+    header = struct.pack('<4B4sf4x4s8xI', 9, 0x24, 2, 0, color(normal), 1., color(grazing), 12)
+    return header + b''.join(struct.pack('<3f', 0., 1., e) for e in (legacy_exponent, exponent, 5.)) + bytes(12)
+
+
+def _converted_angle(node, lighting, defaults):
     from ..tools.shader_nodes import constant_input
 
-    if shader.blender_material.get('foundry_material_source_game') not in {'halo3', 'halo3odst'}:
-        return False
-    ports = shader.group_node.inputs
-    model = ports.get('material_model')
-    if socket.is_linked or model is None or model.default_value not in {'cook_torrance', 'organism'}:
-        return False
+    phong = node.inputs['material_model'].default_value == 'two_lobe_phong'
+    normal_key, grazing_key = (('normal_specular_tint', 'glancing_specular_tint')
+                               if phong else ('specular_tint', 'fresnel_color'))
+    implicit = 'normal_color' not in lighting
+
+    def current(original, *names):
+        # Both the preview controls and the hidden engine constants can be edited.
+        for name in names:
+            value = constant_input(node.inputs.get(name))
+            if value is None:
+                continue
+            if isinstance(original, (tuple, list)):
+                value = tuple(value[:3])
+                changed = any(abs(a-b) > 1e-6 for a, b in zip(value, original))
+            else:
+                changed = abs(value-original) > 1e-6
+            if changed:
+                return value
+        return original
+
+    white = (1., 1., 1.)
+    normal = lighting.get('normal_color', defaults.get(normal_key, white))
+    grazing = lighting.get('glancing_color', defaults.get(grazing_key, white))
+    exponent = lighting.get('exponent', defaults.get('fresnel_curve_steepness', 5.))
+    values = (current(normal, normal_key, 'normal_specular_color', 'specular_color_by_angle'),
+              current(grazing, grazing_key, 'glancing_specular_color'),
+              current(exponent, 'specular_color_exponent', 'fresnel_curve_steepness'))
+    if implicit and values == (normal, grazing, exponent):
+        return None
+    legacy = lighting.get('legacy_exponent') if values[2] == exponent else None
+    return _angle_bytes(*values, legacy_exponent=legacy)
+
+
+def _write_angle(shader, data):
+    node = shader.group_node
     name = 'specular_color_by_angle'
     element = shader._Element_from_field_value(shader.block_parameters, 'parameter name', name)
+    row = None
     if element is not None:
-        for row in element.SelectField(shader.function_parameters).Elements:
-            if row.SelectField('type').Value == AnimatedParameterType.COLOR.value:
-                # An existing authored curve takes precedence over the unused white socket.
-                return True
-    normal = constant_input(ports.get('specular_tint'))
-    grazing = constant_input(ports.get('fresnel_color'))
-    exponent = constant_input(ports.get('fresnel_curve_steepness'))
-    if normal is None or grazing is None or exponent is None:
-        return False
+        rows = element.SelectField(shader.function_parameters)
+        row = shader._Element_from_field_value(rows, 'type', AnimatedParameterType.COLOR.value)
+        if row is not None:
+            previous = row.SelectField(shader.animated_function).Value.data_field.value
+            # A fresh conversion supplies its own curve. On later builds,
+            # retain independent edits made to the destination tag.
+            written = node.get('foundry_written_angle')
+            if written and previous.hex() != written:
+                return
+    element = shader._setup_parameter(None, name, 'color')
+    if row is None:
+        row = element.SelectField(shader.function_parameters).AddElement()
+        shader._set_animated_parameter_type(row, AnimatedParameterType.COLOR)
+    row.SelectField(shader.animated_function).Value.data_field.set(data)
+    node['foundry_written_angle'] = data.hex()
+    shader.tag_has_changes = True
 
-    element = shader._setup_parameter(normal, name, tag_type)
-    row = element.SelectField(shader.function_parameters).AddElement()
-    shader._set_animated_parameter_type(row, AnimatedParameterType.COLOR)
-    field = row.SelectField(shader.animated_function)
-    # Native clamped two-colour exponent mapping. The header holds the colour
-    # slots and exclusion bounds, followed by three identical RGB graphs.
-    header = struct.pack('<4B4xf8x2fI', 9, 0x24, 2, 0, 1., .001, .002, 12)
-    graph = struct.pack('<3f', 0., 1., exponent)
-    field.Value.data_field.set(header + graph * 3 + bytes(12))
-    function = field.Value
-    function.SetColor(0, shader._GameColor_from_RGB(*normal[:3]))
-    function.SetColor(1, shader._GameColor_from_RGB(*grazing[:3]))
+
+def write_converted_lighting_parameter(shader, name, socket, defaults):
+    """Handle derived and inherited fields before the ordinary socket writer."""
+    node = shader.group_node
+    if socket.is_linked or not node.get('foundry_reach_lighting'):
+        return False
+    if name == 'specular_color_by_angle':
+        data = _converted_angle(node, json.loads(node['foundry_reach_lighting']), defaults)
+        if data is not None:
+            _write_angle(shader, data)
+            return True
+    if name not in defaults:
+        return False
+    value = socket.default_value
+    default = defaults[name]
+    if (list(value) if isinstance(default, list) else value) != default:
+        return False
+    # A literal roughness, even zero, changes how Reach derives Phong powers.
+    shader._Element_remove_if_needed(shader.block_parameters, 'parameter name', name)
     return True
 
 
-def populate_specular_curve(shader, node):
-    """Expand Reach's authored Cook-Torrance curve into its shader constants.
+def finish_converted_lighting(shader):
+    """These values are already in Reach units. Prevent another H3 upgrade on load."""
+    node = shader.group_node
+    if not node.get('foundry_reach_lighting') or render_method_family(shader) != 'shader':
+        return
+    lighting = json.loads(node['foundry_reach_lighting'])
+    version = shader.render_method.SelectField('version')
+    if version is not None and version.Data < 9:
+        version.Data = 9
+    # Reach also consults parameters outside the selected option, for example
+    # roughness on diffuse surfaces and glancing roughness on Phong surfaces.
+    # Keep these dormant values without replacing edits on active sockets.
+    for name, value in lighting.items():
+        if name in shader.shader_parameters or name in {'normal_color', 'glancing_color', 'exponent', 'legacy_exponent'}:
+            continue
+        kind = 'color' if isinstance(value, list) else 'real'
+        element = shader._setup_parameter(value, name, kind)
+        shader._setup_function_parameters(value, element, kind)
 
-    The tag UI stores the two tints and exponent in specular_color_by_angle.
-    The renderer uses the hidden specular_tint, fresnel_color and
-    fresnel_curve_steepness parameters instead. Reading their option defaults
-    loses the authored curve, including curves inherited from a parent shader.
-    Change-colour albedo overrides the tints, but still needs this exponent.
-    """
+
+def populate_specular_curve(shader, node):
+    """Expand the editor angle curve into the controls used by the Reach preview."""
     model = node.inputs.get('material_model')
-    if model is None or model.default_value not in {'cook_torrance', 'organism'}:
+    if model is None or model.default_value not in {'two_lobe_phong', 'cook_torrance', 'organism'}:
         return
     parameter = shader.shader_parameters.get('specular_color_by_angle')
     if parameter is None:
@@ -130,13 +221,19 @@ def populate_specular_curve(shader, node):
         return
     if curve.color_count != 2 or not curve.exponents:
         return
-    for name, value in (
-            ('specular_tint', (*curve.colors[0][:3], 1.0)),
-            ('fresnel_color', (*curve.colors[1][:3], 1.0)),
-            ('fresnel_curve_steepness', curve.exponents[0])):
-        socket = node.inputs.get(name)
-        if socket is not None:
+    exponent = curve.exponents[0]
+    # On upgraded H3 tags the first exponent can still be zero. Reach's
+    # angle editor reads the middle record of the three RGB graphs.
+    if hasattr(curve.editor, 'to_bytes'):
+        data = curve.editor.to_bytes()
+        if len(data) >= 68 and data[:3] == bytes((9, 0x24, 2)) and struct.unpack_from('<I', data, 28)[0] == 12:
+            exponent = struct.unpack_from('<f', data, 52)[0]
+    from .reach_lighting import reach_lighting_sockets
+    values = dict(normal_color=curve.colors[0], glancing_color=curve.colors[1], exponent=exponent)
+    for socket, value in reach_lighting_sockets(node, values, defaults=False):
+        if not socket.is_linked:
             socket.default_value = value
+
 
 def to_nodes(shader,material):
     selected=selections(shader)
