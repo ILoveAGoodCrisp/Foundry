@@ -207,9 +207,10 @@ class AutoBSPAssigner:
                 self.sources.append(source)
 
     def uses_auto_assignment(self, ob) -> bool:
-        return self.enabled and self._mesh_type(ob) not in AUTO_BSP_MANUAL_MESH_TYPES
+        return (self.enabled and ob.type in VALID_MESHES
+                and self._mesh_type(ob) not in AUTO_BSP_MANUAL_MESH_TYPES)
 
-    def _region_for_point(self, point: Vector, *, min_z: float | None = None, preferred: str = "") -> str | None:
+    def _region_for_point(self, point: Vector, *, preferred: str, min_z: float | None = None) -> str | None:
         origin = point.copy()
         origin.z += self.floor_tolerance
         x, y, z = origin
@@ -223,7 +224,6 @@ class AutoBSPAssigner:
             x1, y1, z1 = source.upper
             if x < x0 or x > x1 or y < y0 or y > y1 or z < z0:
                 continue
-            # Bound even origin rays by the source geometry before calling Blender.
             distance_limit = min(limit, nearest + self.floor_tolerance, z - z0 + self.floor_tolerance)
             if z - z1 > distance_limit:
                 continue
@@ -264,30 +264,25 @@ class AutoBSPAssigner:
                    in zip(lower, upper, source.lower, source.upper)):
                 candidate = preferred if preferred in source.regions else source.regions[0]
                 candidates.append((candidate, source.tree))
-        if not candidates:
-            return None
+        if candidates:
+            vertices, triangles = self._world_triangles(ob)
+            if triangles is not None:
+                tree = bvhtree.BVHTree.FromPolygons(vertices.tolist(), triangles.tolist(), all_triangles=True)
+                candidates.sort(key=lambda pair: (pair[0] != preferred, self.region_order[pair[0]]))
+                for candidate, source_tree in candidates:
+                    if tree.overlap(source_tree):
+                        return candidate
 
-        vertices, triangles = self._world_triangles(ob)
-        if triangles is None:
-            return None
-        tree = bvhtree.BVHTree.FromPolygons(vertices.tolist(), triangles.tolist(), all_triangles=True)
-        candidates.sort(key=lambda pair: (pair[0] != preferred, self.region_order[pair[0]]))
-        for candidate, source_tree in candidates:
-            if tree.overlap(source_tree):
-                return candidate
-        return None
+        # Floating meshes can sit entirely above the BSP floor.
+        return self._region_for_point(top_center, preferred=preferred)
 
     def region_for_object(self, ob) -> str | None:
         if not self.enabled:
             return None
 
-        matrix_world = ob.matrix_world if ob.matrix_world is not None else Matrix.Identity(4)
-        preferred = ob.collection_region or ob.nwo.get("region_name", "")
-        region = self._region_for_point(matrix_world.to_translation(), preferred=preferred)
-        if region is not None:
-            return region
-
         if self.sources and ob.type in VALID_MESHES:
+            matrix_world = ob.matrix_world if ob.matrix_world is not None else _IDENTITY
+            preferred = ob.collection_region or ob.nwo.get("region_name", "")
             region = self._region_for_mesh(ob, matrix_world, preferred)
             if region is not None:
                 return region
