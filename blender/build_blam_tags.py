@@ -28,6 +28,8 @@ SCHEMAS = ('scenario.json', 'scenario_cinematics_resource.json',
            'camera_track.json', 'bitmap.json', 'globals.json', 'render_method_option.json',
            'render_method_definition.json', 'material_shader.json', 'model.json',
            'sound_effect_collection.json', 'sound_classes.json', 'cache_file_sound.json',
+           'character.json', 'style.json', 'effect.json', 'particle.json', 'particle_model.json',
+           'particle_physics.json', 'sound_looping.json',
            'render_method.json', 'material.json', 'shader.json', 'shader_black.json', 'shader_cortana.json',
            'shader_custom.json', 'shader_decal.json', 'shader_foliage.json',
            'shader_fur.json', 'shader_fur_stencil.json', 'shader_glass.json',
@@ -46,6 +48,37 @@ SCHEMAS = ('scenario.json', 'scenario_cinematics_resource.json',
            'atmosphere_globals.json', 'sky_atm_parameters.json', 'chocolate_mountain_new.json')
 
 
+def particle_schema(profile_root):
+    """Expand the inherited render method in embedded particle shaders."""
+    particle = json.loads((profile_root / 'particle.json').read_text(encoding='utf-8'))
+    if profile_root.name in {'haloce_mcc', 'halo2_mcc', 'halo3_mcc'}:
+        return None
+    renderer = json.loads((profile_root / 'shader_particle.json').read_text(encoding='utf-8'))
+    render_method = json.loads((profile_root / 'render_method.json').read_text(encoding='utf-8'))
+    # The material and legacy render method use different counts under the
+    # same array name in Halo 4 and Anniversary.
+    queryable = 'runtime_queryable_properties'
+    if queryable in particle.get('arrays', {}):
+        fields = render_method['structs']['render_method_postprocess_block']['fields']
+        name = 'render_method_queryable_properties'
+        render_method['arrays'][name] = render_method['arrays'].pop(queryable)
+        for field in fields:
+            if field.get('definition') == queryable:
+                field['definition'] = name
+    for table in ('structs', 'blocks', 'arrays', 'enums_flags', 'datas', 'resources', 'interops'):
+        if table not in render_method:
+            continue
+        destination = particle.setdefault(table, {})
+        for name, definition in render_method[table].items():
+            destination.setdefault(name, definition)
+    name = 'shader_particle_struct_definition'
+    shader = renderer['structs'][name]
+    base = render_method['structs']['render_method_struct_definition']
+    shader['fields'] = base['fields'][:-1] + shader['fields'][1:]
+    particle['structs'][name] = shader
+    return json.dumps(particle, indent=2) + '\n'
+
+
 def stage_schemas(source, addon):
     hashes = {}
     for profile in PROFILES:
@@ -62,8 +95,13 @@ def stage_schemas(source, addon):
                 if name in ('camera_track.json', '_meta.json') or (profile == 'haloreach_mcc' and name == 'multilingual_unicode_string_list.json'):
                     raise FileNotFoundError(schema)
                 continue  # Not every title has every tag group.
-            shutil.copy2(schema, destination / name)
-            hashes[f'{profile}/{name}'] = hashlib.sha256(schema.read_bytes()).hexdigest()
+            output = destination / name
+            assembled = particle_schema(schema.parent) if name == 'particle.json' else None
+            if assembled is None:
+                shutil.copy2(schema, output)
+            else:
+                output.write_text(assembled, encoding='utf-8')
+            hashes[f'{profile}/{name}'] = hashlib.sha256(output.read_bytes()).hexdigest()
     return hashes
 
 
