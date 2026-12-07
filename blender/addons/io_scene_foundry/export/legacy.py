@@ -906,7 +906,12 @@ class LegacyExportScene(ExportScene):
             halo3_preservation = getattr(self, 'halo3_scenario_preservation', None)
             if halo3_preservation is not None and not halo3_preservation.prepare(structure_sources, design_sources):
                 self.halo3_scenario_preservation = None
-                self.setup_scenario = True
+            # A template may have seeded the destination already. Check before
+            # Tool can create an empty scenario while compiling the BSPs.
+            scenario_path = Path(
+                self.tags_dir, self.asset_path_relative, self.asset_name
+            ).with_suffix('.scenario')
+            self.setup_scenario = not scenario_path.is_file()
             if self.target_game == 'halo1' and self.export_settings.material_export != 'NONE':
                 self.update_halo1_material_emissives()
             def compile_source(source):
@@ -1968,7 +1973,7 @@ class LegacyExportScene(ExportScene):
         destination = Path(
             self.tags_dir, self.asset_path_relative, self.asset_name
         ).with_suffix('.scenario')
-        is_new = not destination.is_file()
+        is_new = not destination.is_file() or getattr(self, 'setup_scenario', False)
         bsp_paths: list[Path] = []
         for source in structure_sources:
             bsp = Path(
@@ -2027,8 +2032,8 @@ class LegacyExportScene(ExportScene):
                         scenario.set_reference(scenario.tag.root(), 'structure seams', None)
             if is_new:
                 self.setup_scenario = True
-                scenario.create_default_profile()
                 scenario.set_scenario_type(self.scene_settings.scenario_type)
+                scenario.create_default_profile()
         print(f'--- Wrote {destination}')
 
     def write_classic_sky_tag(self, model_path: Path) -> None:
