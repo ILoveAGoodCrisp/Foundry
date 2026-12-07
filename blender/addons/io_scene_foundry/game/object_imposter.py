@@ -2,10 +2,12 @@
 
 No Blender API calls: all project paths and tag reads have explicit ownership.
 """
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 import re
 import shutil
+from tempfile import TemporaryDirectory
 import time
 
 from . import object_snapshot_patch, reach_model
@@ -13,6 +15,7 @@ from .object_imposter_native import H4_TAG_TEST
 
 SCENARIO = 'levels/temp/imposter/imposter.scenario'
 SUPPORTED_GAMES = frozenset({'reach', 'halo4', 'halo2a'})
+REACH_QUALITIES = ('default', 'high', 'super')
 CAPTURES = {
     # (pending object snapshot, screenshot busy byte, mask)
     'cbdd8448a87a433b0dffc0de47d06db7a18b4bf868b96b057135daa86790aba8': (0x45A0279, 0x45A0014, 0xff),
@@ -196,12 +199,65 @@ def validate_processed(path):
                            'see imposter_cache/objects. The imposter tag was not rebuilt')
 
 
-def validate_output(source):
+@contextmanager
+def build_quality(source, quality):
+    """Set the source model's build option and restore the prior tags on failure."""
+    if quality is None:
+        yield
+        return
+
+    from ..tags.model import ModelDocument
+    output = source.output
+    if output.resolve() != output:
+        raise ValueError('The object imposter tag must be inside the source model folder')
+    options = dict(tags_root=source.tags, game=source.game, must_exist=True)
+    with TemporaryDirectory(prefix='foundry_imposter_', dir=output.parent) as temporary:
+        backup = Path(temporary) / output.name
+        if output.is_file():
+            shutil.copy2(output, backup)
+        with ModelDocument(source.model_tag, **options) as model:
+            root = model.tag.root()
+            field = model.required_field(root, 'imposter quality')
+            previous_quality = field.value
+            previous_reference = model.value(root, 'imposter model')
+            if previous_quality != quality:
+                field.set(quality)
+                model.tag_has_changes = True
+        try:
+            yield
+        except BaseException:
+            try:
+                if backup.is_file():
+                    # A failed Tool launch can leave the destination untouched or read-only.
+                    if not output.is_file() or backup.read_bytes() != output.read_bytes():
+                        backup.replace(output)
+                else:
+                    output.unlink(missing_ok=True)
+            finally:
+                with ModelDocument(source.model_tag, **options) as model:
+                    root = model.tag.root()
+                    field = model.required_field(root, 'imposter quality')
+                    if field.value == quality and previous_quality != quality:
+                        field.set(previous_quality)
+                        model.tag_has_changes = True
+                    field = model.required_field(root, 'imposter model')
+                    if field.value != previous_reference:
+                        ref = model.reference(root, 'imposter model')
+                        if ref is not None and Path(ref.Filename) == output:
+                            field.set(previous_reference)
+                            model.tag_has_changes = True
+            raise
+
+
+def validate_output(source, *, quality=None):
     """Check the generated editable geometry before reporting/assigning success."""
     from ..tags.backend import TagDocument, read_only_tags
     with read_only_tags(), TagDocument(source.output, tags_root=source.tags,
                                       game=source.game, must_exist=True) as tag:
-        geometry = tag.tag.root().field('geometry').as_struct()
+        root = tag.tag.root()
+        if quality is not None and tag.value(root, 'quality') != REACH_QUALITIES.index(quality):
+            raise RuntimeError(f'Tool did not build {source.output.name} at {quality} quality')
+        geometry = root.field('geometry').as_struct()
         counts = [(len(tag.block(mesh, 'raw vertices')), len(tag.block(mesh, 'raw indices')))
                   for mesh in tag.block(geometry, 'per mesh temporary')]
     if not any(vertices > 0 and indices > 0 for vertices, indices in counts):
