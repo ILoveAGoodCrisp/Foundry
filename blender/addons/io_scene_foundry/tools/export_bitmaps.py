@@ -287,6 +287,10 @@ def export_bitmap(image: bpy.types.Image, report=None, *, bitmaps_data_dir=None,
                 bitmap.new_bitmap(nwo_path.stem, image_bitmap_type(image), bitmap_color_space_id(image),
                                   preserve_size=converted or bool(image.get('foundry_cubemap_export')),
                                   bitmap_shape=image.nwo.bitmap_shape)
+            # Classic bitmap defaults initialize fade settings; imported author
+            # metadata must follow those defaults on the first export.
+            from ..tags.imported_templates import initialize_document
+            initialize_document(image, bitmap, "bitmap")
 
         if import_batch is not None:
             import_batch.add(image, bitmap_path)

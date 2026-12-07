@@ -259,27 +259,28 @@ class DataTextureBaker:
             if np.any(desired > self.max_resampled_size):
                 self.notes.add(f'Combined texture bake limited to {size[0]} x {size[1]} pixels')
 
-        memo = {}
+        # Read each source once, then evaluate the entire expression in strips.
+        # Only source pixels and final channels survive between strips.
+        images = {}
+        decoded = set()
+        width, height = size
 
         def image_pixels(node, *, convert_rgb):
             image = node.image
-            pixels = np.empty(image.size[0] * image.size[1] * 4, dtype=np.float32)
-            image.pixels.foreach_get(pixels)
-            pixels = pixels.reshape(-1, 4)
-            # The source color space determines decoding, independently of
-            # whether the destination is a color map or a packed linear mask.
-            # Alpha-only reads never need an RGB color-space transform.
-            if convert_rgb:
-                pixels[:, :3] = _to_linear(pixels[:, :3], image)
+            if image not in images:
+                pixels = np.empty(len(image.pixels), dtype=np.float32)
+                image.pixels.foreach_get(pixels)
+                images[image] = pixels.reshape(-1, 4)
+            pixels = images[image]
+            if convert_rgb and image not in decoded:
+                for offset in range(0, len(pixels), 131072):
+                    rgb = pixels[offset:offset + 131072, :3]
+                    rgb[:] = _to_linear(rgb, image)
+                decoded.add(image)
             if node not in transforms:
-                return pixels
-            width, height = size
-            u, v = np.meshgrid((np.arange(width) + .5) / width, (np.arange(height) + .5) / height)
+                return pixels[start * width:end * width]
             matrix = transforms[node]
-            x = matrix[0, 0] * u + matrix[0, 1] * v + matrix[0, 2]
-            y = matrix[1, 0] * u + matrix[1, 1] * v + matrix[1, 2]
             sw, sh = image.size
-            x, y = x.ravel() * sw - .5, y.ravel() * sh - .5
             data = pixels.reshape(sh, sw, 4)
 
             def fetch(ix, iy):
@@ -293,10 +294,14 @@ class DataTextureBaker:
                     result = result * ((ix >= 0) & (ix < sw) & (iy >= 0) & (iy < sh))[:, None]
                 return result
 
+            if node.interpolation not in {'Closest', 'Linear'}:
+                raise ValueError('Resampling supports Linear and Closest interpolation only')
+            u = (np.arange(width) + .5) / width
+            v = ((np.arange(start, end) + .5) / height)[:, None]
+            x = (matrix[0, 0] * u + matrix[0, 1] * v + matrix[0, 2]).ravel() * sw - .5
+            y = (matrix[1, 0] * u + matrix[1, 1] * v + matrix[1, 2]).ravel() * sh - .5
             if node.interpolation == 'Closest':
                 return fetch(np.floor(x + .5).astype(int), np.floor(y + .5).astype(int))
-            if node.interpolation != 'Linear':
-                raise ValueError('Resampling supports Linear and Closest interpolation only')
             ix, iy = np.floor(x).astype(int), np.floor(y).astype(int)
             fx, fy = (x - ix)[:, None], (y - iy)[:, None]
             return ((fetch(ix, iy) * (1 - fx) + fetch(ix + 1, iy) * fx) * (1 - fy)
@@ -352,11 +357,22 @@ class DataTextureBaker:
             memo[value] = result
             return result
 
-        rgb = evaluate(value)
-        opacity = evaluate(alpha) if alpha is not None else (rgb if rgb.shape[1] == 1 else np.ones((1, 1)))
-        if opacity.shape[1] != 1:
-            raise ValueError('Packed alpha must be a scalar channel')
-        return rgb, opacity, size, anchor
+        rows = max(1, 131072 // width)
+        for start in range(0, height, rows):
+            end = min(start + rows, height)
+            memo = {}
+            rgb = evaluate(value)
+            opacity = evaluate(alpha) if alpha is not None else (rgb if rgb.shape[1] == 1 else np.ones((1, 1)))
+            if opacity.shape[1] != 1:
+                raise ValueError('Packed alpha must be a scalar channel')
+            if start == 0:
+                if end == height:
+                    return rgb, opacity, size, anchor
+                colors = np.empty((width * height, rgb.shape[1]), dtype=np.float32)
+                alphas = np.empty((width * height, 1), dtype=np.float32)
+            colors[start * width:end * width] = rgb
+            alphas[start * width:end * width] = opacity
+        return colors, alphas, size, anchor
 
     def bake(self, value, name, alpha=None, *, color=False, resample=False, reference=None, usage='Material Map'):
         if self.directory is None:
@@ -367,7 +383,11 @@ class DataTextureBaker:
             self.notes.add(f'{name}: out-of-range texture colors were clamped to the TIFF range')
         pixels[:, :3] = _srgb(np.clip(rgb, 0, 1)) if color else rgb
         pixels[:, 3:4] = opacity
-        pixels = np.clip(pixels, 0, 1)
+        np.clip(pixels, 0, 1, out=pixels)
+        if self.game in {'halo1', 'halo2'} and size == (1, 1):
+            # Both classic compilers silently discard single-pixel colour plates.
+            size = (4, 4)
+            pixels = np.repeat(pixels, 16, axis=0)
         name = re.sub(r'[^a-z0-9_]+', '_', name.lower()).strip('_')
         # Preserve the source tagset layout, including across intermediate bakes.
         # A packed bitmap can produce several outputs, so keep their names distinct.

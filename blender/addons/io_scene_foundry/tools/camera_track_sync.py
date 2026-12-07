@@ -72,6 +72,8 @@ def export_current_action_as_camera_track(context, asset_path, scope='ACTIVE'):
 
             tag_path = Path(utils.relative_path(asset_path), animation.name + '.camera_track')
             with CameraTrackTag(path=tag_path) as camera_track:
+                from ..tags.imported_templates import initialize_document
+                initialize_document(track.action, camera_track, "camera_track")
                 camera_track.to_tag(context, animation, camera)
             print(f"\nCamera Track [{animation.name}] exported to {camera_track.path}")
     finally:

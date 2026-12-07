@@ -441,8 +441,20 @@ def _export_decorators_to_scenario(scenario, decorator_objects):
             index += 1
 
     records = []
+    missing_sets = set()
     for (path, _), objects in decorator_sets.items():
-        with DecoratorSetTag(path=path) as definition:
+        if path in missing_sets:
+            continue
+        try:
+            definition = DecoratorSetTag(path=path)
+        except FileNotFoundError as error:
+            tag_file = (scenario.tags_root / path).resolve()
+            if error.args != (tag_file,):
+                raise
+            missing_sets.add(path)
+            utils.print_warning(f'--- Skipping decorator placements for missing decorator set {tag_file}')
+            continue
+        with definition:
             types = definition.get_decorator_types()
             types_by_name = _decorator_type_indices(types)
             types_by_index = {item.decorator_type_index: item.decorator_type_name.lower() for item in types}

@@ -3,6 +3,7 @@
 import bpy
 
 from .. import features
+from ..legacy.biped_controller import NWO_OT_AddBipedController
 
 from .decorator_exporter import NWO_OT_DecoratorCloudToInstances, NWO_OT_ExportDecorators, NWO_OT_GetDecoratorTypes
 from .decorator_cloud import NWO_OT_CreateDecoratorCloud
@@ -46,7 +47,7 @@ from .animation.preview import (
 )
 from .scenario.lightmap import NWO_OT_Lightmap, NWO_OT_LightmapScenario, NWO_OT_LightmapScenarioSettings
 from .scenario import lightmap_charts
-from .tag_templates import NWO_OT_LoadTemplate
+from .tag_templates import NWO_OT_LoadTemplate, NWO_OT_TemplateProject
 from .cubemap import NWO_OT_Cubemap
 from .scale_models import NWO_OT_AddScaleModel
 from .sky_gen import NWO_OT_SkyGenerate
@@ -178,6 +179,7 @@ classes = (
     NWO_ShaderFinder_FindSingle,
     NWO_ShaderFinder_Find,
     NWO_OT_AddRig,
+    NWO_OT_AddBipedController,
     NWO_OT_InvertAimControl,
     NWO_OT_BakeToControl,
     NWO_OT_BakeIKControl,
@@ -253,6 +255,7 @@ classes = (
     NWO_OT_Cubemap,
     NWO_OT_SkyGenerate,
     NWO_OT_LoadTemplate,
+    NWO_OT_TemplateProject,
     # NWO_OT_RemoveExistingZoneSets,
     # NWO_OT_ZoneSetMove,
     # NWO_OT_ZoneSetRemove,

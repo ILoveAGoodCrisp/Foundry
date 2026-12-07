@@ -18,7 +18,7 @@ from gpu_extras.batch import batch_for_shader
 
 from .. import icons, utils
 from ..project import GAME_INFO
-from .asset_creation import MODEL_OUTPUTS, asset_folders, folder_tree
+from .asset_creation import LEGACY_GAMES, MODEL_OUTPUTS, asset_folders, expected_tag_files, folder_tree
 from .asset_types import ANIMATION_GRAPH_TYPES, OBJECT_TYPE_DESCRIPTIONS, asset_types, SUPPORTED_ASSETS
 
 _active = set()
@@ -556,21 +556,21 @@ class AssetWizard:
             y = self.field('Object type', 'object_type', y, options,
                            icon='tags' if op.object_type == 'custom' else op.object_type,
                            description=OBJECT_TYPE_DESCRIPTIONS.get(op.object_type, ''))
-            y = self.wrapped('Sets the default output tag. Additional outputs are available in Optional setup.',
-                             22, y - 10, self.width - 44)
+            # y = self.wrapped('Sets the default output tag. Additional outputs are available in Optional setup.',
+            #                  22, y - 10, self.width - 44)
         return y + 12
 
     def location_content(self, y):
         op = self.operator
         y = self.field('Asset name', 'filename', y)
-        y = self.wrapped('One name for the asset folder and its files. No extension.', 22, y - 12, self.width - 44) + 16
+        # y = self.wrapped('One name for the asset folder and its files. No extension.', 22, y - 12, self.width - 44) + 16
         self.text('Create in · parent folder', 22, y)
         y += 23
         self.rect((22, y, 54, 36), 'header', 4, 'line')
         self.text('data\\', 32, y + 10, 12, 'header_muted', True)
         self.control('directory', 'input', (84, y, self.width - 22 - 84 - 86, 36))
         self.control('browse', 'button', (self.width - 100, y, 78, 36), 'Browse…')
-        y = self.wrapped('Choose the parent folder. Foundry creates the asset folder inside it.',
+        y = self.wrapped('Choose the parent folder.',
                          22, y + 44, self.width - 44) + 12
         self.control('save_new_blend_file', 'check', (22, y, self.width - 44, 28), 'Save Blend file in the asset folder')
         return self.preview(y + 40)
@@ -582,7 +582,7 @@ class AssetWizard:
         sources = [('CURRENT', 'Current scene', 'Use the current scene as this asset.'),
                    ('SELECTED', 'Selected objects', 'Copy selected objects into a separate asset scene.'),
                    ('EMPTY', 'Empty scene', 'Start with a clean asset scene.'),
-                   ('TAG', 'Existing asset tag', 'Import a tag into a clean asset scene. Choose its source project.')]
+                   ('TAG', 'Existing asset tag', 'Import a tag into a clean asset scene.')]
         for value, label, help_text in sources:
             if value == 'TAG':
                 projects = [(item.project_id, item.name + ' · ' + GAME_INFO.get(item.game, ('', item.game))[1])
@@ -613,9 +613,11 @@ class AssetWizard:
             y = self.field('Scenario type', 'scenario_type', y,
                            [('solo', 'Singleplayer'), ('multiplayer', 'Multiplayer'), ('main menu', 'Main Menu')])
             self.control('scenario_auto_bsp_by_origin', 'check', (22, y, self.width - 44, 28),
-                         'Assign BSPs by object origin',
-                         description='On export, assigns objects that do not define BSP structure to the BSP containing their origin. '
-                                     'Objects outside all BSPs use the default BSP only when automatic structure is generated.')
+                         'Assign BSP by Mesh Bounds',
+                         description='On export, casts down through the bounds of each eligible mesh from the center of its top face. '
+                                     'If the ray misses, checks for mesh surface intersections, then looks for a BSP floor below the bounds. '
+                                     'Lights and markers use their assigned BSP. '
+                                     'Meshes with no matching BSP use the default BSP only when automatic structure is generated.')
             y += 40
         elif op.asset_type == 'animation':
             y = self.field('Animation graph type', 'animation_type', y,
@@ -686,41 +688,75 @@ class AssetWizard:
             self.commands.insert(commands_at, ('rect', ((22, top, self.width - 44, y - top + 2), self.paint_color('warning_bg'), 4)))
             y += 12
         name, destination = op.asset_location(project)
+        data_root = Path(project.data_directory).resolve()
+        relative = destination.relative_to(data_root)
         start = y
         commands_at = len(self.commands)
         y += 14
-        self.text('Folder and files to create', 36, y)
-        relative = destination.relative_to(Path(project.data_directory).resolve())
-        y = self.wrapped('data\\' + str(relative) + '\\', 36, y + 27,
-                         self.width - 72, 12, 'muted', True) + 8
-        if op.save_new_blend_file:
-            self.text(name + '.blend', 52, y, 12, 'text', True)
-            y += 22
-        if project.game in {'reach', 'halo4', 'halo2a'}:
-            self.text(name + '.sidecar.xml', 52, y, 12, 'text', True)
-            y += 27
-        for depth, label in folder_tree(asset_folders(project.game, op.asset_type)):
-            if depth:
-                continue
-            self.text(label + '\\', 52, y, 12, 'folder', True)
-            y += 22
-        if not op.save_new_blend_file:
-            y += 10
-            label = 'Blend stays at: ' + bpy.data.filepath if bpy.data.filepath else 'The current Blend remains unsaved.'
-            y = self.wrapped(label, 36, y, self.width - 72, 12, 'muted', True)
-            self.text('The Blend file is not saved or relocated.', 36, y + 2, 12, 'muted')
-            y += 28
-        y += 10
+        self.text('File structure preview', 36, y)
+        columns_top = y + 27
+        width = self.width - 72
+        side_by_side = self.width >= 560
+        column_width = (width - 20) / 2 if side_by_side else width
+        data_bottom = self.data_preview(project.game, name, relative, 36, columns_top, column_width)
+        tags_x = 36 + column_width + 20 if side_by_side else 36
+        tags_top = columns_top if side_by_side else data_bottom + 14
+        tags_bottom = self.tags_preview(project.game, name, relative, data_root, tags_x, tags_top, column_width)
+        y = max(data_bottom, tags_bottom) + 10
         self.commands.insert(commands_at, ('rect', ((22, start, self.width - 44, y - start), self.paint_color('line'), 4)))
         self.commands.insert(commands_at + 1, ('rect', ((23, start + 1, self.width - 46, y - start - 2), self.paint_color('surface'), 3)))
-        if project.game == 'halo2' and op.asset_type in {'particle_model', 'decorator_set'}:
-            y = self.wrapped('Per-model render folders are created on export when the model names are known.',
-                             22, y + 10, self.width - 44)
-        if op.asset_type != 'resource':
-            y = self.wrapped('Game files are built later when you Export.', 22, y + 10, self.width - 44)
-        else:
-            y = self.wrapped('Resource assets do not export.', 22, y + 10, self.width - 44)
         return y + 16
+
+    def data_preview(self, game, name, relative, x, y, width):
+        op = self.operator
+        self.text('Data', x, y, 12)
+        y = self.wrapped('data\\' + '\\'.join(relative.parts) + '\\', x, y + 22, width, 12, 'muted', True) + 4
+        if op.save_new_blend_file:
+            y = self.wrapped(name + '.blend', x + 16, y, width - 16, 12, 'text', True)
+        if game in {'reach', 'halo4', 'halo2a'}:
+            y = self.wrapped(name + '.sidecar.xml', x + 16, y, width - 16, 12, 'text', True)
+        for depth, label in folder_tree(asset_folders(game, op.asset_type)):
+            if not depth:
+                y = self.wrapped(label + '\\', x + 16, y, width - 16, 12, 'folder', True)
+        if not op.save_new_blend_file:
+            label = 'Blend stays at: ' + bpy.data.filepath if bpy.data.filepath else 'The current Blend remains unsaved.'
+            y = self.wrapped(label, x, y + 8, width, 12, 'muted', True)
+        return y
+
+    def tags_preview(self, game, name, relative, data_root, x, y, width):
+        op = self.operator
+        self.text('Tags', x, y, 12)
+        y += 22
+        if op.asset_type == 'resource':
+            return self.wrapped('Resource assets have no export tags.', x, y, width)
+        if op.asset_type == 'single_animation':
+            if game not in LEGACY_GAMES:
+                return self.wrapped('A linked child animation updates its parent asset’s tags.', x, y, width)
+            # Legacy export finds the asset one folder above the Blend's folder.
+            asset_folder = data_root / relative.parent if op.save_new_blend_file else None
+            if not op.save_new_blend_file and bpy.data.filepath:
+                asset_folder = Path(bpy.data.filepath).resolve().parent.parent
+            if asset_folder is None or asset_folder == data_root or not asset_folder.is_relative_to(data_root):
+                return self.wrapped('The graph path depends on where the animation Blend is saved.', x, y, width)
+            name, relative = asset_folder.name, asset_folder.relative_to(data_root)
+
+        outputs = ()
+        if op.asset_type == 'model':
+            outputs = tuple(key for key, *_ in op.object_type_items(self.context)
+                            if key != 'custom' and getattr(op, 'output_' + key))
+        halo1_model_type = 'gbxmodel'
+        if game == 'halo1' and op.asset_type in {'model', 'sky'} and utils.get_prefs().halo1_use_invader:
+            halo1_model_type = self.context.scene.nwo_export.halo1_model_type
+        halo2_multi_model_type = 'crate'
+        if game == 'halo2' and op.asset_type == 'multi_model':
+            halo2_multi_model_type = self.context.scene.nwo.halo2_multi_model_type
+        files = expected_tag_files(game, op.asset_type, name, model_outputs=outputs,
+                                   halo1_model_type=halo1_model_type, halo2_multi_model_type=halo2_multi_model_type,
+                                   particle_uses_custom_points=op.particle_uses_custom_points)
+        y = self.wrapped('tags\\' + '\\'.join(relative.parts) + '\\', x, y, width, 12, 'muted', True) + 4
+        for filename in files:
+            y = self.wrapped(filename, x + 16, y, width - 16, 12, 'text', True)
+        return self.wrapped('Files depend on scene content and export settings.', x, y + 6, width)
 
     def build(self, width=660, height=HEIGHT):
         self.width = max(320, min(660, width))

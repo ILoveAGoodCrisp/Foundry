@@ -104,6 +104,7 @@ from ..tags.function_driver import (CHANGE_COLOR_PROPERTIES,
 from .. import utils, foundry_output
 from ..coordinate_system import CoordinateSystem
 from .model_to_instance import ModelInstance
+from ..game_capabilities import instance_proxy_types
 from .import_mesh import make_mesh_editable
 from functools import partial, wraps
 
@@ -768,6 +769,8 @@ def draw_model_tag_import_sections(operator, layout, corinth, show_template=True
     if corinth:
         view_box.prop(operator, "tag_import_lights")
     view_box.prop(operator, "tag_import_attachments")
+    if f".{operator.import_type}" in UNIT_TAG_EXTENSIONS:
+        view_box.prop(operator, "import_reference_camera_tracks")
     if show_fp_arms:
         view_box.prop(operator, "import_fp_arms", text="FP Arms" if two_columns else "FP Arms (Weapon Only)")
     if show_biped_weapon:
@@ -1528,7 +1531,7 @@ def set_asset(tag_ext: str, ob: bpy.types.Object=None, is_sky=False,
                         setattr(scene_nwo, f"node_usage_{usage}", node)
                     
         scene_nwo.template_physics_model = existing_tag(physics_extension)
-             
+
     else:
         match tag_ext:
             case '.scenario' | '.scenario_structure_bsp':
@@ -1537,7 +1540,7 @@ def set_asset(tag_ext: str, ob: bpy.types.Object=None, is_sky=False,
                 scene_nwo.asset_type = 'prefab'
             case '.particle_model':
                 scene_nwo.asset_type = 'particle_model'
-                if project is not None and project.game == 'halo2' and tag_paths is not None:
+                if tag_paths is not None:
                     scene_nwo.template_particle_model = tag_paths.get('.particle_model', '')
             case '.polyart_asset':
                 scene_nwo.asset_type = 'polyart'
@@ -1549,6 +1552,11 @@ def set_asset(tag_ext: str, ob: bpy.types.Object=None, is_sky=False,
                 scene_nwo.asset_type = 'camera_track_set'
             case '.cinematic':
                 scene_nwo.asset_type = 'cinematic'
+
+    if project and tag_paths:
+        from ..tags.imported_templates import remember_templates
+        remember_templates(scene_nwo, project, tag_root or project.tags_directory, tag_paths)
+
 
 def resolve_ai_import(file, tags_root, game):
     path = Path(file).resolve()
@@ -2054,6 +2062,12 @@ class NWO_Import(bpy.types.Operator):
         name='Animation Scale',
         default=1,
         min=1,
+    )
+
+    import_reference_camera_tracks: bpy.props.BoolProperty(
+        name="Import Reference Camera Tracks",
+        description="Import the camera tracks referenced by the unit and its seats as Blender cameras",
+        options={'SKIP_SAVE'},
     )
     
     legacy_okay : bpy.props.BoolProperty(options={"HIDDEN", "SKIP_SAVE"})
@@ -2702,13 +2716,14 @@ class NWO_Import(bpy.types.Operator):
                             object_files = [importer.sorted_filepaths["object"][0]]
                             model_objects, variant = importer.import_object(object_files, None, for_instance_conversion=True)
                             if model_objects:
-                                converter = ModelInstance(object_files[0], variant, utils.is_corinth(context))
+                                converter = ModelInstance(object_files[0], variant, importer.target_game)
                                 converter.from_objects(model_objects)
                                 to_instance_objects = converter.to_instance(context.collection if context.collection else context.scene.collection)
                                 imported_objects.extend(to_instance_objects)
                                 converter.clean_up()
                                 
-                                converter.instance.matrix_world = mouse_matrix @ Matrix.Rotation(importer.from_x_rot, 4, 'Z')
+                                if converter.instance is not None:
+                                    converter.instance.matrix_world = mouse_matrix @ Matrix.Rotation(importer.from_x_rot, 4, 'Z')
                                 
                         else:
                             key = marker.nwo.marker_game_instance_tag_name, marker.nwo.marker_game_instance_tag_variant_name
@@ -2761,6 +2776,7 @@ class NWO_Import(bpy.types.Operator):
                         importer.tag_import_lights = self.tag_import_lights
                         importer.build_control_rig = self.build_control_rig
                         importer.tag_import_attachments = self.tag_import_attachments
+                        importer.import_reference_camera_tracks = self.import_reference_camera_tracks
                         object_files = importer.sorted_filepaths["object"]
                         existing_armature = None
                         if self.reuse_armature:
@@ -2803,6 +2819,9 @@ class NWO_Import(bpy.types.Operator):
                         imported_render_objects.extend(render_model_objects)
                         
                     imported_objects.extend(imported_render_objects)
+                    if self.setup_as_asset and imported_render_objects:
+                        from ..tags.imported_templates import remember_component
+                        remember_component(scene_nwo, "render_model", render_model_files)
 
                 elif {'collision_model', 'physics_model'}.intersection(importer.extensions):
                     # Capture the selection before importing a fallback skeleton.
@@ -2816,6 +2835,9 @@ class NWO_Import(bpy.types.Operator):
                             utils.print_section(f'Importing {kind.replace("_", " ").title()} Tag: {Path(file).name}')
                             imported_objects.extend(importer.import_standalone_model_geometry(
                                 file, kind, selected_armature))
+                        if self.setup_as_asset:
+                            from ..tags.imported_templates import remember_component
+                            remember_component(scene_nwo, kind, importer.sorted_filepaths.get(kind, ()))
 
                 elif 'sky' in importer.extensions:
                     importer.tag_render = self.tag_render
@@ -2850,6 +2872,9 @@ class NWO_Import(bpy.types.Operator):
                         else:
                             cameras.append(camera)
                     if cameras:
+                        if self.setup_as_asset:
+                            from ..tags.imported_templates import remember_component
+                            remember_component(scene_nwo, "model_animation_graph", importer.sorted_filepaths["animation"])
                         imported_objects.extend(cameras)
                         context.scene.camera = cameras[-1]
                         context.scene.render.fps = 30
@@ -2904,6 +2929,9 @@ class NWO_Import(bpy.types.Operator):
                         finally:
                             graph_armature.data.pose_position = arm_pose
 
+                    if imported_animations and self.setup_as_asset:
+                        from ..tags.imported_templates import remember_component
+                        remember_component(scene_nwo, "model_animation_graph", animation_files)
                     if imported_animations and set_animation_index:
                         scene_nwo.active_animation_index = len(scene_nwo.animations) - 1
 
@@ -4013,6 +4041,7 @@ class NWOImporter:
         self.decorator_lod = 0
         self.tag_animation_filter = ""
         self.import_variant_children = False
+        self.import_reference_camera_tracks = False
         self.vehicle_biped_armature = None
         self.vehicle_biped_matrix = None
         self.vehicle_seat = '0'
@@ -4780,12 +4809,30 @@ class NWOImporter:
         
         return cameras, actions
             
-    def import_camera_track(self, file, animation_scale, *, camera=None):
+    def import_camera_track(self, file, animation_scale, *, camera=None, reference_collection=None):
         with utils.TagImportMover(self.tags_dir, file) as mover:
             with CameraTrackTag(path=mover.tag_path, tag_must_exist=True) as camera_track:
-                camera, action = camera_track.to_blender_animation(self.context, animation_scale, camera=camera)
+                camera, action = camera_track.to_blender_animation(
+                    self.context, animation_scale, camera=camera, reference_collection=reference_collection)
+                if action and reference_collection is None:
+                    from ..tags.imported_templates import remember_templates
+                    remember_templates(action, utils.get_project(), self.tags_dir,
+                                       {".camera_track": utils.relative_path(file)})
             
         return camera, action
+
+    def import_unit_camera_tracks(self, unit, tag_root, collection):
+        cameras = []
+        for reference in unit.get_unit_camera_tracks():
+            file = Path(tag_root, reference.RelativePathWithExtension)
+            try:
+                camera, action = self.import_camera_track(file, 1, reference_collection=collection)
+            except (OSError, ValueError, RuntimeError, unit.api.TagReadError) as error:
+                utils.print_warning(f"Could not import camera track {reference.RelativePathWithExtension}: {error}")
+                continue
+            if action is not None:
+                cameras.append(camera)
+        return cameras
     
     # Model Import
 
@@ -5137,9 +5184,11 @@ class NWOImporter:
             self.import_variant_children = True
             
         elif for_instance_conversion:
+            if self.target_game == 'halo1' and self.scene_nwo.asset_type == 'scenario':
+                utils.normalize_scenario_mesh_types(self.scene_nwo, self.target_game)
             self.tag_render = True
             self.tag_collision = True
-            self.tag_physics = True
+            self.tag_physics = 'physics' in instance_proxy_types(self.target_game)
             self.tag_state = 0
             self.import_variant_children = True
             
@@ -5504,12 +5553,20 @@ class NWOImporter:
                                 attach = self.attach_weapon_to_biped(obj, armature, weapon_parent, render_objects, model_collection)
                                 imported_file_objects.append(attach)
 
+                            if (self.import_reference_camera_tracks and obj.system_path.suffix.lower() in UNIT_TAG_EXTENSIONS
+                                    and not (is_game_object or for_instance_conversion or return_cin_stuff)):
+                                unit_tag_root = mover.potential_source_tag_dir if mover.needs_to_move else self.tags_dir
+                                imported_file_objects.extend(self.import_unit_camera_tracks(obj, unit_tag_root, model_collection))
+
                             if not is_game_object and self.setup_as_asset:
                                 paths = asset_tag_paths(source_tag_root, render, collision, animation, physics)
                                 paths['.model'] = model.tag_path.RelativePathWithExtension
                                 paths[Path(file).suffix] = obj.tag_path.RelativePathWithExtension
                                 set_asset(Path(file).suffix, armature, model.is_sky(),
                                           tag_paths=paths, tag_root=source_tag_root)
+                            if ai_import is not None and not (is_game_object or for_instance_conversion or return_cin_stuff):
+                                from ..tags.imported_templates import remember_ai_templates
+                                remember_ai_templates(self.scene_nwo, utils.get_project(), source_file, ai_import)
                                 
                             # if need_to_cache:
                             #     objects_cache[cache_key] = imported_file_objects, render, model_collection.name
@@ -6824,6 +6881,9 @@ class NWOImporter:
                         set_asset(Path(file).suffix)
                         if scenario.game in {'halo1', 'halo2', 'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'}:
                             scene_nwo.template_scenario = scenario.tag_path.RelativePathWithExtension
+                            from ..tags.imported_templates import remember_templates
+                            remember_templates(scene_nwo, utils.get_project(), self.tags_dir,
+                                               {".scenario": scene_nwo.template_scenario})
                             scene_nwo.scenario_type = ('solo', 'multiplayer', 'main menu')[scenario.read_scenario_type()]
                         if scenario.game in {'halo1', 'halo2'}:
                             setattr(scene_nwo, f'{scenario.game}_scenario_sources', json.dumps([
@@ -7109,6 +7169,9 @@ class NWOImporter:
                 region = regions.get(collection.nwo.region)
                 if new_region and region is not None:
                     region.template_polyart_asset = mover.tag_path
+                    from ..tags.imported_templates import remember_templates
+                    remember_templates(region, utils.get_project(), self.tags_dir,
+                                       {".polyart_asset": mover.tag_path})
             return objects
     
     def import_particle_model(self, file):
@@ -7167,7 +7230,7 @@ class NWOImporter:
         if source_objects is not None:
             if is_game_object:
                 return source_objects[0].users_collection[0] if source_objects else None
-            if self.game in {'halo4', 'halo2a'} and self.setup_as_asset:
+            if self.setup_as_asset:
                 with utils.TagImportMover(self.tags_dir, file) as mover:
                     set_asset('.decorator_set', tag_paths={'.decorator_set': mover.tag_path})
             return source_objects
@@ -7241,7 +7304,10 @@ class NWOImporter:
             remove_unused_cinematic_placeholder(
                 utils.get_scene_props(), {data.blender_scene for data in scene_datas})
             set_asset(Path(file).suffix)
-        
+            from ..tags.imported_templates import remember_templates
+            remember_templates(utils.get_scene_props(), utils.get_project(), self.tags_dir,
+                               {".cinematic": utils.relative_path(file)})
+
         return scene_datas, scenario_path, zone_set
         
     # Bitmap Import
@@ -7659,6 +7725,12 @@ class NWO_OT_ImportFromDrop(bpy.types.Operator):
         name='Animation Scale',
         default=1,
         min=1,
+    )
+
+    import_reference_camera_tracks: bpy.props.BoolProperty(
+        name="Import Reference Camera Tracks",
+        description="Import the camera tracks referenced by the unit and its seats as Blender cameras",
+        options={'SKIP_SAVE'},
     )
     
     reuse_armature: bpy.props.BoolProperty(
@@ -9117,70 +9189,64 @@ class NWO_ImportGameInstanceTag(bpy.types.Operator):
             
 class NWO_OT_InstancerToInstance(bpy.types.Operator):
     bl_idname = "nwo.instancer_to_instance"
-    bl_label = "Convert Game Object to Instance Geometry"
-    bl_description = "Converts the referenced object tags of selected marker instances into instanced geometry. Collision and physics are made into proxies"
+    bl_label = "Convert to Instanced Geometry"
+    bl_description = "Convert the object tags referenced by selected markers into instanced geometry with the proxies supported by the project"
     bl_options = {"UNDO"}
+
+    @staticmethod
+    def can_convert(ob):
+        return (ob is not None and ob.type == 'EMPTY'
+                and ob.nwo.marker_type in {'_connected_geometry_marker_type_game_instance',
+                                           '_connected_geometry_marker_type_scenario_object'}
+                and ob.nwo.marker_game_instance_tag_name.strip().lower().endswith(utils.object_exts))
 
     @classmethod
     def poll(cls, context):
-        if not utils.poll_project(cls):
-            return False
-        return context.object and context.object.type == 'EMPTY' and context.object.nwo.marker_type == '_connected_geometry_marker_type_game_instance' and context.object.nwo.marker_game_instance_tag_name.strip()
+        return utils.poll_project(cls) and cls.can_convert(context.object)
 
     def execute(self, context):
         if not utils.require_project(self):
             return {'CANCELLED'}
         cache = {}
-        corinth = utils.is_corinth(context)
-        collection = context.scene.collection
         count = 0
-        rotation_matrix = Matrix.Identity(4)
-        scene_nwo = utils.get_scene_props()
+        rotation_matrix = import_transform.rotation_matrix(context.scene.nwo)
         
         for ob in context.selected_objects:
-            if not (ob.type == 'EMPTY' and ob.nwo.marker_type == '_connected_geometry_marker_type_game_instance' and ob.nwo.marker_game_instance_tag_name.strip()):
+            if not self.can_convert(ob):
                 continue
             
-            if not ob.nwo.marker_game_instance_tag_name.lower().endswith(utils.object_exts):
-                continue
-            
-            linked_instance = cache.get((ob.nwo.marker_game_instance_tag_name, ob.nwo.marker_game_instance_tag_variant_name))
+            object_tag = utils.relative_path(ob.nwo.marker_game_instance_tag_name.strip())
+            variant = ob.nwo.marker_game_instance_tag_variant_name
+            key = object_tag, variant
+            collection = ob.users_collection[0] if ob.users_collection else context.scene.collection
+            linked_instance = cache.get(key)
             if linked_instance is None:
-                object_tag = utils.relative_path(ob.nwo.marker_game_instance_tag_name)
-                
                 full_object_tag = Path(utils.get_tags_path(), object_tag)
-                if not full_object_tag.exists():
+                if not full_object_tag.is_file():
                     continue
                 
                 importer = NWOImporter(context, [str(full_object_tag)])
-                importer.tag_variant = ob.nwo.marker_game_instance_tag_variant_name
+                importer.tag_variant = variant
                 imported_objects, variant = importer.import_object([str(full_object_tag)], None, for_instance_conversion=True)
                 
-                collection = ob.users_collection[0] if ob.users_collection else collection
-                converter = ModelInstance(object_tag, variant, corinth)
+                converter = ModelInstance(object_tag, variant, importer.target_game)
                 converter.from_objects(imported_objects)
-                new_objects = converter.to_instance(collection)
-                cache[(ob.nwo.marker_game_instance_tag_name, ob.nwo.marker_game_instance_tag_variant_name)] = converter.instance
-                
-                rotation_matrix = Matrix.Rotation(importer.from_x_rot, 4, 'Z')
-                
-                converter.instance.matrix_world = ob.matrix_world @ rotation_matrix
-                
-                # For Mjolnir Tool
-                if hasattr(ob, "forge"):
-                    utils.copy_bl_props(ob.forge, converter.instance.forge)
-                    
+                converter.to_instance(collection)
                 converter.clean_up()
-                
+                new_instance = converter.instance
+                if new_instance is None:
+                    continue
+                cache[key] = new_instance
             else:
                 new_instance = linked_instance.copy()
                 collection.objects.link(new_instance)
-                new_instance.matrix_world = ob.matrix_world @ rotation_matrix
-                # For Mjolnir Tool
-                if hasattr(ob, "forge"):
-                    utils.copy_bl_props(ob.forge, new_instance.forge)
 
-            count += 1 
+            new_instance.matrix_world = ob.matrix_world @ rotation_matrix
+            # For Mjolnir Tool
+            if hasattr(ob, "forge"):
+                utils.copy_bl_props(ob.forge, new_instance.forge)
+
+            count += 1
             bpy.data.objects.remove(ob)
         
         self.report({'INFO'}, f"Created {count} instanced geometries")

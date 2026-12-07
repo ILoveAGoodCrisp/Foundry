@@ -37,6 +37,62 @@ def template_tag_extensions(game, asset_type, object_type='custom', outputs=()):
     }.get(asset_type, ())
 
 
+def expected_tag_files(game, asset_type, name, *, model_outputs=(), halo1_model_type='gbxmodel',
+                       halo2_multi_model_type='crate', particle_uses_custom_points=False):
+    """Preview relative tag paths, using placeholders for scene-dependent names."""
+    legacy = game in LEGACY_GAMES
+    corinth = game in {'halo4', 'halo2a'}
+    halo1_or_halo2 = game in {'halo1', 'halo2'}
+    graph = 'model_animations' if game == 'halo1' else 'model_animation_graph'
+    if asset_type in {'model', 'multi_model'}:
+        if asset_type == 'multi_model':
+            name = r'<collection>\<collection>'
+            model_outputs = (halo2_multi_model_type if game == 'halo2' else 'crate',)
+        components = ((halo1_model_type, 'model_collision_geometry', 'physics') if game == 'halo1'
+                      else ('model', 'render_model', 'collision_model', 'physics_model'))
+        return tuple(f'{name}.{tag}' for tag in (*model_outputs, *components, graph))
+    if asset_type == 'scenario':
+        files = (f'{name}.scenario', '<bsp>.scenario_structure_bsp')
+        if not legacy:
+            return (*files, '<bsp>.scenario_structure_lighting_info', '<bsp>.structure_design',
+                    f'{name}.structure_seams', f'{name}_faux_lightmap.scenario_lightmap')
+        if not halo1_or_halo2:
+            return (*files, '<bsp>_design.structure_design', f'{name}.structure_seams')
+        return files
+    if asset_type == 'sky':
+        if halo1_or_halo2:
+            components = (halo1_model_type,) if game == 'halo1' else ('model', 'render_model')
+            return tuple(f'{name}.{tag}' for tag in ('sky', *components))
+        return (f'{name}.scenery', f'{name}.model', f'{name}.render_model')
+    if asset_type == 'animation' or (asset_type == 'single_animation' and legacy):
+        return (f'{name}.{graph}',)
+    if asset_type == 'decorator_set':
+        files = (f'{name}.decorator_set',)
+        if game == 'halo2':
+            return files
+        if legacy:
+            return (*files, f'{name}.render_model')
+        return (*files, f'{name}_lod<lod>.render_model')
+    if asset_type == 'particle_model':
+        files = (f'{name}.particle_model',)
+        if not legacy and particle_uses_custom_points:
+            return (*files, f'{name}.particle_emitter_custom_points')
+        return files
+    if asset_type in {'prefab', 'multi_prefab'}:
+        if asset_type == 'multi_prefab':
+            name = r'<collection>\<collection>'
+        return (f'{name}.prefab', f'{name}.scenario_structure_bsp', f'{name}.scenario_structure_lighting_info')
+    if asset_type == 'cinematic':
+        if halo1_or_halo2:
+            return (fr'camera\<scene>\<scene>.{graph}',)
+        files = (f'{name}.cinematic', f'{name}_<scene>.cinematic_scene')
+        return (*files, f'{name}_<scene>.cinematic_scene_data') if corinth else files
+    return {
+        'camera_track_set': ('<animation>.camera_track',),
+        'polyart': ('<region>.polyart_asset',),
+    }.get(asset_type, ())
+
+
 def resolve_template_tag(tags_directory, value, extensions):
     if not extensions:
         raise ValueError('This asset type has no matching tag in the selected source project.')

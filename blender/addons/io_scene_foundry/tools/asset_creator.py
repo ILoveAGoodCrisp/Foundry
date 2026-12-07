@@ -125,7 +125,7 @@ class NWO_OT_NewAsset(bpy.types.Operator):
         name='Scenario type', items=[('solo', 'Singleplayer', ''),
                                     ('multiplayer', 'Multiplayer', ''),
                                     ('main menu', 'Main Menu', '')])
-    scenario_auto_bsp_by_origin: bpy.props.BoolProperty(name='Assign BSPs by object origin')
+    scenario_auto_bsp_by_origin: bpy.props.BoolProperty(name='Assign BSP by Mesh Bounds')
 
     @classmethod
     def poll(cls, context):

@@ -9,7 +9,6 @@ import bpy
 from ..tags.model_blender import ModelTag
 from ..tags.structure_lighting import ScenarioStructureLightingInfoTag
 from ..constants import VALID_MESHES, WU_SCALAR
-from ..auto_bsp import AutoBSPAssigner
 from ..lightmap_regions import capture_lightmap_region
 from .. import utils
 import traceback
@@ -211,18 +210,9 @@ def gather_lights(context, collection_map):
     print("--- Start light gather")
     start = time.perf_counter()
 
-    scene_settings = utils.get_scene_props()
-    export_settings = utils.get_export_props()
     proxies = {}
     with utils.DepsgraphRead():
         depsgraph = context.evaluated_depsgraph_get()
-        auto_bsp_assigner = AutoBSPAssigner(
-            context,
-            scene_settings,
-            export_settings.export_structure,
-            collection_map,
-            depsgraph=depsgraph,
-        )
 
         for inst in depsgraph.object_instances:
             obj = inst.object
@@ -260,11 +250,6 @@ def gather_lights(context, collection_map):
                 region = collection.region
             else:
                 region = nwo.region_name
-
-            if auto_bsp_assigner.uses_auto_assignment(proxy):
-                region = auto_bsp_assigner.region_for_object(proxy)
-                if region is None:
-                    continue
 
             proxies[proxy] = region
 

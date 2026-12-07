@@ -18,7 +18,8 @@ camera_event_tag_fields = {
     'cinematic_screen_effect': ('screen_effects', 'active_screen_effect_index', 'screen_effect'),
     'cinematic_texture_movie': ('texture_movies', 'active_texture_movie_index', 'bink_movie'),
 }
-scene_props = ('template_decorator_set', 'template_particle_model', 'template_render_model', 'template_collision_model', 'template_physics_model', 'template_model_animation_graph', 'parent_animation_graph', 'render_model_path',
+scene_props = ('template_character', 'template_actor', 'template_actor_variant', 'template_style',
+               'template_decorator_set', 'template_particle_model', 'template_render_model', 'template_collision_model', 'template_physics_model', 'template_model_animation_graph', 'parent_animation_graph', 'render_model_path',
                'template_model', 'template_biped', 'template_crate', 'template_creature', 'template_device_control', 'template_device_dispenser', 'template_device_machine',
                'template_device_terminal', 'template_effect_scenery', 'template_equipment', 'template_giant', 'template_scenery', 'template_vehicle', 'template_weapon', 'template_scenario', 'cinematic_scenario', 'animation_cmd_path', 'cinematic_transition_settings')
 
@@ -280,6 +281,8 @@ def extensions_from_type(list_type):
             return ('.particle_model',)
         case 'template_decorator_set':
             return ('.decorator_set',)
+        case 'template_character' | 'template_actor' | 'template_actor_variant' | 'template_style':
+            return ('.' + list_type.removeprefix('template_'),)
         case 'template_polyart_asset':
             return ('.polyart_asset',)
         case 'fp_model_path':
@@ -541,6 +544,8 @@ def get_glob_from_prop(prop):
             return '*.particle_model'
         case 'template_decorator_set':
             return '*.decorator_set'
+        case 'template_character' | 'template_actor' | 'template_actor_variant' | 'template_style':
+            return '*.' + prop.removeprefix('template_')
         case 'template_polyart_asset':
             return '*.polyart_asset'
         case 'render_model_path':
