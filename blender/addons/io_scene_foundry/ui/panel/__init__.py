@@ -1105,8 +1105,9 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         if tag_path:
             box.operator('nwo.open_foundation_tag', icon_value=utils.get_tag_editor_icon_id(), text="Open Scenario Tag").tag_path = tag_path
         col = box.column()
-        col.use_property_split = True
-        draw_tag_path(col, nwo, "template_scenario")
+        col.use_property_split = False
+        col.label(text="Scenario Template")
+        draw_tag_path(col, nwo, "template_scenario", text="")
         col.prop(nwo, "scenario_auto_bsp_by_origin")
         col.separator()
         col.label(text="Skies")
@@ -1123,6 +1124,7 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
             index = min(max(nwo.active_scenario_sky_index, 0), len(nwo.scenario_skies) - 1)
             sky = nwo.scenario_skies[index]
             row = col.row(align=True)
+            row.use_property_split = True
             row.prop(sky, "path", text="Sky Tag")
             row.operator("nwo.get_tags_list", icon="VIEWZOOM", text="").list_type = "sky_path"
             row.operator("nwo.tag_explore", icon="FILE_FOLDER", text="").prop = "sky_path"
@@ -1398,12 +1400,18 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                 self.draw_weapon(col, nwo)
             if nwo.output_equipment:
                 self.draw_equipment(col, nwo)
+            ai_kinds = ("actor", "actor_variant") if game == "halo1" else ("character", "style")
+            for kind in ("character", "actor", "actor_variant", "style"):
+                if kind in ai_kinds or getattr(nwo, "template_" + kind):
+                    draw_tag_path(col, nwo, "template_" + kind, text=kind.replace("_", " ").title(),
+                                  asset_tag_path=utils.get_asset_tag(kind) if kind in ai_kinds else None)
         
     def draw_output_tag(self, box: bpy.types.UILayout, nwo, tag_type: str):
         template_name = f"template_{tag_type}"
         draw_tag_path(box, nwo, template_name, text=tag_type.replace('_', ' ').title(),
                       asset_tag_path=utils.get_asset_tag(tag_type))
-        if utils.valid_nwo_asset(self.context) and getattr(nwo, template_name):
+        from ...tags.imported_templates import foreign_origin
+        if utils.valid_nwo_asset(self.context) and getattr(nwo, template_name) and not foreign_origin(nwo, template_name, utils.get_game()):
             box.operator('nwo.load_template', icon='DUPLICATE').tag_type = tag_type
         
     def draw_crate(self, box: bpy.types.UILayout, nwo):
@@ -1454,13 +1462,16 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         halo1 = project is not None and project.game == 'halo1'
         if not halo1:
             draw_tag_path(box, nwo, "template_model", text="Model", asset_tag_path=utils.get_asset_tag(".model"))
-            if utils.valid_nwo_asset(self.context) and getattr(nwo, 'template_model'):
+            from ...tags.imported_templates import foreign_origin
+            if utils.valid_nwo_asset(self.context) and nwo.template_model and not foreign_origin(nwo, 'template_model', utils.get_game()):
                 box.operator('nwo.load_template', icon='DUPLICATE').tag_type = 'model'
         self.draw_render_model(box, nwo)
         self.draw_collision_model(box, nwo)
         self.draw_animation_graph(box, nwo, compact=True)
         self.draw_physics_model(box, nwo)
         box.prop(nwo, "copy_referenced_tags")
+        if not halo1 and nwo.asset_type == "model":
+            box.prop(nwo, "export_attached_objects")
     
     def draw_render_model(self, box: bpy.types.UILayout, nwo):
         col = box.column()
@@ -1981,10 +1992,11 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                 self.draw_expandable_box(box.box(), nwo, 'animation_graph_settings', 'Animation Graph Settings')
                 self.draw_expandable_box(box.box(), nwo, 'animation_copies')
             project = utils.get_project(nwo.scene_project)
-            if project and project.game in {'halo1', 'halo2', 'halo3', 'halo3odst'}:
-                if nwo.main_armature:
-                    box.prop_search(nwo.main_armature.nwo, 'biped_controller_bone',
-                                    nwo.main_armature.data, 'bones')
+            if project and project.game in capabilities.LEGACY_GAMES:
+                if rig is not None:
+                    row = box.row(align=True)
+                    row.prop_search(rig.nwo, 'biped_controller_bone', rig.data, 'bones')
+                    row.operator('nwo.add_biped_controller', text='', icon='ADD')
                 self.draw_expandable_box(box.box(), nwo, 'blend_screens')
             elif nwo.main_armature:
                 self.draw_expandable_box(box.box(), nwo, 'rig_usages', 'Node Usages')
@@ -2403,6 +2415,13 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
 
         context = self.context
         state = context.scene.nwo
+        settings = arm.pose.bones.get('CTRL_settings')
+        if settings is not None and arm.mode in {'OBJECT', 'POSE'}:
+            activation = box.row()
+            activation.operator_context = 'INVOKE_DEFAULT'
+            activation.scale_y = 1.4
+            activation.operator('nwo.toggle_pose_controls', icon='BONE_DATA')
+
         sections = pose_control_sections(arm)
         items = [item for item in constants.POSE_CONTROL_PANEL_ITEMS if item[0] in sections]
         if not items:
@@ -2430,7 +2449,6 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
             tab.operator('nwo.pose_panel_set', text=label if show_names else '',
                          icon=icon, emboss=name in active, depress=name in pinned).panel = name
 
-        settings = arm.pose.bones.get('CTRL_settings')
         if settings is not None and arm.mode in {'OBJECT', 'POSE'}:
             draw_animator_tools(content, arm)
 
@@ -3488,6 +3506,9 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                         col.prop(nwo, "poop_collision_type")
                     if game != 'halo1':
                         col.prop(nwo, "poop_pathfinding", text="Pathfinding Policy")
+                elif (game == 'halo1' and nwo.mesh_type == "_connected_geometry_mesh_type_default"
+                      and ob.data.nwo.proxy_collision is None):
+                    col.prop(nwo, "poop_render_only", text="Render Only")
                 elif game != 'halo1' and (nwo.mesh_type in {"_connected_geometry_mesh_type_default", "_connected_geometry_mesh_type_collision"} or (
                     nwo.mesh_type == "_connected_geometry_mesh_type_structure"
                     and h4
@@ -5481,7 +5502,8 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         auto_bsp = (
             utils.poll_ui(("scenario",))
             and self.scene_nwo.scenario_auto_bsp_by_origin
-            and not (is_mesh and nwo.mesh_type in manual_bsp_mesh_types)
+            and is_mesh
+            and nwo.mesh_type not in manual_bsp_mesh_types
         )
         if utils.poll_ui(("scenario",)):
             perm_name = "Layer"
@@ -5531,8 +5553,6 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         #     col.prop(self.scene_nwo, 'workflow_assignment_details_expanded', text='Assignment Details',
         #              icon='TRIA_DOWN' if self.scene_nwo.workflow_assignment_details_expanded else 'TRIA_RIGHT', emboss=False)
         #     if self.scene_nwo.workflow_assignment_details_expanded:
-        #         if auto_bsp:
-        #             workflow.draw_text(col, "BSP is assigned automatically from the object's origin.", self.context)
                 # for kind, title, locked in (('region', region_name, nwo.region_name_locked), ('permutation', perm_name, nwo.permutation_name_locked)):
                 #     if locked:
                 #         owner = workflow.controlling_collection(ob, kind)
@@ -5971,7 +5991,17 @@ def draw_tag_path(ui, prop_group, prop_name, override_name=None, set_row_split=F
     
     attr = getattr(prop_group, prop_name)
     
-    row.alert = prop_path_should_alert(attr)
+    origin = None
+    if prop_name.startswith("template_") and prop_group == utils.get_scene_props():
+        from ...tags.imported_templates import foreign_origin, source_root
+        origin = foreign_origin(prop_group, prop_name, utils.get_game())
+        row.operator("nwo.template_project", text="", icon="WORLD").key = prop_name
+    if origin:
+        root = source_root(origin)
+        row.alert = not (root / origin["path"]).is_file()
+        ui.label(text=f"Metadata from {root.parent.name} ({origin['game']}) {origin['path']}", icon="INFO")
+    else:
+        row.alert = prop_path_should_alert(attr)
     if text is None:
         row.prop(prop_group, prop_name, icon_value=get_icon_id("tags"))
     else:
@@ -5982,7 +6012,7 @@ def draw_tag_path(ui, prop_group, prop_name, override_name=None, set_row_split=F
     
     row.operator("nwo.get_tags_list", icon="VIEWZOOM", text="").list_type = prop_name
     row.operator("nwo.tag_explore", text="", icon="FILE_FOLDER").prop = prop_name
-    if attr.strip() and not row.alert:
+    if attr.strip() and not row.alert and not origin:
         row.operator("nwo.open_foundation_tag", text="", icon_value=utils.get_tag_editor_icon_id()).tag_path = attr
     if asset_tag_path:
         tag_row.operator("nwo.open_foundation_tag", text="", icon_value=utils.get_tag_editor_icon_id()).tag_path = asset_tag_path

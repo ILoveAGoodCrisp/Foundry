@@ -573,8 +573,6 @@ class NWO_HaloExportSettings(bpy.types.Panel):
             if not scene_nwo_export.legacy_generate_checksum:
                 col.prop(scene_nwo_export, "legacy_file_checksum")
         scenario = asset_type == "scenario"
-        if scenario and project and project.game == 'halo2':
-            col.prop(scene_nwo_export, "import_wrl")
         render = utils.poll_ui(("model", "sky"))
         if asset_type in {'model', 'sky'} and project and project.game in {'reach', 'halo4', 'halo2a'}:
             col.prop(scene_nwo_export, "generate_imposter")
@@ -734,7 +732,7 @@ class NWO_HaloExportSettingsFlags(bpy.types.Panel):
         if game == 'halo1':
             return utils.poll_ui(('model', 'scenario', 'sky', 'animation'))
         if game in {'halo2', 'halo3', 'halo3odst'}:
-            return utils.poll_ui(('scenario',))
+            return utils.poll_ui(('model', 'scenario', 'animation'))
         return utils.poll_ui(('model', 'scenario', 'prefab', 'sky', 'particle_model', 'decorator_set', 'animation', 'multi_model', 'multi_prefab'))
 
     def draw(self, context):
@@ -747,6 +745,8 @@ class NWO_HaloExportSettingsFlags(bpy.types.Panel):
         model = scene_nwo.asset_type in {"model", "multi_model"}
         actual_model = scene_nwo.asset_type == 'model'
         animation = scene_nwo.asset_type == "animation"
+        game = utils.get_game(scene_nwo.scene_project)
+        scenario_wrl = scenario and utils.supports_game_feature('scenario_wrl', game)
 
         layout.use_property_split = False
         flow = layout.grid_flow(
@@ -757,19 +757,21 @@ class NWO_HaloExportSettingsFlags(bpy.types.Panel):
             align=False,
         )
         col = flow.column()
+        if actual_model or animation:
+            col.prop(scene_nwo_export, "disable_automatic_suspension_computation")
         if utils.uses_legacy_export(scene_nwo.scene_project):
-            project = utils.get_project(scene_nwo.scene_project)
-            if project and project.game == 'halo1':
+            if game == 'halo1':
                 col.prop(scene_nwo_export, "legacy_maya_order")
                 col.prop(scene_nwo_export, "legacy_generate_checksum")
                 if not scene_nwo_export.legacy_generate_checksum:
                     col.prop(scene_nwo_export, "legacy_file_checksum")
                 if scenario:
-                    col.prop(scene_nwo_export, "import_wrl")
                     col.prop(scene_nwo_export, "halo1_fix_phantom_bsp")
             if scenario:
+                if scenario_wrl:
+                    col.prop(scene_nwo_export, "import_wrl")
                 col.prop(scene_nwo_export, "preserve_non_asset_bsps")
-                if project and project.game in {'halo1', 'halo2'}:
+                if game in {'halo1', 'halo2'}:
                     return
                 col.prop(scene_nwo_export, "create_debug_zone_set")
                 col.prop(scene_nwo_export, "allow_proxy_decals")
@@ -784,10 +786,8 @@ class NWO_HaloExportSettingsFlags(bpy.types.Panel):
                     col.prop(scene_nwo_export, "relink_lighting")
                 else:
                     col.prop(scene_nwo_export, "allow_proxy_decals")
-        if actual_model or animation:
-            col.prop(scene_nwo_export, "disable_automatic_suspension_computation")
-            if h4:
-                col.prop(scene_nwo_export, "debug_composites")
+        if (actual_model or animation) and h4:
+            col.prop(scene_nwo_export, "debug_composites")
         if model:
             col.prop(scene_nwo_export, "auto_precise")
         col.prop(scene_nwo_export, "import_force", text="Force full export")
@@ -840,6 +840,10 @@ class NWO_HaloExportSettingsFlags(bpy.types.Panel):
                 "import_suppress_errors",
                 text="Don't write errors to VRML",
             )
+            if scenario_wrl:
+                row = col.row()
+                row.enabled = not scene_nwo_export.import_suppress_errors
+                row.prop(scene_nwo_export, "import_wrl")
             if scenario:
                 col.prop(
                     scene_nwo_export,
@@ -1048,7 +1052,7 @@ class NWO_HaloExportPropertiesGroup(bpy.types.PropertyGroup):
 
     import_wrl: bpy.props.BoolProperty(
         name="Import WRL Diagnostics",
-        description="Import newly generated BSP diagnostic WRL files even when Halo 1 or Halo 2 scenario compilation succeeds. Failed compilations always import diagnostics",
+        description="Import newly generated scenario diagnostics into Blender even when Tool compilation succeeds. Failed compilations automatically import any reports Tool writes",
         default=False, options=set(),
     )
 
@@ -1467,7 +1471,7 @@ class NWO_HaloExportPropertiesGroup(bpy.types.PropertyGroup):
     
     disable_automatic_suspension_computation: bpy.props.BoolProperty(
         name="Disable Suspension Depth Calculation",
-        description="Stops the export process from trying to automatically calcuate suspension extension/compression depth (and stops warnings about it)"
+        description="Skip automatic suspension extension and compression depth calculation and its warnings during export"
     )
     
     auto_precise: bpy.props.BoolProperty(

@@ -109,6 +109,7 @@ class NWO_OT_ApplyTypeMesh(bpy.types.Operator):
         h4 = utils.is_corinth(context)
         project = utils.get_project(nwo.scene_project)
         weather_polyhedra = project is not None and mesh_type_supported('weather_polyhedron', project.game)
+        halo1 = project is not None and project.game == 'halo1'
         index = 0
         if asset_type == 'model' or asset_type == 'resource' or asset_type == 'multi_model':
             # index += 1
@@ -152,8 +153,9 @@ class NWO_OT_ApplyTypeMesh(bpy.types.Operator):
             items.append(
                 utils.nwo_enum(
                     "instance",
-                    "Instance",
-                    "Geometry capable of cutting through structure mesh. Can be instanced. Provides render, collision, and physics",
+                    "Instanced Geometry" if halo1 else "Instance",
+                    ("Geometry baked into the BSP on export. Open meshes require matching structure boundary loops" if halo1 else
+                     "Geometry capable of cutting through structure mesh. Can be instanced. Provides render, collision, and physics"),
                     "instance",
                     index,
                 )
@@ -358,9 +360,13 @@ class NWO_OT_ApplyTypeMesh(bpy.types.Operator):
 
     def execute(self, context):
         apply_materials = utils.get_prefs().apply_materials
-        if not mesh_type_supported(self.m_type, utils.get_game(), utils.get_scene_props().asset_type):
+        game = utils.get_game()
+        scene = utils.get_scene_props()
+        if not mesh_type_supported(self.m_type, game, scene.asset_type):
             self.report({'ERROR'}, 'This mesh type is not supported by the selected game')
             return {'CANCELLED'}
+        if scene.asset_type == 'scenario':
+            utils.normalize_scenario_mesh_types(scene, game)
         prefix_setting = utils.get_prefs().apply_prefix
         original_selection = context.selected_objects
         original_active = context.object
@@ -443,9 +449,13 @@ class NWO_OT_ApplyTypeMeshSingle(NWO_OT_ApplyTypeMesh):
     bl_description = "Applies the specified mesh type to the active object"
     
     def execute(self, context):
-        if not mesh_type_supported(self.m_type, utils.get_game(), utils.get_scene_props().asset_type):
+        game = utils.get_game()
+        scene = utils.get_scene_props()
+        if not mesh_type_supported(self.m_type, game, scene.asset_type):
             self.report({'ERROR'}, 'This mesh type is not supported by the selected game')
             return {'CANCELLED'}
+        if scene.asset_type == 'scenario':
+            utils.normalize_scenario_mesh_types(scene, game)
         apply_materials = utils.get_prefs().apply_materials
         prefix_setting = utils.get_prefs().apply_prefix
         mesh_type, material = utils.mesh_and_material(self.m_type, context)
@@ -720,7 +730,8 @@ def object_context_apply_types(self, context):
                 layout.operator_menu_enum("nwo.mesh_to_marker", property="marker_type", text="Convert to Marker", icon='EMPTY_AXIS').called_once = False
         elif markers_valid:
             layout.operator_menu_enum("nwo.mesh_to_marker", property="marker_type", text="Set Marker Type", icon='EMPTY_AXIS').called_once = False
-        if ob and ob.type == 'EMPTY' and ob.nwo.marker_type == '_connected_geometry_marker_type_game_instance' and ob.nwo.marker_game_instance_tag_name.strip():
+        from ..tools.importer import NWO_OT_InstancerToInstance
+        if NWO_OT_InstancerToInstance.can_convert(ob):
             layout.operator("nwo.instancer_to_instance", icon='MESH_DATA')
             
 def object_context_sets(self, context):
