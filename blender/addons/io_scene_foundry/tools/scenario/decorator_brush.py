@@ -582,7 +582,6 @@ def draw(layout,context):
     box=layout.box();box.label(text='Decorator Brush',icon='BRUSH_DATA')
     p=context.scene.nwo_decorator_brush
     row=box.row(align=True);row.enabled=context.mode=='OBJECT'
-    row.operator('wm.tool_set_by_id',text='Brush Tool',icon='BRUSH_DATA').name='nwo.decorator_brush_tool'
     row.operator('nwo.scenario_decorator_brush',text='Paint',icon='BRUSH_DATA')
     row.operator('nwo.scenario_decorator_brush',text='Erase',icon='BRUSH_DATA').erase=True
     if context.mode!='OBJECT':box.label(text='Exit Edit Mode to paint surface strokes.')
@@ -659,17 +658,13 @@ def register():
     bpy.utils.register_class(NWO_OT_DecoratorBindingsApply)
     for handlers in (bpy.app.handlers.load_pre,bpy.app.handlers.undo_pre,bpy.app.handlers.redo_pre):
         handlers.append(before_history_or_load)
-    from . import decorator_brush_tool
-    decorator_brush_tool.register()
 
 
 def unregister():
     from .decorator_projection import NWO_OT_ProjectSelectedDecorators
-    from . import decorator_brush_tool
     cancel_stroke(retire_on_event=False)
     for handlers in (bpy.app.handlers.load_pre,bpy.app.handlers.undo_pre,bpy.app.handlers.redo_pre):
         handlers.remove(before_history_or_load)
-    decorator_brush_tool.unregister()
     bpy.utils.unregister_class(NWO_OT_DecoratorBindingsApply)
     del bpy.types.Scene.nwo_decorator_brush
     bpy.utils.unregister_class(NWO_OT_ApplyDecoratorStrokes)
