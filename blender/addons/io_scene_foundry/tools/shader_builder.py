@@ -15,7 +15,7 @@ from ..tags.shader_specialized import (ShaderBlackTag, ShaderCortanaTag, ShaderS
     ShaderFurTag, ShaderFurStencilTag, ShaderMuxTag, ShaderMuxMaterialTag, ShaderScreenTag)
 from ..tags.material import MaterialTag
 from .. import utils
-from .material_conversion import ERROR_KEY, convert_material, detect_game
+from .material_conversion import ERROR_KEY, detect_game
 from .shader_nodes import connected_nodes
 
 global_material_shaders = []
@@ -155,19 +155,11 @@ def shader_build_target(material, corinth, game, folder, linked_to_blender, *, p
     return shader_path.with_name(shader_path.name + suffix), tag_class
 
 
-def prepare_material_for_shader_build(material, game):
-    """Recover older failed conversions before choosing the destination or collecting bitmaps."""
-    if not material.get(ERROR_KEY):
-        return
-    source_game = detect_game(material)
-    if source_game == game:
-        # The graph has since been repaired or the user returned to its original kit.
-        del material[ERROR_KEY]
-        return
-    project = utils.get_project(use_external=False)
-    result = convert_material(material, source_game, game, project=project, fallback='SURFACE')
-    if not result.converted:
-        raise RuntimeError(material.get(ERROR_KEY) or 'Could not convert material for shader export')
+def validate_material_for_shader_build(material, game):
+    # An incomplete conversion can still point at a foreign tag. Never
+    # rewrite the graph or resolve that path against the destination kit.
+    if material.get(ERROR_KEY) and detect_game(material) != game:
+        raise ValueError('Convert the material to the current project before building its shader')
 
 
 def build_shader(material, corinth, folder="", report=None, *, bitmap_import_batch=None,
@@ -182,16 +174,13 @@ def build_shader(material, corinth, folder="", report=None, *, bitmap_import_bat
     project = utils.get_project(utils.get_scene_props().scene_project)
     game = project.game if project else 'reach'
     asset_export = target is not None
-    if material.get(ERROR_KEY):
-        try:
-            prepare_material_for_shader_build(material, game)
-        except (RuntimeError, ValueError, OSError) as error:
-            if report is None:
-                raise
-            report({'ERROR'}, str(error))
-            return {'CANCELLED'}
-        if linked_to_blender is not None:
-            nwo.uses_blender_nodes = linked_to_blender
+    try:
+        validate_material_for_shader_build(material, game)
+    except ValueError as error:
+        if report is None:
+            raise
+        report({'ERROR'}, str(error))
+        return {'CANCELLED'}
     if linked_to_blender is None:
         linked_to_blender = nwo.uses_blender_nodes
     if target is None:
@@ -201,6 +190,8 @@ def build_shader(material, corinth, folder="", report=None, *, bitmap_import_bat
 
     try:
         with tag_class(path=shader_path, tag_must_exist=False) as tag:
+            from ..tags.imported_templates import initialize_document
+            initialize_document(material, tag, "material")
             if game in {'halo1', 'halo2'}:
                 tag.bitmap_import_batch = bitmap_import_batch
                 if game == 'halo2' and tag.tag_is_new and not linked_to_blender:

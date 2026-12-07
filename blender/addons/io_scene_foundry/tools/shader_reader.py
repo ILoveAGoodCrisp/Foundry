@@ -235,6 +235,8 @@ def tag_to_nodes(corinth: bool, mat: bpy.types.Material, tag_path: str, always_e
     if not Path(utils.get_tags_path(), utils.relative_path(tag_path)).exists():
         return
     
+    from ..tags.imported_templates import remember_templates
+    remember_templates(mat, utils.get_project(), utils.get_tags_path(), {"material": utils.relative_path(tag_path)})
     print(f"--- Building Material Nodes for {mat.name}")
     from .material_conversion import reset_conversion_metadata
     reset_conversion_metadata(mat)

@@ -1716,5 +1716,5 @@ def objects_by_type(context: bpy.types.Context, object_type: str) -> list[bpy.ty
     elif object_type.startswith("_connected_geometry_marker_type"):
         return [ob for ob in context.view_layer.objects if is_marker(ob) and not is_frame(ob) and ob.nwo.marker_type == object_type]
     elif object_type.startswith("_connected_geometry_mesh_type"):
-        return [ob for ob in context.view_layer.objects if is_mesh(ob) and ob.data.nwo.mesh_type == object_type]
+        return [ob for ob in context.view_layer.objects if is_mesh(ob) and ob.nwo.mesh_type == object_type]
     return []

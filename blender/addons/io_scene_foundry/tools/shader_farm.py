@@ -20,7 +20,7 @@ from ..tools.export_bitmaps import save_image_as, bitmap_export_image, export_bi
 from ..tools.water_bitmap import is_water_array
 from ..tools.material_conversion import ERROR_KEY, detect_game
 from ..tools.shader_nodes import connected_nodes
-from ..tools.shader_builder import build_shader, prepare_material_for_shader_build
+from ..tools.shader_builder import build_shader, validate_material_for_shader_build
 
 
 def bitmap_duplicate_key(image, data_dir, bitmaps_data_dir):
@@ -216,7 +216,7 @@ class NWO_FarmShaders(bpy.types.Operator):
                 prepared = []
                 for material in valid_shaders:
                     try:
-                        prepare_material_for_shader_build(material, self.game)
+                        validate_material_for_shader_build(material, self.game)
                     except (RuntimeError, ValueError, OSError, CalledProcessError) as error:
                         utils.print_warning(f"Skipping {tag_type.lower()} {material.name}: {error}")
                         skipped_shaders += 1
