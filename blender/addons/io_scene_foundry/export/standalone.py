@@ -24,7 +24,7 @@ from ..tools.asset_types import AssetType
 from .legacy import LegacyExportScene, write_outputs
 from .export_info import ObjectType, MeshType
 from .virtual_geometry import VirtualAnimation, VirtualScene
-from .pointcloud import is_decorator_geometry, prepare_pointcloud_proxy
+from .mesh_instances import EvaluatedMeshInstances, is_decorator_geometry
 from ..constants import GENERAL_OBJECTS
 
 
@@ -212,7 +212,7 @@ class StandaloneScene(LegacyExportScene):
         self.collection_map = utils.create_parent_mapping(self.context)
         self.depsgraph = self.context.evaluated_depsgraph_get()
         self.export_objects = []
-        pointcloud_meshes = {}
+        mesh_instances = EvaluatedMeshInstances(self.temp_meshes)
         preview_sources = utils.decorator_preview_sources()
         for inst in self.depsgraph.object_instances:
             original = inst.object.original
@@ -239,8 +239,7 @@ class StandaloneScene(LegacyExportScene):
             proxy.matrix_world = inst.matrix_world.copy()
             proxy.eval_ob = inst.instance_object if inst.is_instance else inst.object
             proxy.modifiers = tuple(proxy.eval_ob.modifiers)
-            if original.type == 'POINTCLOUD' and not prepare_pointcloud_proxy(
-                    proxy, inst.object, pointcloud_meshes, self.temp_meshes):
+            if not mesh_instances.prepare_proxy(proxy, inst):
                 continue
             self.collection_properties.setdefault(original,
                 (original.nwo.collection_region, original.nwo.collection_permutation))

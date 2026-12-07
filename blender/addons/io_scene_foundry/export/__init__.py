@@ -696,10 +696,9 @@ class NWO_ExportScene(Operator, ExportHelper):
         game = project.game if project else None
         halo1 = game == 'halo1'
         legacy = utils.uses_legacy_export(scene_nwo.scene_project)
+        scenario_wrl = scenario and game is not None and utils.supports_game_feature('scenario_wrl', game)
 
         col = box.column()
-        if scenario and game in {'halo1', 'halo2'}:
-            col.prop(scene_nwo_export, 'import_wrl')
         row = col.row()
         col.prop(scene_nwo, "asset_type", text="Asset Type")
         from ..ui.workflow import draw_export_controls
@@ -815,10 +814,16 @@ class NWO_ExportScene(Operator, ExportHelper):
             box = layout.box()
             box.label(text="Import Flags")
             col = box.column()
+            if scenario_wrl:
+                col.prop(scene_nwo_export, "import_wrl")
             col.prop(scene_nwo_export, "preserve_non_asset_bsps")
             if game in {'halo3', 'halo3odst'}:
                 col.prop(scene_nwo_export, "create_debug_zone_set")
                 col.prop(scene_nwo_export, "allow_proxy_decals")
+        elif legacy and (model or animation):
+            box = layout.box()
+            box.label(text="Import Flags")
+            box.prop(scene_nwo_export, "disable_automatic_suspension_computation")
         elif not legacy:
             box = layout.box()
             box.label(text="Import Flags")
@@ -898,6 +903,10 @@ class NWO_ExportScene(Operator, ExportHelper):
                     "import_suppress_errors",
                     text="Don't write errors to VRML",
                 )
+                if scenario_wrl:
+                    row = col.row()
+                    row.enabled = not scene_nwo_export.import_suppress_errors
+                    row.prop(scene_nwo_export, "import_wrl")
                 if scenario:
                     col.prop(
                         scene_nwo_export,
@@ -967,6 +976,37 @@ def _schedule_scene_restore(window: bpy.types.Window, scene: bpy.types.Scene):
     bpy.app.timers.register(restore_scene, first_interval=0.0)
 
 def export_asset(context, sidecar_path_full, sidecar_path, asset_name, asset_path, scene_settings,
+                 export_settings, corinth, single_animation, for_cache_build, collection_view_layer=None,
+                 *, object_scope=None):
+    from ..tags.imported_templates import imported_templates
+    project = utils.get_project(scene_settings.scene_project, use_external=False)
+    effects = None
+    if (context is not None and project is not None and not single_animation and scene_settings.get('template_origins')
+            and getattr(export_settings, 'export_mode', '') in {'FULL', 'TAGS'}):
+        from .effect_dependencies import EffectDependencies
+        effects = EffectDependencies(context, project, scene_settings, asset_path)
+    redirects = effects.redirects if effects else None
+    attachments = None
+    if (project is not None and project.game != 'halo1' and not single_animation
+            and getattr(scene_settings, 'export_attached_objects', False) and scene_settings.asset_type == 'model'
+            and export_settings.export_mode in {'FULL', 'TAGS'}):
+        from .attached_objects import AttachedObjects
+        attachments = AttachedObjects(context, project, scene_settings, asset_path, effects)
+        attachments.build(asset_name)
+        redirects = attachments.redirects
+    with imported_templates(scene_settings, project, asset_path, asset_name, export_settings,
+                            single_animation=single_animation, redirects=redirects,
+                            defer_model_attachments=bool(attachments and attachments.plans),
+                            effect_dependencies=effects):
+        result = _export_asset(context, sidecar_path_full, sidecar_path, asset_name, asset_path, scene_settings,
+                               export_settings, corinth, single_animation, for_cache_build, collection_view_layer,
+                               object_scope=object_scope)
+    if attachments:
+        attachments.finish()
+    return result
+
+
+def _export_asset(context, sidecar_path_full, sidecar_path, asset_name, asset_path, scene_settings,
                  export_settings, corinth, single_animation, for_cache_build, collection_view_layer=None,
                  *, object_scope=None):
     foundry_output.operation_stage("Preparing asset", 0.0, 0.05)

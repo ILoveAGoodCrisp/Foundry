@@ -24,14 +24,16 @@ def _setting(owner, name, label=None):
 def _tool_options(asset, game, legacy, corinth):
     scenario = asset == 'scenario'
     structure = scenario or asset in {'prefab', 'multi_prefab'}
+    if asset in {'model', 'animation'}:
+        yield ('disable_automatic_suspension_computation', None)
     if legacy:
         if scenario:
             yield ('preserve_non_asset_bsps', None)
             if game == 'halo1':
                 yield ('halo1_fix_phantom_bsp', None)
-            if game in {'halo1', 'halo2'}:
+            if utils.supports_game_feature('scenario_wrl', game):
                 yield ('import_wrl', None)
-            else:
+            if game not in {'halo1', 'halo2'}:
                 yield ('create_debug_zone_set', None)
                 yield ('allow_proxy_decals', None)
         return
@@ -44,15 +46,15 @@ def _tool_options(asset, game, legacy, corinth):
     if scenario:
         yield ('create_debug_zone_set', None)
         yield ('relink_lighting' if corinth else 'allow_proxy_decals', None)
-    if asset in {'model', 'animation'}:
-        yield ('disable_automatic_suspension_computation', None)
-        if corinth:
-            yield ('debug_composites', None)
+    if asset in {'model', 'animation'} and corinth:
+        yield ('debug_composites', None)
     if asset in {'model', 'multi_model'}:
         yield ('auto_precise', None)
     yield ('import_force', 'Force full export')
     if not corinth:
         yield ('import_suppress_errors', "Don't write errors to VRML")
+        if scenario and utils.supports_game_feature('scenario_wrl', game):
+            yield ('import_wrl', None)
     if scenario:
         yield ('import_seam_debug', 'Show more seam debugging info')
         yield ('import_skip_instances', 'Skip importing instances')

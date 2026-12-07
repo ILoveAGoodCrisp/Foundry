@@ -834,7 +834,8 @@ class VirtualAnimation:
         
         self.animation_nodes = animation.animation_nodes
         
-        uses_suspension = not scene.disable_automatic_suspension_computation and utils.tokenise(self.name)[0] == "suspension"
+        uses_suspension = (sample and not is_scene_anim and not scene.disable_automatic_suspension_computation
+                           and utils.tokenise(self.name)[:1] == ("suspension",))
         if uses_suspension:
             if not animation.suspension_marker:
                 scene.warnings.append(f"Suspension Point not set for {animation.name}. Cannot automatically calculate suspension extension and compression points")
@@ -1744,11 +1745,6 @@ class VirtualMesh:
         evaluated = eval_ob is not None
             
         if evaluated:
-            for mod in eval_ob.modifiers:
-                if mod.type == 'NODES':
-                    if utils.uses_array_mod(eval_ob):
-                        mod.show_viewport = False
-
             legacy_triangles = (scene.game in {'halo1', 'halo2', 'halo3', 'halo3odst'}
                                 and all(p.loop_total == 3 for p in ob.data.polygons)
                                 and not any(mod.show_viewport for mod in ob.ob.modifiers))

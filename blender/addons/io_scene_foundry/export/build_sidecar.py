@@ -13,7 +13,7 @@ from .cinematic import Actor
 from .cleanup import prune_intermediates
 
 from ..props.scene import NWO_ScenePropertiesGroup
-from ..tags.animation_names import validate_animation_aliases
+from ..tags.animation_names import animation_name_key, animation_rename_token_error, validate_animation_aliases
 from ..tools.asset_types import AssetType
 from ..tools.animation.composites import CompositeXML
 
@@ -757,6 +757,10 @@ class Sidecar:
             return
 
         ET.indent(tree, space="  ")
+        self._replace_sidecar_xml(path, tree)
+
+    @staticmethod
+    def _replace_sidecar_xml(path: Path, tree):
         temporary = None
         try:
             with NamedTemporaryFile(mode='wb', dir=path.parent, delete=False) as stream:
@@ -891,7 +895,7 @@ class Sidecar:
             for element in self.child_animation_elements:
                 content_object.append(element)
 
-            self._validate_animation_aliases(content_object)
+            self.animation_alias_warnings, _ = self._validate_animation_aliases(content_object)
                 
             output = ET.SubElement(content_object, "OutputTagCollection")
             if self.game not in {'halo1', 'halo2', 'halo3', 'halo3odst'}:
@@ -910,7 +914,20 @@ class Sidecar:
             for path in self.child_sidecar_paths:
                 self.append_animation_content_from_file(path, content)
 
-    def _validate_animation_aliases(self, content_object):
+    def validate_existing_animation_aliases(self, path: Path) -> list[str]:
+        parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True, insert_pis=True))
+        tree = ET.parse(path, parser=parser)
+        warnings = []
+        changed = False
+        for content in tree.findall(".//ContentObject[@Type='model_animation_graph']"):
+            content_warnings, skipped = self._validate_animation_aliases(content)
+            warnings.extend(content_warnings)
+            changed |= skipped
+        if changed:
+            self._replace_sidecar_xml(path, tree)
+        return warnings
+
+    def _validate_animation_aliases(self, content_object) -> tuple[list[str], bool]:
         def graph_path(name):
             parsed = utils.AnimationName(name)
             if parsed.custom:
@@ -925,13 +942,27 @@ class Sidecar:
         aliases = {'Rename', 'Copy'}
         names = [network.get('Name', '') for network in networks
                  if network.get('Type') not in aliases]
-        renames = [(network.get('NetworkReference', ''), network.get('Name', ''))
-                   for network in networks if network.get('Type') == 'Rename']
+        skipped = []
+        renames = []
+        for network in networks:
+            if network.get('Type') != 'Rename':
+                continue
+            source = network.get('NetworkReference', '')
+            destination = network.get('Name', '')
+            error = animation_rename_token_error(destination, game=self.game)
+            if not animation_name_key(source):
+                error = 'source animation reference is empty'
+            if error:
+                content_object.remove(network)
+                skipped.append(f'Skipped animation rename {source!r} -> {destination!r}: {error}.')
+            else:
+                renames.append((source, destination))
         copies = [(network.get('NetworkReference', ''), network.get('Name', ''))
                   for network in networks if network.get('Type') == 'Copy']
-        self.animation_alias_warnings = validate_animation_aliases(names, renames, copies, graph_path)
-        for warning in self.animation_alias_warnings:
+        warnings = skipped + validate_animation_aliases(names, renames, copies, graph_path)
+        for warning in warnings:
             utils.print_warning(warning)
+        return warnings, bool(skipped)
 
     def _region_active_state(self, region_name):
         region = self.nwo.regions_table[region_name]

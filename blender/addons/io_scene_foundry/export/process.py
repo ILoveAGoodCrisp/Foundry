@@ -6,7 +6,7 @@ from contextlib import ExitStack, contextmanager
 from enum import Enum
 from math import degrees
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import random
 from subprocess import CalledProcessError
 from types import SimpleNamespace
@@ -47,7 +47,7 @@ from ..tools.scenario.lightmap import run_lightmapper
 
 from ..tools.light_exporter import export_lights
 from ..tools.decorator_exporter import export_decorators, gather_decorators
-from .pointcloud import is_decorator_geometry, prepare_pointcloud_proxy
+from .mesh_instances import EvaluatedMeshInstances, is_decorator_geometry
 from .pca_mesh import bind_cinematic_pca_meshes, without_pca_skinning
 from .lighting_policy import instance_lighting_policy
 from ..tools.decal_exporter import export_decals
@@ -74,6 +74,7 @@ from ..granny import Granny
 from ..granny_export import (ExportBackend, ExportDataError, backend_for_export, backend_for_scene,
     build_export_file, write_minimal_file, write_rust_file)
 from .. import foundry_output, utils
+from ..game_capabilities import instance_proxy_types
 from ..coordinate_system import CoordinateSystem
 from ..constants import GENERAL_OBJECTS, IK_INFLUENCE_ROUNDING_TOLERANCE, VALID_MESHES, VALID_OBJECTS, WATER_SURFACE_FACE_PROPS, WU_SCALAR, face_prop_game_supported
 from ..tools.asset_types import AssetType, supports_material_export
@@ -540,7 +541,7 @@ class ExportScene:
             valid_objects = GENERAL_OBJECTS | {'ARMATURE'}
             
         proxy_export_objects = []
-        pointcloud_meshes = {}
+        mesh_instances = EvaluatedMeshInstances(self.temp_meshes)
         preview_sources = utils.decorator_preview_sources()
         for inst in self.depsgraph.object_instances:
             obj = inst.object
@@ -548,21 +549,18 @@ class ExportScene:
             nwo = original.nwo
             parent = original
             
-            uses_array_mod = utils.uses_array_mod(obj)
-            
             if inst.is_instance:
                 obj = inst.instance_object
                 original = obj.original
                 nwo = original.nwo
                 parent = inst.parent.original if inst.parent is not None else original
-            elif uses_array_mod:
-                continue
-
             elif original.is_instancer and original.instance_collection and original.instance_collection.all_objects and not nwo.marker_instance:
                 continue
             
             # Decorator clouds author placements through their dedicated exporter.
             if is_decorator_geometry(inst, preview_sources):
+                continue
+            if nwo.proxy_type:
                 continue
             if ignore_for_export_fast(original, collection_map, parent, object_scope):
                 continue
@@ -598,8 +596,7 @@ class ExportScene:
             proxy.empty_display_size = original.empty_display_size
             proxy.modifiers = tuple(obj.modifiers)
 
-            if original.type == 'POINTCLOUD' and not prepare_pointcloud_proxy(
-                    proxy, inst.object, pointcloud_meshes, self.temp_meshes):
+            if not mesh_instances.prepare_proxy(proxy, inst):
                 continue
             
             nwo.collection_region = ""
@@ -745,16 +742,57 @@ class ExportScene:
             self.virtual_scene.has_main_skeleton = True
         self.has_no_virtual_scene = False
 
+    def _proxy_export_object(self, source, matrix_world):
+        proxy = utils.ExportObject()
+        proxy.data = source.data
+        proxy.material_slots = source.material_slots
+        proxy.nwo = source.nwo
+        proxy.type = source.type
+        proxy.ob = source
+        proxy.name = source.name
+        proxy.eval_ob = source.evaluated_get(self.depsgraph)
+        proxy.matrix_world = matrix_world
+        return proxy
+
+    def _baked_collision_proxy(self, ob, source, templates, region, permutation):
+        if source not in templates:
+            # Proxies normally live outside the view layer. Link a temporary
+            # object so modifiers can be evaluated without editing the proxy.
+            evaluation_object = source.copy()
+            self.temp_objects.add(evaluation_object)
+            self.context.scene.collection.objects.link(evaluation_object)
+            evaluation_object.hide_viewport = False
+            self.context.view_layer.update()
+            template = self._proxy_export_object(evaluation_object, Matrix.Identity(4))
+            template.modifiers = tuple(template.eval_ob.modifiers)
+            props = {'bungie_object_type': ObjectType.mesh.value, 'foundry_halo1_instance': True,
+                     'foundry_halo1_proxy_geometry': 'collision',
+                     'foundry_halo1_instance_face_mode': FaceMode.collision_only.value}
+            mesh_props = {}
+            self._setup_mesh_level_props(template, region, mesh_props, MeshType.default.value, props)
+            props.update(mesh_props)
+            templates[source] = template, props
+
+        template, props = templates[source]
+        proxy = template.copy()
+        proxy.name = f'{ob.name} collision proxy'
+        proxy.matrix_world = ob.matrix_world
+        self.ob_halo_data[proxy] = (props.copy(), region, permutation, tuple())
+        return proxy
+
     def create_instance_proxies(self, ob: bpy.types.Object, ob_halo_data: dict, region: str, permutation: str):
         self.processed_poop_meshes.add(ob.data)
         data_nwo = ob.data.nwo
-        original_proxy_physics_list = [getattr(data_nwo, f"proxy_physics{i}", None) for i in range(200) if getattr(data_nwo, f"proxy_physics{i}") is not None]
-        original_proxy_collision = data_nwo.proxy_collision
-        original_proxy_cookie_cutter = data_nwo.proxy_cookie_cutter
+        supported_types = instance_proxy_types(self.project_game, native=True)
+        original_proxy_physics_list = ([proxy for i in range(200)
+                                        if (proxy := getattr(data_nwo, f"proxy_physics{i}")) is not None]
+                                       if 'physics' in supported_types else [])
+        original_proxy_collision = data_nwo.proxy_collision if 'collision' in supported_types else None
+        original_proxy_cookie_cutter = data_nwo.proxy_cookie_cutter if 'cookie_cutter' in supported_types else None
         
         has_coll = original_proxy_collision is not None
         has_phys = bool(original_proxy_physics_list)
-        has_cookie = original_proxy_cookie_cutter is not None and not self.corinth
+        has_cookie = original_proxy_cookie_cutter is not None
         
         proxies = []
         
@@ -762,15 +800,7 @@ class ExportScene:
         
         if has_coll:
             
-            proxy_collision = utils.ExportObject()
-            proxy_collision.data = original_proxy_collision.data
-            proxy_collision.material_slots = original_proxy_collision.material_slots
-            proxy_collision.nwo = original_proxy_collision.nwo
-            proxy_collision.type = original_proxy_collision.type
-            proxy_collision.ob = original_proxy_collision
-            proxy_collision.name = original_proxy_collision.name
-            proxy_collision.eval_ob = original_proxy_collision.evaluated_get(self.depsgraph)
-            proxy_collision.matrix_world = Matrix.Identity(4)
+            proxy_collision = self._proxy_export_object(original_proxy_collision, Matrix.Identity(4))
             
             coll_props = {}
             coll_props["bungie_object_type"] = ObjectType.mesh.value
@@ -882,6 +912,7 @@ class ExportScene:
             else:
                 self.no_parent_objects.append(obj)
 
+        baked_collision_templates = {}
         with utils.Spinner():
             utils.update_job_count(process, "", 0, num_export_objects)
             for idx, ob in enumerate(self.export_objects):
@@ -955,8 +986,16 @@ class ExportScene:
                 has_parent = parent is not None
                 proxies = tuple()
                 mesh_type = mesh_props.get("bungie_mesh_type")
-                    
-                if self.supports_bsp and mesh_type == MeshType.poop.value and ob.data not in self.processed_poop_meshes:
+
+                if props.get('foundry_halo1_instance'):
+                    collision = ob.data.nwo.proxy_collision
+                    if collision is not None:
+                        proxy = self._baked_collision_proxy(ob, collision, baked_collision_templates, region, permutation)
+                        set_parent(proxy, parent, has_parent, False)
+                        props['foundry_halo1_proxy_geometry'] = 'render'
+                    if collision is not None or ob.nwo.poop_render_only:
+                        props['foundry_halo1_instance_face_mode'] = FaceMode.render_only.value
+                elif self.supports_bsp and mesh_type == MeshType.poop.value and ob.data not in self.processed_poop_meshes:
                     self.ob_halo_data, proxies, has_collision_proxy, new_default_coll = self.create_instance_proxies(ob, self.ob_halo_data, region, permutation)
                     # ASS's @ child replaces the instance collision itself.
                     # Forcing ! onto its render faces also marks +seamsealer
@@ -1212,10 +1251,6 @@ class ExportScene:
                 tmp_perm = ob.nwo.permutation_name
 
         if object_type == ObjectType.light:
-            if self.auto_bsp_assigner.uses_auto_assignment(ob):
-                tmp_region = self.auto_bsp_assigner.region_for_object(ob)
-                if tmp_region is None:
-                    return
             self.lights[ob] = tmp_region
             return
 
@@ -1364,12 +1399,11 @@ class ExportScene:
                     mesh_type = '_connected_geometry_mesh_type_seam'
                 # Foundry stores instances as the default mesh type, so switch them back to poops and structure to default
                 match mesh_type:
+                    case '_connected_geometry_mesh_type_default' | '_connected_geometry_mesh_type_poop' if self.project_game == 'halo1':
+                        props['foundry_halo1_instance'] = True
+                        mesh_type = '_connected_geometry_mesh_type_default'
                     case '_connected_geometry_mesh_type_default':
-                        # Halo 1 has no instanced geometry. Its default Foundry
-                        # mesh therefore represents ordinary BSP structure.
-                        mesh_type = ('_connected_geometry_mesh_type_default'
-                            if self.project_game == 'halo1'
-                            else '_connected_geometry_mesh_type_poop')
+                        mesh_type = '_connected_geometry_mesh_type_poop'
                     case '_connected_geometry_mesh_type_collision':
                         if self.project_game == 'halo1':
                             mesh_type = '_connected_geometry_mesh_type_default'
@@ -2070,6 +2104,8 @@ class ExportScene:
         nodes = []
         if self.asset_type not in {AssetType.MODEL, AssetType.ANIMATION, AssetType.CINEMATIC, AssetType.SINGLE_ANIMATION}:
             return
+        from ..tags.imported_templates import native_node_order_source
+        node_order_source = native_node_order_source(self.scene_settings, self.main_armature, self.project_game)
         if self.asset_type == AssetType.MODEL:
             if self.scene_settings.template_model_animation_graph and Path(self.tags_dir, utils.relative_path(self.scene_settings.template_model_animation_graph)).exists():
                 with AnimationGraphTag(path=self.scene_settings.template_model_animation_graph) as animation:
@@ -2077,8 +2113,8 @@ class ExportScene:
             elif self.scene_settings.template_render_model and Path(self.tags_dir, utils.relative_path(self.scene_settings.template_render_model)).exists():
                 with RenderModelMetadataTag(path=self.scene_settings.template_render_model) as render_model:
                     nodes = render_model.get_nodes()
-            elif self.main_armature and self.main_armature.nwo.node_order_source.strip() and Path(self.tags_dir, utils.relative_path(self.main_armature.nwo.node_order_source)).exists():
-                with RenderModelMetadataTag(path=self.main_armature.nwo.node_order_source) as render_model:
+            elif node_order_source and Path(self.tags_dir, utils.relative_path(node_order_source)).is_file():
+                with RenderModelMetadataTag(path=node_order_source) as render_model:
                     nodes = render_model.get_nodes()
                 
         elif self.asset_type == AssetType.CINEMATIC:
@@ -2128,8 +2164,9 @@ class ExportScene:
                 else:
                     self.warnings.append(f"Tag path for cinematic actor [{actor.name}] cannot be found: {path}")
                         
-        elif self.asset_type in {AssetType.SKY, AssetType.ANIMATION} and self.main_armature and self.main_armature.nwo.node_order_source.strip() and Path(self.tags_dir, utils.relative_path(self.main_armature.nwo.node_order_source)).exists():
-            with RenderModelMetadataTag(path=self.main_armature.nwo.node_order_source) as render_model:
+        elif (self.asset_type in {AssetType.SKY, AssetType.ANIMATION} and node_order_source
+              and Path(self.tags_dir, utils.relative_path(node_order_source)).is_file()):
+            with RenderModelMetadataTag(path=node_order_source) as render_model:
                 nodes = render_model.get_nodes()
                     
         if nodes:
@@ -2172,7 +2209,7 @@ class ExportScene:
                 or not self.export_tag_types.intersection({'render', 'structure', 'shared'})):
             return
 
-        from ..tools.shader_builder import build_shader, prepare_material_for_shader_build, shader_build_target
+        from ..tools.shader_builder import build_shader, validate_material_for_shader_build, shader_build_target
 
         folder = Path(self.asset_path_relative, 'materials' if self.corinth else 'shaders')
         materials = set()
@@ -2200,7 +2237,7 @@ class ExportScene:
                 continue
             foundry_output._raise_if_cancel_requested()
             try:
-                prepare_material_for_shader_build(material, self.project_game)
+                validate_material_for_shader_build(material, self.project_game)
                 target = shader_build_target(material, self.corinth, self.project_game, folder, True,
                                              preserve_tag_type=True)
                 path = (self.tags_dir / target[0]).resolve()
@@ -3567,12 +3604,9 @@ class ExportScene:
                 self.print_post(f'--- Replacement corrections: {identity}: {len(update.changed)} animations updated')
 
     def validate_sidecar_animation_aliases(self, sidecar_path):
-        sidecar = ET.parse(Path(self.data_dir, sidecar_path))
-        for content in sidecar.findall(".//ContentObject[@Type='model_animation_graph']"):
-            self.sidecar._validate_animation_aliases(content)
-            for warning in self.sidecar.animation_alias_warnings:
-                if warning not in self.warnings:
-                    self.warnings.append(warning)
+        for warning in self.sidecar.validate_existing_animation_aliases(Path(self.data_dir, sidecar_path)):
+            if warning not in self.warnings:
+                self.warnings.append(warning)
 
     def tool_import_simple(self, sidecar_path):
         self.validate_sidecar_animation_aliases(sidecar_path)
@@ -3659,15 +3693,37 @@ class ExportScene:
         self.apply_sidecar_graph_compression(self.sidecar_path)
         
         memory_tool_patches = self._memory_tool_patches()
+
+        reports = {}
+        if (self.project_game == 'reach' and self.asset_type == AssetType.SCENARIO
+                and not self.export_settings.import_suppress_errors):
+            from ..legacy.wrl import import_updated_reports, report_paths, report_snapshot
+
+            try:
+                sidecar_xml = ET.parse(self.data_dir / self.sidecar_path)
+            except (ET.ParseError, OSError):
+                pass  # Let Tool report the invalid or missing sidecar.
+            else:
+                report_tags = {'scenario_structure_bsp', 'structure_design', 'structure_seams'}
+                stems = {PureWindowsPath(tag.text.strip()).name for tag in sidecar_xml.iter('OutputTag')
+                         if tag.get('Type') in report_tags and tag.text and tag.text.strip()}
+                reports = report_snapshot(report_paths(self.project_root / 'import_errors', *sorted(stems)))
         
+        tool_failed = False
         try:
             if may_need_empty_region_perms:
                 # Only needed for H4+ since Reach is chill with coll/phys only region permutations
                 sidecar_importer.run(empty_region_perms, tool_patches=memory_tool_patches)
             else:
                 sidecar_importer.run(tool_patches=memory_tool_patches)
+        except Exception:
+            tool_failed = True
+            raise
         finally:
             sidecar_importer.restore_lighting_infos()
+            if reports and (tool_failed or sidecar_importer.import_failed or self.export_settings.import_wrl):
+                import_updated_reports(reports, self.start_scene, self.rotation_correction,
+                                       self.to_halo_scale, mirror=self.mirror)
             
         animation_asset = self.asset_type == AssetType.ANIMATION
         cinematic_asset = self.asset_type == AssetType.CINEMATIC
@@ -3797,7 +3853,12 @@ class ExportScene:
             for label, value in self.suspension_animations.items()
         }
         with AnimationGraphTag(path) as animation:
-            animation.update_vehicle_suspension(updates)
+            missing = animation.update_vehicle_suspension(updates)
+        for name in sorted(missing):
+            warning = f"{name}: no matching vehicle suspension entry in the compiled animation graph"
+            if self.project_game == 'halo1':
+                warning += ". Bind the animation to its physics mass point in the graph"
+            utils.print_warning(warning)
 
     def postprocess_tags(self):
         """Tag edits to run after Tool import is called."""
@@ -3825,7 +3886,7 @@ class ExportScene:
             with AnimationGraphTag() as animation:
                 animation.set_world_animations(self.reach_world_animations)
 
-        if self.has_animations and self.suspension_animations:
+        if not self.legacy_export and self.has_animations and self.suspension_animations:
             self.write_vehicle_suspension()
 
         if self.has_animations and self.anims_for_tag_info:
