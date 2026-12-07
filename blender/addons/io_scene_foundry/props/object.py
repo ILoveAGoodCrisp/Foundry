@@ -1031,7 +1031,10 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
         if not utils.is_mesh(self.id_data):
             return '_connected_geometry_mesh_type_none'
         
-        return self.id_data.data.nwo.mesh_type
+        mesh_type = self.id_data.data.nwo.mesh_type
+        if mesh_type == '_connected_geometry_mesh_type_poop':
+            return '_connected_geometry_mesh_type_default'
+        return mesh_type
 
     mesh_type: bpy.props.StringProperty(
         name="Mesh Type",

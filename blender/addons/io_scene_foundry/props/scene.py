@@ -3634,12 +3634,13 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
     # Honour the old opt-in for existing blend files when creating their tags.
     scenario_add_globals: bpy.props.BoolProperty(options={'HIDDEN'})
     scenario_auto_bsp_by_origin: bpy.props.BoolProperty(
-        name="Assign BSP by Object Origin",
+        name="Assign BSP by Mesh Bounds",
         default=False,
         options=set(),
-        description=("On export, assigns non-BSP-defining objects using the nearest BSP floor below their origin. "
-                     "If the origin misses, checks mesh bounds and surface intersections. "
-                     "Objects with no matching BSP use the default BSP only when automatic structure is being generated")
+        description=("On export, casts down through the bounds of each eligible mesh from the center of its top face. "
+                     "If the ray misses, checks for mesh surface intersections, then looks for a BSP floor below the bounds. "
+                     "Lights and markers use their assigned BSP. "
+                     "Meshes with no matching BSP use the default BSP only when automatic structure is being generated")
     )
 
     cinematic_fade_in_color: bpy.props.FloatVectorProperty(
@@ -3900,9 +3901,29 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
             path = utils.clean_tag_path(path, "render_model").strip('"')
         self["render_model_path"] = path
 
+    template_character: bpy.props.StringProperty(
+        name="Character", description="Source AI character for this asset", options=set(),
+    )
+    template_actor: bpy.props.StringProperty(
+        name="Actor", description="Source Halo CE AI behavior tag", options=set(),
+    )
+    template_actor_variant: bpy.props.StringProperty(
+        name="Actor Variant", description="Source Halo CE actor variant for this asset", options=set(),
+    )
+    template_style: bpy.props.StringProperty(
+        name="Style", description="Source AI style for this asset", options=set(),
+    )
+
     copy_referenced_tags: bpy.props.BoolProperty(
         name="Copy Referenced Tags",
         description="Copy selected model component tags to the asset folder instead of referencing them directly. Tags being exported always use the selected tag as a template",
+        default=False,
+        options=set(),
+    )
+
+    export_attached_objects: bpy.props.BoolProperty(
+        name="Export Attached Objects",
+        description="Build missing model-variant attachments as separate assets and link them to the exported model",
         default=False,
         options=set(),
     )
