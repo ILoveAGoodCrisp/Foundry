@@ -763,7 +763,10 @@ class ExportScene:
             self.context.scene.collection.objects.link(evaluation_object)
             evaluation_object.hide_viewport = False
             self.context.view_layer.update()
-            template = self._proxy_export_object(evaluation_object, Matrix.Identity(4))
+            # Tag writing still needs the material slots after the temporary
+            # evaluation object has been removed.
+            template = self._proxy_export_object(source, Matrix.Identity(4))
+            template.eval_ob = evaluation_object.evaluated_get(self.depsgraph)
             template.modifiers = tuple(template.eval_ob.modifiers)
             props = {'bungie_object_type': ObjectType.mesh.value, 'foundry_halo1_instance': True,
                      'foundry_halo1_proxy_geometry': 'collision',

@@ -37,7 +37,8 @@ import queue
 
 from .project import ExternalProject, GAME_INFO, external_project_from_source, external_project_from_tag, identify_game
 from .project_config import (
-    CUSTOM_DIRECTORY_GAMES, DEFAULT_PROJECT_IMAGE, PROJECT_FIELDS, configuration_key, content_directory_args,
+    CUSTOM_DIRECTORY_GAMES, DEFAULT_PROJECT_IMAGE, PROJECT_FIELDS, clear_scene_project_lookup_cache,
+    configuration_key, content_directory_args,
     directory_path, matching_project, new_project_record, path_key, project_record,
     read_kit_settings, read_project_records, relative_content_path, resolve_scene_project, snapshot_project, unique_project_name,
     write_kit_settings, write_project_records,
@@ -2452,7 +2453,32 @@ def sync_project_selection(scene, project):
             return
 
 
+def normalize_scenario_mesh_types(scene, previous_game=None):
+    """Upgrade legacy H1 roles when explicitly assigning types, switching projects or exporting."""
+    if scene.get('scenario_mesh_types_current', False):
+        return
+    if previous_game is None:
+        try:
+            previous_game = json.loads(scene.scene_project_snapshot).get('game')
+        except (ValueError, AttributeError):
+            pass
+        previous_game = previous_game or scene.export_game
+    if previous_game == 'halo1' and scene.asset_type == 'scenario':
+        meshes = {ob.data for ob in scene.id_data.objects if is_mesh(ob) and ob.data.is_editable}
+        for mesh in meshes:
+            match mesh.nwo.mesh_type:
+                case '_connected_geometry_mesh_type_default' | '':
+                    mesh.nwo.mesh_type = '_connected_geometry_mesh_type_structure'
+                case '_connected_geometry_mesh_type_poop':
+                    mesh.nwo.mesh_type = '_connected_geometry_mesh_type_default'
+    scene['scenario_mesh_types_current'] = True
+
+
 def set_scene_project(scene, project):
+    if not scene.get('scenario_mesh_types_current', False):
+        previous = resolve_scene_project(get_prefs().projects, scene.scene_project_id,
+                                         scene.scene_project, scene.scene_project_snapshot)
+        normalize_scenario_mesh_types(scene, previous.game if previous is not None else None)
     changed = getattr(scene, 'scene_project_snapshot', '') != snapshot_project(project)
     scene.scene_project = project.name
     scene.scene_project_id = project.project_id
@@ -2467,9 +2493,13 @@ def set_scene_project(scene, project):
 def update_scene_project(self, context):
     """Keep scripts which assign the legacy project-name property working."""
     try:
-        project = resolve_scene_project(get_prefs().projects, name=self.scene_project)
+        projects = get_prefs().projects
+        project = resolve_scene_project(projects, name=self.scene_project)
     except (KeyError, AttributeError):
         return  # Preferences may not be registered while Blender loads RNA.
+    if project is not None and not self.get('scenario_mesh_types_current', False):
+        previous = resolve_scene_project(projects, self.scene_project_id, snapshot=self.scene_project_snapshot)
+        normalize_scenario_mesh_types(self, previous.game if previous is not None else None)
     changed = self.scene_project_id != (project.project_id if project else '')
     self.scene_project_id = project.project_id if project else ''
     self.scene_project_snapshot = snapshot_project(project) if project else ''
@@ -2504,6 +2534,7 @@ class ProjectJSON():
         return True
 
 def setup_projects_list(report=None):
+    clear_scene_project_lookup_cache()
     records = read_projects_list()
     prefs = get_prefs()
     prefs.projects.clear()
@@ -2640,6 +2671,8 @@ def get_mesh_display(mesh_type):
     match mesh_type:
         case '_connected_geometry_mesh_type_structure':
             return 'Structure', get_icon_id('structure')
+        case '_connected_geometry_mesh_type_poop':
+            return 'Instanced Geometry', get_icon_id('instance')
         case '_connected_geometry_mesh_type_collision':
             return 'Collision', get_icon_id('collider')
         case '_connected_geometry_mesh_type_physics':
@@ -2669,10 +2702,7 @@ def get_mesh_display(mesh_type):
         case '_connected_geometry_mesh_type_lightmap_region':
             return 'Lightmap Region', get_icon_id('lightmap')
         case _:
-            if poll_ui(('scenario', 'prefab')):
-                project = get_project(get_scene_props().scene_project)
-                if project is not None and project.game == 'halo1' and poll_ui(('scenario',)):
-                    return 'Structure', get_icon_id('structure')
+            if poll_ui(('scenario', 'prefab', 'multi_prefab')):
                 return 'Instanced Geometry', get_icon_id('instance')
             elif poll_ui(('DECORATOR')):
                 return 'Decorator', get_icon_id('decorator')
@@ -4437,7 +4467,8 @@ def get_camera_track_camera(context: bpy.types.Context) -> bpy.types.Object | No
     if get_scene_props().camera_track_camera:
         return get_scene_props().camera_track_camera
     
-    cameras = [ob for ob in context.view_layer.objects if ob.type == 'CAMERA']
+    cameras = [ob for ob in context.view_layer.objects
+               if ob.type == 'CAMERA' and not ob.get('foundry_reference_camera_track')]
     animated_cameras = [ob for ob in cameras if ob.animation_data]
     if animated_cameras:
         return animated_cameras[0]
@@ -6978,7 +7009,7 @@ class AnimationStateType(Enum):
     OBJECT_FUNCTION_OVERLAY = 4
 
 class AnimationName:
-    def __init__(self, name: str, *, game: str = ''):
+    def __init__(self, name: str, *, game: str = '', warn_invalid: bool = True):
         self.data_name = name.replace(":", " ")
         self.tag_name = name.replace(" ", ":")
         self.valid = False
@@ -6997,7 +7028,7 @@ class AnimationName:
         self.stance = False
 
         self._parse(name, game)
-        if not self.valid and not self.custom:
+        if warn_invalid and not self.valid and not self.custom:
             print_warning(f"Invalid animation name: {name!r}. Keeping the original name.")
 
     def _parse(self, name: str, game: str = ''):
@@ -7826,16 +7857,6 @@ def bpy_enum_from_list(l: list, start_with_none=False):
         return [("none", "None", "")]
     
     return items
-
-def uses_array_mod(ob: bpy.types.Object):
-    try:
-        return any(
-            mod.type == 'NODES' and mod.name.lower().startswith("array") and not mod.properties.inputs.Socket_38
-            for mod in ob.modifiers
-        )
-    except:
-        print_warning(f"Failed to check for array modifier on {ob.name}")
-        return False
 
 def open_in_explorer(fp: str | Path) -> bool:
     """Returns True if the file folder was opened"""

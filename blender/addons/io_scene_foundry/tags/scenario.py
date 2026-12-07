@@ -10,7 +10,7 @@ import struct
 import warnings
 from typing import TYPE_CHECKING
 
-from .backend import TagDocument, TagPathInput, TagReference
+from .backend import TagDocument, TagPathInput, TagReference, read_only_tags
 from .blender import BlenderTag
 from .scenario_markers import block_definition, block_fields
 from .scenario_node_orientations import ScenarioNodeOrientations, read_node_orientations
@@ -139,6 +139,14 @@ class ScenarioDecoratorSet:
 
 class ScenarioDocument(TagDocument):
     """Game-independent scenario operations used by import and export."""
+
+    CLASSIC_STARTING_WEAPONS = {
+        'halo1': ('weapons/assault rifle/assault rifle.weapon', 'weapons/pistol/pistol.weapon'),
+        'halo2': ('objects/weapons/rifle/battle_rifle/battle_rifle.weapon',
+                  'objects/weapons/pistol/magnum/magnum.weapon'),
+        'halo3': ('objects/weapons/rifle/assault_rifle/assault_rifle.weapon',
+                  'objects/weapons/pistol/magnum/magnum.weapon'),
+    }
 
     def _set_value(self, struct, name: str, value: object) -> None:
         field = self.required_field(struct, name)
@@ -639,16 +647,27 @@ class ScenarioDocument(TagDocument):
         self._set_value(self.tag.root(), 'type', value)
 
     def create_default_starting_location(self) -> None:
-        self.block(self.tag.root(), 'player starting locations').add()
+        starts = self.block(self.tag.root(), 'player starting locations')
+        if len(starts):
+            return
+        index = starts.add()
+        if self.game in {'halo1', 'halo2'} and self.scenario_type() == 1:
+            self._set_value(starts[index], 'type 0', 'all games')
         self.tag_has_changes = True
 
     def create_default_profile(self) -> None:
         self.create_default_starting_location()
 
         profiles = self.block(self.tag.root(), 'player starting profile')
-        profile_index = profiles.add()
-        profile = profiles[profile_index]
+        if len(profiles):
+            return
+        profile = profiles[profiles.add()]
         self._set_value(profile, 'name', 'default_single')
+
+        weapons = self.CLASSIC_STARTING_WEAPONS.get('halo3' if self.game == 'halo3odst' else self.game)
+        if weapons is not None:
+            self._set_classic_starting_weapons(profile, weapons)
+            return
 
         defaults: dict[str, TagReference] = {}
         object_types_path = self.tags_root / 'multiplayer/globals.multiplayer_object_type_list'
@@ -680,6 +699,29 @@ class ScenarioDocument(TagDocument):
         if equipment is not None and defaults.get('starting equipment') is not None:
             self.set_reference(profile, 'starting equipment', defaults['starting equipment'])
         self.tag_has_changes = True
+
+    def _set_classic_starting_weapons(self, profile, weapons) -> None:
+        if self.game == 'halo1':
+            self._set_value(profile, 'starting health modifier', 1.0)
+            self._set_value(profile, 'starting shield modifier', 1.0)
+
+        # Halo 2 uses the same names for both weapons' ammo fields.
+        ammo = [field for field in profile.fields()
+                if field.clean_name.endswith(('rounds loaded', 'rounds reserved', 'rounds total'))]
+        for slot, path, loaded_field, total_field in zip(
+                ('primary weapon', 'secondary weapon'), weapons, ammo[::2], ammo[1::2], strict=True):
+            if not (self.tags_root / path).is_file():
+                continue
+            with read_only_tags(), TagDocument(path, tags_root=self.tags_root, game=self.game,
+                                              must_exist=True, definitions=self.definitions) as weapon:
+                magazines = weapon.block(weapon.tag.root(), 'magazines')
+                if len(magazines):
+                    magazine = magazines[0]
+                    total = weapon.value(magazine, 'rounds total initial')
+                    loaded = min(total, weapon.value(magazine, 'rounds loaded maximum'))
+                    loaded_field.set(loaded)
+                    total_field.set(total - loaded if self.game == 'halo1' else total)
+            self.set_reference(profile, slot, path)
 
 
 class ScenarioMetadataTag(BlenderTag, ScenarioDocument):
