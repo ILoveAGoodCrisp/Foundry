@@ -1,7 +1,10 @@
-"""Read the Coordinate3/indexed geometry emitted by classic Tool error WRLs."""
+"""Read the VRML 1 and VRML 2 diagnostic geometry emitted by Tool."""
 import re
 import os
 from collections import defaultdict
+from itertools import chain
+
+from .mirror import mirror_vector
 
 
 def _numbers(text):
@@ -28,6 +31,10 @@ def _label(color, palette):
 
 
 def error_geometry(text, *, include_styles=False):
+    if text.lstrip('\ufeff \t\r\n').startswith('#VRML V2.0'):
+        result = _vrml2_geometry(text)
+        return result if include_styles else result[:3]
+
     vertices, edges, faces = [], [], []
     edge_styles, face_styles = [], []
     # Tool writes each diagnostic in its own Separator, with local indices.
@@ -92,13 +99,93 @@ def error_geometry(text, *, include_styles=False):
     return vertices, edges, faces
 
 
-def import_errors(path, scene, rotation, scale):
+def _vrml2_geometry(text):
+    vertices, edges, faces = [], [], []
+    edge_styles, face_styles = [], []
+    # Tool writes each report as a Shape with its own coordinates and colors.
+    for shape in re.split(r'^\s*Shape\s*\{', text, flags=re.MULTILINE)[1:]:
+        geometry = re.search(r'\bgeometry\s+DEF\s+"(.*)"\s+(IndexedLineSet|IndexedFaceSet)\b', shape)
+        if geometry is None:
+            continue
+        label, kind = geometry.groups()
+        points = re.search(r'\bpoint\s*\[([^]]*)\]', shape)
+        indices = re.search(r'\bcoordIndex\s*\[([^]]*)\]', shape)
+        if points is None or indices is None:
+            raise ValueError(f'Missing WRL coordinates or indices for {label}')
+        coords = _numbers(points[1])
+        if len(coords) % 3:
+            raise ValueError('Invalid WRL coordinate list')
+        offset = len(vertices)
+        vertices.extend(zip(coords[::3], coords[1::3], coords[2::3]))
+
+        colors = re.search(r'\bcolor\s*\[([^]]*)\]', shape)
+        values = _numbers(colors[1]) if colors else [1, 0, 0]
+        if not values or len(values) % 3:
+            raise ValueError('Invalid WRL color list')
+        palette = [(*values[i:i + 3], 1.0) for i in range(0, len(values), 3)]
+        per_vertex = re.search(r'\bcolorPerVertex\s+FALSE\b', shape) is None
+
+        polygon = []
+        primitive = 0
+        for index in chain(map(int, indices[1].replace(',', ' ').split()), (-1,)):
+            if index != -1:
+                if not 0 <= index < len(coords) // 3:
+                    raise ValueError('WRL index outside coordinate list')
+                polygon.append(index)
+            elif polygon:
+                color_index = polygon[0] if per_vertex else primitive
+                style = (palette[min(color_index, len(palette) - 1)], label)
+                elements = tuple(offset + vertex for vertex in polygon)
+                if kind == 'IndexedFaceSet' and len(elements) >= 3:
+                    faces.append(elements)
+                    face_styles.append(style)
+                elif kind == 'IndexedLineSet':
+                    segments = list(zip(elements, elements[1:]))
+                    edges.extend(segments)
+                    edge_styles.extend([style] * len(segments))
+                primitive += 1
+                polygon.clear()
+    return vertices, edges, faces, edge_styles, face_styles
+
+
+def report_paths(directory, *stems):
+    for stem in stems:
+        yield directory / f'{stem}.wrl'
+        yield directory / f'{stem}_warnings.wrl'
+
+
+def _report_stamp(path):
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return stat.st_mtime_ns, stat.st_size
+
+
+def report_snapshot(paths):
+    return {path: _report_stamp(path) for path in paths}
+
+
+def import_updated_reports(snapshot, scene, rotation, scale, **options):
+    for path, previous in snapshot.items():
+        current = _report_stamp(path)
+        if current is not None and current != previous:
+            try:
+                import_errors(path, scene, rotation, scale, **options)
+            except Exception as error:
+                print(f'Could not import BSP diagnostics from {path}: {error}')
+
+
+def import_errors(path, scene, rotation, scale, *, mirror=False, bsp_source=None):
     import bpy
     from mathutils import Matrix, Vector
 
     vertices, edges, faces, edge_styles, face_styles = error_geometry(
         path.read_text(errors='replace'), include_styles=True)
     inverse = Matrix.Rotation(-rotation, 4, 'Z')
+    if mirror:
+        vertices = [mirror_vector(v) for v in vertices]
+        faces = [face[::-1] for face in faces]
     vertices = [inverse @ (Vector(v) / scale) for v in vertices]
     groups = defaultdict(lambda: ([], []))
     for edge, style in zip(edges, edge_styles):
@@ -122,6 +209,11 @@ def import_errors(path, scene, rotation, scale):
         raise
     source = os.path.normcase(str(path.resolve()))
     name = f'BSP Errors - {path.stem}'
+    if bsp_source is not None:
+        # Halo 2 overwrites the same level report for each BSP in the export.
+        source += '|' + os.path.normcase(str(bsp_source.resolve()))
+        severity = '_warnings' if path.stem.lower().endswith('_warnings') else ''
+        name = f'BSP Errors - {bsp_source.stem}{severity}'
     collections = list(scene.collection.children_recursive)
     collection = next((c for c in collections
                        if c.get('foundry_wrl_source') == source), None)
