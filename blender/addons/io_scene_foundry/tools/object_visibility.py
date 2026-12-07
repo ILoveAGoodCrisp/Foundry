@@ -92,7 +92,7 @@ def visibility_items(asset_type, game):
             continue
         if category == 'mesh' and kind == 'default':
             if asset_type in {'scenario', 'prefab', 'multi_prefab'}:
-                label, icon = ('Render', 'render_geometry') if game == 'halo1' else ('Instance', 'instance')
+                label, icon = ('Instanced Geometry', 'instance') if game == 'halo1' else ('Instance', 'instance')
             elif asset_type == 'decorator_set':
                 label, icon = 'Decorator', 'decorator'
         elif category == 'marker' and kind == 'model' and asset_type in {'scenario', 'prefab', 'multi_prefab'}:
