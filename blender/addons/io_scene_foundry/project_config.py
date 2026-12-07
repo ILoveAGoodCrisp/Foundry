@@ -6,6 +6,7 @@ absolute. Display names are labels, never configuration identities.
 """
 import json
 import getpass
+from functools import lru_cache
 import os
 from pathlib import Path, PureWindowsPath
 import shutil
@@ -296,20 +297,42 @@ def snapshot_project(project):
         "project_path", "tags_directory", "data_directory", "game")}, sort_keys=True)
 
 
+@lru_cache(maxsize=128)
+def _snapshot_project_index(snapshot, configurations):
+    record = json.loads(snapshot)
+    key = configuration_key(record)
+    matches = []
+    for index, (game, root, tags, data) in enumerate(configurations):
+        if game != record.get("game"):
+            continue
+        candidate = {
+            "project_path": root,
+            "tags_directory": stored_directory(root, tags),
+            "data_directory": stored_directory(root, data),
+        }
+        if configuration_key(candidate) == key:
+            matches.append(index)
+    return matches[0] if len(matches) == 1 else None
+
+
+def clear_scene_project_lookup_cache():
+    """Recheck canonical paths when Foundry refreshes its editing kits."""
+    _snapshot_project_index.cache_clear()
+
+
 def resolve_scene_project(projects, project_id="", name="", snapshot=""):
     projects = list(projects)
     if project_id:
         match = next((project for project in projects if project.project_id == project_id), None)
         if match is not None:
             return match
-        # A .blend from another computer can be relinked by the complete folder pair.
+        # Cache matches and misses for foreign project IDs. Cache plain values
+        # only, so a rebuilt Blender preferences list supplies the live entry.
         try:
-            record = json.loads(snapshot)
-            key = configuration_key(record)
-            matches = [project for project in projects
-                       if configuration_key(project_record(project)) == key
-                       and project.game == record.get("game")]
-            return matches[0] if len(matches) == 1 else None
+            configurations = tuple((project.game, project.project_path, project.tags_directory,
+                                    project.data_directory) for project in projects)
+            index = _snapshot_project_index(snapshot, configurations)
+            return projects[index] if index is not None else None
         except (ValueError, TypeError, KeyError, AttributeError):
             return None
     matches = [project for project in projects if project.name == name or project.project_id == name]
