@@ -765,6 +765,9 @@ def convert_preview(material, source_game, target_game, project, *, layout):
                     _modern_to_h4(m)
             target.location = source.location
             _prepare_shader_export(tree, target, baker, notes)
+            if target_game == 'reach' and _name(target) == 'foundry_reach.shader':
+                from ..tags.reach_lighting import mark_preview_lighting
+                mark_preview_lighting(target)
             replacements.append((source, target, intermediates, False))
     except Exception:
         for node in list(tree.nodes):
