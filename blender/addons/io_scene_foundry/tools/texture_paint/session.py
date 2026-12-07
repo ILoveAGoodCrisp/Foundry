@@ -30,13 +30,14 @@ DISPLAY_SLOTS = 2
 # is the modal painter running (panel shows state)
 modal_running = False
 status_line = ""
+terrain_material_name = ""  # current blend paint target's material
 paint_mode = ""        # mode of the running painter ("BLEND" / "WATER" / "COLOR")
 mode_request = ""      # set by the panel to switch the running painter's mode
 texture_message = ""   # last rename / move result, shown in the Export & Paths panel
 
 
 def reset():
-    global modal_running, status_line, paint_mode, mode_request
+    global modal_running, status_line, terrain_material_name, paint_mode, mode_request
     paint_mode = mode_request = ""
     targets.clear()
     _disp_pool.clear()
@@ -45,6 +46,7 @@ def reset():
     _brush_cache.clear()
     modal_running = False
     status_line = ""
+    terrain_material_name = ""
 
 
 # ----------------------------------------------------------------------------

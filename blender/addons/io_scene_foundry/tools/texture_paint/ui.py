@@ -149,6 +149,42 @@ class HBP_Settings(bpy.types.PropertyGroup):
 # UI
 # ----------------------------------------------------------------------------
 
+def draw_layers(layout, context):
+    s = context.scene.hbp
+    material = None
+    if session.paint_mode == "BLEND" and session.terrain_material_name:
+        material = bpy.data.materials.get(session.terrain_material_name)
+    obj = context.active_object
+    if material is None and obj is not None and obj.type == "MESH":
+        material = obj.active_material
+
+    group = session.foundry_group(material, "terrain")
+    icons = []
+    if group is not None:
+        options = terrain_edit.option_values(group)
+        for layer, _label, _description in LAYER_ITEMS:
+            icon = 0
+            if not options.get(f"material_{layer}", "").startswith("off"):
+                name = f"base_map_m_{layer}"
+                socket = group.inputs.get(f"{name}.rgb") or group.inputs.get(name)
+                tex = terrain_edit.image_node_for(socket) if socket is not None else None
+                if tex is not None and tex.image is not None:
+                    icon = layout.icon(tex.image)
+            icons.append(icon)
+
+    if not any(icons):
+        layout.row(align=True).prop(s, "layer", expand=True)
+        return
+
+    grid = layout.grid_flow(row_major=True, columns=len(LAYER_ITEMS), even_columns=True, align=True)
+    for (layer, _label, _description), icon in zip(LAYER_ITEMS, icons):
+        col = grid.column(align=True)
+        thumbnail = col.row()
+        thumbnail.alignment = "CENTER"
+        thumbnail.template_icon(icon_value=icon, scale=2.4)
+        col.prop_enum(s, "layer", layer)
+
+
 class HBP_PT_main(bpy.types.Panel):
     bl_label = "Terrain Painter"
     bl_space_type = "VIEW_3D"
@@ -164,8 +200,7 @@ class HBP_PT_main(bpy.types.Panel):
         if edit:
             terrain_mat.draw_button(layout, context)
             layout.label(text="Layer")
-            row = layout.row(align=True)
-            row.prop(s, "layer", expand=True)
+            draw_layers(layout, context)
             layout.prop(s, "opacity", slider=True)
             row = layout.row(align=True)
             row.operator("hbp.undo", icon="LOOP_BACK", text="Undo")
@@ -214,8 +249,7 @@ class HBP_PT_main(bpy.types.Panel):
 
         draw_tool(layout, s)
         layout.label(text="Layer")
-        row = layout.row(align=True)
-        row.prop(s, "layer", expand=True)
+        draw_layers(layout, context)
         layout.prop(s, "opacity", slider=True)
         row = layout.row(align=True)
         row.prop(s, "size_mode", expand=True)
@@ -395,8 +429,7 @@ class HBP_PT_quick(bpy.types.Panel):
         s = context.scene.hbp
         layout.label(text="Terrain Brush", icon="BRUSH_DATA")
         draw_tool(layout, s)
-        row = layout.row(align=True)
-        row.prop(s, "layer", expand=True)
+        draw_layers(layout, context)
         layout.prop(s, "opacity", slider=True)
         row = layout.row(align=True)
         row.prop(s, "size_mode", expand=True)

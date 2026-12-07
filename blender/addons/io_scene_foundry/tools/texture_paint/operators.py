@@ -238,6 +238,7 @@ class HBP_OT_paint(bpy.types.Operator):
         session.modal_running = False
         session.paint_mode = session.mode_request = ""
         session.status_line = ""
+        session.terrain_material_name = ""
         bpy.types.SpaceView3D.draw_handler_remove(self._draw, "WINDOW")
         context.window_manager.event_timer_remove(self._timer)
         try:
@@ -287,6 +288,8 @@ class HBP_OT_paint(bpy.types.Operator):
 
     def resolve(self, context, region, coord):
         """Ray-cast and find the paint target -> dict or None."""
+        if self.mode == "BLEND":
+            session.terrain_material_name = ""
         hit = session.raycast(self.caches, region, region.data, coord)
         if hit is None:
             self.hover = ""
@@ -338,6 +341,8 @@ class HBP_OT_paint(bpy.types.Operator):
         centre, j, wt = frame
         if primary:
             self.hover = "%s → %s" % (mat.name if mat else "?", img_name)
+            if self.mode == "BLEND":
+                session.terrain_material_name = mat.name
         return {"target": target, "centre": centre, "j": j, "wt": wt, "cache": cache, "tri": tri, "loc": loc}
 
     # ---------------------------------------------------------------- painting
