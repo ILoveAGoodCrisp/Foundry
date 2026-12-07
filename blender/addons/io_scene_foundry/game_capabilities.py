@@ -22,13 +22,16 @@ FEATURE_GAMES = {
     'lightmap_tag_regions': frozenset({'halo3', 'halo3odst', 'reach'}),
     'external_gr2': GAMES - LEGACY_GAMES,
     'composite_animation': CORINTH_GAMES,
+    'scenario_wrl': LEGACY_GAMES | {'reach'},
 }
 
 def supports(game, feature):
     return game in FEATURE_GAMES[feature]
 
-def instance_proxy_types(game):
-    """Proxy geometry supported by the game's structure importer."""
+def instance_proxy_types(game, *, native=False):
+    """Return editable proxy types, or only those accepted directly by Tool."""
+    if game == 'halo1':
+        return () if native else ('collision',)
     if game in {'halo2', 'halo3', 'halo3odst'}:
         # ASS collision children of instanced geometry use the @ prefix.
         return ('collision',)
@@ -55,7 +58,9 @@ def mesh_type_supported(kind, game, asset_type='model'):
         return game not in {'halo1', 'halo2'}
     if kind == 'lightmap_region':
         return supports(game, 'lightmap_region')
-    if kind in {'io', 'instance', 'seam', 'water_surface', 'cookie_cutter'}:
+    if kind == 'instance':
+        return game != 'halo1' or asset_type == 'scenario'
+    if kind in {'io', 'seam', 'water_surface', 'cookie_cutter'}:
         return game != 'halo1'
     if kind == 'obb_volume':
         return game in CORINTH_GAMES
