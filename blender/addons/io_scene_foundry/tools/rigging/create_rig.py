@@ -1140,13 +1140,7 @@ class NWO_OT_BakeIKControl(bpy.types.Operator):
 
     def _sample_pose(self, context, snap_context):
         context.view_layer.update()
-        if snap_context["type"] == "IK":
-            sample = sample_ik_contexts(snap_context["arm"], snap_context["settings_bone"],
-                                        self.prop_name, snap_context["contexts"])
-            sample["matrices"].update((bone.name, bone.matrix.copy()) for bone in snap_context["driven_bones"])
-            return sample
-
-        sample = sample_generic_control(snap_context)
+        sample = sample_snap_control(snap_context)
         if sample is None:
             if self.prop_name == eye_track_prop_name:
                 self.report({'WARNING'}, "Cannot snap Eye Track because the eyes cannot aim at one target in this pose")
@@ -1155,25 +1149,23 @@ class NWO_OT_BakeIKControl(bpy.types.Operator):
         return sample
 
     def _snap_context(self, context, report=False):
-        ik_context = self._ik_context(context)
-        if ik_context is not None:
-            return ik_context
-
-        generic_context = self._generic_context(context)
-        if generic_context is not None:
-            return generic_context
-
-        if report:
+        snap_context = self.snap_context(context.object, self.prop_name, self.resolve_direction_from_context(context, self))
+        if snap_context is None and report:
             self.report({'WARNING'}, f"Failed to find driven controls for {self.prop_name}")
+        return snap_context
 
-    def _ik_context(self, context):
-        arm = context.object
+    @classmethod
+    def snap_context(cls, arm, prop_name, direction):
         settings_bone = arm.pose.bones.get(settings_control_name)
-        if settings_bone is None or self.prop_name not in settings_bone:
+        if settings_bone is None or prop_name not in settings_bone:
             return None
+        return (cls._ik_context(arm, settings_bone, prop_name, direction)
+                or cls._generic_context(arm, settings_bone, prop_name, direction))
 
+    @staticmethod
+    def _ik_context(arm, settings_bone, prop_name, direction):
         contexts = []
-        for fkb in fk_bones_from_ik_prop(arm, self.prop_name):
+        for fkb in fk_bones_from_ik_prop(arm, prop_name):
             ikb = arm.pose.bones.get(fkb.name.replace("FK_", "IK_", 1))
             ptb = arm.pose.bones.get(fkb.name.replace("FK_", "PT_", 1))
             if ikb is None:
@@ -1188,45 +1180,40 @@ class NWO_OT_BakeIKControl(bpy.types.Operator):
             return None
 
         chain_names = {bone.name for _, _, _, chain in contexts for bone in chain}
-        driven_bones = [bone for bone in settings_prop_affected_pose_bones(arm, self.prop_name)
+        driven_bones = [bone for bone in settings_prop_affected_pose_bones(arm, prop_name)
                         if bone.name not in chain_names]
         return {
             "type": "IK",
             "arm": arm,
             "settings_bone": settings_bone,
-            "prop_name": self.prop_name,
+            "prop_name": prop_name,
             "contexts": contexts,
             "driven_bones": driven_bones,
-            "direction": self.resolve_direction_from_context(context, self),
+            "direction": direction,
         }
 
-    def _generic_context(self, context):
-        arm = context.object
-        settings_bone = arm.pose.bones.get(settings_control_name)
-        if settings_bone is None or self.prop_name not in settings_bone:
-            return None
-
-        bones = settings_prop_affected_pose_bones(arm, self.prop_name)
+    @staticmethod
+    def _generic_context(arm, settings_bone, prop_name, direction):
+        bones = settings_prop_affected_pose_bones(arm, prop_name)
         if not bones:
             return None
 
-        direction = self.resolve_direction_from_context(context, self)
         target = None
         axis = None
         followers = []
         if direction == 'FK_TO_IK':
-            if self.prop_name == gun_control_prop_name:
+            if prop_name == gun_control_prop_name:
                 target = arm.pose.bones.get(gun_control_name)
                 if target is not None:
                     followers = [bone for bone in arm.pose.bones
                                  if bone.name.startswith("IK_") and is_hand_ik_source_name(bone.name)]
-            elif self.prop_name == head_track_prop_name:
+            elif prop_name == head_track_prop_name:
                 target = arm.pose.bones.get(head_control_name)
                 axis = 2
                 look = arm.pose.bones.get(look_control_name)
                 if target is not None and look is not None:
                     followers = [look]
-            elif self.prop_name == eye_track_prop_name:
+            elif prop_name == eye_track_prop_name:
                 target = arm.pose.bones.get(look_control_name)
                 axis = 0
 
@@ -1234,7 +1221,7 @@ class NWO_OT_BakeIKControl(bpy.types.Operator):
             "type": "GENERIC",
             "arm": arm,
             "settings_bone": settings_bone,
-            "prop_name": self.prop_name,
+            "prop_name": prop_name,
             "bones": bones,
             "direction": direction,
             "target": target,
@@ -1363,6 +1350,15 @@ def sample_ik_contexts(arm, settings_bone, prop_name, contexts):
                      (pole.matrix.translation.copy() if blend >= 1. else pose_pole_position_for_ik_context(arm, fk, pole, chain))
                      if pole is not None and len(chain) > 1 else None) for fk, ik, pole, chain in contexts],
     }
+
+def sample_snap_control(snap_context):
+    if snap_context["type"] != "IK":
+        return sample_generic_control(snap_context)
+
+    sample = sample_ik_contexts(snap_context["arm"], snap_context["settings_bone"],
+                               snap_context["prop_name"], snap_context["contexts"])
+    sample["matrices"].update((bone.name, bone.matrix.copy()) for bone in snap_context["driven_bones"])
+    return sample
 
 def snap_ik_contexts_frame(
     context: bpy.types.Context,

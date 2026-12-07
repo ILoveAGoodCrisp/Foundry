@@ -9,6 +9,7 @@ from ... import utils
 from . import create_rig as rig
 from . import (settings_control_name, foot_roll_control_bone_name, foot_roll_target_bone_name,
                foot_roll_heel_bone_name, foot_roll_pivot_bone_name, is_control_bone_name,
+               ik_blend_property_name, is_foot_ik_source_name, is_hand_ik_source_name,
                head_track_prop_name, eye_track_prop_name, gun_control_prop_name,
                head_control_name, look_control_name, gun_control_name, ik_constraint_name)
 from .face_animation import NWO_OT_ApplyFacePose
@@ -566,6 +567,113 @@ class NWO_OT_GripPose(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class NWO_OT_TogglePoseControls(bpy.types.Operator):
+    bl_idname = 'nwo.toggle_pose_controls'
+    bl_label = 'Activate Control Rig'
+    bl_description = 'Switch each IK blend or tracking control in the chosen scope'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    scope: bpy.props.EnumProperty(name='Scope', items=[
+        ('ALL', 'All', 'Toggle all IK blends and head and eye tracking'),
+        ('IK', 'IK only', 'Toggle all IK blends'),
+        ('HAND', 'Hand IK only', 'Toggle hand IK blends'),
+        ('FOOT', 'Foot IK only', 'Toggle foot IK blends'),
+    ], default='ALL')
+    snap: bpy.props.BoolProperty(name='Snap', description='Snap the affected bones to preserve the pose', default=True)
+    keyframe: bpy.props.BoolProperty(name='Keyframe', description='Key the new values and any snapped bones at the current frame', default=False)
+
+    @classmethod
+    def poll(cls, context):
+        return rig.NWO_OT_BakeIKControl.poll(context)
+
+    def invoke(self, context, _event):
+        return context.window_manager.invoke_props_dialog(self, confirm_text='Toggle')
+
+    def draw(self, context):
+        self.layout.prop(self, 'scope')
+        self.layout.prop(self, 'snap')
+        self.layout.prop(self, 'keyframe')
+
+    def execute(self, context):
+        arm = context.object
+        bones = arm.pose.bones
+        settings = bones[settings_control_name]
+        source_matches = {'HAND': is_hand_ik_source_name, 'FOOT': is_foot_ik_source_name}.get(self.scope)
+        props = dict.fromkeys(
+            ik_blend_property_name(bone.name) for bone in bones
+            if bone.name.startswith('FK_') and 'IK_' + bone.name[3:] in bones
+            and (source_matches is None or source_matches(bone.name))
+        )
+        if self.scope == 'ALL':
+            props.update(dict.fromkeys((head_track_prop_name, eye_track_prop_name)))
+        directions = {
+            prop: rig.NWO_OT_BakeIKControl.resolve_auto_direction_from_context(context, prop)
+            for prop in props if prop in settings
+        }
+        if not directions:
+            self.report({'WARNING'}, 'No pose controls match this scope')
+            return {'CANCELLED'}
+
+        frame = context.scene.frame_current + context.scene.frame_subframe
+        if self.snap:
+            if not self.snap_controls(context, arm, settings, directions, frame):
+                return {'CANCELLED'}
+        else:
+            for prop, direction in directions.items():
+                rig.set_settings_control_prop_value(settings, prop, direction == 'FK_TO_IK')
+        if self.keyframe:
+            for prop in directions:
+                rig.keyframe_settings_prop(settings, prop, frame)
+        context.view_layer.update()
+        return {'FINISHED'}
+
+    def snap_controls(self, context, arm, settings, directions, frame):
+        context.view_layer.update()
+        snaps = []
+        original_transforms = {}
+        # Sample the original pose before a snap can move another control's target.
+        for prop, direction in directions.items():
+            snap_context = rig.NWO_OT_BakeIKControl.snap_context(arm, prop, direction)
+            sample = rig.sample_snap_control(snap_context) if snap_context is not None else None
+            if sample is None:
+                self.report({'WARNING'}, f'Cannot snap {prop} without changing the pose')
+                return False
+            snaps.append((snap_context, sample))
+            partial = 0.0 < sample.get('blend', 0.0) < 1.0
+            for bone in rig.snap_context_affected_bones(snap_context, partial=partial):
+                if bone not in original_transforms:
+                    original_transforms[bone] = (
+                        bone.location.copy(), bone.scale.copy(), bone.rotation_euler.copy(),
+                        bone.rotation_quaternion.copy(), tuple(bone.rotation_axis_angle),
+                    )
+
+        original_values = {prop: settings[prop] for prop in directions}
+        completed = False
+        try:
+            for snap_context, sample in snaps:
+                if not rig.snap_control_context_frame(context, snap_context, frame, keyframe=False,
+                                                      sample=sample, verify=True):
+                    prop = snap_context['prop_name']
+                    self.report({'WARNING'}, f'Cannot snap {prop} without changing the pose')
+                    return False
+            completed = True
+        finally:
+            if not completed:
+                # Roll back earlier snaps if any control cannot preserve its pose.
+                for prop, value in original_values.items():
+                    settings[prop] = value
+                for bone, transform in original_transforms.items():
+                    (bone.location, bone.scale, bone.rotation_euler,
+                     bone.rotation_quaternion, bone.rotation_axis_angle) = transform
+                arm.update_tag()
+                context.view_layer.update()
+
+        if self.keyframe:
+            for bone in original_transforms:
+                rig.keyframe_pose_bone_transform(bone, frame)
+        return True
+
+
 def pose_control_bones(arm, prop_name):
     bones = arm.pose.bones
     control_name = {
@@ -769,5 +877,5 @@ def draw_foot_controls(layout, arm):
 classes=(NWO_OT_ControlLimb,NWO_OT_HandSpace,NWO_OT_PlantFoot,
          NWO_OT_ControlPose,NWO_OT_FootSetup,NWO_OT_GripPose,NWO_OT_ApplyFirstPersonPose,
          NWO_OT_SetFirstPersonOffhand,NWO_OT_RemoveFirstPersonOffhand,NWO_OT_SelectPoseControlBones,
-         NWO_OT_ApplyFacePose,
+         NWO_OT_ApplyFacePose,NWO_OT_TogglePoseControls,
          NWO_MT_ControlRigLimb,NWO_MT_ControlRigPose,NWO_MT_FirstPersonPose)
