@@ -867,6 +867,11 @@ class LegacyExportScene(ExportScene):
             # H1 has no usable tool_fast equivalent for these imports.
             halo1_tool_options = {'force_tool': True}
             self.copy_halo1_templates(animation_only)
+            if self.asset_type.name == 'SCENARIO':
+                destination = Path(self.tags_dir, self.asset_path_relative, self.asset_name).with_suffix('.scenario')
+                if destination.is_file():
+                    with ScenarioDocument(destination, tags_root=self.tags_dir, game='halo1', must_exist=True) as scenario:
+                        scenario.clear_invalid_sky_references()
         elif self.target_game in {'halo2', 'halo3', 'halo3odst'}:
             self.copy_classic_model_templates(animation_only)
         if self.asset_type.name == 'SCENARIO':

@@ -59,12 +59,15 @@ def export_decals(decal_objects=None, *, scenario_path=None, tags_root=None, gam
     scenario_path = scenario_path or utils.get_asset_tag('.scenario', True)
     tags_root = tags_root or utils.get_tags_path()
     count = 0
+    warnings = []
     with scenario_targets(decal_objects, scenario_path=scenario_path, tags_root=tags_root, game=game,
             include_existing_children=True) as targets:
         for scenario, objects in targets:
             placements = [decal_placement(ob, game) for ob in objects]
-            scenario.replace_decals(placements)
+            scenario.replace_decals(placements, warn_missing_reference=warnings.append)
             count += len(placements)
+    for warning in warnings:
+        utils.print_warning(warning)
     return count
 
 

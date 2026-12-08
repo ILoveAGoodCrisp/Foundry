@@ -2,6 +2,7 @@
 from contextlib import contextmanager, ExitStack
 from pathlib import Path
 
+from ... import utils
 from ...tags.scenario import ScenarioDocument
 from ...tags.scenario_objects import supports_child_scenarios
 from ...tags.scenario_markers import block_definition
@@ -39,15 +40,26 @@ def scenario_targets(objects, *, scenario_path, tags_root, game, default_child='
         children_name = 'child scenario' if game == 'halo1' else 'tag'
         documents = {scenario_path: parent}
         if supports_child_scenarios(game) and include_existing_children:
+            missing_children = set()
+
             def read_children(owner):
                 for row in owner.block(owner.tag.root(), 'child scenarios'):
                     ref = owner.reference(row, children_name)
                     if ref is None:
                         continue
                     target = Path(ref.RelativePathWithExtension)
-                    if target.parent != scenario_path.parent or target in documents:
+                    if target.parent != scenario_path.parent or target in documents or target in missing_children:
                         continue
-                    child = stack.enter_context(ScenarioDocument(target, tags_root=tags_root, game=game, must_exist=True))
+                    try:
+                        child = stack.enter_context(ScenarioDocument(target, tags_root=tags_root, game=game,
+                                                                     must_exist=target not in grouped))
+                    except FileNotFoundError as error:
+                        tag_file = (parent.tags_root / target).resolve()
+                        if error.args != (tag_file,):
+                            raise
+                        missing_children.add(target)
+                        utils.print_warning(f'Skipping missing child scenario tag {tag_file}. Kept the reference in {owner.path}.')
+                        continue
                     child.authoring_context = owner
                     documents[target] = child
                     grouped.setdefault(target, [])

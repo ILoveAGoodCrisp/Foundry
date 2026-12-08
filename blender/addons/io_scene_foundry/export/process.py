@@ -76,7 +76,7 @@ from ..granny_export import (ExportBackend, ExportDataError, backend_for_export,
 from .. import foundry_output, utils
 from ..game_capabilities import instance_proxy_types
 from ..coordinate_system import CoordinateSystem
-from ..constants import GENERAL_OBJECTS, IK_INFLUENCE_ROUNDING_TOLERANCE, VALID_MESHES, VALID_OBJECTS, WATER_SURFACE_FACE_PROPS, WU_SCALAR, face_prop_game_supported
+from ..constants import GENERAL_OBJECTS, IK_INFLUENCE_ROUNDING_TOLERANCE, VALID_MESHES, VALID_OBJECTS, WATER_SURFACE_FACE_PROPS, WU_SCALAR, export_face_mode, face_prop_game_supported
 from ..tools.asset_types import AssetType, supports_material_export
 
 MAXIMUM_CINEMATIC_SHOTS = 64
@@ -1913,7 +1913,8 @@ class ExportScene:
         for prop in face_props:
             if water_surface and prop.type not in WATER_SURFACE_FACE_PROPS:
                 continue
-            if not face_prop_game_supported(prop.type, self.project_game, prop.face_mode if prop.type == 'face_mode' else None):
+            mode = export_face_mode(prop, self.project_game)
+            if not face_prop_game_supported(prop.type, self.project_game, mode):
                 continue
             if bsp_collision and prop.type == 'face_mode' and prop.face_mode not in {'collision_only', 'sphere_collision_only'}:
                 continue
@@ -1935,7 +1936,7 @@ class ExportScene:
             match prop.type:
                         
                 case 'face_mode':
-                    face_mode = FaceMode[prop.face_mode]
+                    face_mode = FaceMode[mode]
                     
                     if self.corinth:
                         if face_mode == FaceMode.breakable:

@@ -184,17 +184,20 @@ def export_scenario_objects(*, context=None, objects=None, scenario_path=None, t
         preserved = {p.identifier.uid for _, _, points in prepared for p in points if p.identifier is not None}
         for scenario, objects_, points in prepared:
             points = _clear_missing_device_groups(scenario, points, warnings)
-            identities = replace_objects(scenario, points, enabled, ids, preserved, reserved_identifiers=keys)
-            updates.extend((ob.nwo, identity, scenario.path) for ob, identity in zip(objects_, identities))
+            identities = replace_objects(scenario, points, enabled, ids, preserved, reserved_identifiers=keys,
+                                         warn_missing_reference=warnings.append)
+            updates.extend((ob, identity, scenario.path) for ob, identity in zip(objects_, identities))
     # Store newly allocated IDs only after the tag transaction has succeeded.
-    for nwo, identity, source in updates:
+    for ob, identity, source in updates:
+        nwo = ob.nwo
         nwo.scenario_object_identifier = identity.encode() if identity is not None else ''
         nwo.scenario_object_source_scenario = source if identity is not None else ''
     for warning in warnings:
         utils.print_warning(warning)
     from ..haloscript_dropped_placements import exported
-    exported(objects)
-    return len(objects)
+    saved_objects = [ob for ob, identity, _ in updates if identity is not None]
+    exported(saved_objects)
+    return len(saved_objects)
 
 
 def read_scenario_objects(scenario, inherited_bsps=()):

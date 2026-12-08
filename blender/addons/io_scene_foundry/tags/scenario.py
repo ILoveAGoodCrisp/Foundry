@@ -163,6 +163,36 @@ class ScenarioDocument(TagDocument):
         return {index: reference for index, row in enumerate(self.block(self.tag.root(), 'structure bsps'))
                 if (reference := self.reference(row, 'structure bsp')) is not None}
 
+    def _validated_sky_path(self, path, index):
+        if not path or str(path).strip() in {'', '.'}:
+            return None
+        sky_extension = '.sky' if self.game in {'halo1', 'halo2'} else '.scenery'
+        tag_path = Path(path)
+        resolved = None
+        if tag_path.suffix.lower() == sky_extension and not tag_path.anchor and '..' not in tag_path.parts:
+            try:
+                resolved = (self.tags_root / tag_path).resolve()
+            except (OSError, ValueError, RuntimeError):
+                pass
+        if resolved is None or not resolved.is_relative_to(self.tags_root):
+            warnings.warn(f'{self.path}: Invalid sky tag path {path!r}; leaving sky slot {index} empty',
+                          RuntimeWarning, stacklevel=3)
+            return None
+        if self.game == 'halo1' and not resolved.is_file():
+            warnings.warn(f'{self.path}: Missing sky tag {path!r}; leaving sky slot {index} empty',
+                          RuntimeWarning, stacklevel=3)
+            return None
+        return tag_path.with_suffix(sky_extension)
+
+    def clear_invalid_sky_references(self) -> None:
+        """Clear dangling or invalid sky bindings in place, keeping BSP sky indices stable."""
+        for index, row in enumerate(self.block(self.tag.root(), 'skies')):
+            if self.value(row, 'sky') is None:
+                continue
+            reference = self.reference(row, 'sky', skip_unsupported=True)
+            if reference is None or self._validated_sky_path(reference.RelativePathWithExtension, index) is None:
+                self.set_reference(row, 'sky', None)
+
     def camera_points(self) -> list[ScenarioCameraPoint]:
         points = []
         for row in self.block(self.tag.root(), 'cutscene camera points'):
@@ -247,8 +277,8 @@ class ScenarioDocument(TagDocument):
             index = rows.add()
         self._write_camera_point(rows[index], point, fields)
 
-    def replace_decals(self, placements: Iterable[ScenarioDecalExport]) -> None:
-        """Rebuild palette and placements, including clearing an empty export."""
+    def replace_decals(self, placements: Iterable[ScenarioDecalExport], *, warn_missing_reference=None) -> None:
+        """Rebuild decals, retaining missing definitions when a warning callback is provided."""
         placements = list(placements)
         from .scenario_objects import bsp_references
         bsp_refs = bsp_references(self)
@@ -261,8 +291,12 @@ class ScenarioDocument(TagDocument):
             if (not path or Path(path).suffix.lower() != extension or
                     Path(path).is_absolute() or '..' in Path(path).parts):
                 raise ValueError(f'Invalid decal tag path: {placement.definition!r}')
-            if not (self.tags_root / path).is_file():
-                raise FileNotFoundError(self.tags_root / path)
+            if path.casefold() not in definitions:
+                tag_file = self.tags_root / path
+                if not tag_file.is_file():
+                    if warn_missing_reference is None:
+                        raise FileNotFoundError(tag_file)
+                    warn_missing_reference(f'Missing scenario decal tag {tag_file}. Saved the reference in {self.path}.')
             if len(placement.position) != 3 or not all(isfinite(v) for v in placement.position):
                 raise ValueError('Invalid decal position')
             try:
@@ -1721,11 +1755,13 @@ class ScenarioMetadataTag(BlenderTag, ScenarioDocument):
     def add_new_sky(self, path):
         root = self.tag.root()
         skies = self.block(root, 'skies')
+        if self.game == 'halo1':
+            path = self._validated_sky_path(path, len(skies))
         sky_index = skies.add()
         skies = self.block(root, 'skies')
         self.set_reference(skies[sky_index], 'sky', path)
 
-        sky_name = Path(path).stem
+        sky_name = Path(path).stem if path is not None else ''
         if self.game not in {'halo1', 'halo2'}:
             object_names = self.block(root, 'object names')
             name_index = object_names.add()
@@ -1748,23 +1784,7 @@ class ScenarioMetadataTag(BlenderTag, ScenarioDocument):
             if scenario_skies.stage_asset_paths(self, scenario_skies.AssetPaths.from_paths(paths)) is not None:
                 self.tag_has_changes = True
             return
-        sky_paths = []
-        sky_extension = '.sky' if self.game in {'halo1', 'halo2'} else '.scenery'
-        for path in paths:
-            if not path or str(path).strip() in {'', '.'}:
-                sky_paths.append('')
-                continue
-            tag_path = Path(path)
-            resolved = (self.tags_root / tag_path).resolve()
-            if (tag_path.suffix.lower() != sky_extension
-                    or tag_path.drive or tag_path.is_absolute() or '..' in tag_path.parts
-                    or not resolved.is_relative_to(self.tags_root)):
-                warnings.warn(f'Invalid sky tag path: {path!r}; leaving sky slot empty',
-                              RuntimeWarning, stacklevel=2)
-                sky_paths.append('')
-                continue
-            sky_paths.append(str(tag_path.with_suffix(tag_path.suffix.lower())))
-        paths = sky_paths
+        paths = [self._validated_sky_path(path, index) for index, path in enumerate(paths)]
         root = self.tag.root()
         skies = self.block(root, 'skies')
         has_name = self.game not in {'halo1', 'halo2'}

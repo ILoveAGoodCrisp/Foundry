@@ -512,10 +512,21 @@ def export_detail_objects(scenario_path, objects):
         for ob in objects:
             path = utils.relative_path(ob.nwo.marker_decorator_tag_name)
             if path not in type_cache:
-                with DecoratorSetTag(path=path) as collection:
-                    type_cache[path] = _decorator_type_indices(collection.get_decorator_types())
-            variant = ob.nwo.marker_game_instance_tag_variant_name.strip().lower()
+                try:
+                    collection = DecoratorSetTag(path=path)
+                except FileNotFoundError as error:
+                    tag_file = (scenario.tags_root / path).resolve()
+                    if error.args != (tag_file,):
+                        raise
+                    type_cache[path] = None
+                    utils.print_warning(f'--- Skipping detail object placements for missing collection {tag_file}')
+                else:
+                    with collection:
+                        type_cache[path] = _decorator_type_indices(collection.get_decorator_types())
             types = type_cache[path]
+            if types is None:
+                continue
+            variant = ob.nwo.marker_game_instance_tag_variant_name.strip().lower()
             if not types or variant and variant not in types:
                 raise ValueError(f'{ob.name}: invalid detail object type {variant!r}')
             type_index = types[variant] if variant else next(iter(types.values()))

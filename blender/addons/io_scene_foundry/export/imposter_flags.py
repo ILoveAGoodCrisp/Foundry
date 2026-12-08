@@ -134,7 +134,7 @@ def _initial_flags(graph, template_path, original_imposter):
             with TagDocument(imposter, tags_root=graph.tags_root, game=graph.game, must_exist=True) as tag:
                 maps = tag.block(tag.tag.root(), 'node maps')
                 mapped_names = {str(tag.value(entry, 'name')) for entry in maps}
-                if mapped_names <= names:
+                if mapped_names and mapped_names <= names:
                     return {name: name in mapped_names for name in names}
         render_path = Path(render.Filename) if render else None
         if render_path is None or not render_path.is_file():

@@ -38,8 +38,11 @@ def face_mode_ui_items(_self, context):
     scene_nwo = utils.get_scene_props()
     project = utils.get_project(scene_nwo.scene_project)
     game = project.game if project is not None else 'reach'
+    # RNA also uses the items to read saved values when changing engines.
+    # Losing the active item makes its warning recursively query get_name.
+    saved = _self.get('face_mode') if _self is not None else None
     return [item for item in FACE_MODE_UI_ITEMS
-            if item[0] == 'normal' or face_prop_game_supported('face_mode', game, item[0])]
+            if item[0] == 'normal' or item[3] == saved or face_prop_game_supported('face_mode', game, item[0])]
 
 class NWO_FaceProperties_ListItems(bpy.types.PropertyGroup):
     attribute_name: bpy.props.StringProperty(options={'HIDDEN'})

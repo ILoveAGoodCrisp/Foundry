@@ -159,7 +159,7 @@ class ObjectImposterRun:
             if templates:
                 reach_imposter_shaders.rebuild(working, templates, compile_template)
             self._check()
-            self.progress('Opening the private Reach TagTest capture')
+            self.progress('Opening the Reach TagTest capture')
             (working / 'imposter_cache/objects').mkdir(parents=True)
             patches = patch_records(self.executable, 'reach', 'tag_test')
             scenario = Path(capture.SCENARIO).with_suffix('').as_posix()

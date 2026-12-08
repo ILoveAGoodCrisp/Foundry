@@ -305,8 +305,12 @@ def write_pose(row, game, point, *, position=True, rotation=True, scale=True):
 
 
 def replace_objects(document, placements, authored_blocks, reserved_ids=None, allocation_ids=(), *, reserved_identifiers=None,
-                    preserve_existing=False,preserve_transforms=(),clear_node_poses=()):
-    """Replace enabled categories; keep other categories and their name indices intact."""
+                    preserve_existing=False,preserve_transforms=(),clear_node_poses=(), warn_missing_reference=None):
+    """Replace enabled categories while preserving other categories and their name indices.
+
+    Export callers can provide a warning callback to handle missing definitions.
+    Skipped Halo 1 placements return None in their original positions.
+    """
     import zlib
     from pathlib import Path
     placements = list(placements)
@@ -317,11 +321,42 @@ def replace_objects(document, placements, authored_blocks, reserved_ids=None, al
         raise ValueError('Unsupported scenario object authoring type')
     if any(point.block not in authored_blocks for point in placements):
         raise ValueError('Scenario object type is not enabled for authoring')
+    root = document.tag.root()
+    existing_definitions = {block: {
+        ref.RelativePathWithExtension.replace('\\', '/').casefold()
+        for row in document.block(root, spec[1])
+        if (ref := document.reference(row, 'name')) is not None}
+        for block, spec in specs.items()} if warn_missing_reference is None else {}
+    checked_references = {}
+    included = []
+    placement_count = len(placements)
+    for index, point in enumerate(placements):
+        path = Path(point.definition.replace('\\', '/'))
+        if path.anchor or '..' in path.parts or path.suffix.lower() != '.' + specs[point.block][2]:
+            raise ValueError(f'{point.name}: invalid {point.block} tag path')
+        key = path.as_posix().casefold()
+        if key not in checked_references:
+            tag_file = document.tags_root / path
+            include = True
+            if not tag_file.is_file():
+                if warn_missing_reference is None:
+                    if key not in existing_definitions[point.block]:
+                        raise FileNotFoundError(tag_file)
+                elif game == 'halo1':
+                    # Sapien refuses to load the scenario if an object palette tag is missing.
+                    include = False
+                    warn_missing_reference(f'Skipping placements for missing scenario object tag {tag_file} in {document.path}.')
+                else:
+                    warn_missing_reference(f'Missing scenario object tag {tag_file}. Saved the reference in {document.path}.')
+            checked_references[key] = include
+        if checked_references[key]:
+            included.append(index)
+    if len(included) < placement_count:
+        placements = [placements[index] for index in included]
     ordnance_scenery = None
     if game == 'halo4' and 'scenery' in authored_blocks:
         from .halo4_ordnance_templates import capture_ordnance_scenery, rebind_ordnance_scenery
         ordnance_scenery = capture_ordnance_scenery(document)
-    root = document.tag.root()
     if game == 'reach':
         from . import scenario_map_variant_parents as forge
         original_forge = forge.snapshot(document)
@@ -367,11 +402,6 @@ def replace_objects(document, placements, authored_blocks, reserved_ids=None, al
         used_ids.add(uid)
         identifiers[index] = ObjectIdentifier(uid, point.origin_bsp, type_indices[point.block], 1)
         used_identifiers.add(identifiers[index].key)
-    existing_definitions = {block: {
-        ref.RelativePathWithExtension.replace('\\', '/').casefold()
-        for row in document.block(root, spec[1])
-        if (ref := document.reference(row, 'name')) is not None}
-        for block, spec in specs.items()}
     # Asset export rebuilds the placement blocks. Carry forward poses that
     # Blender has not edited when the placement still uses the same model tag.
     retained_node_poses = {}
@@ -420,13 +450,6 @@ def replace_objects(document, placements, authored_blocks, reserved_ids=None, al
     for point in placements:
         if point.unique_name and (not point.name.strip() or game in {'halo1', 'halo2', 'halo3', 'halo3odst'} and len(point.name.encode('utf-8')) > 31):
             raise ValueError(f'{point.name}: scenario object name exceeds the engine name limit')
-        path = Path(point.definition.replace('\\', '/'))
-        if path.is_absolute() or '..' in path.parts or path.suffix.lower() != '.' + specs[point.block][2]:
-            raise ValueError(f'{point.name}: invalid {point.block} tag path')
-        # Some stock scenarios reference tags omitted from the editing kit.
-        # Keep existing references without accepting new mistyped tag paths.
-        if not (document.tags_root / path).is_file() and path.as_posix().casefold() not in existing_definitions[point.block]:
-            raise FileNotFoundError(document.tags_root / path)
         validate_pose(point)
         if any(not 0 <= index < bsp_count for index in (*point.manual_bsps, *point.attach_bsps)) or point.origin_bsp != -1 and not 0 <= point.origin_bsp < bsp_count:
             raise ValueError(f'{point.name}: invalid BSP index')
@@ -586,4 +609,9 @@ def replace_objects(document, placements, authored_blocks, reserved_ids=None, al
         forge.reconcile(document, original_forge, {identity.encode(): point.map_variant_parent
                         for identity, point in zip(identifiers, placements)})
     document.tag_has_changes = bool(authored_blocks)
-    return tuple(identifiers)
+    if len(included) == placement_count:
+        return tuple(identifiers)
+    results = [None] * placement_count
+    for index, identity in zip(included, identifiers):
+        results[index] = identity
+    return tuple(results)

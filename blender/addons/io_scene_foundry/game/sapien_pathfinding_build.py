@@ -133,7 +133,7 @@ def build(executable, project, root, path, revision, selection, reads, cancelled
             init += f'game_initial_zone_set {startup}\n'
         for name in ('init.txt', 'bonobo_init.txt'):
             (working / name).write_text(init, encoding='ascii')
-        progress('Opening the private Sapien build session…')
+        progress('Opening the Sapien build session…')
         session = reach_remote.launch([str(executable), str(working / 'tags' / relative)], working, game='reach',
             start_hidden=True, close_with_parent=True, script_compiler=True,
             memory_patches=game_runtime_patches.background_patch_records(executable, 'reach', 'sapien'))
@@ -164,7 +164,7 @@ def build(executable, project, root, path, revision, selection, reads, cancelled
                             break
                     except (OSError, ValueError):
                         pass
-                report_pathfinding('Opening the private Sapien build session')
+                report_pathfinding('Opening the Sapien build session')
                 cancelled.wait(.15)
 
             def activate(client, deadline):

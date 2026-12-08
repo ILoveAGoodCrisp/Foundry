@@ -65,7 +65,7 @@ def build(executable, project, root, path, edit, reads, convert, cancelled, prog
 
 
 def capture_sources(executable, working, directory, scenario, cancelled, progress):
-    progress('Opening the private TagTest capture…')
+    progress('Opening the TagTest capture…')
     with reach_tagtest_job.open_scenario(executable, working, scenario, cancelled) as session:
         future = remote_farm.capture(session, 'cubemap', directory, (), cancelled, progress)
         while not future.done() and not cancelled.is_set():

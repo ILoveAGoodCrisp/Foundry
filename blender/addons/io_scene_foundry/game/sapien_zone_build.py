@@ -56,7 +56,7 @@ def build(executable, project, root, path, edit, selection, reads, cancel, progr
             for filename in ('init.txt', 'bonobo_init.txt'):
                 (working / filename).write_text('run_game_scripts 0\n', encoding='ascii')
             target.write_bytes(document.tag.write_to_bytes())
-            progress('Opening the private Sapien build session…')
+            progress('Opening the Sapien build session…')
             session = reach_remote.launch([str(executable), str(working / 'tags' / source)], working, game='reach',
                                           start_hidden=True, close_with_parent=True, script_compiler=True,
                                           memory_patches=patches)

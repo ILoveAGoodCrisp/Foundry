@@ -44,7 +44,7 @@ from ..tools.asset_types import AssetType
 from .cinematic import Actor, Frame, cinematic_extra_camera_tracks
 from .cinematic_clipping import CinematicCameraClips
 
-from ..constants import IDENTITY_MATRIX, IK_INFLUENCE_ROUNDING_TOLERANCE, VALID_MESHES, WATER_SURFACE_FACE_PROPS, WU_SCALAR, face_prop_game_supported
+from ..constants import IDENTITY_MATRIX, IK_INFLUENCE_ROUNDING_TOLERANCE, VALID_MESHES, WATER_SURFACE_FACE_PROPS, WU_SCALAR, export_face_mode, face_prop_game_supported
 from ..constants import PREFAB_NORMAL_SOURCE
 NORMAL_FIX_MATRIX = Matrix(((1, 0, 0), (0, -1, 0), (0, 0, -1)))
 logging.basicConfig(level=logging.DEBUG)
@@ -1757,6 +1757,17 @@ class VirtualMesh:
                 finally:
                     eval_ob.to_mesh_clear()
             mesh = None
+            if (true_mesh and not legacy_triangles and scene.game == 'halo1'
+                    and scene.asset_type == AssetType.SCENARIO
+                    and ob.data.nwo.mesh_type == '_connected_geometry_mesh_type_structure'):
+                from ..legacy.structure_geometry import halo1_crossed_strip_positions
+
+                positions = halo1_crossed_strip_positions(eval_ob.data)
+                if positions:
+                    mesh = eval_ob.to_mesh(preserve_all_data_layers=True, depsgraph=scene.depsgraph)
+                    for index, position in positions.items():
+                        mesh.vertices[index].co = position
+                    mesh.update()
             if true_mesh and stabilize_render_normals:
                 mesh = eval_ob.to_mesh(preserve_all_data_layers=True, depsgraph=scene.depsgraph)
                 # The modifier can re-encode custom normals even when it has no
@@ -3846,7 +3857,8 @@ def gather_face_props(mesh_props: NWO_MeshPropertiesGroup, mesh: bpy.types.Mesh,
         for prop in material.nwo.material_props:
             if water_surface and prop.type not in WATER_SURFACE_FACE_PROPS:
                 continue
-            if not face_prop_game_supported(prop.type, scene.game, prop.face_mode if prop.type == 'face_mode' else None):
+            saved_mode = export_face_mode(prop, scene.game)
+            if not face_prop_game_supported(prop.type, scene.game, saved_mode):
                 continue
             if scenario_collision and prop.type == 'face_mode':
                 mode = FaceMode.sphere_collision_only if prop.face_mode == 'sphere_collision_only' else FaceMode.collision_only
@@ -3856,7 +3868,7 @@ def gather_face_props(mesh_props: NWO_MeshPropertiesGroup, mesh: bpy.types.Mesh,
             match prop.type:
                 case 'face_mode':
                     if props.get("bungie_face_mode") is None:
-                        face_mode = FaceMode[prop.face_mode]
+                        face_mode = FaceMode[saved_mode]
                         if scene.corinth:
                             if face_mode == FaceMode.breakable:
                                 continue
@@ -3995,7 +4007,8 @@ def gather_face_props(mesh_props: NWO_MeshPropertiesGroup, mesh: bpy.types.Mesh,
     for prop in mesh_props.face_props:
         if water_surface and prop.type not in WATER_SURFACE_FACE_PROPS:
             continue
-        if not face_prop_game_supported(prop.type, scene.game, prop.face_mode if prop.type == 'face_mode' else None):
+        saved_mode = export_face_mode(prop, scene.game)
+        if not face_prop_game_supported(prop.type, scene.game, saved_mode):
             continue
         if scenario_collision and prop.type == 'face_mode':
             mode = FaceMode.sphere_collision_only if prop.face_mode == 'sphere_collision_only' else FaceMode.collision_only
@@ -4005,7 +4018,7 @@ def gather_face_props(mesh_props: NWO_MeshPropertiesGroup, mesh: bpy.types.Mesh,
         match prop.type:
             case 'face_mode':
                 if props.get("bungie_face_mode") is None:
-                    face_mode = FaceMode[prop.face_mode]
+                    face_mode = FaceMode[saved_mode]
                     if scene.corinth:
                         if face_mode == FaceMode.breakable:
                             continue

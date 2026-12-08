@@ -301,6 +301,15 @@ face_prop_type_items = [
         ]
 
 
+def export_face_mode(prop, game):
+    if prop.type != 'face_mode':
+        return None
+    mode = prop.face_mode
+    if game == 'halo1' and mode == 'lightmap_only':
+        return 'render_only'
+    return mode
+
+
 def face_prop_game_supported(prop_type: str, game: str, face_mode: str | None = None) -> bool:
     """Return whether a face property has an interchange representation in a game."""
     # Property masks share the Corinth engine identifier for both games.
