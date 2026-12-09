@@ -7,8 +7,11 @@ from pathlib import Path
 import bpy
 from subprocess import CalledProcessError
 
+from ...coordinate_system import CoordinateSystem
+from ...exceptions import ExportCancelled
 from ...game.patches import ToolPatcher
 from ...game import lightmap_farm
+from ...legacy.wrl import import_updated_reports, report_snapshot
 
 from ...tags.lightmapper_globals import LightmapperGlobalsTag
 
@@ -333,19 +336,43 @@ def halo1_lightmap_commands(scenario_path, bsps, quality, stop_threshold, noasse
 
 def run_halo1_lightmapper(scenario_path, bsps, export_settings):
     commands = halo1_lightmap_commands(
-            scenario_path, bsps, export_settings.lightmap_quality_h1,
-            export_settings.lightmap_stop_threshold_h1,
-            export_settings.lightmap_noassert_h1)
+        scenario_path, bsps, export_settings.lightmap_quality_h1,
+        export_settings.lightmap_stop_threshold_h1,
+        export_settings.lightmap_noassert_h1,
+    )
+    scene = bpy.context.scene
+    convention = CoordinateSystem.from_scene(scene.nwo)
+    project_dir = Path(utils.get_project_path())
+    scenario_name = Path(scenario_path).name
+    reports = report_snapshot(
+        project_dir / f'{scenario_name}_{command[2]}_lightmaps_errors.wrl'
+        for command in commands
+    )
+    try:
+        _run_halo1_lightmap_commands(commands, export_settings.event_level)
+    finally:
+        # Wait for all Tool jobs before updating Blender data on the main thread.
+        updated = import_updated_reports(
+            reports, scene, convention.to_halo_rotation, convention.to_halo_scale,
+            mirror=export_settings.granny_mirror,
+        )
+    if updated:
+        # H1 Tool can write a geometry error report and still exit successfully.
+        filenames = ', '.join(path.name for path in updated)
+        raise ExportCancelled(f'Lightmapping failed with geometry errors ({filenames}).')
+
+
+def _run_halo1_lightmap_commands(commands, event_level):
     if len(commands) == 1:
         print(f"--- Lightmapping BSP {commands[0][2]}")
         utils.run_tool(commands[0], force_tool=True, console_output=True,
-                       event_level=export_settings.event_level)
+                       event_level=event_level)
         return
 
     # Resolve all Blender state and shared Tool configuration before workers run.
     jobs = [(command[2], utils.prepare_tool(
         command, force_tool=True, console_output=True,
-        event_level=export_settings.event_level)) for command in commands]
+        event_level=event_level)) for command in commands]
     workers = min(len(jobs), os.cpu_count() or 1)
     print(f"--- Lightmapping {len(jobs)} BSPs ({workers} concurrent processes)")
 
