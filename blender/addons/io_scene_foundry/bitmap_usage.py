@@ -7,6 +7,10 @@ from .tags.backend import PROFILES
 
 
 CLASSIC_GAMES = {'halo1', 'halo2'}
+H1_BITMAP_PACKING = 'foundry_h1_bitmap_packing'
+H1_BASE_ALPHA = 'base_alpha'
+H1_CUTOUT_BUMP = 'cutout_bump'
+H1_MULTIPURPOSE = 'multipurpose'
 USAGE_ALIASES = {
     'Float Map (WARNING)': 'Float Map (WARNING: HUGE)',
     'Detail Normal Map (from Standard Orientation with distance face)':
