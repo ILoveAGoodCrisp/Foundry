@@ -13,7 +13,11 @@ from ..project import ExternalProject
 from ..tags.backend import TagDocument, read_only_tags
 from ..tags.imported_templates import bound_origin, imported_templates, source_root
 from ..tags.object import ObjectDocument
-from ..tags.template_metadata import OBJECTS
+from ..tags.template_metadata import MetadataTransfer, OBJECTS
+
+
+MODEL_OPTIONAL = {".weapon", ".projectile"}
+BARREL_PROJECTILES = ("projectile", "optional secondary projectile")
 
 
 @dataclass(frozen=True)
@@ -132,7 +136,7 @@ class AttachedObjects:
             utils.print_warning(f"Could not read attached objects: {error}")
             return
         self.plans[self.root_model] = rows
-        self.redirects[self.root] = {}
+        self.redirects.setdefault(self.root, {})
         for row in rows:
             self.build_child(row.source)
         if self.failures:
@@ -153,29 +157,32 @@ class AttachedObjects:
         target = self.tags / relative
         try:
             if target.exists():
-                self.validate_child(relative)
+                self.validate_child(source, relative)
                 print(f"- Reusing attached object {relative}")
             else:
                 with read_only_tags(), ObjectDocument(source, tags_root=self.root, game=self.game, must_exist=True) as obj:
                     model = obj.get_model_tag_path_full()
-                    if not model:
+                    if not model and source.suffix not in MODEL_OPTIONAL:
                         raise ValueError("source object has no model")
-                    rows = self.model_attachments(model)
+                    rows = self.model_attachments(model) if model else ()
                     weapons = self.required_weapons(obj)
-                self.plans[relative.with_suffix(".model")] = rows
+                    projectiles = dict(self.barrel_projectiles(obj)) if source.suffix == ".weapon" else {}
+                for projectile in sorted(set(projectiles.values())):
+                    self.require_dependency(projectile)
                 for weapon in weapons:
-                    if not (self.tags / weapon).is_file():
-                        self.build_child(weapon)
-                        if weapon not in self.generated:
-                            raise ValueError(f"required weapon {weapon} is unavailable")
-                    self.validate_weapon(self.generated.get(weapon, weapon))
+                    self.validate_weapon(self.require_dependency(weapon))
+                if model:
+                    self.plans[relative.with_suffix(".model")] = rows
                 for row in rows:
                     self.build_child(row.source)
                     if row.source not in self.generated:
                         raise ValueError(f"required attachment for {row.variant} is unavailable")
-                print(f"- Building attached object {source}")
-                self.export_child(source, relative)
-                self.validate_child(relative)
+                if model:
+                    print(f"- Building attached object {source}")
+                    self.export_child(source, relative)
+                    self.validate_child(source, relative)
+                else:
+                    self.export_model_less(source, relative, projectiles)
             if source not in self.failures:
                 self.generated[source] = relative
                 self.redirects[self.root][source] = relative
@@ -183,6 +190,31 @@ class AttachedObjects:
             self.failures[source] = str(error)
         finally:
             self.visiting.remove(source)
+
+    def require_dependency(self, source):
+        if source in self.generated:
+            return self.generated[source]
+        if (self.tags / source).is_file():
+            return source
+        self.build_child(source)
+        if source not in self.generated:
+            raise ValueError(f"required {source.suffix[1:]} {source} is unavailable")
+        return self.generated[source]
+
+    def export_model_less(self, source, relative, projectiles):
+        with read_only_tags():
+            original = ObjectDocument(source, tags_root=self.root, game=self.game, must_exist=True)
+        with original, ObjectDocument(relative, tags_root=self.tags, game=self.project.game) as target:
+            if not target.tag_is_new:
+                return
+            port_reference = self.effect_dependencies.resolve if self.effect_dependencies else None
+            transfer = MetadataTransfer(original, target, self.redirects[self.root], port_reference=port_reference)
+            transfer.apply(source.suffix[1:])
+            actual = dict(self.barrel_projectiles(target)) if projectiles else {}
+            for slot, projectile in projectiles.items():
+                if actual.get(slot) != self.generated.get(projectile, projectile):
+                    raise ValueError(f"{relative} could not link projectile {projectile}")
+        print(f"- {relative.name}: imported {source.suffix[1:]} metadata from {self.game}")
 
     @staticmethod
     def required_weapons(document):
@@ -196,20 +228,36 @@ class AttachedObjects:
                     paths.add(relative)
         return sorted(paths)
 
+    @staticmethod
+    def barrel_projectiles(document):
+        field = document.tag.root().field("barrels")
+        for index, barrel in enumerate(field.as_block() if field is not None else ()):
+            for name in BARREL_PROJECTILES:
+                if barrel.field(name) is not None:
+                    ref = document.reference(barrel, name, skip_unsupported=True)
+                    if ref and ref.Extension == "projectile":
+                        path = Path(ref.RelativePathWithExtension)
+                        if path.anchor or ".." in path.parts:
+                            raise ValueError(f"invalid projectile reference {path}")
+                        yield (index, name), path
+
     def validate_weapon(self, relative):
         with read_only_tags(), TagDocument(relative, tags_root=self.tags, game=self.project.game,
                                            must_exist=True) as weapon:
-            field = weapon.tag.root().field("barrels")
-            for barrel in field.as_block() if field is not None else ():
-                for name in ("projectile", "optional secondary projectile"):
-                    ref = weapon.reference(barrel, name, skip_unsupported=True)
-                    if ref and not ref.IsTagFileAccessible():
-                        raise ValueError(f"{relative} needs {ref.RelativePathWithExtension}")
+            for _, projectile in self.barrel_projectiles(weapon):
+                if not (self.tags / projectile).is_file():
+                    raise ValueError(f"{relative} needs {projectile}")
 
-    def validate_child(self, relative):
+    def validate_child(self, source, relative):
         with read_only_tags(), ObjectDocument(relative, tags_root=self.tags, game=self.project.game, must_exist=True) as obj:
             model_path = obj.get_model_tag_path_full()
             if not model_path:
+                if source.suffix in MODEL_OPTIONAL:
+                    with ObjectDocument(source, tags_root=self.root, game=self.game, must_exist=True) as original:
+                        if not original.get_model_tag_path_full():
+                            if source.suffix == ".weapon":
+                                self.validate_weapon(relative)
+                            return
                 raise ValueError("destination has no model reference")
             with TagDocument(model_path, tags_root=self.tags, game=self.project.game, must_exist=True) as model:
                 render = model.reference(model.tag.root(), "render model")
@@ -287,15 +335,19 @@ class AttachedObjects:
                 if row.parent_marker and row.parent_marker not in marker_names:
                     utils.print_warning(f"Attachment {row.variant}: parent marker {row.parent_marker!r} is missing")
                     continue
-                with read_only_tags(), ObjectDocument(target, tags_root=self.tags, game=self.project.game, must_exist=True) as child:
-                    with TagDocument(child.get_model_tag_path_full(), tags_root=self.tags, game=self.project.game,
-                                     must_exist=True) as child_model:
-                        if row.child_marker and row.child_marker not in self.markers(child_model):
-                            utils.print_warning(f"Attachment {row.variant}: child marker {row.child_marker!r} is missing")
+                if row.child_marker or row.child_variant:
+                    with read_only_tags(), ObjectDocument(target, tags_root=self.tags, game=self.project.game, must_exist=True) as child:
+                        model_path = child.get_model_tag_path_full()
+                        if not model_path:
+                            utils.print_warning(f"Attachment {row.variant}: {target} has no model for its child marker or variant")
                             continue
-                        if row.child_variant and row.child_variant not in {value(v, "name") for v in variants(child_model)}:
-                            utils.print_warning(f"Attachment {row.variant}: child variant {row.child_variant!r} is missing")
-                            continue
+                        with TagDocument(model_path, tags_root=self.tags, game=self.project.game, must_exist=True) as child_model:
+                            if row.child_marker and row.child_marker not in self.markers(child_model):
+                                utils.print_warning(f"Attachment {row.variant}: child marker {row.child_marker!r} is missing")
+                                continue
+                            if row.child_variant and row.child_variant not in {value(v, "name") for v in variants(child_model)}:
+                                utils.print_warning(f"Attachment {row.variant}: child variant {row.child_variant!r} is missing")
+                                continue
                 field = model.tag.root().field("variants")
                 index = next((i for i, variant in enumerate(field.as_block()) if value(variant, "name") == row.variant), None)
                 if index is None:
