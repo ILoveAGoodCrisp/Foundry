@@ -58,3 +58,4 @@ copy to add-ons.bat
 # Keep only the main Foundry README in Git; other Markdown stays local.
 *.[mM][dD]
 !/README.md
+/outputs
