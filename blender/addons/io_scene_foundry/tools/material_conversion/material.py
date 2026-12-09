@@ -129,7 +129,8 @@ def read(material, source, *, source_game='halo4'):
     base_alpha = i.texture('color_map', 1., alpha=True)
     if 'detail' in template:
         base = mul(mul(base, i.texture('color_detail_map', NEUTRAL_DETAIL)), 2. ** 2.2)
-    d.base_color = mul(mul(base, i.get('albedo_tint', WHITE)), i.get('diffuse_intensity', 1.))
+    albedo = mul(base, i.get('albedo_tint', WHITE))
+    d.base_color = mul(albedo, i.get('diffuse_intensity', 1.))
     d.blend_mode = i.constant('blend mode', 'opaque') or source.get('foundry_material_blend_mode', 'alpha_blend' if template == 'srf_glass' else 'opaque')
     d.alpha_test = 'clip' in template
     d.alpha_threshold = float(i.constant('clip_threshold', .5))
@@ -151,11 +152,29 @@ def read(material, source, *, source_game='halo4'):
     d.specular_color = i.constant('specular_color', WHITE)
     d.glancing_specular_color = i.constant('glancing_specular_color', d.specular_color)
     d.specular_intensity = float(i.constant('specular_intensity', 1.))
+    if blend := i.get('specular_mix_albedo', 0.):
+        d.extensions['specular_albedo_blend'] = (albedo, blend)
     reflection = i.texture('reflection_map', BLACK)
     if isinstance(reflection, TextureSample) or hasattr(reflection, 'is_output'):
         d.reflection = reflection
         d.reflection_color = i.constant('reflection_color', WHITE)
         d.reflection_intensity = float(i.constant('reflection_intensity', 1.))
+        if control_name in {'control_map_spglrf', 'control_map_spglrfsi'}:
+            # These shaders use control R for direct highlights and B for the cube.
+            d.reflection_mask = channel(control, 2)
+        if i.port('fresnel_mask_reflection') is not None:
+            # At normal incidence and grazing incidence, N·V is 1 and 0 respectively.
+            try:
+                weight = i.constant('fresnel_mask_reflection', 0.)
+                invert = min(1., max(0., i.constant('fresnel_inv', 1.)))
+                power = max(0., i.constant('fresnel_power', 3.))
+                intensity = i.constant('fresnel_intensity', 1.)
+            except UnsupportedMaterial as exc:
+                d.diagnostics.append(Diagnostic('reflection_fresnel', f'Used the base cubemap gain. {exc}'))
+            else:
+                d.extensions['reflection_fresnel_endpoints'] = tuple(
+                    1. - weight + weight * intensity * cosine ** power for cosine in (1. - invert, invert)
+                )
     if template.startswith('srf_constant'):
         d.family = 'unlit'
         d.emission = expr('ADD_COLOR', d.base_color, mul(mul(i.texture('selfillum_map'), i.get('si_color', BLACK)), i.get('si_intensity', 1.)))

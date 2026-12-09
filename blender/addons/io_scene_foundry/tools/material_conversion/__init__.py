@@ -171,7 +171,8 @@ def convert_material(material, source_game=None, target_game='halo4', *, project
             elif result.family in {'glass', 'foliage', 'hologram'}:
                 plan.strategy = 'semantic_family'
                 plan.diagnostics.append(Diagnostic('family_mapping', f'{result.family.title()} uses reviewed static surface controls; destination lighting and transparency rules apply'))
-            if description.extensions.get('change_color') and target_game not in {'halo3', 'halo3odst', 'reach'}:
+            if (description.extensions.get('change_color') and target_game not in {'halo3', 'halo3odst', 'reach'}
+                    and plan.template != 'foundry_h1.shader_model'):
                 plan.diagnostics.append(Diagnostic('change_color', 'Static change colours are baked; runtime colour controls require a compatible destination family'))
             target = writer.write(plan, builder)
         target.location = source.location

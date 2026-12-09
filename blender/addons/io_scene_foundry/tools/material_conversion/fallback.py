@@ -6,7 +6,7 @@ from ... import utils
 from ..material_bitmap_mapping import _uv_transform
 from ..shader_nodes import connected_nodes, constant_input
 from . import finish_conversion
-from .common import WHITE, mul, channel
+from .common import WHITE, mul, channel, SPECULAR_TINTS, GLANCING_SPECULAR_TINTS
 from .graph import GraphBuilder
 from .model import GAME_PROFILES, ConversionResult, Diagnostic, MaterialDescription, Status, expression
 
@@ -65,7 +65,9 @@ def _surface_inputs(tree):
                 key = key.removesuffix('.a')
             if key in {'alpha_test', 'alpha_tested', 'blend_mode', 'self_illumination',
                        'emission_strength', 'material_is_two_sided', 'two_sided', 'specular_mask',
-                       'material_model', 'specular_coefficient', 'normal_specular_power'}:
+                       'material_model', 'specular_coefficient', 'specular_intensity', 'specular_ior_level',
+                       'point_specular_contribution', 'analytical_specular_contribution',
+                       'wide_specular_contribution', 'area_specular_contribution', 'normal_specular_power'}:
                 controls.setdefault(key, constant_input(port))
             if port.type == 'RGBA' and key not in colors:
                 value = constant_input(port)
@@ -185,14 +187,33 @@ def build_fallback(material, source_game, target_game, project, reason, *, layou
         elif source_game in {'halo4', 'halo2a'} and 'specular_map' in textures:
             mask = _sample(builder, textures['specular_map'], result.diagnostics)
             description.specular_mask = channel(mask.outputs['Color'])
+        specular_color = next((colors[key] for key in SPECULAR_TINTS if key in colors), None)
+        glancing_color = next((colors[key] for key in GLANCING_SPECULAR_TINTS if key in colors), None)
+        intensity = next((controls[key] for key in ('specular_coefficient', 'specular_intensity', 'specular_ior_level')
+                          if isinstance(controls.get(key), (float, int))), None)
         if controls.get('material_model') == 'diffuse_only':
             description.specular_intensity = 0.
-        elif isinstance(controls.get('specular_coefficient'), (float, int)):
-            description.specular_intensity = controls['specular_coefficient']
+        elif intensity is not None:
+            description.specular_intensity = intensity
+        elif (target_game == 'halo1' and specular_color is None and glancing_color is None
+              and not any(key in textures for key in _MASK) and mask_mode not in {
+                  'specular_mask_from_diffuse', 'specular_mask_from_texture',
+                  'specular_mask_mult_diffuse', 'specular_mask_from_color_texture'}):
+            description.specular_intensity = 0.
         if isinstance(controls.get('normal_specular_power'), (float, int)):
             description.specular_power = controls['normal_specular_power']
-        description.specular_color = colors.get('normal_specular_tint', colors.get('specular_tint', WHITE))
-        description.glancing_specular_color = colors.get('glancing_specular_tint', description.specular_color)
+        description.specular_color = specular_color or glancing_color or WHITE
+        description.glancing_specular_color = glancing_color or description.specular_color
+        if target_game == 'halo1':
+            if source_game == 'halo2' and (specular_color is not None or glancing_color is not None):
+                description.extensions['specular_tint_gamma'] = 2.2
+            lighting = {}
+            for lobe, keys in (('point', ('point_specular_contribution', 'analytical_specular_contribution')),
+                               ('wide', ('wide_specular_contribution', 'area_specular_contribution'))):
+                value = next((controls[key] for key in keys if isinstance(controls.get(key), (float, int))), None)
+                if value is not None:
+                    lighting[lobe] = value
+            description.extensions['specular_lighting'] = lighting
         if alpha is not None and alpha != base:
             description.opacity = _sample(builder, alpha, result.diagnostics).outputs['Alpha']
         if normal is not None:

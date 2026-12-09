@@ -1,7 +1,8 @@
 """Common H3, ODST and Reach surfaces, independent of a bridge node graph."""
 from .model import MaterialDescription, ConversionPlan, Diagnostic, UnsupportedMaterial, expression as expr
-from .common import (Inputs, WHITE, BLACK, NORMAL, PREFIXES, name, mul, channel,
-                     require_option, lighting_note, new_group, set_value, bind, scalar, bake_note)
+from .common import (Inputs, WHITE, BLACK, NORMAL, NEUTRAL_DETAIL, PREFIXES, name, mul, channel,
+                     require_option, lighting_note, new_group, set_value, bind, scalar, bake_note,
+                     SPECULAR_TINTS, GLANCING_SPECULAR_TINTS)
 
 
 def recognizes(source):
@@ -323,7 +324,7 @@ def read(material, source, *, source_game='reach'):
     if albedo == 'constant_color':
         base = WHITE
     if albedo not in {'simple', 'map', 'constant_color'}:
-        base = mul(mul(base, i.get('detail_map.rgb', (.5, .5, .5, 1.))), 2.)
+        base = mul(mul(base, i.get('detail_map.rgb', NEUTRAL_DETAIL)), 2. ** 2.2)
     base = mul(base, i.get('albedo_color', WHITE))
     if 'change_color' in albedo or i.linked('change_color_map.rgb'):
         d.extensions['change_color'] = {'mask': i.get('change_color_map.rgb', BLACK),
@@ -340,8 +341,11 @@ def read(material, source, *, source_game='reach'):
         base = mul(base, tint)
     d.base_color = mul(base, i.get(('diffuse_contribution', 'diffuse_coefficient'), 1.))
     d.blend_mode = i.constant('blend_mode', 'alpha_blend' if family == 'shader_glass' else 'opaque')
-    d.alpha_test = i.constant('alpha_test', 'none') not in {'none', 'off', ''}
-    d.opacity = i.get('alpha_test_map.a', 1.) if d.alpha_test else expr('MULTIPLY', i.get('base_map.a', 1.), i.get('albedo_color_alpha', 1.))
+    alpha_test = i.constant('alpha_test', 'none')
+    d.alpha_test = alpha_test not in {'none', 'off', ''}
+    d.opacity = expr('MULTIPLY', i.get('base_map.a', 1.), i.get('albedo_color_alpha', 1.))
+    if d.alpha_test and alpha_test != 'from_albedo_alpha':
+        d.opacity = i.get('alpha_test_map.a', 1.)
     alpha_source = i.constant('alpha_blend_source', '')
     if alpha_source not in {'', 'from_albedo_alpha_without_fresnel'}:
         raise UnsupportedMaterial(f'Opacity source {alpha_source} requires an explicit Fresnel mapping')
@@ -359,12 +363,14 @@ def read(material, source, *, source_game='reach'):
                        'specular_mask_from_texture': i.get('specular_mask_texture.a', 1.),
                        'specular_mask_mult_diffuse': expr('MULTIPLY', i.get('base_map.a', 1.), i.get('specular_mask_mult_texture.a', 1.))}.get(mask_mode, 1.)
     model = i.constant('material_model', 'diffuse_only')
-    d.specular_intensity = 0. if model == 'diffuse_only' else float(i.constant('specular_coefficient', 1.))
-    d.specular_color = i.constant(('normal_specular_color', 'normal_specular_tint', 'specular_tint'), WHITE)
-    d.glancing_specular_color = i.constant(('glancing_specular_color', 'glancing_specular_tint', 'fresnel_color'), d.specular_color)
+    primary_lobe = '0' if model == 'car_paint' else ''
+    d.specular_intensity = 0. if model == 'diffuse_only' else float(i.constant('specular_coefficient' + primary_lobe, 1.))
+    d.specular_color = i.constant('specular_tint0' if primary_lobe else SPECULAR_TINTS, WHITE)
+    d.glancing_specular_color = (d.specular_color if primary_lobe else
+                                 i.constant(GLANCING_SPECULAR_TINTS, d.specular_color))
     d.extensions['specular_lighting'] = {
-        'point': i.get(('point_specular_contribution', 'analytical_specular_contribution'), .1),
-        'wide': i.get(('wide_specular_contribution', 'area_specular_contribution'), 0.),
+        'point': i.get(('point_specular_contribution', 'analytical_specular_contribution' + primary_lobe), .1),
+        'wide': i.get(('wide_specular_contribution', 'area_specular_contribution' + primary_lobe), 0.),
     }
     if model in {'two_lobe_phong', 'single_lobe_phong', 'phong'}:
         d.specular_power = i.get(('normal_specular_power', 'specular_power'), 32.)
@@ -381,15 +387,21 @@ def read(material, source, *, source_game='reach'):
         else:
             d.diagnostics.append(Diagnostic('global_reflection', 'Engine-provided environment reflection has no authored cubemap; the destination uses its own lighting'))
         d.reflection_color = i.constant('env_tint_color', WHITE)
-        d.reflection_intensity = float(i.constant('environment_map_specular_contribution', 1.))
+        d.reflection_intensity = float(i.constant('environment_map_specular_contribution' + ('1' if primary_lobe else ''), 0.))
+        if source_game in {'halo3', 'halo3odst'}:
+            d.extensions['cubemap_specular_coefficient'] = (
+                float(i.constant('specular_coefficient1', 1.)) if primary_lobe else d.specular_intensity)
     illum = require_option(i, 'self_illumination', {'off', 'simple', 'from_diffuse', 'self_illum_times_diffuse'})
     if illum not in {'off', ''}:
         emission = i.get('self_illum_map.rgb', WHITE)
+        tint = mul(i.get('self_illum_color', WHITE), i.get('self_illum_intensity', 1.))
         if illum == 'from_diffuse':
             emission = base
+            d.extensions['emission_from_base'] = tint
         elif illum == 'self_illum_times_diffuse':
+            d.extensions['emission_from_base'] = mul(emission, tint)
             emission = mul(emission, base)
-        d.emission = mul(mul(emission, i.get('self_illum_color', WHITE)), i.get('self_illum_intensity', 1.))
+        d.emission = mul(emission, tint)
     for option in ('parallax', 'wetness'):
         require_option(i, option, {'off', 'none', 'default'})
     if family == 'shader_halogram':
@@ -436,7 +448,7 @@ def write(plan, builder):
         bind(builder, target, 'change_color_map.rgb', change['mask'], change['alpha'], alpha_name='change_color_map.a')
         for key, color in zip(('Primary Color', 'Secondary Color', 'Tertiary Color', 'Quaternary Color'), change['colors']):
             set(key, color)
-    bind(builder, target, 'detail_map.rgb', (.5, .5, .5, 1.), 1., color=True, usage='Detail Map', alpha_name='detail_map.a')
+    bind(builder, target, 'detail_map.rgb', NEUTRAL_DETAIL, 1., color=True, usage='Detail Map', alpha_name='detail_map.a')
     normal = d.normal
     if d.normal_convention == 'OPENGL':
         normal = expr('COMBINE', channel(normal), expr('SUBTRACT', 1., channel(normal, 1)), channel(normal, 2))

@@ -10,6 +10,13 @@ from .model import Diagnostic, MaterialDescription, UnsupportedMaterial, express
 SURFACE_TEMPLATES = {
     'tex_bump', 'tex_bump_env', 'tex_bump_illum', 'tex_bump_env_illum',
     'tex_bump_alpha_test', 'tex_bump_env_alpha_test', 'tex_bump_illum_alpha_test',
+    'tex_bump_illum_no_specular', 'tex_bump_no_alpha',
+}
+CHANGE_COLOR_TEMPLATES = {
+    'tex_bump_one_change_color': 1,
+    'tex_bump_two_change_color': 2,
+    'tex_bump_four_change_color': 4,
+    'tex_bump_env_two_change_color': 2,
 }
 
 
@@ -63,12 +70,14 @@ def read(material, source, *, source_game='halo2'):
         d.specular_mask = channel(i.get('specular_map.rgb', WHITE))
         if i.linked('environment_map.rgb'):
             d.reflection = i.get('environment_map.rgb')
-        d.reflection_color = i.constant('environment_color', WHITE)
+        d.reflection_color = _linear_reflection_color(i.constant('environment_color', WHITE))
+        d.extensions['reflection_gamma'] = 2.2
         if name.endswith('_illum'):
             d.emission = mul(i.get('self_illum_map.rgb', BLACK), i.get('self_illum_color', WHITE))
         lighting_note(d)
         return d
-    if name not in SURFACE_TEMPLATES | {'Basic H2 shader', 'illum_detail', 'foundry_h2.illum_detail'}:
+    if name not in SURFACE_TEMPLATES and name not in CHANGE_COLOR_TEMPLATES and name not in {
+            'Basic H2 shader', 'illum_detail', 'foundry_h2.illum_detail'}:
         raise UnsupportedMaterial(f'Halo 2 template {path!r} has no reviewed conversion yet')
     if '/' in path and not path.startswith('shaders/shader_templates/opaque/'):
         raise UnsupportedMaterial(f'Halo 2 template path {path!r} is not a reviewed opaque template')
@@ -104,23 +113,50 @@ def read(material, source, *, source_game='halo2'):
     # H2 doubles the encoded product, then decodes gamma 2.2. These are
     # already linear texture signals, so the equivalent multiplier is 2**2.2.
     result.base_color = expr('MULTIPLY_COLOR', expr('MULTIPLY_COLOR', base, detail), (2. ** 2.2,) * 3 + (1.,))
+    if color_count := CHANGE_COLOR_TEMPLATES.get(name):
+        from .common import BLACK, WHITE, channel, mix, mul
+        mask = get('change_color_map.rgb', BLACK)
+        mask_alpha = get('change_color_map.a', 0.)
+        # The one-color template takes a grayscale map. The multi-color
+        # templates multiply the independently tinted RGB/A regions.
+        if color_count == 1:
+            mask = expr('COMBINE', channel(mask), 0., 0.)
+        colors = tuple(get(key + ' Color', WHITE) for key in ('Primary', 'Secondary', 'Tertiary', 'Quaternary'))
+        result.extensions['change_color'] = {'mask': mask, 'alpha': mask_alpha, 'count': color_count,
+            'mode': 'four_change_color' if color_count == 4 else 'two_change_color',
+            'base': result.base_color, 'colors': colors, 'multiply_layers': True}
+        for index, tint in enumerate(colors[:color_count]):
+            weight = mask_alpha if index == 3 else channel(mask, index)
+            result.base_color = mul(result.base_color, mix(WHITE, tint, weight))
     base_alpha = get('base_map.a', 1.)
-    result.specular_mask = expr('MULTIPLY', base_alpha, get('detail_map.a', 1.))
+    result.specular_mask = (1. if name == 'tex_bump_no_alpha' else
+                            expr('MULTIPLY', base_alpha, get('detail_map.a', 1.)))
     result.normal = get('bump_map', (0.5, 0.5, 1., 1.))
-    result.specular_color = tuple(constant('specular_color', (1., 1., 1., 1.)))
-    result.glancing_specular_color = tuple(constant('specular_glancing_color', result.specular_color))
+    if name == 'tex_bump_illum_no_specular' or (name == 'Basic H2 shader' and not (
+            source.inputs.get('specular_color') or source.inputs.get('specular_glancing_color'))):
+        result.specular_intensity = 0.
+    else:
+        result.specular_color = tuple(constant('specular_color', (1., 1., 1., 1.)))
+        result.glancing_specular_color = tuple(constant('specular_glancing_color', result.specular_color))
+        # H2's direct specular pass decodes its tag tint before lighting.
+        result.extensions['specular_tint_gamma'] = 2.2
     result.alpha_test = group.get('h2_surface_mode') == 'clip' or 'alpha_test' in name
     if result.alpha_test:
         result.opacity = get('alpha_test_map.a', base_alpha)
         result.diagnostics.append(Diagnostic('alpha_test',
             'Halo 2 multipass coverage is approximated with a single destination alpha test at 0.5'))
-    if 'env' in name or name == 'Basic H2 shader':
-        result.reflection = get('environment_map.rgb', (0., 0., 0., 1.))
+    environment = source.inputs.get('environment_map.rgb')
+    if environment is not None and environment.is_linked:
+        result.reflection = signal(environment)
         tint = constant('env_tint_color', (1., 1., 1., 1.))
-        result.reflection_color = tuple(max(0., c) ** 2.2 for c in tint[:3]) + (1.,)
-        result.reflection_intensity = max(0., float(constant('env_brightness', 1.))) ** 2.2
+        brightness = constant('env_brightness', 1.)
+        result.reflection_color = _linear_reflection_color(tint)
+        result.glancing_reflection_color = _linear_reflection_color(constant('env_glancing_tint_color', tint))
+        result.reflection_intensity = max(0., float(brightness)) ** 2.2
+        result.glancing_reflection_intensity = max(0., float(constant('env_glancing_brightness', brightness))) ** 2.2
+        result.extensions['reflection_gamma'] = 2.2
         result.diagnostics.append(Diagnostic('reflection_fresnel',
-            'H2 glancing/midrange reflection tints and scene-lit reflections use destination Fresnel equivalents'))
+            'H2 midrange reflection tint and scene-lit reflections use destination Fresnel equivalents'))
     if 'illum' in name:
         illumination = get('self_illum_map.rgb', (0., 0., 0., 1.))
         tint = constant('self_illum_color', (1., 1., 1., 1.))
@@ -139,6 +175,10 @@ def read(material, source, *, source_game='halo2'):
     # Controls outside these profiles must never disappear without a report.
     result.extensions['halo2']['source_surface_mode'] = group.get('h2_surface_mode', 'opaque')
     return result
+
+
+def _linear_reflection_color(tint):
+    return tuple(max(0., c) ** 2.2 for c in tint[:3]) + (1.,)
 
 
 def plan(description, project=None, *, target_game='halo2'):

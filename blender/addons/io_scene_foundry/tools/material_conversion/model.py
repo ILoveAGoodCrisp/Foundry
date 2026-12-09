@@ -109,6 +109,9 @@ class MaterialDescription:
     reflection: Any = None
     reflection_color: Any = (1., 1., 1., 1.)
     reflection_intensity: float = 1.
+    glancing_reflection_color: Any = None
+    glancing_reflection_intensity: float | None = None
+    reflection_mask: Any = None
     emission: Any = None
     two_sided: bool = False
     # Preserve original template identity/defaults for later adapters without

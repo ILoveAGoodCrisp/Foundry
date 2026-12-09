@@ -10,6 +10,9 @@ WHITE = (1., 1., 1., 1.)
 BLACK = (0., 0., 0., 1.)
 NORMAL = (.5, .5, 1., 1.)
 NEUTRAL_DETAIL = (.5 ** 2.2,) * 3 + (1.,)
+SPECULAR_TINTS = ('normal_specular_color', 'normal_specular_tint', 'specular_tint',
+                  'specular_color', 'specular_color_by_angle')
+GLANCING_SPECULAR_TINTS = ('glancing_specular_color', 'glancing_specular_tint', 'specular_glancing_color', 'fresnel_color')
 PREFIXES = {'halo1': 'foundry_h1.', 'halo3': 'foundry_h3.',
             'halo3odst': 'foundry_h3odst.', 'reach': 'foundry_reach.'}
 

@@ -39,7 +39,7 @@ PARAMETER_ALIASES = (
     ('albedo_color_alpha', 'diffuse_alpha'),
     ('diffuse_contribution', 'diffuse_coefficient', 'diffuse_intensity'),
     ('normal_specular_color', 'normal_specular_tint', 'specular_tint', 'specular_color', 'Perpendicular Color', 'Perpendicular Tint Color'),
-    ('glancing_specular_color', 'glancing_specular_tint', 'Parallel Color', 'Parallel Tint Color'),
+    ('glancing_specular_color', 'glancing_specular_tint', 'specular_glancing_color', 'fresnel_color', 'Parallel Color', 'Parallel Tint Color'),
     ('specular_coefficient', 'specular_intensity', 'Brightness'),
     ('point_specular_contribution', 'analytical_specular_contribution'),
     ('wide_specular_contribution', 'area_specular_contribution'),
@@ -461,6 +461,8 @@ def _modern_to_h4(m):
 
 
 def _modern_to_halo1(m):
+    from .material_conversion.halo1 import bake_aligned_maps
+
     s = m.source
     if _family(s) == 'shader_terrain':
         channels = m.split(m.get('blend_map.rgb', (1, 0, 0, 1)))
@@ -474,8 +476,10 @@ def _modern_to_halo1(m):
         m.copy('bump_map_m_0', 'Bump Map')
         m.set('Bump Strength', 1.0 if _linked(s, 'bump_map_m_0') else 0.0)
         m.notes.add('Terrain uses a baked three-layer color blend and the first normal layer in Halo 1')
-    m.set('Alpha Tested', _value(s, 'alpha_test', 'none') != 'none')
-    m.set('Not Alpha-Tested', _value(s, 'alpha_test', 'none') == 'none')
+    alpha_test_mode = _value(s, 'alpha_test', 'none')
+    alpha_test = alpha_test_mode not in {'none', 'off', ''}
+    m.set('Alpha Tested', alpha_test)
+    m.set('Not Alpha-Tested', not alpha_test)
     m.set('Alpha-Blended Decal', _value(s, 'blend_mode', 'opaque') != 'opaque')
     if _family(s) != 'shader_terrain':
         m.set('Bump Strength', 1.0 if _linked(s, 'bump_map') else 0.0)
@@ -486,13 +490,42 @@ def _modern_to_halo1(m):
     m.set('Primary On Color', m.mix(tint, intensity))
     m.set('Primary Self-Illumination Activation Level', 1.0)
     m.bitmap('Self-Illumination Map', m.combine(m.mask(emission), 0, 0))
-    m.set('Brightness', 0.0 if _value(s, 'material_model') == 'diffuse_only' else m.get('specular_coefficient', 1))
-    reflection = m.get('specular_mask_texture.a', 1)
-    if _value(s, 'specular_mask') == 'specular_mask_from_diffuse':
-        reflection = m.get('base_map.a', 1)
-    change = m.mask(m.get('change_color_map.rgb', 0)) if 'change_color' in _value(s, 'albedo', '') else 0.0
-    packed = m.bitmap('Multipurpose Map', m.combine(1, m.mask(emission) if illum_mode != 'off' else 0, reflection), change)
-    m.set('Multipurpose Map Alpha', packed.outputs['Alpha'] if packed else change)
+    if 'Brightness' in m.target.inputs:
+        brightness = 0. if _value(s, 'material_model') == 'diffuse_only' else m.get('specular_coefficient', 1.)
+        point = m.get('point_specular_contribution', m.get('analytical_specular_contribution', None))
+        area = m.get('wide_specular_contribution', m.get('area_specular_contribution', None))
+        if point is not None or area is not None:
+            brightness = m.math('MULTIPLY', brightness, m.math('ADD', point or 0., area or 0.))
+        m.set('Brightness', max(0., min(1., brightness)) if isinstance(brightness, (int, float)) else brightness)
+    specular_mode = _value(s, 'specular_mask', '')
+    reflection = m.get('specular_mask_texture.a', 1.)
+    base_alpha = _signal(m.target.inputs['Base Map Alpha'])
+    if specular_mode == 'specular_mask_from_diffuse':
+        reflection = m.get('base_map.a', 1.)
+    if alpha_test and alpha_test_mode != 'from_albedo_alpha':
+        base_alpha = m.get('alpha_test_map.a', base_alpha)
+    base = _signal(m.target.inputs['Base Map'])
+    if 'Multipurpose Map' in m.target.inputs:
+        has_cube = _linked(m.target, 'Reflection Cube Map')
+        cube_tint = m.get('env_tint_color', (1., 1., 1., 1.)) if has_cube else (0., 0., 0., 1.)
+        cube_gain = m.get('environment_map_specular_contribution', 0.) if has_cube else 0.
+        for side in ('Perpendicular', 'Parallel'):
+            m.set(side + ' Tint Color', cube_tint)
+            m.set(side + ' Brightness', max(0., min(1., cube_gain)) if isinstance(cube_gain, (int, float)) else cube_gain)
+        change = m.mask(m.get('change_color_map.rgb', 0.)) if 'change_color' in _value(s, 'albedo', '') else 0.
+        masks = m.combine(1., m.mask(emission) if illum_mode != 'off' else 0., reflection)
+        base_map, packed = bake_aligned_maps(m.baker, base, base_alpha, masks, change)
+        m.set('Base Map', base_map.outputs['Color'])
+        m.set('Base Map Alpha', base_map.outputs['Alpha'])
+        m.set('Multipurpose Map', packed.outputs['Color'])
+        m.set('Multipurpose Map Alpha', packed.outputs['Alpha'])
+    elif alpha_test:
+        normal = _signal(m.target.inputs['Bump Map'])
+        base_map, bump_map = bake_aligned_maps(m.baker, base, reflection, normal, base_alpha, cutout=True)
+        m.set('Base Map', base_map.outputs['Color'])
+        m.set('Base Map Alpha', base_map.outputs['Alpha'])
+        m.set('Bump Map', bump_map.outputs['Color'])
+        m.set('Bump Map Alpha', bump_map.outputs['Alpha'])
     m.set('Animation Color Upper Bound', m.mix(tint, intensity))
     m.set('Animation Color Bound Factor', 1.0)
     m.notes.add('Halo 1 has fewer lighting and layer options; modern material effects are approximated')
@@ -573,7 +606,9 @@ def _target_group(tree, source, target_game):
     library, prefix = GAME_LIBRARIES[target_game]
     family = _family(source)
     if target_game == 'halo1':
-        environment = (_linked(source, 'bump_map') or family == 'shader_terrain') and _value(source, 'blend_mode', 'opaque') == 'opaque'
+        change_color = 'change_color' in _value(source, 'albedo', '') and utils.get_scene_props().asset_type != 'scenario'
+        environment = (not change_color and (_linked(source, 'bump_map') or family == 'shader_terrain')
+                       and _value(source, 'blend_mode', 'opaque') == 'opaque')
         return _new_group(tree, library, prefix + ('shader_environment' if environment else 'shader_model'))
     if target_game in {'halo4', 'halo2a'}:
         alpha_test = _value(source, 'alpha_test', 'none') != 'none'
