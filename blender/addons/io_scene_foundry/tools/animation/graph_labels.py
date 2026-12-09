@@ -1,9 +1,10 @@
-"""Built-in mode and state labels for the Halo 2 and later animation graphs.
+"""Built-in mode and state labels for the animation graphs.
 
-These labels come from the MCC editing kits' global string ID tables and
-stock model_animation_graph tags. Vehicle seat labels are read from project
-tags, and Halo 1 uses its own positional slot tables.
+Halo 1 uses Tool's positional slot tables. Later labels come from the MCC
+editing kits' global string ID tables and stock model_animation_graph tags.
 """
+
+from ...halo1_animation_names import SLOT_STATES as HALO1_STATES, UNIT_MODES as HALO1_MODES
 
 _COMMON_MODES = """
     c_dropship asleep patrol combat crouch active_camouflage flee
@@ -34,6 +35,7 @@ _CORINTH_MODES = """
 """.split()
 
 MODES = {
+    'halo1': list(HALO1_MODES),
     'halo2': _COMMON_MODES + _LEGACY_COVER_MODES,
     'halo3': _COMMON_MODES + _LEGACY_COVER_MODES + _HALO3_MODES,
     'halo3odst': _COMMON_MODES + _LEGACY_COVER_MODES + _HALO3_MODES + ['detonating'],
@@ -118,6 +120,8 @@ _CORINTH_STATES = """
 """.split()
 
 STATES = {
+    # The Halo 1 picker uses HALO1_STATES to keep the slot scopes distinct.
+    'halo1': list(dict.fromkeys(state for states in HALO1_STATES.values() for state in states)),
     'halo2': _COMMON_STATES + _HALO2_STATES,
     'halo3': _COMMON_STATES + _HALO3_STATES + _FLOOD_STATES,
     'halo3odst': _COMMON_STATES + _HALO3_STATES + _FLOOD_STATES,
