@@ -35,7 +35,8 @@ from .legacy_materials import material_variant
 from .halo2_water import water_plane_height
 from .halo2_instances import collect_lightprobe_settings, write_lightprobe_flags
 from .cleanup import ANIMATION_EXTENSIONS, prune_intermediates, prune_animation_variants
-from .shader_collections import HALO1_BSP_FLAGS, ShaderCollections, halo1_shader_lookup
+from .shader_collections import (HALO1_BSP_FLAGS, ShaderCollections, halo1_shader_lookup,
+                                 is_halo1_bsp_special_material)
 from .sky_lights import ClassicSkyLights
 from .particle_model import particle_model_template
 from .halo2_decorators import (DecoratorUpdate, child_name as decorator_child_name,
@@ -60,14 +61,14 @@ from ..legacy.references import ASS_GAMES, ass_game_object_extensions, ass_refer
 from ..legacy.writers import VERSIONS, TextWriter, hierarchy, legacy_bone_order, node_checksum, write_jms, write_ass
 from ..legacy.halo1_graph_repair import repair_animation_graph
 from ..legacy.halo1_skeleton import Halo1Skeleton, node_records, preserve_animation_graph, validate_animation_skeleton
-from ..legacy.halo2_lods import share_lods as share_halo2_lods, validate_sources as validate_halo2_lods
+from ..legacy.halo2_lods import prepare_sources as prepare_halo2_render, validate_sources as validate_halo2_render
 from ..legacy.halo2_animation import skeleton_output as animation_skeleton, validate_existing_sources as validate_animation_sources
 from ..legacy.halo2_jmi import validate_sources as validate_halo2_jmi, validate_output as validate_halo2_jmi_output
 from ..legacy.halo3_particle import validate_output as validate_halo3_particle_output
 from ..tags.backend import TagDocument
 from ..tags.halo2_water import water_settings, write_water_definition
 from ..tags.sky import SkyDocument, SkyLightRecord, MAX_SKY_LIGHTS
-from ..tags.halo1_emissive import (asset_shader_folder, localize_shader_environment,
+from ..tags.halo1_emissive import (HALO1_EMISSIVE_SHADER_EXTENSIONS, asset_shader_folder, localize_shader_environment,
                                  shader_environment_path,
                                  write_material_emissive)
 from ..tags.halo1_shader_paths import (INVALID_SHADER_PATH, LEGACY_INVALID_SHADER_PATH, ensure_invalid_shader,
@@ -555,13 +556,11 @@ class LegacyExportScene(ExportScene):
                     if animation.suspension:
                         self.suspension_animations[animation.name.replace(' ', ':')] = animation
             utils.update_job_count(process, '', preparation_count, preparation_count)
-        if self.external_animations:
-            raise ExportCancelled('External GR2 animations cannot be exported by this game. Import their action tracks before exporting')
-        if self.animation_composites:
-            raise ExportCancelled('Composite animations are not supported by this game')
+        if not outputs and self.skipped_legacy_animations:
+            # Nothing to write. Leave existing intermediates and tags untouched.
+            self.warnings.append('No supported sources remain. Skipping file cleanup and tag import')
+            return False
         if not outputs and single_animation:
-            if self.skipped_legacy_animations:
-                return False
             raise ExportCancelled('No JMS, ASS or JMA data matched the export selection')
         if single_animation and self.target_game in {'halo2', 'halo3', 'halo3odst'}:
             if not self.bones:
@@ -576,7 +575,9 @@ class LegacyExportScene(ExportScene):
             raise ExportCancelled('Legacy output names collide; rename the affected BSP, permutation or animation')
         auxiliary_outputs = []
         if self.target_game == 'halo2' and self.asset_type.name in {'MODEL', 'SKY', 'MULTI_MODEL'}:
-            share_halo2_lods(outputs)
+            if normalized := prepare_halo2_render(outputs):
+                self.warnings.append(f'Enabled consistent Precise Position across mixed Halo 2 render '
+                                     f'sections ({normalized} affected) to avoid a Tool crash')
         if self.target_game in {'halo3', 'halo3odst'}:
             for path, asset in outputs:
                 if isinstance(asset, (jms.JMS, ass.ASS)):
@@ -635,11 +636,11 @@ class LegacyExportScene(ExportScene):
         copies = [(item.source_name, item.name) for item in self.scene_settings.animation_copies]
 
         def graph_path(name):
-            parsed = utils.AnimationName(name, game=self.target_game)
+            parsed = utils.AnimationName(name, game=self.target_game, warn_invalid=False)
             if parsed.custom:
                 return None
             if not parsed.valid:
-                raise ValueError(f'Invalid {self.target_game} animation alias/name: {name!r}')
+                raise ValueError(f'Invalid {self.target_game} animation name {name!r}')
             path = [parsed.mode, parsed.weapon_class, parsed.weapon_type, parsed.state]
             if parsed.direction:
                 path.extend((parsed.direction, parsed.region))
@@ -655,9 +656,10 @@ class LegacyExportScene(ExportScene):
                                           repair_imported_aliases=True)
             self.warnings.extend(warnings)
             text = merge_rules(path.read_text() if path.is_file() else '', rules,
-                               available.values(), written.values(), active=active, graph_path=graph_path)
+                               available.values(), written.values(), active=active, graph_path=graph_path,
+                               warnings=self.warnings)
         except ValueError as exc:
-            raise ExportCancelled(f'Cannot export animation aliases: {exc}') from exc
+            raise ExportCancelled(f'Cannot export animation renames. {exc}') from exc
         return path, text
 
     def cleanup_intermediates(self, outputs):
@@ -850,7 +852,7 @@ class LegacyExportScene(ExportScene):
         animation_only = single_animation or self.asset_type.name in {
             'ANIMATION', 'SINGLE_ANIMATION'}
         if self.target_game == 'halo2' and self.asset_type.name in {'MODEL', 'SKY', 'MULTI_MODEL'}:
-            validate_halo2_lods(Path(self.asset_path, 'render'))
+            validate_halo2_render(Path(self.asset_path, 'render'))
         halo1_tool_options = {}
         halo1_animation_reference = None
         if self.target_game == 'halo1':
@@ -1767,13 +1769,9 @@ class LegacyExportScene(ExportScene):
             asset = jms.JMS.from_file(source)
             rewritten = False
             for material in asset.materials:
-                name = halo1_shader_lookup(material.name, model=shader_type == 'shader_model')
-                # Some stock H1 shaders (for example +ladder stair) have a
-                # leading '+'. Keep their selected paths in the post-compile
-                # repair map; only shaderless compiler materials are skipped.
-                if name.startswith('+') and not (
-                        candidates.get(name, set()) - {INVALID_SHADER_PATH}):
+                if shader_type == 'shader_environment' and is_halo1_bsp_special_material(material.name):
                     continue
+                name = halo1_shader_lookup(material.name, model=shader_type == 'shader_model')
                 paths = candidates.get(name, {INVALID_SHADER_PATH})
                 if len(paths) != 1:
                     raise ExportCancelled(
@@ -2167,7 +2165,7 @@ class LegacyExportScene(ExportScene):
         source_name = getattr(mat, 'legacy_shader_name', '') or mat.name
         path = mat.shader_path
         if self.target_game == 'halo1':
-            if source_name.startswith('+'):
+            if self.supports_bsp and is_halo1_bsp_special_material(source_name):
                 return source_name
             if not path or not path.strip() or path == 'override':
                 return self.shader_collections.material_name(INVALID_SHADER_PATH)
@@ -2211,9 +2209,11 @@ class LegacyExportScene(ExportScene):
         source = Path(self.tags_dir, utils.relative_path(path))
         if self.target_game == 'halo2' and not source.suffix:
             source = source.with_suffix('.shader')
+        extension = source.suffix.lower()
         invalid_source = (not source.is_file()
                           or not source.resolve().is_relative_to(Path(self.tags_dir).resolve())
-                          or not source.suffix.lower().startswith('.shader'))
+                          or not extension.startswith('.shader')
+                          or (self.target_game == 'halo1' and extension not in HALO1_EMISSIVE_SHADER_EXTENSIONS))
         if invalid_source and path not in self.warned_shader_paths:
             self.warnings.append(f'{mat.name}: shader path is invalid or missing: {path}')
             self.warned_shader_paths.add(path)
@@ -2316,9 +2316,14 @@ class LegacyExportScene(ExportScene):
             if not faces:
                 continue
             # Portal materials identify partition groups, never shader tags.
-            shader = ((getattr(mat, 'legacy_shader_name', '') or mat.name)
-                      if self.target_game in ASS_GAMES and node.props.get('bungie_mesh_type') == 13
-                      else self.legacy_shader_name(mat))
+            if self.target_game in ASS_GAMES and node.props.get('bungie_mesh_type') == 13:
+                shader = getattr(mat, 'legacy_shader_name', '') or mat.name
+            else:
+                shader = self.legacy_shader_name(mat)
+            if self.target_game == 'halo1' and self.supports_bsp:
+                source_name = getattr(mat, 'legacy_shader_name', '') or mat.name
+                if source_name.startswith('+') and shader != source_name:
+                    shader += source_name[len(source_name.rstrip(HALO1_BSP_FLAGS)):]
             if not overrides:
                 materials.update(dict.fromkeys(faces, resolve(faces.start, shader)))
                 continue
@@ -2501,6 +2506,7 @@ class LegacyExportScene(ExportScene):
         cache = {}
         portal_groups = []
         halo1_instances = []
+        halo1_imported_collision = False
         halo1_proxy_faces = {}
         for node in nodes:
             foundry_output._raise_if_cancel_requested()
@@ -2596,6 +2602,7 @@ class LegacyExportScene(ExportScene):
                 asset.triangles.append(jms.Triangle(material, indices, asset.regions.index(region)))
             if self.target_game == 'halo1' and folder == 'structure':
                 faces = range(first_triangle, len(asset.triangles))
+                halo1_imported_collision |= bool(node.ob.data.get('foundry_halo2_bsp_import'))
                 proxy_geometry = node.props.get('foundry_halo1_proxy_geometry')
                 if proxy_geometry:
                     halo1_proxy_faces.update(dict.fromkeys(faces, proxy_geometry == 'collision'))
@@ -2753,17 +2760,41 @@ class LegacyExportScene(ExportScene):
                     f'{asset_label} geometry must be rigid; each material '
                     'section must use one bone')
         if self.target_game == 'halo1' and folder == 'structure':
+            from ..legacy.halo1_instance_geometry import (
+                bake_instances,
+                log_export_fixup,
+                repair_halo1_planar_slivers,
+                repair_halo1_touching_edges,
+            )
             from ..legacy.portal_geometry import planarize_halo1_portals
             from ..legacy.structure_geometry import stabilize_halo1_collision_slivers
-            corrected = planarize_halo1_portals(asset, portal_groups=portal_groups)
-            # if corrected:
-            #     utils.print_step(f'Stabilized {corrected} portal plane(s)')
+            input_triangles = len(asset.triangles)
+            print(f'\n--- Export Fixup [BSP {name}] ({len(halo1_instances):,} instance placements, '
+                  f'{input_triangles:,} input triangles)', flush=True)
+            planarize_halo1_portals(asset, portal_groups=portal_groups)
             repaired = stabilize_halo1_collision_slivers(asset)
             if repaired:
-                utils.print_step(f'Stabilized {repaired} thin sky collision surface(s)')
-            if halo1_instances or halo1_proxy_faces:
-                from ..legacy.halo1_instance_geometry import bake_instances
-                bake_instances(asset, halo1_instances, self.context, proxy_faces=halo1_proxy_faces)
+                log_export_fixup(f'Stabilized {repaired} thin sky collision surface(s)')
+            detached_faces = set(halo1_proxy_faces)
+            detached_faces.update(i for _, faces in halo1_instances for i in faces)
+            rebuilt = repair_halo1_planar_slivers(asset.triangles, asset.vertices, asset.materials, exclude=detached_faces)
+            if rebuilt:
+                log_export_fixup(f'Retriangulated {rebuilt} thin structure collision patches')
+            contacts = repair_halo1_touching_edges(asset.triangles, asset.vertices, asset.materials, exclude=detached_faces)
+            if contacts:
+                log_export_fixup(f'Subdivided {contacts} edge-only structure collision contacts')
+            bake_failed = False
+            if halo1_instances or halo1_proxy_faces or halo1_imported_collision:
+                try:
+                    bake_instances(asset, halo1_instances, self.context, proxy_faces=halo1_proxy_faces,
+                                   imported_collision=halo1_imported_collision)
+                except ExportCancelled as error:
+                    # The bake only updates the JMS on success. Let Tool diagnose the original geometry.
+                    bake_failed = True
+                    self.warnings.append(f'{error}. Exporting BSP geometry without baking instances')
+            bake_status = ' (instance bake failed)' if bake_failed else ''
+            print(f'\r  - BSP [{name}] processed {input_triangles:,} triangles, '
+                  f'{len(asset.triangles):,} output triangles{bake_status}', flush=True)
         return asset
 
     def ass_asset(self, name, nodes, markers=(), lights=(), lightmap_regions=(), *, filter_region=True,
@@ -3372,24 +3403,30 @@ def export_legacy_asset(context, asset_name, asset_path, scene_settings, export_
     project = utils.get_project(scene_settings.scene_project)
     if not project or project.game not in VERSIONS:
         raise ExportCancelled('JMS/ASS export requires an H1, H2, H3 or ODST project')
-    from ..game_capabilities import validate_legacy_animation
+    from ..game_capabilities import unsupported_legacy_clip, validate_legacy_animation
+    skipped_clips = set()
+    warnings = []
     if single_animation:
         from ..single_animation import resolve_settings
         resolve_settings(scene_settings, project.game, Path(bpy.data.filepath).stem)
     if (scene_settings.asset_type in {'model', 'sky', 'animation', 'single_animation'}
             and export_settings.export_animations != 'NONE'):
         if project.game == 'halo1' and scene_settings.parent_animation_graph.strip():
-            raise ExportCancelled('Halo 1 does not support parent animation graphs. Clear the saved parent graph path')
+            warnings.append('Ignoring the parent animation graph, which Halo 1 does not support')
         try:
             if single_animation:
                 validate_legacy_animation(scene_settings, project.game, asset_name)
             else:
-                animations = list(scene_settings.animations)
-                if export_settings.export_animations == 'ACTIVE':
-                    index = scene_settings.active_animation_index
-                    animations = animations[index:index + 1] if index >= 0 else []
-                for animation in animations:
-                    if animation.export_this:
+                for index, animation in enumerate(scene_settings.animations):
+                    if not animation.export_this:
+                        continue
+                    selected = (export_settings.export_animations != 'ACTIVE'
+                                or index == scene_settings.active_animation_index)
+                    if reason := unsupported_legacy_clip(animation, project.game, animation.name):
+                        skipped_clips.add(animation.name)
+                        if selected:
+                            warnings.append(f'Skipping animation. {reason}')
+                    elif selected:
                         validate_legacy_animation(animation, project.game, animation.name)
         except ValueError as exc:
             raise ExportCancelled(str(exc)) from exc
@@ -3413,17 +3450,21 @@ def export_legacy_asset(context, asset_name, asset_path, scene_settings, export_
     data = Path(utils.get_data_path()).resolve()
     if not path.is_relative_to(data) or path == data:
         raise ExportCancelled('Legacy exports must be inside an asset folder below the project data directory')
+    halo2_model = project.game == 'halo2' and scene_settings.asset_type in {'model', 'sky', 'multi_model'}
+    if halo2_model and write_tags and not write_intermediates:
+        validate_halo2_render(path / 'render')
+    if project.game in {'halo2', 'halo3', 'halo3odst'} and single_animation and write_tags and not write_intermediates:
+        validate_animation_sources(path, game=project.game)
     if cinematic:
         ensure_asset_marker(path, data, scene_settings)
     export = LegacyExportScene(context, '', '', scene_settings.asset_type, asset_name, str(path), False,
                                export_settings, scene_settings, context.scene)
+    export.skipped_legacy_animations.update(skipped_clips)
+    if not write_intermediates:
+        for warning in warnings:
+            utils.print_warning(warning)
     if cinematic:
         return export_legacy_cinematic(export, collection_view_layer)
-    halo2_model = project.game == 'halo2' and scene_settings.asset_type in {'model', 'sky', 'multi_model'}
-    if halo2_model and write_tags and not write_intermediates:
-        validate_halo2_lods(path / 'render')
-    if project.game in {'halo2', 'halo3', 'halo3odst'} and single_animation and write_tags and not write_intermediates:
-        validate_animation_sources(path, game=project.game)
     lightmaps = (write_tags and not for_cache_build and scene_settings.asset_type == 'scenario'
                  and export_settings.lightmap_structure)
     if not write_tags:
@@ -3439,6 +3480,7 @@ def export_legacy_asset(context, asset_name, asset_path, scene_settings, export_
     foundry_output.operation_stage("Processing export scene", 0.05, mapped)
     export.new_scene('default')
     try:
+        export.warnings.extend(warnings)
         export.ready_scene(collection_view_layer, object_scope=object_scope)
         export.get_initial_export_objects()
         ensure_asset_marker(path, data, scene_settings)
@@ -3459,7 +3501,7 @@ def export_legacy_asset(context, asset_name, asset_path, scene_settings, export_
             foundry_output.operation_stage("Writing source files", sampled, sources_end)
             wrote_intermediates = export.export_legacy(single_animation)
             export.report_warnings()
-            if single_animation and not wrote_intermediates:
+            if not wrote_intermediates:
                 write_tags = False
     finally:
         try:
@@ -3474,7 +3516,7 @@ def export_legacy_asset(context, asset_name, asset_path, scene_settings, export_
             if halo2_model:
                 # Partial exports retain other permutations on disk. Check the
                 # complete batch before animation/template preprocessing too.
-                validate_halo2_lods(path / 'render')
+                validate_halo2_render(path / 'render')
             warnings_before_tags = len(export.warnings)
             # Classic scenario compilation creates the scenario tag later in
             # write_tags, so it cannot be opened during preprocessing.

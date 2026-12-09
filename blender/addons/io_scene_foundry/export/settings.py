@@ -26,6 +26,8 @@ def _tool_options(asset, game, legacy, corinth):
     structure = scenario or asset in {'prefab', 'multi_prefab'}
     if asset in {'model', 'animation'}:
         yield ('disable_automatic_suspension_computation', None)
+    if asset in {'model', 'multi_model'} and game != 'halo1':
+        yield ('auto_precise', None)
     if legacy:
         if scenario:
             yield ('preserve_non_asset_bsps', None)
@@ -48,8 +50,6 @@ def _tool_options(asset, game, legacy, corinth):
         yield ('relink_lighting' if corinth else 'allow_proxy_decals', None)
     if asset in {'model', 'animation'} and corinth:
         yield ('debug_composites', None)
-    if asset in {'model', 'multi_model'}:
-        yield ('auto_precise', None)
     yield ('import_force', 'Force full export')
     if not corinth:
         yield ('import_suppress_errors', "Don't write errors to VRML")

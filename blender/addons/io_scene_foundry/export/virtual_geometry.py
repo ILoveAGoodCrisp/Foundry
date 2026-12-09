@@ -537,7 +537,7 @@ class VirtualShot:
                         shot_actor.orientations[bone].extend(shot_actor.orientations[bone][-4:])
                         shot_actor.scales[bone].extend(shot_actor.scales[bone][-9:])
                 event_models, vector_events = cinematic_event_models(
-                    scene.game, self.frame_count, sample_count, shot_actor.vector_events)
+                    scene.game, self.frame_count, sample_count, shot_actor.vector_events, scene.warnings, animation_name)
                 animation.event_models = event_models
                 animation.set_pca_samples(scene, shot_actor.pca_samples, sample_count != self.frame_count)
                 shot_actor.pca_samples.clear()
@@ -709,7 +709,7 @@ def cinematic_vector_events(actor, shot):
     return vectors
 
 
-def cinematic_event_models(game, frame_count, sample_count, events):
+def cinematic_event_models(game, frame_count, sample_count, events, warnings, animation_name):
     models = {}
     tracks = []
     for event_id, vector in enumerate(events, 1):
@@ -731,9 +731,11 @@ def cinematic_event_models(game, frame_count, sample_count, events):
         else:
             name = object_function_identifier(event).strip()
             if not name:
-                raise ExportCancelled('Enter a function name before exporting cinematic animation events')
+                warnings.append(f'{animation_name}: skipped event {vector.name!r} with no object function name')
+                continue
             if game == 'reach' and name not in REACH_OBJECT_FUNCTION_NAMES:
-                raise ExportCancelled(f'Reach supports animation event functions A through D. Replace {name!r} before exporting')
+                warnings.append(f'{animation_name}: skipped event {vector.name!r} using {name!r}. Reach supports functions A through D')
+                continue
             props['bungie_animation_event_object_function_name'] = name
         models[vector.name] = props
         if end > start:
@@ -1745,7 +1747,7 @@ class VirtualMesh:
         evaluated = eval_ob is not None
             
         if evaluated:
-            legacy_triangles = (scene.game in {'halo1', 'halo2', 'halo3', 'halo3odst'}
+            legacy_triangles = (true_mesh and scene.game in {'halo1', 'halo2', 'halo3', 'halo3odst'}
                                 and all(p.loop_total == 3 for p in ob.data.polygons)
                                 and not any(mod.show_viewport for mod in ob.ob.modifiers))
             if self.pca_enabled and scene.corinth:
@@ -1808,6 +1810,8 @@ class VirtualMesh:
             if true_mesh:
                 scene.warnings.append(f"Mesh data [{self.name}] of object [{ob.name}] has no faces. {ob.name} removed from geometry tree")
             self.invalid = True
+            if evaluated:
+                eval_ob.to_mesh_clear()
             return
         
         indices = np.empty(len(mesh.polygons))
@@ -1826,6 +1830,8 @@ class VirtualMesh:
                 if true_mesh:
                     scene.warnings.append(f"Mesh data [{self.name}] of object [{ob.name}] has no faces. {ob.name} removed from geometry tree")
                 self.invalid = True
+                if evaluated:
+                    eval_ob.to_mesh_clear()
                 return
         
         is_object_instance = mesh_type_value == MeshType.object_instance.value
@@ -2092,7 +2098,7 @@ class VirtualMesh:
                 # The reference pose is neutral even when an old painted
                 # tension layer is present. Animation frames are calculated.
                 self.tension = np.zeros((num_loops, 3), dtype=np.single)
-            elif scene.corinth and self.tension is None and ob.data.shape_keys:
+            elif scene.corinth and self.tension is None and getattr(ob.data, 'shape_keys', None):
                 self.tension = np.zeros((num_loops, 3), dtype=np.single)
                 
         if scene.corinth:
@@ -2366,7 +2372,8 @@ class VirtualNode:
                 existing_mesh = scene.meshes.get((id.data, self.negative_scaling, materials))
                 existing_linked_mesh = scene.meshes_linked.get(id.data)
 
-                can_reuse_existing_mesh = existing_mesh and not id.modifiers and not bone_parent
+                # A metaball's surface depends on its family, even when objects share data.
+                can_reuse_existing_mesh = existing_mesh and id.type != 'META' and not id.modifiers and not bone_parent
                 if can_reuse_existing_mesh and (not self.for_pca or existing_mesh.pca_indices is not None):
                     self.mesh = existing_mesh
                     self.mesh.siblings.append(self.name)
@@ -2579,7 +2586,9 @@ class VirtualNode:
                     else:
                         self.tag_type = 'structure'
                         scene.structure.add(self.region)
-                        if mesh_type == MeshType.default.value:
+                        # H1 instances share the default mesh type with structure.
+                        if mesh_type == MeshType.default.value and not (
+                                scene.game == 'halo1' and self.props.get('foundry_halo1_instance')):
                             scene.bsps_with_structure.add(self.region)
                         
                     self.group = f'{self.tag_type}_{self.region}_{self.permutation}'
@@ -3556,7 +3565,7 @@ class VirtualScene:
         virtual_mat = self.materials.get(material.name)
         if virtual_mat: return virtual_mat
         mat_name = material.name
-        if mat_name[0] == "+":
+        if mat_name.startswith('+') and scene.game != 'halo1':
             virtual_mat = VirtualMaterial(material.name, scene)
         else:
             shader_path = material.nwo.shader_path
@@ -3646,13 +3655,19 @@ class VirtualScene:
                     sky = bpy.data.materials.new("+sky")
                 utils.material_add_visibility(sky)
                     
-                invisible = bpy.data.materials.get("Invisible")
-                if invisible is None:
-                    invisible = bpy.data.materials.new("Invisible")
-                    invisible.nwo.shader_path = r'objects\levels\shared\shaders\invisible.shader'
+                if self.game == 'halo1':
+                    # H1 Tool has a built-in invisible sealing material.
+                    floor = bpy.data.materials.get("+seamsealer")
+                    if floor is None:
+                        floor = bpy.data.materials.new("+seamsealer")
+                else:
+                    floor = bpy.data.materials.get("Invisible")
+                    if floor is None:
+                        floor = bpy.data.materials.new("Invisible")
+                        floor.nwo.shader_path = r'objects\levels\shared\shaders\invisible.shader'
                     
                 structure_mesh.materials.append(sky)
-                structure_mesh.materials.append(invisible)
+                structure_mesh.materials.append(floor)
                 
             bm.to_mesh(structure_mesh)
             real_structure_ob = bpy.data.objects.new(structure_mesh.name, structure_mesh)

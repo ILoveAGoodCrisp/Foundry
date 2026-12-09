@@ -1874,7 +1874,8 @@ class ExportScene:
         region_face_level = False
         precise_face_level = False
         precise_face_prop = False
-        precise = self.asset_type in {AssetType.MODEL, AssetType.MULTI_MODEL} and self.export_settings.auto_precise
+        precise = (self.project_game != 'halo1' and self.asset_type in {AssetType.MODEL, AssetType.MULTI_MODEL}
+                   and self.export_settings.auto_precise)
         skip_mesh_face_props = False
         face_count = 0
         mesh_prop_counts = {}
@@ -1892,6 +1893,9 @@ class ExportScene:
                     face_sides_props_full.append(p)
         elif materials_with_props:
             skip_mesh_face_props = True
+            precise_face_level = (any(prop.type == 'precise_position' for prop in data_nwo.face_props)
+                                  or any(prop.type == 'precise_position' for mat in materials_with_props
+                                         for prop in mat.nwo.material_props))
         
         if is_mesh and mesh.nwo.face_props:
             if utils.face_attributes.has_legacy(mesh):
@@ -2235,6 +2239,8 @@ class ExportScene:
                             if override.enabled and override.source_material and override.destination_material:
                                 materials.update((override.source_material, override.destination_material))
 
+        update_bitmaps = {'UPDATE_SHADERS': False, 'UPDATE_SHADERS_AND_BITMAPS': True}.get(mode)
+        bitmap_cache = {} if update_bitmaps else None
         written = set()
         for material in sorted(materials, key=lambda mat: mat.name_full):
             if material.library is not None or not material.nwo.RenderMaterial or not utils.get_shader_name(material):
@@ -2253,7 +2259,8 @@ class ExportScene:
                         material.nwo.prev_shader_path = relative
                         material.nwo.shader_path = relative
                     continue
-                result = build_shader(material, self.corinth, linked_to_blender=True, target=target)
+                result = build_shader(material, self.corinth, linked_to_blender=True, target=target,
+                                      update_bitmaps=update_bitmaps, bitmap_cache=bitmap_cache)
                 if result == {'FINISHED'}:
                     written.add(path)
                     if not exists:
@@ -2265,7 +2272,7 @@ class ExportScene:
 
     def can_update_material_shader(self, path):
         mode = self.export_settings.material_export
-        return mode == 'ALWAYS_UPDATE' or (
+        return mode in {'UPDATE_SHADERS', 'UPDATE_SHADERS_AND_BITMAPS'} or (
             mode == 'CREATE_ONLY' and (self.tags_dir / path).resolve() in self.created_material_shader_paths)
 
     def create_virtual_tree(self):
@@ -2504,6 +2511,8 @@ class ExportScene:
         if not single_animation:
             for idx, animation in enumerate(self.scene_settings.animations):
                 if animation.export_this:
+                    if self.legacy_export and animation.name in self.skipped_legacy_animations:
+                        continue
                     if self.project_game == 'halo1' and len(animation.name) >= 32:
                         self.warnings.append(f"{animation.name}: Halo 1 animation names must be shorter than 32 characters. Skipping animation")
                         continue
@@ -2742,6 +2751,11 @@ class ExportScene:
             elif event_type.startswith('_connected_geometry_animation_event_type_ik') and event.ik_chain == 'none':
                 self.warnings.append(f"Animation event [{event.name}] has no ik chain defined. Skipping")
                 continue
+            elif event_type == '_connected_geometry_animation_event_type_object_function':
+                func_name = object_function_identifier(event).strip()
+                if not func_name:
+                    self.warnings.append(f'{name}: skipped event {event.name!r} with no object function name')
+                    continue
             event_name = 'event_export_node_' + event_type[41:] + '_' + str(event.event_id)
             ob = bpy.data.objects.new(event_name, None)
             event_ob_props[ob] = props
@@ -2784,9 +2798,6 @@ class ExportScene:
                     )
                     
                 case '_connected_geometry_animation_event_type_object_function':
-                    func_name = object_function_identifier(event)
-                    if not func_name.strip():
-                        raise ExportCancelled(f'{animation.name}: enter an object function name before exporting')
                     single_frame = False
                     if self.project_game == 'halo4' and event.object_function_name == CUSTOM_OBJECT_FUNCTION:
                         last_frame = event.frame_range if event.multi_frame == 'range' else event.frame_frame
@@ -2962,16 +2973,16 @@ class ExportScene:
         if not (self.virtual_scene.warnings or self.warnings):
             return
         
-        print("\n\nError Log")
+        print("\n\nExport Warnings")
         print("-----------------------------------------------------------------------")
         
         if self.warnings:
-            print("\n--- Object Property Errors")
+            print("\n--- Export Settings and Objects")
             for warning in self.warnings:
                 utils.print_warning(warning)
                 
         if self.virtual_scene.warnings:
-            print("\n--- Animation & Geometry Errors")
+            print("\n--- Animation & Geometry")
             for warning in self.virtual_scene.warnings:
                 utils.print_warning(warning)     
     
@@ -3045,6 +3056,9 @@ class ExportScene:
         # scene specific
         cin_scene_settings = cin_scene.scene_settings or self.scene_settings.cinematic_scenes[0]
         writer.write_to_tag(cin_scene_settings, cin_scene.scene)
+        self.warnings.extend(writer.warnings)
+        for warning in writer.warnings:
+            utils.print_warning(warning)
                 
     def _export_animations(self):
         if self.virtual_scene.skeleton_node and self.virtual_scene.animations:

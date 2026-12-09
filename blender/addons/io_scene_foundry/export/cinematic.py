@@ -520,6 +520,7 @@ class QUA:
     custom_script_version = 1
     effect_data_version = 4
     def __init__(self, asset_path, scene_name: str, shots: list, actors: list[Actor], corinth: bool, blender_scene: bpy.types.Scene, is_segment = False, preserve_unexported_shots=False, *, camera_only=False):
+        self.warnings = []
         self.has_camera_data = not is_segment
         self.version = 4 if corinth else 2
         self.scene_type = "segment" if is_segment else "main"
@@ -570,12 +571,6 @@ class QUA:
                 raise ExportCancelled(f'{self.scene_name}: cinematic shots must contain frames')
             if shot.in_scope and write_cameras and len(shot.frames) != shot.frame_count:
                 raise ExportCancelled(f'{self.scene_name}: sampled camera frame count differs from the shot')
-        if write_cameras:
-            for actor in self.objects:
-                if actor.lighting == ActorLighting.TEMPLATE:
-                    for assignment in actor.ob.nwo.cinematic_lighting_templates:
-                        if not 1 <= assignment.shot <= len(self.shots):
-                            raise ExportCancelled(f'{actor.name}: lighting template refers to missing shot {assignment.shot}')
         scene_path = Path(utils.get_tags_path(), self.tag_path.with_suffix('.cinematic_scene'))
         camera_path = scene_path.with_suffix('.cinematic_scene_data') if self.corinth else scene_path
         if self.preserve_unexported_shots and not (scene_path.is_file() and camera_path.is_file()):
@@ -1005,7 +1000,8 @@ class QUA:
                     profiles = {}
                     for ordinal, assignment in enumerate(assignments):
                         if not 1 <= assignment.shot <= len(self.shots):
-                            raise ExportCancelled(f'{actor.name}: lighting refers to missing shot {assignment.shot}')
+                            self.warnings.append(f'{actor.name}: skipped lighting for missing shot {assignment.shot}')
+                            continue
                         if not assignment.source_data:
                             continue
                         path = Path(self.tag_path.parent, 'lights',
@@ -1039,7 +1035,8 @@ class QUA:
                     for assignment in actor_nwo.cinematic_lighting_templates:
                         shot_index = assignment.shot - 1
                         if not 0 <= shot_index < len(self.shots):
-                            raise ExportCancelled(f"{actor.name}: lighting template refers to missing shot {assignment.shot}")
+                            self.warnings.append(f'{actor.name}: skipped lighting template for missing shot {assignment.shot}')
+                            continue
                         ordinal = ordinals.get(shot_index, 0) + 1
                         ordinals[shot_index] = ordinal
                         add_lighting(shot_index, assignment.persist, assignment.lighting,

@@ -734,6 +734,7 @@ class NWO_ExportScene(Operator, ExportHelper):
         scenario = scene_nwo.asset_type == "scenario"
         render = utils.poll_ui(("model", "sky"))
         model = scene_nwo.asset_type == "model"
+        precise_meshes = not halo1 and scene_nwo.asset_type in {'model', 'multi_model'}
         animation = scene_nwo.asset_type == "animation"
         if scene_nwo.asset_type in {'model', 'sky'} and game in {'reach', 'halo4', 'halo2a'}:
             col.prop(scene_nwo_export, "generate_imposter")
@@ -820,10 +821,13 @@ class NWO_ExportScene(Operator, ExportHelper):
             if game in {'halo3', 'halo3odst'}:
                 col.prop(scene_nwo_export, "create_debug_zone_set")
                 col.prop(scene_nwo_export, "allow_proxy_decals")
-        elif legacy and (model or animation):
+        elif legacy and (model or animation or precise_meshes):
             box = layout.box()
             box.label(text="Import Flags")
-            box.prop(scene_nwo_export, "disable_automatic_suspension_computation")
+            if model or animation:
+                box.prop(scene_nwo_export, "disable_automatic_suspension_computation")
+            if precise_meshes:
+                box.prop(scene_nwo_export, "auto_precise")
         elif not legacy:
             box = layout.box()
             box.label(text="Import Flags")
@@ -851,8 +855,8 @@ class NWO_ExportScene(Operator, ExportHelper):
                 col.prop(scene_nwo_export, "disable_automatic_suspension_computation")
                 if h4:
                     col.prop(scene_nwo_export, "debug_composites")
-                if model:
-                    col.prop(scene_nwo_export, "auto_precise")
+            if precise_meshes:
+                col.prop(scene_nwo_export, "auto_precise")
             col.prop(scene_nwo_export, "import_force", text="Force full export")
             if h4:
                 if scenario or prefab:

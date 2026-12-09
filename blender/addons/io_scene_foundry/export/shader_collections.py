@@ -18,6 +18,9 @@ FOUNDRY_HEADING = "; Foundry shader collections (generated from full shader path
 MAX_PREFIX_LENGTH = 32
 HALO1_MATERIAL_LENGTH = 31
 HALO1_BSP_FLAGS = '%#!@*$^-&'
+_HALO1_BSP_SPECIAL_MATERIALS = frozenset({
+    '+sky', '+seamsealer', '+portal', '+exactportal', '+weatherpoly', '+sound', '+unused',
+})
 
 
 def halo1_shader_lookup(material_name, *, model=False):
@@ -31,6 +34,12 @@ def halo1_shader_lookup(material_name, *, model=False):
     if not model:
         name = name.rstrip(HALO1_BSP_FLAGS)
     return name.rstrip('0123456789').rstrip()
+
+
+def is_halo1_bsp_special_material(material_name):
+    # Tool also accepts the exact-portal dot on built-in BSP materials.
+    name = material_name[:HALO1_MATERIAL_LENGTH].rstrip(HALO1_BSP_FLAGS + '.')
+    return halo1_shader_lookup(name) in _HALO1_BSP_SPECIAL_MATERIALS
 
 
 def halo1_export_shader_name(name, identity=None):
