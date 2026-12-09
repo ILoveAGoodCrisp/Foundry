@@ -142,15 +142,22 @@ def _stored_enum(owner, name, items, default=0):
             return next((item[0] for item in items if item[-1] == value), '')
     return getattr(owner, name, '')
 
-def validate_legacy_animation(owner, game, name):
-    """Reject incompatible saved settings before any intermediate is written."""
-    from .animation_events import FRAME_EVENT_ITEMS
+def unsupported_legacy_clip(owner, game, name):
     if getattr(owner, 'external', False):
-        raise ValueError(f'{name}: import the external GR2 as action tracks before exporting to this game')
+        return f'{name}: import the external GR2 as action tracks before exporting to this game'
     if hasattr(owner, 'animation_type'):
         kind = _stored_enum(owner, 'animation_type', ANIMATION_TYPE_ITEMS)
         if kind not in {item[0] for item in animation_type_items(game)}:
-            raise ValueError(f'{name}: animation type is not supported by {game}')
+            return f'{name}: animation type {kind!r} is not supported by {game}'
+    return None
+
+def validate_legacy_animation(owner, game, name):
+    """Reject incompatible saved settings before any intermediate is written."""
+    from .animation_events import FRAME_EVENT_ITEMS
+    if reason := unsupported_legacy_clip(owner, game, name):
+        raise ValueError(reason)
+    if hasattr(owner, 'animation_type'):
+        kind = _stored_enum(owner, 'animation_type', ANIMATION_TYPE_ITEMS)
         if game == 'halo1':
             if kind == 'base' and owner.get('animation_movement_data', 0) == 4:
                 raise ValueError(f'{name}: Halo 1 does not support Full movement')
