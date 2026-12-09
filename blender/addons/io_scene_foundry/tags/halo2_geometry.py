@@ -96,12 +96,12 @@ class RenderSourceWinding:
 _COVERAGE_TOLERANCE = 2e-5
 
 
-def _area_tolerance(polygon, area):
+def _area_tolerance(polygon, area, distance):
     perimeter = sum(dist(a, b) for a, b in zip(polygon, polygon[1:] + polygon[:1]))
-    return min(area * .001, _COVERAGE_TOLERANCE * perimeter)
+    return min(area * .001, distance * perimeter)
 
 
-def _surface_coverage(points, plane, candidates):
+def _surface_coverage(points, plane, candidates, *, tolerance=_COVERAGE_TOLERANCE):
     """Return real render matches and the collision area they do not cover.
 
     A leaf reference identifies candidate surfaces, not complete coverage.
@@ -138,8 +138,8 @@ def _surface_coverage(points, plane, candidates):
         overlaps = [_subtract(part, clip)[1] for part in parts]
         overlap = sum(_area(piece) for piece in overlaps)
         limit = min(area, _area(clip))
-        tolerance = sum(_area_tolerance(piece, limit) for piece in overlaps if piece)
-        if overlap > max(1e-20, tolerance):
+        contact = sum(_area_tolerance(piece, limit, tolerance) for piece in overlaps if piece)
+        if overlap > max(1e-20, contact):
             matches.append(identity)
             cutters.append(clip)
     if not matches:
@@ -148,7 +148,7 @@ def _surface_coverage(points, plane, candidates):
     remaining = parts
     for clip in cutters:
         remaining = [piece for part in remaining for piece in _subtract(part, clip)[0]]
-    if sum(_area(piece) for piece in remaining) <= _area_tolerance(polygon, area):
+    if sum(_area(piece) for piece in remaining) <= _area_tolerance(polygon, area, tolerance):
         return tuple(matches), []
 
     def unproject(piece):
@@ -162,7 +162,7 @@ def _surface_coverage(points, plane, candidates):
         return result
 
     return tuple(matches), [unproject(piece) for piece in remaining
-                            if _area(piece) > _area_tolerance(piece, area)]
+                            if _area(piece) > _area_tolerance(piece, area, tolerance)]
 
 
 def _retain_collision_remainders(record, mappings, meshes):
@@ -299,10 +299,10 @@ def surface_mappings(doc, owner, collision, meshes, sections, *, leaves_name='le
                 continue  # Explicitly not attached to a collision splitter.
             if not 0 <= node_index < len(nodes):
                 raise ValueError('Halo 2 surface reference BSP3D node is out of range')
-            raw = nodes[node_index].raw_bytes
+            raw = bytes(nodes[node_index].raw_bytes)
             if len(raw) != 8:
                 raise ValueError('Unsupported Halo 2 packed BSP3D node')
-            plane_index = int.from_bytes(raw[:2], 'little') & 0x7fff
+            plane_index = int.from_bytes(raw[0:2], 'little') & 0x7fff
             if plane_index >= len(planes):
                 raise ValueError('Halo 2 BSP3D plane is out of range')
             offset = int(doc.value(ref, 'strip index')) & 0xffff
@@ -333,7 +333,7 @@ def surface_mappings(doc, owner, collision, meshes, sections, *, leaves_name='le
     return _retain_collision_remainders(record, mappings, meshes)
 
 
-def instance_placements(doc, instances):
+def instance_placements(doc, instances, meshes=None):
     """Pair native render instances with their authoritative H2 tag records."""
     clusters = doc.block(doc.tag.root(), 'clusters')
     cluster_sources = set()
@@ -347,9 +347,43 @@ def instance_placements(doc, instances):
     native = [item for item in instances if item['mesh_type'] == 'render'
               and item['object_index'] >= 0 and item['object_index'] not in cluster_sources]
     placements = list(doc.block(doc.tag.root(), 'instanced geometry instances'))
-    if len(native) != len(placements):
-        raise ValueError('Halo 2 native instance placements do not match tag placements')
     definitions = doc.block(doc.tag.root(), 'instanced geometries definitions')
+    if len(native) != len(placements):
+        if meshes is None:
+            raise ValueError('Halo 2 native instance placements do not match tag placements')
+        # The native decoder omits definitions with no render triangles.
+        # Restore those placements from the tag so invisible blockers survive.
+        collision_sources = {}
+        complete = []
+        for row in placements:
+            definition = int(doc.value(row, 'instance definition'))
+            if not 0 <= definition < len(definitions):
+                raise ValueError('Halo 2 instance definition is out of range')
+            render = definitions[definition].field('render info').as_struct()
+            section = render.field('section info').as_struct()
+            if int(doc.value(section, 'total triangle count')):
+                continue
+            collision_sources[definition] = None
+        if len(native) != sum(int(doc.value(row, 'instance definition')) not in collision_sources
+                              for row in placements):
+            raise ValueError('Halo 2 native instance placements do not match tag placements')
+        decoded = iter(native)
+        for row in placements:
+            definition = int(doc.value(row, 'instance definition'))
+            if definition not in collision_sources:
+                complete.append(next(decoded))
+                continue
+            index = collision_sources[definition]
+            if index is None:
+                index = len(meshes)
+                collision_sources[definition] = index
+                meshes.append(None)
+            complete.append(dict(object_index=index, name=str(doc.value(row, 'name')),
+                                 rotation=(0, 0, 0, 1), translation=(0, 0, 0), scale=1,
+                                 mesh_type='render', reference=''))
+        excluded = {id(item) for item in native}
+        instances[:] = [item for item in instances if id(item) not in excluded] + complete
+        native = complete
     sources = {}
     for item, row in zip(native, placements, strict=True):
         definition = int(doc.value(row, 'instance definition'))
@@ -382,11 +416,19 @@ def bsp_mappings(doc, meshes, instances):
         sections[index] = data[0].field('section').as_struct()
         source_ids[index] = source
     groups = []
+
+    def geometry(owner, collision, render, sections, *, leaves_name='leaves'):
+        if render:
+            return surface_mappings(doc, owner, collision, render, sections, leaves_name=leaves_name)
+        # A collision-only definition has no render triangles to associate.
+        record = doc._collision_bsp(collision, large=False, label='Halo 2 collision')
+        return record, [StructureBspSurfaceMapping(surface.index, (), ()) for surface in record.surfaces]
+
     collisions = doc.block(root, 'collision bsp')
     if len(collisions) > 1:
         raise ValueError('Halo 2 BSP contains multiple structure collision trees')
     if len(collisions):
-        record, mappings = surface_mappings(doc, root, collisions[0], cluster_meshes, sections)
+        record, mappings = geometry(root, collisions[0], cluster_meshes, sections)
         groups.append((record, mappings, source_ids, True))
     definitions = doc.block(root, 'instanced geometries definitions')
     seen = set()
@@ -399,12 +441,17 @@ def bsp_mappings(doc, meshes, instances):
         if not 0 <= definition_index < len(definitions):
             raise ValueError('Halo 2 instance definition is out of range')
         definition = definitions[definition_index]
+        collision = definition.field('collision info').as_struct()
+        if meshes[source] is None:
+            record, mappings = geometry(definition, collision, {}, {})
+            groups.append((record, mappings, {0: source}, False))
+            continue
         info = definition.field('render info').as_struct()
         data = doc.block(info, 'render data')
         if not len(data):
             raise ValueError('Halo 2 instance has no editable render data')
-        record, mappings = surface_mappings(
-            doc, definition, definition.field('collision info').as_struct(),
+        record, mappings = geometry(
+            definition, collision,
             {0: meshes[source]}, {0: data[0].field('section').as_struct()}, leaves_name='render leaves')
         groups.append((record, mappings, {0: source}, False))
     return groups

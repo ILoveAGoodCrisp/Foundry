@@ -1,5 +1,6 @@
 """Export classic model/environment shaders using the H1 importer's layout."""
 from blam_tags import RealRgbColor
+from mathutils import Color
 
 from .. import utils
 from .connected_material import AnimatedParameterType
@@ -61,7 +62,13 @@ def write_shader(shader):
         shader.group_node = mapping.get('mapping_root') or mapping.get('bsdf')
         if kind == 'shader_model':
             maps = child(root, 'maps')
-            bitmap(maps, 'base map', mapping.get('diffuse'))
+            diffuse = mapping.get('diffuse')
+            tint = mapping.get('albedo_tint')
+            if diffuse is None and tint is not None:
+                from ..tools.export_bitmaps import export_solid_albedo
+                shader.set_reference(maps, 'base map', export_solid_albedo(tint, shader.bitmap_import_batch))
+            else:
+                bitmap(maps, 'base map', diffuse)
             u, v = tiling(mapping.get('diffuse'))
             set_value(maps, 'map u scale', u)
             set_value(maps, 'map v scale', v)
@@ -72,7 +79,9 @@ def write_shader(shader):
             diffuse = child(root, 'diffuse')
             bitmap(diffuse, 'base map', mapping.get('diffuse'))
             tint = mapping.get('albedo_tint')
-            set_value(diffuse, 'material color', RealRgbColor(*(tint[:3] if tint is not None else (1., 1., 1.))))
+            # H1 uses this value in the same encoded color space as its base maps.
+            encoded = Color(tint[:3]).from_scene_linear_to_srgb() if tint is not None else (1., 1., 1.)
+            set_value(diffuse, 'material color', RealRgbColor(*encoded))
             bump = child(root, 'bump')
             bitmap(bump, 'bump map', mapping.get('normal'))
             set_value(bump, 'bump map scale', tiling(mapping.get('normal'))[0])
@@ -215,6 +224,10 @@ def write_shader(shader):
         copy_menu(properties, 'shader environment type', 'Blend Type')
         diffuse = child(root, 'diffuse')
         image(diffuse, 'base map')
+        socket = group.inputs['Base Map']
+        if not socket.is_linked:
+            encoded = Color(socket.default_value[:3]).from_scene_linear_to_srgb()
+            set_value(diffuse, 'material color', RealRgbColor(*encoded))
         copy_menu(diffuse, 'detail map function')
         copy_menu(diffuse, 'micro detail map function')
         for name in ('primary detail map', 'secondary detail map', 'micro detail map'):

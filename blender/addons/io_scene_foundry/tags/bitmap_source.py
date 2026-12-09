@@ -5,25 +5,33 @@ import zlib
 import numpy as np
 
 SOURCE_DESCRIPTION = b'Foundry: recovered classic bitmap source pixels\x00'
+DATA_SOURCE_DESCRIPTION = b'Foundry: recovered classic Non-Color source pixels\x00'
+COMPILED_DESCRIPTION = b'Foundry: compiled bitmap pixels\x00'
+COMPILED_SRGB_DESCRIPTION = b'Foundry: compiled bitmap pixels converted to sRGB\x00'
 
 
-def tiff_has_source_pixels(path) -> bool:
-    """Recognize our source exports even after restarting Blender."""
+def tiff_description(path) -> bytes:
+    """Read the short ImageDescription used by Foundry's TIFF writer."""
     try:
         with open(path, 'rb') as stream:
             header = stream.read(8)
             if len(header) != 8 or header[:4] != b'II*\x00':
-                return False
+                return b''
             stream.seek(struct.unpack_from('<I', header, 4)[0])
             count = struct.unpack('<H', stream.read(2))[0]
             for _ in range(count):
                 tag, kind, length, offset = struct.unpack('<HHII', stream.read(12))
-                if tag == 270 and kind == 2 and length == len(SOURCE_DESCRIPTION):
+                if tag == 270 and kind == 2 and 4 < length <= 256:
                     stream.seek(offset)
-                    return stream.read(length) == SOURCE_DESCRIPTION
+                    return stream.read(length)
     except (OSError, struct.error):
         pass
-    return False
+    return b''
+
+
+def tiff_has_source_pixels(path) -> bool:
+    """Recognize recovered color plates across Blender sessions."""
+    return tiff_description(path) in {SOURCE_DESCRIPTION, DATA_SOURCE_DESCRIPTION}
 
 
 def decode_color_plate(width: int, height: int, data: bytes) -> tuple[int, int, bytes]:

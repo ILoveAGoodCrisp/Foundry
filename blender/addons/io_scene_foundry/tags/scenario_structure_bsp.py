@@ -200,7 +200,7 @@ class ScenarioStructureBspTag(ScenarioStructureBspMetadataTag):
         if self.game == 'halo2':
             records = self.instances()
             halo2_instances = {id(native): records[index] for index, (native, _) in
-                               enumerate(halo2_instance_placements(self, instances))}
+                               enumerate(halo2_instance_placements(self, instances, mesh_records))}
             halo2_mappings, halo2_collision, structure_collision = self._halo2_surface_data(
                 mesh_records, instances, materials)
         instance_sources = {instance['object_index'] for instance in instances if id(instance) in halo2_instances}
@@ -208,6 +208,8 @@ class ScenarioStructureBspTag(ScenarioStructureBspMetadataTag):
         source_objects: dict[int, list[bpy.types.Object]] = {}
         for index, record in enumerate(mesh_records):
             if record is None or not record.parts or not record.positions:
+                if index in halo2_collision:
+                    source_objects[index] = [halo2_collision[index]]
                 continue
             if self.game == 'halo2' and index in native_collision_indices:
                 continue  # Rebuilt from unmapped collision surfaces below.
@@ -772,6 +774,7 @@ class ScenarioStructureBspTag(ScenarioStructureBspMetadataTag):
                     meshes = {ob.data for ob in classic_objects if ob.type == 'MESH'}
                     units_per_world = import_transform.distance(1)
                     for mesh in meshes:
+                        mesh['foundry_halo2_bsp_import'] = True
                         weld_classic_vertices(mesh)
                         recover_folded_patch_boundaries(mesh, 0.025 * import_transform.scale_factor())
                         repair_collision_triangulation(mesh, 0.025 * import_transform.scale_factor())

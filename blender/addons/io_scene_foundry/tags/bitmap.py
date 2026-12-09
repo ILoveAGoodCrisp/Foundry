@@ -10,11 +10,14 @@ from pathlib import Path
 import numpy as np
 
 from ..constants import NormalType
-from ..bitmap_color_space import DATA, LINEAR_REC709, SRGB, SRGB_IDS, set_bitmap_color_space
-from ..bitmap_usage import CLASSIC_GAMES, bitmap_usage_names, infer_bitmap_usage, resolve_bitmap_usage
+from ..bitmap_color_space import (DATA, DATA_TIFF_DESCRIPTION, LINEAR_REC709, SRGB, SRGB_IDS,
+                                 bitmap_color_space_id, linear_rec709_to_srgb, set_bitmap_color_space)
+from ..bitmap_usage import (CLASSIC_GAMES, H1_BASE_ALPHA, H1_CUTOUT_BUMP, H1_MULTIPURPOSE,
+                            bitmap_usage_names, infer_bitmap_usage, resolve_bitmap_usage)
 from .backend import TagDocument
 from .blender import BlenderTag
-from .bitmap_source import decode_color_plate, color_plate_frames, tiff_has_source_pixels, SOURCE_DESCRIPTION
+from .bitmap_source import (COMPILED_DESCRIPTION, COMPILED_SRGB_DESCRIPTION, DATA_SOURCE_DESCRIPTION, SOURCE_DESCRIPTION,
+                            color_plate_frames, decode_color_plate, tiff_description, tiff_has_source_pixels)
 from .. import utils
 import bpy
 
@@ -46,6 +49,7 @@ class BitmapInfo:
         self.image: bpy.types.Image = None
         self.image_path = ""
         self.curve = 0
+        self.color_space = None
         self.for_normal = True
         self.cubemap = False
         self.sequence_length = 1
@@ -119,6 +123,8 @@ def _bitmap_color_space_conversion_enabled() -> bool:
 def apply_bitmap_info_color_space(image: bpy.types.Image, info: BitmapInfo):
     if info.for_normal:
         set_bitmap_color_space(image, DATA)
+    elif info.color_space is not None:
+        set_bitmap_color_space(image, info.color_space)
     elif info.curve == 3:
         set_bitmap_color_space(image, LINEAR_REC709)
     elif info.curve in {0, 1, 2} and not _bitmap_color_space_conversion_enabled():
@@ -145,7 +151,7 @@ def matching_sequence_bitmap(image):
     if relative.suffix.lower() != '.bitmap' or relative.is_absolute() or '..' in relative.parts:
         return None
     frames_path = Path(bpy.path.abspath(image.filepath))
-    if frames_path.is_relative_to(utils.get_data_path()) or not Path(utils.get_tags_path(), relative).is_file():
+    if not Path(utils.get_tags_path(), relative).is_file():
         return None
     try:
         frames = _bitmap_sequence_paths(frames_path)
@@ -154,9 +160,17 @@ def matching_sequence_bitmap(image):
         with BitmapTag(path=relative, tag_must_exist=True) as bitmap:
             if len(bitmap.block_bitmaps) != len(frames):
                 return None
+            converted_preview = (bitmap.game not in {'halo1', 'halo2'}
+                                 and bitmap_color_space_id(image) in SRGB_IDS
+                                 and bitmap.get_gamma_name() == 'xrgb')
             for index, frame in enumerate(frames):
                 source = bitmap._uncompressed_rgba_tiff(frame.read_bytes())
-                if source != bitmap._uncompressed_rgba_tiff(bitmap.tag.bitmap_tiff(index)):
+                width, height, pixels = bitmap._uncompressed_rgba_tiff(bitmap.tag.bitmap_tiff(index))
+                if source == (width, height, pixels):
+                    continue
+                # Foundry may have converted the extracted TIFF for display.
+                if not converted_preview or source != (
+                        width, height, bitmap._convert_xrgb_rgba_to_srgb(pixels, bitmap.get_gamma_value())):
                     return None
     except (OSError, ValueError, RuntimeError, IndexError):
         # Edited or externally encoded frames can use the usual export path.
@@ -210,6 +224,11 @@ def bitmap_to_image(path: str | Path, always_extract_bitmaps=False, *, frame_ind
         info.curve = bitmap.curve_index()
         info.for_normal = bitmap.used_as_normal_map()
         info.shader_type = bitmap.get_shader_type()
+        source_gamma = bitmap.source_gamma()
+        # Classic tags cannot store the role of an arbitrary packed image.
+        if any(tiff_description(source) in {DATA_TIFF_DESCRIPTION, DATA_SOURCE_DESCRIPTION}
+               for source in (system_tiff_path, alt_system_tiff_path) if source.is_file()):
+            info.color_space = DATA
         if len(bitmap.block_bitmaps):
             first_bitmap = bitmap.block_bitmaps[frame_index or 0]
             array_shape = tuple(int(bitmap.required_field(first_bitmap, key).value)
@@ -247,6 +266,9 @@ def bitmap_to_image(path: str | Path, always_extract_bitmaps=False, *, frame_ind
                 or (frame_index is not None and len(bitmap.block_bitmaps) > 1)):
             info.image_path = bitmap.save_to_tiff(info.for_normal)
             extracted = True
+        elif (alt_system_tiff_path.is_file() and
+              tiff_description(system_tiff_path) in {COMPILED_DESCRIPTION, COMPILED_SRGB_DESCRIPTION}):
+            info.image_path = str(alt_system_tiff_path)
         elif system_tiff_path.exists():
             info.image_path = str(system_tiff_path)
         elif alt_system_tiff_path.exists():
@@ -292,6 +314,20 @@ def bitmap_to_image(path: str | Path, always_extract_bitmaps=False, *, frame_ind
         # Every node has its own ImageUser and frame driver. All materials
         # must anchor that zero-based index to the same first bitmap.
         info.image_path = str(sequence_paths[0])
+
+    description = tiff_description(info.image_path)
+    if description == COMPILED_SRGB_DESCRIPTION:
+        info.color_space = SRGB
+    elif description in {DATA_TIFF_DESCRIPTION, DATA_SOURCE_DESCRIPTION}:
+        info.color_space = DATA
+    elif (not extracted and info.color_space is None and source_gamma is not None
+          and description != COMPILED_DESCRIPTION):
+        # Existing source TIFFs carry the input encoding, which Tool may have
+        # changed when it compiled the tag's bitmap curve.
+        if abs(source_gamma - 1.) < 1e-5:
+            info.color_space = LINEAR_REC709
+        elif abs(source_gamma - 2.2) < 1e-5:
+            info.color_space = SRGB
             
     image = bpy.data.images.load(filepath=info.image_path, check_existing=True)
     if extracted:
@@ -375,13 +411,21 @@ class BitmapTag(BlenderTag, TagDocument):
             field.set(type(field.value)(*point))
             self.tag_has_changes = True
         
-    def new_bitmap(self, bitmap_name, bitmap_type, color_space_id, *, preserve_size=False, bitmap_shape='auto'):
+    def new_bitmap(self, bitmap_name, bitmap_type, color_space_id, *, preserve_size=False, bitmap_shape='auto', halo1_packing=None):
         requested = bitmap_type if bitmap_type and bitmap_type != 'default' else infer_bitmap_usage(bitmap_name, self.game)
         bitmap_type = resolve_bitmap_usage(bitmap_name, bitmap_type, self.game)
         if self.game in CLASSIC_GAMES:
             if requested in {'usage:default', *self.longenum_usage.options().names}:
                 requested = infer_bitmap_usage(bitmap_name, self.game)
             self._new_classic_bitmap(bitmap_type, requested, bitmap_shape)
+            if self.game == 'halo1' and halo1_packing:
+                root = self.tag.root()
+                if halo1_packing == H1_CUTOUT_BUMP:
+                    # Tool otherwise compiles vector maps as P8, losing cutout alpha.
+                    self.required_field(root, 'flags').set_flag('disable height map compression', True)
+                    self._set_enum(root, 'encoding format', '32-bit')
+                elif halo1_packing in {H1_BASE_ALPHA, H1_MULTIPURPOSE}:
+                    self._set_enum(root, 'encoding format', 'DXT5')
             return
 
         normal_bitmap_types = (
@@ -706,21 +750,13 @@ class BitmapTag(BlenderTag, TagDocument):
     def _bitmap_color_space_conversion_enabled() -> bool:
         return _bitmap_color_space_conversion_enabled()
 
-    @staticmethod
-    def _linear_to_srgb(linear):
-        return np.where(
-            linear <= 0.0031308,
-            linear * 12.92,
-            1.055 * np.power(linear, 1.0 / 2.4) - 0.055,
-        )
-
     @classmethod
     def _convert_xrgb_rgba_to_srgb(cls, rgba: bytes, source_gamma: float) -> bytes:
         pixels = np.frombuffer(rgba, dtype=np.uint8).copy()
         pixel_rgba = pixels.reshape(-1, 4)
         rgb = pixel_rgba[:, :3].astype(np.float32) / 255.0
         linear = np.power(rgb, source_gamma)
-        srgb = cls._linear_to_srgb(linear)
+        srgb = linear_rec709_to_srgb(linear)
         pixel_rgba[:, :3] = np.clip(srgb * 255.0 + 0.5, 0, 255).astype(np.uint8)
         return pixels.tobytes()
 
@@ -732,54 +768,14 @@ class BitmapTag(BlenderTag, TagDocument):
         )
 
     @staticmethod
-    def _tiff_entry(tag: int, field_type: int, count: int, value: int):
-        if field_type == 3 and count == 1:
-            value_data = struct.pack("<H", value) + b"\x00\x00"
-        elif field_type == 4 and count == 1:
-            value_data = struct.pack("<I", value)
-        else:
-            value_data = struct.pack("<I", value)
-        return struct.pack("<HHI", tag, field_type, count) + value_data
+    def _write_rgba_tiff(path: str, width: int, height: int, rgba: bytes, *, source=False):
+        from ..tools.bitmap_tiff import write_rgba_tiff
 
-    @classmethod
-    def _write_rgba_tiff(cls, path: str, width: int, height: int, rgba: bytes, *, source=False):
-        entries = 12 if source else 11
-        ifd_offset = 8
-        ifd_size = 2 + entries * 12 + 4
-        bits_per_sample = struct.pack("<HHHH", 8, 8, 8, 8)
-        extra_samples = struct.pack("<H", 2)
-        bits_offset = ifd_offset + ifd_size
-        extra_offset = bits_offset + len(bits_per_sample)
-        description = SOURCE_DESCRIPTION if source else b''
-        description_offset = extra_offset + len(extra_samples)
-        pixel_offset = description_offset + len(description)
-
-        ifd = bytearray()
-        ifd += struct.pack("<H", entries)
-        ifd += cls._tiff_entry(256, 4, 1, width)              # ImageWidth
-        ifd += cls._tiff_entry(257, 4, 1, height)             # ImageLength
-        ifd += cls._tiff_entry(258, 3, 4, bits_offset)        # BitsPerSample
-        ifd += cls._tiff_entry(259, 3, 1, 1)                  # Compression: none
-        ifd += cls._tiff_entry(262, 3, 1, 2)                  # PhotometricInterpretation: RGB
+        description = b''
         if source:
-            ifd += cls._tiff_entry(270, 2, len(description), description_offset)
-        ifd += cls._tiff_entry(273, 4, 1, pixel_offset)       # StripOffsets
-        ifd += cls._tiff_entry(277, 3, 1, 4)                  # SamplesPerPixel
-        ifd += cls._tiff_entry(278, 4, 1, height)             # RowsPerStrip
-        ifd += cls._tiff_entry(279, 4, 1, len(rgba))          # StripByteCounts
-        ifd += cls._tiff_entry(284, 3, 1, 1)                  # PlanarConfiguration: chunky
-        ifd += cls._tiff_entry(338, 3, 1, 2)  # ExtraSamples: unassociated alpha
-        ifd += struct.pack("<I", 0)
-
-        with open(path, "wb") as handle:
-            handle.write(b"II")
-            handle.write(struct.pack("<H", 42))
-            handle.write(struct.pack("<I", ifd_offset))
-            handle.write(ifd)
-            handle.write(bits_per_sample)
-            handle.write(extra_samples)
-            handle.write(description)
-            handle.write(rgba)
+            description = (DATA_SOURCE_DESCRIPTION if tiff_description(path) in
+                           {DATA_TIFF_DESCRIPTION, DATA_SOURCE_DESCRIPTION} else SOURCE_DESCRIPTION)
+        write_rgba_tiff(path, width, height, rgba, description=description)
 
     def _raw_tiff_save_path(self, suffix: str):
         if suffix:
@@ -915,7 +911,7 @@ class BitmapTag(BlenderTag, TagDocument):
                 f"blam-tags TIFF has {len(rgba)} pixel bytes; expected {expected}")
         return width, height, rgba
 
-    def _save_cubemap_equirectangular(self, tiff: bytes, suffix: str) -> str:
+    def _save_cubemap_equirectangular(self, tiff: bytes, suffix: str, *, description=b'') -> str:
         width, height, rgba = self._uncompressed_rgba_tiff(tiff)
         if width % 4 or height % 3 or width // 4 != height // 3:
             raise BitmapExtractionError(
@@ -942,9 +938,9 @@ class BitmapTag(BlenderTag, TagDocument):
             faces, face_size * 2, face_size * 4, "bilinear")
         save_path = self._raw_cubemap_equirectangular_save_path(suffix)
         os.makedirs(os.path.dirname(save_path), exist_ok=True)
-        self._write_rgba_tiff(
-            save_path, face_size * 4, face_size * 2,
-            np.ascontiguousarray(equirectangular).tobytes())
+        from ..tools.bitmap_tiff import write_rgba_tiff
+        write_rgba_tiff(save_path, face_size * 4, face_size * 2,
+                        np.ascontiguousarray(equirectangular).tobytes(), description=description)
         return save_path
 
 
@@ -960,19 +956,17 @@ class BitmapTag(BlenderTag, TagDocument):
                 f"Native bitmap extraction failed for {self.tag_path.RelativePath}, "
                 f"frame {frame_index}: {exc}") from exc
 
-        if (self.game not in {'halo1', 'halo2'} and
-                self._should_convert_xrgb_to_srgb(convert_color_space)):
-            width, height, rgba = self._uncompressed_rgba_tiff(tiff)
+        from ..tools.bitmap_tiff import rgba_tiff_bytes
+        width, height, rgba = self._uncompressed_rgba_tiff(tiff)
+        description = COMPILED_DESCRIPTION
+        if self.game not in CLASSIC_GAMES and self._should_convert_xrgb_to_srgb(convert_color_space):
             rgba = self._convert_xrgb_rgba_to_srgb(rgba, self.get_gamma_value())
-            self._write_rgba_tiff(save_path, width, height, rgba)
-            with open(save_path, 'rb') as stream:
-                tiff = stream.read()
-        else:
-            with open(save_path, 'wb') as stream:
-                stream.write(tiff)
+            description = COMPILED_SRGB_DESCRIPTION
+        tiff = rgba_tiff_bytes(width, height, rgba, description=description)
+        Path(save_path).write_bytes(tiff)
 
         if self.is_cubemap:
-            return self._save_cubemap_equirectangular(tiff, suffix)
+            return self._save_cubemap_equirectangular(tiff, suffix, description=description)
         return save_path
 
     def _save_single(self, blue_channel_fix: bool, format: str, frame_index: int, suffix: str):
@@ -1049,6 +1043,10 @@ class BitmapTag(BlenderTag, TagDocument):
         if self.game in {'halo1', 'halo2'}:
             return 3 if self.used_as_normal_map() else 5
         return self._enum_index(self.block_bitmaps[0], 'curve')
+
+    def source_gamma(self):
+        if self.block_usage_override is not None and len(self.block_usage_override):
+            return self.required_field(self.block_usage_override[0], 'source gamma').value
     
     def used_as_normal_map(self):
         if self.game in {'halo1', 'halo2'}:

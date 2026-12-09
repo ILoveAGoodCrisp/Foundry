@@ -377,16 +377,19 @@ def retriangulate_render_slivers(mesh, tolerance, *, collision_only=False,
                           tuple(a.data[f.index].value for a in attributes)) for f in bm.faces}
         uv_layers = list(bm.loops.layers.uv.values())
         color_layers = [*bm.loops.layers.color.values(), *bm.loops.layers.float_color.values()]
-        excluded = {f for f in bm.faces for prop in mesh.nwo.face_props
-                    if (prop.type == 'face_mode' and prop.face_mode not in
-                        ({'normal', 'collision_only'} if collision_only else {'normal'})
-                        or prop.type == 'face_sides' and prop.two_sided)
-                    and face_attributes.matches(mesh, prop, f.index)}
-        if collision_only:
-            helpers = {f for f in bm.faces for prop in mesh.nwo.face_props
-                       if prop.type == 'face_mode' and prop.face_mode == 'collision_only'
-                       and face_attributes.matches(mesh, prop, f.index)}
-            excluded.update(f for f in bm.faces if f not in helpers)
+        allowed_modes = {'normal', 'collision_only'} if collision_only else {'normal'}
+        excluded_indices = set()
+        helpers = set()
+        for prop in mesh.nwo.face_props:
+            if mesh.attributes.get(prop.attribute_name) is None:
+                continue
+            if (prop.type == 'face_mode' and prop.face_mode not in allowed_modes
+                    or prop.type == 'face_sides' and prop.two_sided):
+                excluded_indices.update(np.flatnonzero(face_attributes.mask(mesh, prop)))
+            elif collision_only and prop.type == 'face_mode' and prop.face_mode == 'collision_only':
+                helpers.update(np.flatnonzero(face_attributes.mask(mesh, prop)))
+        excluded = {f for f in bm.faces if f.index in excluded_indices
+                    or (collision_only and f.index not in helpers)}
 
         def altitude(points):
             a, b, c = points

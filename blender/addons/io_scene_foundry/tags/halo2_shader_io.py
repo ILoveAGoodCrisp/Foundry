@@ -125,7 +125,14 @@ def write_basic_shader(shader):
         if p is not None:
             shader.set_reference(p, 'bitmap', 'shaders/default_bitmaps/bitmaps/color_white.bitmap')
 
-    bitmap('base_map', mapping.get('diffuse'))
+    diffuse = mapping.get('diffuse')
+    tint = mapping.get('albedo_tint')
+    if diffuse is None and tint is not None and template.parent.name != 'transparent':
+        if (p := parameter('base_map', 'bitmap')) is not None:
+            from ..tools.export_bitmaps import export_solid_albedo
+            shader.set_reference(p, 'bitmap', export_solid_albedo(tint, shader.bitmap_import_batch))
+    else:
+        bitmap('base_map', diffuse)
     bitmap('bump_map', mapping.get('normal'))
     bitmap('alpha_test_map', mapping.get('alpha'))
     bitmap('lightmap_alphatest_map', mapping.get('alpha'))
@@ -137,8 +144,9 @@ def write_basic_shader(shader):
             bitmap('alpha_blend_map', blend_map)
         bitmap('specular_map', mapping.get('specular'))
         constant('alpha_blend_opacity', 'value', opacity)
-        if mapping.get('albedo_tint') is not None:
-            constant('alpha_blend_color', 'color', mapping['albedo_tint'])
+        if tint is not None:
+            # The template decodes gamma 2.2 after applying this tint.
+            constant('alpha_blend_color', 'color', [max(0., c) ** (1 / 2.2) for c in tint[:3]])
     if emission:
         if mapping.get('self_illum') is None:
             white_bitmap('self_illum_map')

@@ -1,4 +1,4 @@
-"""Keep identical adjacent Halo 2 LODs shared through Tool's native fallback.
+"""Prepare Halo 2 render JMS sections for Tool.
 
 Tool fills a missing level from the next supplied higher-numbered level (or
 the highest supplied level). Thus only the last level of each identical run
@@ -14,6 +14,8 @@ from .jms_format import JMS
 
 
 MAX_SECTIONS = 255
+MATERIAL_OPTIONS = re.compile(r'\s+(?:lm|lp|hl|ds):\S+', re.I)
+MATERIAL_SYMBOLS = '%#?!@*$^-&=.;)><|~({]}[ \t'
 
 
 def _signature(asset, triangles):
@@ -47,6 +49,27 @@ def _sections(outputs):
     return sections
 
 
+def _mixed_precision(sections):
+    for section, parts in sections.items():
+        has_precise = False
+        standard = []
+        for asset, triangles in parts:
+            for index in sorted({face.material for face in triangles if face.material >= 0}):
+                material = asset.materials[index]
+                options = MATERIAL_OPTIONS.search(material.name)
+                end = options.start() if options else len(material.name)
+                name = material.name[:end].rstrip()
+                flags = name[len(name.rstrip(MATERIAL_SYMBOLS)):]
+                if ')' in flags:
+                    has_precise = True
+                else:
+                    # Keep the writer's flag order, with any options still at the end.
+                    insert = len(name.rstrip('<|~{}[] \t'))
+                    standard.append((material, insert))
+        if has_precise and standard:
+            yield section, standard
+
+
 def _check_count(count, *, from_disk=False):
     if count > MAX_SECTIONS:
         advice = ('Re-export all render geometry to refresh shared detail levels, or reduce '
@@ -57,14 +80,28 @@ def _check_count(count, *, from_disk=False):
             'before exporting. Identical adjacent detail levels are shared automatically.')
 
 
-def share_lods(outputs):
-    """Compact prepared render JMS records before any output files are written.
+def prepare_sources(outputs):
+    """Make render JMS precision consistent and compact equivalent LODs.
 
     Keep empty files (and their skeleton/markers) so a selected-permutation
     export also replaces its obsolete LOD geometry from a previous export.
-    Ambiguous groups split across files are conservatively left untouched.
     """
     sections = _sections(outputs)
+    normalized = 0
+    for _, materials in _mixed_precision(sections):
+        # A mix can crash H2 Tool when it builds the render section. Preserve
+        # the requested precision by raising the other faces to match.
+        for material, insert in materials:
+            material.name = material.name[:insert] + ')' + material.name[insert:]
+        normalized += 1
+    share_lods(outputs, sections=sections)
+    return normalized
+
+
+def share_lods(outputs, *, sections=None):
+    """Compact adjacent LODs with identical geometry and material flags."""
+    if sections is None:
+        sections = _sections(outputs)
     if any(path.parent.name == 'render' and path.suffix.lower() == '.ass' for path, _ in outputs):
         # An ASS file may contribute additional faces to these same LODs.
         # Comparing only the JMS subset would not establish equivalence.
@@ -80,6 +117,7 @@ def share_lods(outputs):
         levels.sort(key=lambda row: row[0])
         for (_, lower), (_, higher) in zip(levels, levels[1:]):
             if len(lower) != 1 or len(higher) != 1:
+                # Keep LOD assignments for sections split across files.
                 continue
             low_asset, low_faces = lower[0]
             high_asset, high_faces = higher[0]
@@ -108,4 +146,9 @@ def validate_sources(directory):
     # ASS can include model instances; its section allocation belongs to Tool.
     # Do not interpret those sources as JMS or rewrite their LOD assignments.
     outputs = [(path, JMS.from_file(path)) for path in sorted(directory.glob('*.jms'))]
-    _check_count(len(_sections(outputs)), from_disk=True)
+    sections = _sections(outputs)
+    _check_count(len(sections), from_disk=True)
+    for (region, permutation, lod), _ in _mixed_precision(sections):
+        section = ' / '.join(part for part in (region, permutation, lod.upper()) if part)
+        raise ExportCancelled(f'Halo 2 render section {section} has mixed Precise Position flags. '
+                              'Re-export its render source files before compiling tags.')

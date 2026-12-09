@@ -167,13 +167,17 @@ def report_snapshot(paths):
 
 
 def import_updated_reports(snapshot, scene, rotation, scale, **options):
+    """Import fresh diagnostics and return their paths, even if parsing fails."""
+    updated = []
     for path, previous in snapshot.items():
         current = _report_stamp(path)
         if current is not None and current != previous:
+            updated.append(path)
             try:
                 import_errors(path, scene, rotation, scale, **options)
             except Exception as error:
                 print(f'Could not import BSP diagnostics from {path}: {error}')
+    return updated
 
 
 def import_errors(path, scene, rotation, scale, *, mirror=False, bsp_source=None):

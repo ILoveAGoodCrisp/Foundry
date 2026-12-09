@@ -2,6 +2,7 @@
 import bpy
 from ..bitmap_color_space import DATA, bitmap_color_space_id, set_bitmap_color_space
 from ..rendering.material_shader_library import parameter_key
+from .bitmap_sequence_preview import EXPORT_SOURCE
 from .material_vectors import _time
 
 
@@ -53,12 +54,14 @@ def populate(reader, surface, parameters):
                 # Source sample2D/sample2DGamma explicitly controls gamma; never
                 # change the image used by another material or sampling branch.
                 if source_color_space_id != DATA:
+                    original = image
                     pixels=None
                     if image.source=='GENERATED' or image.is_dirty:
                         import numpy as np
                         pixels=np.empty(len(image.pixels),dtype=np.float32);image.pixels.foreach_get(pixels)
                     image=image.copy()
                     set_bitmap_color_space(image, DATA)
+                    image[EXPORT_SOURCE] = original
                     if pixels is not None:image.pixels.foreach_set(pixels)
                 images[name]=(image,wrap,sequence,source_color_space,source_color_space_id)
             else:images[name]=None
@@ -121,6 +124,14 @@ def textures(surface):
         if node.get('foundry_preview_only'):continue
         name=node.get('foundry_material_parameter')
         if name and not node.get('foundry_source_alpha') and name not in found and (is_camera(node) or (node.image is not None and not node.image.get('foundry_source_placeholder'))):
+            image = node.image
+            space = node.get('foundry_source_color_space_id')
+            if (image is not None and image.get('foundry_source_bitmap_path') and space and space != DATA
+                    and bitmap_color_space_id(image) == DATA and not image.get(EXPORT_SOURCE)):
+                # Recover the export link for previews saved before it was recorded.
+                authored = image.copy()
+                set_bitmap_color_space(authored, space)
+                image[EXPORT_SOURCE] = authored
             found[name]=node
     return found
 

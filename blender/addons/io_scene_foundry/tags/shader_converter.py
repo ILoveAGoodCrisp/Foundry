@@ -7,14 +7,14 @@ import json
 from pathlib import Path
 import subprocess
 import time
-from mathutils import Vector
+from mathutils import Color, Vector
 
 from .connected_material import Function, AnimatedParameterType, FunctionEditorColorGraphType, FunctionEditorMasterType, RotateNodeInputs, TilingNodeInputs, function_attributes, game_functions
 
 from .render_method_option import OptionParameter
 
 from ..constants import FORCED_SHADER_PERMUTATION, NormalType
-from ..bitmap_color_space import DATA, bitmap_color_space_id, set_bitmap_color_space
+from ..bitmap_color_space import DATA, bitmap_as_data, bitmap_color_space_id, set_bitmap_color_space
 from .backend import TagDocument, TagReference
 from .blender import BlenderTag
 from .field_view import NativeTagStruct
@@ -52,8 +52,9 @@ def _linked_render_function(socket):
 
 
 def _converted_uv_transform(texture):
+    from .bitmap_sequence_preview import authored_vector
     from ..tools.material_bitmap_mapping import _uv_transform
-    vector = texture.inputs['Vector']
+    vector = authored_vector(texture)
     if not vector.is_linked:
         return None
     direct = vector.links[0].from_node
@@ -1525,27 +1526,33 @@ class ShaderTag(BlenderTag, TagDocument):
         image = bitmap_export_image(image)
         if sequence := matching_sequence_bitmap(image):
             return sequence
-        if bitmap_needs_rebuild(image):
-            bitmap = export_bitmap(image, import_batch=getattr(self, 'bitmap_import_batch', None))
-            if bitmap and Path(self.tags_dir, bitmap).exists():
-                return bitmap
-            return
-        nwo = image.nwo
-        if nwo.filepath:
-            bitmap = str(Path(nwo.filepath).with_suffix(".bitmap"))
-            if Path(self.tags_dir, bitmap).exists():
-                return bitmap
-            
-        if image.filepath and Path(image.filepath_from_user()).exists() and Path(image.filepath_from_user()).is_relative_to(Path(self.data_dir)):
-            bitmap = str(Path(image.filepath_from_user()).relative_to(Path(self.data_dir)).with_suffix(".bitmap"))
-            if Path(self.tags_dir, bitmap).exists():
-                return bitmap
+        bitmap_cache = getattr(self, 'bitmap_cache', None)
+        if bitmap_cache is not None and image in bitmap_cache:
+            return bitmap_cache[image]
+
+        update_bitmaps = getattr(self, 'update_bitmaps', None)
+        existing_bitmap = None
+        if update_bitmaps is not None or not bitmap_needs_rebuild(image):
+            if image.nwo.filepath:
+                candidate = Path(image.nwo.filepath).with_suffix('.bitmap')
+                if Path(self.tags_dir, candidate).is_file():
+                    existing_bitmap = str(candidate)
+            if existing_bitmap is None and image.filepath:
+                source = Path(image.filepath_from_user())
+                if source.is_relative_to(self.data_dir) and source.is_file():
+                    candidate = source.relative_to(self.data_dir).with_suffix('.bitmap')
+                    if Path(self.tags_dir, candidate).is_file():
+                        existing_bitmap = str(candidate)
+
+        if existing_bitmap and (not update_bitmaps or not image.nwo.export):
+            return existing_bitmap
 
         bitmap = export_bitmap(image, import_batch=getattr(self, 'bitmap_import_batch', None))
-        if not bitmap:
-            return
-        if Path(self.tags_dir, bitmap).exists():
+        if bitmap and Path(self.tags_dir, bitmap).is_file():
+            if bitmap_cache is not None:
+                bitmap_cache[image] = bitmap
             return bitmap
+        return existing_bitmap
     
     def _function_parameters_from_node(self, source, parameter_type):
         mapping = {}
@@ -1569,7 +1576,8 @@ class ShaderTag(BlenderTag, TagDocument):
                         return mapping
                     # Parallax offsets are evaluated by the engine. Following the shared
                     # preview group can pick up a sibling detail or height map's scale.
-                    vector = source.inputs.get('Vector')
+                    from .bitmap_sequence_preview import authored_vector
+                    vector = authored_vector(source) if source.inputs.get('Vector') else None
                     if vector and vector.is_linked and vector.links[0].from_node.get('h3_parallax_vector'):
                         return mapping
                     scale_node, is_texture_tiling = utils.find_mapping_node(source, self.group_node)
@@ -1998,7 +2006,7 @@ class ShaderTag(BlenderTag, TagDocument):
             image_node.image = result.image
             self._setup_sequence_driver(tree, image_node, result.sequence_length)
             if non_color:
-                set_bitmap_color_space(image_node.image, DATA)
+                image_node.image = bitmap_as_data(image_node.image)
             socket_name = socket_name or name.title()
             tree.links.new(image_node.outputs['Color'], group.inputs[socket_name])
             alpha_input = group.inputs.get(socket_name + ' Alpha')
@@ -2208,7 +2216,11 @@ class ShaderTag(BlenderTag, TagDocument):
                               flags.get_flag('use alternate bump attenuation'))
             copy_menu(properties, 'shader environment type', 'Blend Type')
             diffuse = child(root, 'diffuse')
-            bitmap(diffuse, 'base map')
+            base = bitmap(diffuse, 'base map')
+            if base is None:
+                tint = self.value(diffuse, 'material color')
+                rgb = Color((tint.red, tint.green, tint.blue)).from_srgb_to_scene_linear()
+                group.inputs['Base Map'].default_value = (*rgb, 1.)
             copy_menu(diffuse, 'detail map function')
             copy_menu(diffuse, 'micro detail map function')
             detail_nodes = {}
@@ -2551,8 +2563,8 @@ class ShaderTag(BlenderTag, TagDocument):
             if shader_type == 'decal':
                 image_node.extension = 'CLIP'
             self._setup_sequence_driver(tree, image_node, result.sequence_length)
-            if non_color and image_node.image is not None:
-                set_bitmap_color_space(image_node.image, DATA)
+            if non_color:
+                image_node.image = bitmap_as_data(image_node.image)
             return image_node
 
         base = bump = emission = detail = multipurpose = environment = None
@@ -2649,7 +2661,7 @@ class ShaderTag(BlenderTag, TagDocument):
                 # 0.5 is the neutral multiplier in this blend. Treat the map
                 # as numeric factors so sRGB decoding does not darken it.
                 base.image = base.image.copy()
-                set_bitmap_color_space(base.image, DATA)
+                base.image = bitmap_as_data(base.image)
             if base is not None and self.generated_uvs:
                 coordinates = nodes.new(type='ShaderNodeTexCoord')
                 coordinates.location = (-760, 160)
@@ -2874,6 +2886,9 @@ class ShaderTag(BlenderTag, TagDocument):
                 alpha_output = base.outputs.get('Alpha')
                 if alpha_output is not None:
                     tree.links.new(alpha_output, bsdf.inputs['Alpha'])
+        if shader_type == 'shader_environment' and base is None and material_color is not None:
+            rgb = Color(material_color[:3]).from_srgb_to_scene_linear()
+            bsdf.inputs['Base Color'].default_value = (*rgb, 1.)
         if bump is not None:
             bump.location = (-520, -180)
             normal = nodes.new(type='ShaderNodeNormalMap')
@@ -3160,7 +3175,7 @@ class ShaderTag(BlenderTag, TagDocument):
                         mask_image = result.image.copy()
                         mask_image.name = mask_name
                     image.image = mask_image
-                    set_bitmap_color_space(image.image, DATA)
+                    image.image = bitmap_as_data(image.image)
                     image.image.alpha_mode = 'CHANNEL_PACKED'
                 elif name == 'self_illum_map' and image.image.alpha_mode != 'CHANNEL_PACKED':
                     # The pass reads RGB independently. Some H2 glow maps have
@@ -3182,7 +3197,7 @@ class ShaderTag(BlenderTag, TagDocument):
                 image.location = (-400, -row * 280)
                 row += 1
                 if name in {'bump_map', 'active_camo_bump_map'}:
-                    set_bitmap_color_space(image.image, DATA)
+                    image.image = bitmap_as_data(image.image)
                 for suffix, output_name in (('', 'Color'), ('.rgb', 'Color'),
                                             ('.a', 'Alpha'), ('.alpha', 'Alpha')):
                     target = group.inputs.get(name + suffix)

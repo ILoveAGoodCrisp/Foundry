@@ -49,12 +49,27 @@ _MOVEMENT_ITEMS = [('none', 'None', 'No root movement (JMM)', 0),
     ('xyyaw', 'Horizontal & Yaw', 'Horizontal movement and yaw (JMT)', 2),
     ('xyzyaw', 'Horizontal, Vertical & Yaw', 'Movement and yaw (JMZ)', 3),
     ('full', 'Full (Vehicle Only)', 'Full movement and rotation (JMV)', 4)]
-_SPACE_ITEMS = [('object', 'Object', 'Object-space replacement (JMR). In Reach and later games, '
-                'replacement correction nodes may be set manually. In older games, '
-                'no replacement correction nodes are set', 0),
-                ('local', 'Local', 'Local-space replacement (JMRX)', 1)]
-_REACH_SPACE_ITEMS = [_SPACE_ITEMS[0],
-    ('local', 'Local', 'Automatically calculate replacement correction nodes and their rotation, translation, and scale components from the compiled animation', 1)]
+_LEGACY_SPACE_ITEMS = [
+    ('object', 'Object', 'Object-space replacement (JMR)', 0),
+    ('local', 'Local',
+     'Local-space replacement (JMRX). Active channels replace their values in the base pose. '
+     'Inactive channels follow the base animation.\n'
+     'Tool checks rotation, translation, and scale separately. When a channel is active on a bone '
+     'and inactive on all its ancestors, Tool records the immediate parent in Object-Space Parent Nodes. '
+     "The record uses the parent's object-space transform from the leading reference frame. "
+     'A channel that starts at the root needs no parent record.', 1),
+]
+_SPACE_ITEMS = [
+    ('object', 'Object', 'Object-space replacement. Use a Replacement Correction Node to request correction for a bone', 0),
+    ('local', 'Local', 'Local-space replacement. Active channels replace their values in the base pose', 1),
+]
+_REACH_SPACE_ITEMS = [
+    _SPACE_ITEMS[0],
+    ('local', 'Local',
+     "Foundry uses Tool's compiled rotation, translation, and scale channels to find where each channel "
+     'first becomes active on a branch. Each correction record names that bone and stores its '
+     "parent's leading object-space transform.", 1),
+]
 _RANGE_ITEMS = [('single', 'Single Frame', '', 0), ('range', 'Frame Range', '', 1)]
 
 def _movement_items(self, context):
@@ -62,9 +77,13 @@ def _movement_items(self, context):
 
 def _animation_space_items(self, context):
     game = utils.get_game(use_external=False)
+    if game == 'halo1':
+        return _LEGACY_SPACE_ITEMS[:1]
+    if game in capabilities.LEGACY_GAMES:
+        return _LEGACY_SPACE_ITEMS
     if game == 'reach':
         return _REACH_SPACE_ITEMS
-    return _SPACE_ITEMS[:1] if game == 'halo1' else _SPACE_ITEMS
+    return _SPACE_ITEMS
 
 def _event_range_items(self, context):
     return _RANGE_ITEMS[:1] if utils.get_game(use_external=False) == 'halo1' else _RANGE_ITEMS
@@ -577,7 +596,9 @@ class NWO_AnimationNodeData_ListItems(bpy.types.PropertyGroup):
         items=[
             ('fik_anchor_node', "Forward IK Anchor Node", "If you figure out what this does please let me know"),
             ('object_space_offset_node', "Object Space Offset Node", "Requests object-space offset data for pose overlays. Imported flags are also preserved on replacement animations"),
-            ('replacement_correction_node', "Replacement Correction Node", "Only valid for replacement animations. If you figure out what this does please let me know"),
+            ('replacement_correction_node', "Replacement Correction Node",
+             "In Reach Object mode, requests correction for this bone's active replacement channels. "
+             "Legacy JMRX derives its object-space parent records from the active channels at compile time"),
         ]
     )
 
@@ -1391,7 +1412,7 @@ class NWO_AnimationPropertiesGroup(bpy.types.PropertyGroup):
     
     animation_space: bpy.props.EnumProperty(
         name="Space",
-        description="Set whether the animation is in object or local space",
+        description="Choose how the replacement animation combines with the base pose",
         options=set(),
         items=_animation_space_items
     )
@@ -3705,7 +3726,7 @@ class NWO_ScenePropertiesGroup(PropertyGroup):
     )
     # model_overrides_expanded: bpy.props.BoolProperty(default=False, options=set())
     scenario_expanded: bpy.props.BoolProperty(default=True, options=set())
-    lighting_expanded: bpy.props.BoolProperty(default=False, options=set())
+    lighting_expanded: bpy.props.BoolProperty(default=True, options=set())
     decals_expanded: bpy.props.BoolProperty(default=False, options=set())
     decorators_expanded: bpy.props.BoolProperty(default=False, options=set())
     scenario_metadata_expanded: bpy.props.BoolProperty(default=False, options=set())

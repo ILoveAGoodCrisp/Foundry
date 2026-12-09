@@ -310,6 +310,17 @@ class AnimationGraphTag(BlenderTag, TagDocument):
             raise TypeError(f'{self.path}: animation graph entry has no animation structure')
         return int(self.value(animation, 'animation'))
 
+    def halo1_unit_labels(self) -> tuple[set[str], set[str], set[str]]:
+        """Read authored mode, weapon-class and weapon-type labels from the unit tables."""
+        modes, weapon_classes, weapon_types = set(), set(), set()
+        for unit in self.block(self.tag.root(), 'units'):
+            modes.add(str(self.value(unit, 'label')).strip())
+            for weapon in self.block(unit, 'weapons'):
+                weapon_classes.add(str(self.value(weapon, 'name')).strip())
+                for weapon_type in self.block(weapon, 'weapon types'):
+                    weapon_types.add(str(self.value(weapon_type, 'label')).strip())
+        return modes, weapon_classes, weapon_types
+
     def _halo1_animation_state_paths(self) -> dict[str, list[str]]:
         """Map Halo 1's positional animation tables to Foundry graph paths."""
         root = self.tag.root()
@@ -1478,8 +1489,10 @@ class AnimationGraphTag(BlenderTag, TagDocument):
                 supplied_name.replace(' ', ':'),
             ) if candidate.casefold() in name_indices), None)
             if index is None:
-                raise ValueError(
-                    f'{self.path}: Tool did not create animation {supplied_name!r}')
+                utils.print_warning(
+                    f'{self.path}: skipping events for {supplied_name!r} because '
+                    'the animation is missing from the compiled graph')
+                continue
             record: dict[str, object] = {
                 'slots': {},
                 'frames': [], 'sounds': [], 'effects': [], 'dialogues': [],
@@ -1561,9 +1574,10 @@ class AnimationGraphTag(BlenderTag, TagDocument):
                         reporting = self._event_key(
                             str(getattr(data, 'damage_effect_reporting_type', 'unknown')))
                         if self.game != 'halo3odst' and reporting != 'unknown':
-                            raise ValueError(
-                                f'{supplied_name}: {self.game} effect events do not store a '
-                                'damage reporting type')
+                            utils.print_warning(
+                                f'{supplied_name}: ignoring effect damage reporting type '
+                                f'{reporting!r} for {self.game}')
+                            reporting = 'unknown'
                         cast(list[tuple[tuple[object, ...], int, str, str]],
                              record['effects']).append((key, frame, marker, reporting))
                         effect_keys.add(key)
@@ -1571,6 +1585,8 @@ class AnimationGraphTag(BlenderTag, TagDocument):
                         sound_keys.add(key)
             owned.append((index, blender_animation, record))
 
+        if not owned:
+            return 0
         sound_indices = self._classic_reference_indices('sound', sound_keys)
         effect_indices = (self._classic_reference_indices('effect', effect_keys)
                           if self.game != 'halo1' else {})
@@ -1629,8 +1645,7 @@ class AnimationGraphTag(BlenderTag, TagDocument):
                 self._set_event_enum(element, 'dialogue event', dialogue)
                 self.required_field(element, 'frame').set(frame)
                 animation = self.block(self._definitions(), 'animations')[index]
-        if owned:
-            self.tag_has_changes = True
+        self.tag_has_changes = True
         return len(owned)
 
     @staticmethod

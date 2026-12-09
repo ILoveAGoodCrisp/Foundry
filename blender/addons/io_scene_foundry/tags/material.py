@@ -13,7 +13,7 @@ from .backend import TagReference
 from .field_view import NativeTagStruct
 
 from .bitmap import BitmapTag
-from ..bitmap_color_space import DATA, set_bitmap_color_space
+from ..bitmap_color_space import bitmap_as_data
 from .material_shader import MaterialShaderParameter, MaterialShaderTag, convert_argb
 from .shader_converter import BSDFParameter, ChannelType, ShaderTag
 from .. import utils
@@ -418,10 +418,9 @@ class MaterialTag(ShaderTag):
             diffuse = None
 
         if has_normal_map:
-            normal = BSDFParameter(tree, bsdf, bsdf.inputs['Normal'], 'ShaderNodeTexImage', data=self._image_from_parameter_name('normal_map', True), normal_type=self._normal_type_from_parameter_name('normal_map'), mapping=self._mapping_from_parameter_name('normal_map'))
-            if normal.data:
-                set_bitmap_color_space(normal.data, DATA)
-            else:
+            normal_image = bitmap_as_data(self._image_from_parameter_name('normal_map', True))
+            normal = BSDFParameter(tree, bsdf, bsdf.inputs['Normal'], 'ShaderNodeTexImage', data=normal_image, normal_type=self._normal_type_from_parameter_name('normal_map'), mapping=self._mapping_from_parameter_name('normal_map'))
+            if not normal.data:
                 normal = None
         
         
@@ -430,10 +429,9 @@ class MaterialTag(ShaderTag):
         elif diffuse and 'diffspec' in material_shader_name and type(diffuse.data) == bpy.types.Image:
             diffuse.special_type = 'diffspec'
         elif has_specular_map:
-            specular = BSDFParameter(tree, bsdf, bsdf.inputs['Specular IOR Level'], 'ShaderNodeTexImage', data=self._image_from_parameter_name('specular_map'), mapping=self._mapping_from_parameter_name('specular_map'))
-            if specular.data:
-                set_bitmap_color_space(specular.data, DATA)
-            else:
+            specular_image = bitmap_as_data(self._image_from_parameter_name('specular_map'))
+            specular = BSDFParameter(tree, bsdf, bsdf.inputs['Specular IOR Level'], 'ShaderNodeTexImage', data=specular_image, mapping=self._mapping_from_parameter_name('specular_map'))
+            if not specular.data:
                 specular = None
                 
         control_si = control_map_name and 'self_illum' in control_channels
