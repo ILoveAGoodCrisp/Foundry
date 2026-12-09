@@ -6,10 +6,11 @@ from textwrap import wrap
 
 import bpy
 from ... import halo1_animation_names as halo1, utils
+from ...tags.animation_graph import AnimationGraphTag
 from ...tags.animation_names import REACH_PLUS_GAMES
 from ...tags.object_blender import ObjectTag
 from .graph_descriptions import MODE_DESCRIPTIONS, STATE_DESCRIPTIONS
-from .graph_labels import MODES, MODE_MENU_GROUPS, STATES, STATE_MENU_GROUPS, group_animation_labels
+from .graph_labels import HALO1_STATES, MODES, MODE_MENU_GROUPS, STATES, STATE_MENU_GROUPS, group_animation_labels
 
 HARD_CODED_SET_OPTIONS = [("sync_actions", "sync_actions", "For ai sync actions"),]
 
@@ -116,7 +117,7 @@ HALO1_NAME_TYPES = (
 @cache
 def _built_in_mode_options(game):
     if game == 'halo1':
-        modes = halo1.UNIT_MODES
+        modes = MODES[game]
         fallback = "Built-in Halo 1 unit mode"
     else:
         modes = sorted(MODES.get(game, ("combat", "crouch")))
@@ -127,7 +128,7 @@ def _built_in_mode_options(game):
 @cache
 def _built_in_state_items(game, name_type=""):
     if game == 'halo1':
-        states = halo1.SLOT_STATES.get(name_type, ())
+        states = HALO1_STATES.get(name_type, ())
         fallback = f"Halo 1 {halo1.SLOT_LABELS.get(name_type, name_type)} state"
     else:
         states = sorted(STATES.get(game, ("idle",)))
@@ -198,6 +199,7 @@ class ExternalGraphInfo:
     weapon_classes: defaultdict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
     weapon_types: defaultdict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
     mode_items: list[tuple[str, str, str]] = field(default_factory=list)
+    graph_mode_items: list[tuple[str, str, str]] = field(default_factory=list)
     vehicle_mode_groups: list[tuple[str, str, str]] = field(default_factory=list)
     weapon_class_items: list[tuple[str, str, str]] = field(default_factory=list)
     weapon_type_items: list[tuple[str, str, str]] = field(default_factory=list)
@@ -217,7 +219,7 @@ def _build_option_items(
         entries[ANY_OPTION[0]] = (ANY_OPTION[1], ANY_OPTION[2])
 
     for identifier, label, description in hardcoded_options:
-        identifier = _clean_graph_value(identifier, "")
+        identifier = identifier.strip() if literal_labels else _clean_graph_value(identifier, "")
         if identifier:
             entries[identifier] = (label, description)
 
@@ -289,9 +291,11 @@ def _get_external_graph_info() -> ExternalGraphInfo:
 
     unregister_vehicle_mode_operators()
     # Graph suggestions are optional; naming local animations does not need a project.
-    useful_tags = utils.paths_in_dir(tags_path, USEFUL_TAG_EXTS) if tags_path and Path(tags_path).is_dir() else []
-    info = ExternalGraphInfo()
     is_halo1 = game == 'halo1'
+    extensions = (*USEFUL_TAG_EXTS, ".model_animations") if is_halo1 else USEFUL_TAG_EXTS
+    useful_tags = utils.paths_in_dir(tags_path, extensions) if tags_path and Path(tags_path).is_dir() else []
+    info = ExternalGraphInfo()
+    graph_modes = defaultdict(set)
 
     for path in useful_tags:
         try:
@@ -311,11 +315,28 @@ def _get_external_graph_info() -> ExternalGraphInfo:
                             info.weapon_classes[weapon_class].add(rel_path)
                         if weapon_type:
                             info.weapon_types[weapon_type].add(rel_path)
+                case ".model_animations":
+                    with AnimationGraphTag(path=path) as graph:
+                        rel_path = graph.tag_path.RelativePathWithExtension
+                        modes, weapon_classes, weapon_types = graph.halo1_unit_labels()
+                        for labels, suggestions in ((modes, graph_modes),
+                                                     (weapon_classes, info.weapon_classes),
+                                                     (weapon_types, info.weapon_types)):
+                            for label in labels:
+                                if label:
+                                    suggestions[label].add(rel_path)
         except Exception as ex:
             utils.print_warning(f"Could not read animation name options from {path}: {ex}")
 
+    mode_options = _built_in_mode_options(game)
+    if is_halo1:
+        info.graph_mode_items = _build_option_items(
+            mode_options, graph_modes, "Animation graphs using this mode",
+            include_any=False, literal_labels=True,
+        )[1:]
+        mode_options = info.graph_mode_items
     info.mode_items = _build_option_items(
-        _built_in_mode_options(game),
+        mode_options,
         info.vehicle_modes,
         "Vehicle/unit tags using this mode",
         include_any=not is_halo1,
@@ -325,14 +346,14 @@ def _get_external_graph_info() -> ExternalGraphInfo:
     info.weapon_class_items = _build_option_items(
         [('unarmed', 'unarmed', 'Built-in Halo 1 weapon class')] if is_halo1 else [],
         info.weapon_classes,
-        "Weapon tags using this class",
+        "Tags using this class" if is_halo1 else "Weapon tags using this class",
         include_any=not is_halo1,
         literal_labels=is_halo1,
     )
     info.weapon_type_items = _build_option_items(
         [],
         info.weapon_types,
-        "Weapon tags using this type",
+        "Tags using this type" if is_halo1 else "Weapon tags using this type",
         include_any=not is_halo1,
         literal_labels=is_halo1,
     )
@@ -892,9 +913,14 @@ def _draw_mode_options(layout, target_property, options):
         operator.description_text = description
 
 
-@cache
+def _mode_menu_options(game):
+    if game == 'halo1':
+        return _get_external_graph_info().graph_mode_items
+    return _built_in_mode_options(game)
+
+
 def _mode_menu_groups(game):
-    return group_animation_labels(_built_in_mode_options(game), MODE_MENU_GROUPS)
+    return group_animation_labels(_mode_menu_options(game), MODE_MENU_GROUPS)
 
 
 def _draw_mode_group(layout, target_property, group):
@@ -939,7 +965,7 @@ def _draw_vehicle_seat_group(layout, target_property, group):
 
 def _draw_animation_name_mode_menu(layout, target_property: str):
     game = _animation_game()
-    options = _built_in_mode_options(game)
+    options = _mode_menu_options(game)
     if game != 'halo1':
         _draw_mode_options(layout, target_property, (ANY_OPTION,))
     if len(options) <= 12:
