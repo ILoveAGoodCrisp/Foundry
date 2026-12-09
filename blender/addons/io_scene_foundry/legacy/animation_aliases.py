@@ -15,7 +15,7 @@ def alias_destination(name, graph_path):
         key = 'any:any:any:' + key
         path = graph_path(key)
     if path is None:
-        raise ValueError(f'Animation alias must identify a graph state: {name!r}')
+        raise ValueError(f'Animation rename {name!r} must identify a graph state')
     return key, path
 
 
@@ -72,14 +72,17 @@ def build_rules(names, renames, copies, graph_path, *, repair_imported_aliases=F
         fixed_dst = _imported_copy_prefix(dst) if repair_imported_aliases else dst
         imported_copies += (fixed_src, fixed_dst) != (src, dst)
         copy_entries.append((source, destination, fixed_src, fixed_dst))
-    legacy_import = bool(imported_transitions or imported_copies)
-    if legacy_import:
+    if imported_transitions or imported_copies:
         warnings.append(f'Recovered legacy import data for {imported_transitions} transition '
-                        f'aliases and {imported_copies} hierarchy copies')
+                        f'renames and {imported_copies} hierarchy copies')
 
     priorities = {}
     for name in networks.values():
-        path = graph_path(name)
+        try:
+            path = graph_path(name)
+        except ValueError as exc:
+            warnings.append(f'{exc}. Keeping the clip without a graph state')
+            continue
         if path is not None:
             slot = _compiler_slot(path)
             priority = _clip_order(path, slot, name)
@@ -90,20 +93,22 @@ def build_rules(names, renames, copies, graph_path, *, repair_imported_aliases=F
     def add(destination, source):
         original_key = animation_name_key(destination)
         if not original_key or any(c in destination for c in '=;\r\n'):
-            raise ValueError(f'Invalid animation alias: {destination!r}')
-        key, path = alias_destination(destination, graph_path)
+            warnings.append(f'Skipped invalid animation rename {destination!r} from {source!r}')
+            return
+        try:
+            key, path = alias_destination(destination, graph_path)
+        except ValueError as exc:
+            warnings.append(f'Skipped animation rename {destination!r} from {source!r}. {exc}')
+            return
         if key == animation_name_key(source):
             return
         slot = _compiler_slot(path)
         existing_state = paths.get(slot)
         previous = existing_state or networks.get(original_key) or networks.get(key)
         if previous is not None and animation_name_key(previous) != animation_name_key(source):
-            message = f'Animation alias {destination!r} from {source!r} conflicts with {previous!r}'
-            if legacy_import:
-                # Tool populates clips first and refuses to replace an occupied state.
-                warnings.append(f'{message}. Keeping {previous!r}')
-                return
-            raise ValueError(message)
+            # Tool populates clips first and refuses to replace an occupied state.
+            warnings.append(f'Skipped animation rename {destination!r} from {source!r}. Keeping {previous!r}')
+            return
         networks[original_key] = source
         networks[key] = source
         paths[slot] = source
@@ -113,13 +118,14 @@ def build_rules(names, renames, copies, graph_path, *, repair_imported_aliases=F
     for source, destination in rename_entries:
         actual = networks.get(animation_name_key(source))
         if actual is None:
-            warnings.append(f'Animation alias {destination!r}: source {source!r} is not exported')
+            warnings.append(f'Skipped animation rename {destination!r} because source {source!r} is missing from the export')
             continue
         add(destination, actual)
     for source, destination, src, dst in copy_entries:
         if len(src) != 3 or len(dst) != 3 or not all(src + dst):
-            raise ValueError('Legacy animation copies require mode, weapon class and weapon type; '
-                             f'only Reach+ has Sets: {source!r} -> {destination!r}')
+            warnings.append(f'Skipped animation copy {source!r} -> {destination!r}. '
+                            'Legacy copies require mode, weapon class and weapon type')
+            continue
         if src == dst:
             continue
         members = [(path[3:], name) for path, name in paths.items() if path[:3] == src]
@@ -130,10 +136,10 @@ def build_rules(names, renames, copies, graph_path, *, repair_imported_aliases=F
     return rules, warnings
 
 
-def merge_rules(text, rules, available, selected, *, active=False, graph_path):
+def merge_rules(text, rules, available, selected, *, active=False, graph_path, warnings):
     """Replace owned rules, preserve manual text and inactive clip ownership."""
     if text.count(BEGIN) != text.count(END) or text.count(BEGIN) > 1:
-        raise ValueError('rename.txt contains an incomplete Foundry alias section')
+        raise ValueError('rename.txt contains an incomplete Foundry animation rename section')
     before, after, managed = text, '', ''
     if BEGIN in text:
         before, remainder = text.split(BEGIN)
@@ -156,31 +162,27 @@ def merge_rules(text, rules, available, selected, *, active=False, graph_path):
     previous = parse(managed)
     available = {animation_name_key(name) for name in available}
     selected = {animation_name_key(name) for name in selected}
-    owned = ({dst: src for dst, src in previous.items()
-              if animation_name_key(src) in available and animation_name_key(src) not in selected}
-             if active else {})
-    for dst, src in rules.items():
-        if animation_name_key(src) not in selected:
-            continue
-        if dst in owned and animation_name_key(owned[dst]) != animation_name_key(src):
-            raise ValueError(f'Animation alias {dst!r} belongs to an inactive clip')
-        owned[dst] = src
     destinations = {}
     for dst, src in manual.items():
         _, path = alias_destination(dst, graph_path)
         slot = _compiler_slot(path)
         previous_source = destinations.setdefault(slot, src)
         if animation_name_key(previous_source) != animation_name_key(src):
-            raise ValueError(f'Conflicting manual animation aliases for {dst!r}')
-    lines = []
-    for dst, src in sorted(owned.items()):
+            raise ValueError(f'Conflicting manual animation renames for {dst!r}')
+    # Reserve inactive slots before new rules, including alternate variant spellings.
+    candidates = [(dst, src) for dst, src in previous.items() if active
+                  and animation_name_key(src) in available and animation_name_key(src) not in selected]
+    candidates.extend((dst, src) for dst, src in rules.items() if animation_name_key(src) in selected)
+    owned = {}
+    for dst, src in candidates:
         _, path = alias_destination(dst, graph_path)
         slot = _compiler_slot(path)
         if slot in destinations:
             if animation_name_key(destinations[slot]) != animation_name_key(src):
-                raise ValueError(f'Conflicting manual/Blender animation aliases for {dst!r}')
+                warnings.append(f'Skipped animation rename {dst!r} from {src!r}. Keeping {destinations[slot]!r}')
             continue
         destinations[slot] = src
-        lines.append(dst.replace(':', ' ') + ' = ' + src.replace(':', ' '))
+        owned[dst] = src
+    lines = [dst.replace(':', ' ') + ' = ' + src.replace(':', ' ') for dst, src in sorted(owned.items())]
     section = BEGIN + '\n' + '\n'.join(lines) + ('\n' if lines else '') + END
     return before.rstrip('\r\n') + ('\n' if before else '') + section + after.rstrip('\r\n') + '\n'
