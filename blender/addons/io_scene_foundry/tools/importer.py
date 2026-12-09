@@ -1781,6 +1781,7 @@ def add_object_functions(scene, ob, armature, functions, required, aliases=None)
 def bind_sequence_drivers(scene, ob, slot_index, armature, aliases):
     """Bind every sequence texture, including copied and reused materials."""
     import ast
+    from ..tags.bitmap_sequence_preview import sequence_driver_curves
 
     def sequence_trees(material):
         tree = material.node_tree
@@ -1791,31 +1792,24 @@ def bind_sequence_drivers(scene, ob, slot_index, armature, aliases):
             if node.type == 'GROUP' and node.node_tree and node.node_tree.get('foundry_source_instance'):
                 yield node, node.node_tree
 
-    def sequence_curves(tree):
-        if tree.animation_data is None:
-            return []
-        return [curve for curve in tree.animation_data.drivers
-                if curve.data_path.endswith('.image_user.frame_offset')
-                or curve.data_path.startswith('["_foundry_driver_')]
-
     material = ob.material_slots[slot_index].material
     owner = armature if armature is not None else ob
     if any(var.targets[0].id_type != 'NODETREE' and var.targets[0].id is not None
            and var.targets[0].id not in {owner, ob, scene}
-           for _, tree in sequence_trees(material) for curve in sequence_curves(tree)
+           for _, tree in sequence_trees(material) for curve in sequence_driver_curves(tree)
            for var in curve.driver.variables):
         material = material.copy()
         if ob.data.users > 1:
             ob.data = ob.data.copy()
         ob.material_slots[slot_index].material = material
     for group, tree in sequence_trees(material):
-        curves = sequence_curves(tree)
+        curves = sequence_driver_curves(tree)
         if not curves:
             continue
         if group is not None and tree.users > 1:
             # Source-built H4/H2A shaders keep samplers in an inner group.
             tree = group.node_tree = tree.copy()
-            curves = sequence_curves(tree)
+            curves = sequence_driver_curves(tree)
         # Keep GPU image caches separate as well as the frame drivers.
         for node in tree.nodes:
             if (node.type in {'TEX_IMAGE', 'TEX_ENVIRONMENT'} and node.image is not None
@@ -6940,14 +6934,19 @@ class NWOImporter:
         if source_files:
             shader_paths = {}
             game_object_paths = ()
+            fog_planes = ()
             if self.game in {'halo2', 'halo3', 'halo3odst'}:
                 with utils.TagImportMover(self.tags_dir, file) as mover:
                     with ScenarioStructureBspTag(path=mover.tag_path) as bsp:
                         shader_paths = bsp_shader_paths(bsp, include_aliases=True)
                         game_object_paths = bsp_game_object_paths(bsp)
+                        if self.game == 'halo2':
+                            fog_planes = tuple((plane.i, plane.j, plane.k, plane.d)
+                                               for row in bsp.block(bsp.tag.root(), 'fog planes')
+                                               if (plane := bsp.value(row, 'plane')) is not None)
             bsp_objects = self.import_jms_files(source_files, 'bsp', parent_collection=scenario_collection,
                                                shader_paths=shader_paths, render_only=self.tag_bsp_render_only,
-                                               game_object_paths=game_object_paths)
+                                               game_object_paths=game_object_paths, fog_planes=fog_planes)
             game_objects = [ob for ob in bsp_objects if ob.type == 'EMPTY'
                             and ob.nwo.marker_type == '_connected_geometry_marker_type_game_instance']
             self._import_bsp_game_objects(bsp_objects, game_objects)
@@ -7373,7 +7372,8 @@ class NWOImporter:
     def import_jms_files(self, jms_files, legacy_type, *, tag_armature=None,
                          parent_collection=None, geometry_only=False, allowed_region_permutations=(), shader_paths=None,
                          render_only=False, validate_tag_bones=False, game_object_paths=(),
-                         model_instance_scopes=None, allowed_instance_names=None, add_biped_controller=None):
+                         model_instance_scopes=None, allowed_instance_names=None, add_biped_controller=None,
+                         fog_planes=()):
         """Import JMS and ASS natively, with conversion inside each adapter."""
         from ..legacy.jms_importer import JMSImporter, import_jms
         from ..legacy.ass_importer import ASSImporter, import_ass
@@ -7383,7 +7383,8 @@ class NWOImporter:
             reader = import_ass if Path(path).suffix.lower() == '.ass' else import_jms
             reference_options = dict(game_object_paths=game_object_paths,
                                      model_instance_scopes=model_instance_scopes,
-                                     allowed_instance_names=allowed_instance_names) if reader is import_ass else {}
+                                     allowed_instance_names=allowed_instance_names,
+                                     fog_planes=fog_planes) if reader is import_ass else {}
             import_info_kind = self.import_info_source_kinds.get(os.path.normcase(os.path.abspath(path)), '')
             if validate_tag_bones and tag_armature is not None:
                 adapter = ASSImporter if Path(path).suffix.lower() == '.ass' else JMSImporter

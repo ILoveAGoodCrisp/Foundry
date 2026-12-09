@@ -1512,7 +1512,8 @@ class NWO_HaloLauncherPropertiesGroup(bpy.types.PropertyGroup):
 
     h1_tag_reload: bpy.props.BoolProperty(
         name="Reload H1 Tags in Sapien",
-        description="Automatically reload loaded shader and sound environment tags after saves while Blender is running. Applies to newly launched H1 Sapien sessions; other tag types still require reopening the map",
+        description="Watch loaded shaders, sound environments and the active structure BSP while Blender is running. "
+                    "BSP refresh skips unsaved BSP edits and clears affected selections. Applies to newly launched H1 Sapien sessions",
         default=True,
     )
 

@@ -5,10 +5,11 @@ import re
 from subprocess import CalledProcessError
 from pathlib import Path
 import bpy
-from ..tags.bitmap import BitmapTag
-from ..bitmap_color_space import SRGB_IDS, bitmap_color_space_id
-from ..bitmap_usage import CLASSIC_GAMES, bitmap_import_command, image_bitmap_type
-from .bitmap_tiff import write_image_tiff, write_cube_tiff
+from mathutils import Color
+from ..tags.bitmap import BitmapTag, matching_sequence_bitmap
+from ..bitmap_color_space import DATA, SRGB, SRGB_IDS, bitmap_color_space_id
+from ..bitmap_usage import CLASSIC_GAMES, H1_BITMAP_PACKING, bitmap_import_command, image_bitmap_type
+from .bitmap_tiff import rgba_tiff_bytes, write_image_tiff, write_float_image_tiff, write_cube_tiff
 from .water_bitmap import is_water_array, write_water_plate, configure_water_array, finish_water_array
 
 import logging
@@ -19,11 +20,12 @@ logging.basicConfig(level=logging.ERROR)
 BITMAP_EXPORT_VERSION = 3
 
 def recursive_image_search(tree_owner, images: set):
+    from ..tags.bitmap_sequence_preview import ATLAS, EXPORT_SOURCE
     nodes = tree_owner.node_tree.nodes
     for n in nodes:
         if getattr(n, "image", 0):
             if not n.image.get('foundry_preview_mip'):
-                images.add(n.image)
+                images.add(n.image[EXPORT_SOURCE] if n.image.get(ATLAS) else n.image)
         elif n.type == 'GROUP':
             recursive_image_search(n, images)
 
@@ -41,10 +43,13 @@ class NWO_OT_ReloadImages(bpy.types.Operator):
         return ob.active_material
     
     def execute(self, context):
+        from ..tags.bitmap_sequence_preview import reload_material_atlases
+        material = context.object.active_material
         images = set()
-        recursive_image_search(context.object.active_material, images)
+        recursive_image_search(material, images)
         for im in images:
             im.reload()
+        reload_material_atlases(material)
             
         self.report({'INFO'}, f"Reloaded {len(images)} images")    
         
@@ -127,17 +132,20 @@ def bitmap_needs_rebuild(image):
             return False
         return image.get('foundry_water_export_root') != str(utils.get_data_path())
     # Rebuild tags made by the old Deflate/preview export, even if they exist.
-    return bool(image.get('foundry_channel_conversion') or image.get('foundry_cubemap_export')) and (
+    return bool(image.get('foundry_channel_conversion') or image.get('foundry_cubemap_export')
+                or (image.source == 'GENERATED' and image.is_float)) and (
         image.get('foundry_bitmap_export_version') != BITMAP_EXPORT_VERSION or
         image.get('foundry_bitmap_export_root') != str(utils.get_data_path()))
 
 
 def validate_bitmap_export(image, bitmap_path):
     # Some versions of Tool return success after a failed TIFF decode.
-    converted = bool(image.get('foundry_channel_conversion'))
     with BitmapTag(path=bitmap_path) as bitmap:
-        if not bitmap.has_bitmap_data():
-            raise RuntimeError(f'{image.name}: bitmap compiler produced no pixels')
+        if not (bitmap.has_bitmap_data() if image is not None else len(bitmap.block_bitmaps)):
+            raise RuntimeError(f'{bitmap_path}: bitmap compiler produced no pixels')
+        if image is None:
+            return
+        converted = bool(image.get('foundry_channel_conversion'))
         if converted or image.get('foundry_cubemap_export'):
             if converted:
                 first = bitmap.block_bitmaps[0]
@@ -148,8 +156,40 @@ def validate_bitmap_export(image, bitmap_path):
                     raise RuntimeError(f'{image.name}: compiled bitmap is {actual}, expected {tuple(image.size)}')
             elif not bitmap.is_cubemap:
                 raise RuntimeError(f'{image.name}: bitmap compiler did not produce a cubemap')
+        if converted or image.get('foundry_cubemap_export') or (image.source == 'GENERATED' and image.is_float):
             image['foundry_bitmap_export_version'] = BITMAP_EXPORT_VERSION
             image['foundry_bitmap_export_root'] = str(utils.get_data_path())
+
+
+def export_solid_albedo(color, import_batch):
+    """Compile a reusable 4x4 color plate for a classic shader's base map."""
+    game = import_batch.game
+    rgb = (Color(color[:3]).from_scene_linear_to_srgb() if game == 'halo1' else
+           tuple(max(0., channel) ** (1 / 2.2) for channel in color[:3]))
+    rgb = bytes(round(max(0., min(1., channel)) * 255) for channel in rgb)
+    encoded = rgba_tiff_bytes(4, 4, (rgb + b'\xff') * 16)
+    asset = Path(utils.get_asset_path(), 'bitmaps')
+    data = Path(utils.get_data_path())
+    tags = Path(utils.get_tags_path())
+    stem = 'foundry_solid_' + rgb.hex()
+    path = asset / stem
+    index = 1
+    while True:
+        source = data / path.with_suffix('.tif')
+        tag_path = path.with_suffix('.bitmap')
+        if source.is_file() and source.read_bytes() == encoded:
+            break
+        if not source.exists() and not (tags / tag_path).exists():
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_bytes(encoded)
+            break
+        index += 1
+        path = asset / f'{stem}_{index}'
+    with BitmapTag(tag_path) as tag:
+        if not len(tag.block_bitmaps):
+            tag.new_bitmap(source.stem, 'Diffuse Map', SRGB)
+            import_batch.add(None, tag_path)
+    return tag_path
 
 
 class BitmapImportBatch:
@@ -193,11 +233,15 @@ def has_export_pixels(image):
 
 
 def export_bitmap(image: bpy.types.Image, report=None, *, bitmaps_data_dir=None, import_batch=None):
+    from ..tags.bitmap_sequence_preview import ATLAS
     if image.get('foundry_preview_mip'):
         raise ValueError('Detail mip previews cannot be exported; use the original bitmap image')
     if import_batch is not None and import_batch.game != utils.get_game():
         raise ValueError('Bitmap import batch belongs to a different game')
+    atlas = image.get(ATLAS)
     image = bitmap_export_image(image)
+    if atlas and (reference := matching_sequence_bitmap(image)):
+        return reference
     data_dir = utils.get_data_path()
     asset_path = utils.get_asset_path()
     
@@ -246,10 +290,9 @@ def export_bitmap(image: bpy.types.Image, report=None, *, bitmaps_data_dir=None,
 
     elif Path(image.nwo.filepath.lower()).suffix in {".tif", ".tiff"} and Path(data_dir, image.nwo.filepath).exists():
         logging.log(logging.DEBUG, f"Image has nwo filepath and {Path(data_dir, image.nwo.filepath)} exists")
-        # Regenerate cached float-image exports too: older versions wrote
-        # 16-bit TIFFs that classic Tool cannot decode.
+        # Generated float images own their TIFF, including exports from older versions.
         if (image.nwo.reexport_tiff or image.packed_file or
-                (utils.get_game() in CLASSIC_GAMES and image.source == 'GENERATED' and image.is_float)):
+                (image.source == 'GENERATED' and image.is_float)):
             if has_export_pixels(image):
                 image.nwo.filepath = save_image_as(image, Path(data_dir, image.nwo.filepath).parent, tiff_name=image.nwo.source_name)
             else:
@@ -286,7 +329,7 @@ def export_bitmap(image: bpy.types.Image, report=None, *, bitmaps_data_dir=None,
             else:
                 bitmap.new_bitmap(nwo_path.stem, image_bitmap_type(image), bitmap_color_space_id(image),
                                   preserve_size=converted or bool(image.get('foundry_cubemap_export')),
-                                  bitmap_shape=image.nwo.bitmap_shape)
+                                  bitmap_shape=image.nwo.bitmap_shape, halo1_packing=image.get(H1_BITMAP_PACKING))
             # Classic bitmap defaults initialize fade settings; imported author
             # metadata must follow those defaults on the first export.
             from ..tags.imported_templates import initialize_document
@@ -331,19 +374,25 @@ def save_image_as(image, dir, tiff_name=""):
             sequence_frame.source = 'FILE'
             sequence_frame.reload()
             image = sequence_frame
+        dir.mkdir(parents=True, exist_ok=True)
+        full_path = Path(dir, tiff_name)
+        srgb = bitmap_color_space_id(image) in SRGB_IDS
+        if image.is_float:
+            # Classic Tool accepts 8-bit TIFFs. Later kits support 16-bit sources.
+            depth = 8 if utils.get_game() in CLASSIC_GAMES else 16
+            write_float_image_tiff(image, full_path, depth=depth, srgb=srgb)
+            return str(full_path.relative_to(data_dir))
+        if bitmap_color_space_id(image) == DATA:
+            write_image_tiff(image, full_path)
+            return str(full_path.relative_to(data_dir))
         temp_scene = bpy.data.scenes.new("temp_tiff_export_scene")
         settings = temp_scene.render.image_settings
         settings.file_format = "TIFF"
         settings.color_mode = "RGBA" if image.alpha_mode != "NONE" else "RGB"
-        # H1/H2 Tool reject 16-bit-per-channel TIFFs, including Blender's
-        # default export of generated float images.
-        settings.color_depth = "16" if image.is_float and utils.get_game() not in CLASSIC_GAMES else "8"
+        settings.color_depth = "8"
         settings.tiff_codec = "NONE"
-        temp_scene.view_settings.view_transform = (
-            'Standard' if bitmap_color_space_id(image) in SRGB_IDS else 'Raw')
+        temp_scene.view_settings.view_transform = 'Standard' if srgb else 'Raw'
         temp_scene.view_settings.look = 'None'
-        dir.mkdir(parents=True, exist_ok=True)
-        full_path = Path(dir, tiff_name)
         image.save_render(filepath=str(full_path), scene=temp_scene)
         return str(full_path.relative_to(data_dir))
     finally:
