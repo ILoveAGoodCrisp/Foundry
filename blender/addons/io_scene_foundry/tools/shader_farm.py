@@ -16,6 +16,7 @@ from ..tags.backend import TagDocument
 
 from ..icons import get_icon_id
 from ..tags.bitmap import BitmapTag, matching_sequence_bitmap
+from ..tags.bitmap_sequence_preview import ATLAS, EXPORT_SOURCE
 from ..tools.export_bitmaps import save_image_as, bitmap_export_image, export_bitmap, has_export_pixels, BitmapImportBatch
 from ..tools.water_bitmap import is_water_array
 from ..tools.material_conversion import ERROR_KEY, detect_game
@@ -234,9 +235,11 @@ class NWO_FarmShaders(bpy.types.Operator):
                         continue
                     # Approximate conversions can retain the original graph disconnected.
                     nodes = connected_nodes(tree) if material.get('foundry_material_target_game') else tree.nodes
-                    material_images.update(node.image for node in nodes if getattr(node, 'image', None))
+                    material_images.update(node.image.get(EXPORT_SOURCE, node.image)
+                                           if node.image.get(ATLAS) else node.image
+                                           for node in nodes if getattr(node, 'image', None))
             for image in bpy.data.images:
-                if image.get('foundry_preview_mip'):
+                if image.get('foundry_preview_mip') or image.get(ATLAS):
                     continue
                 if image.name != image.name_full:
                     continue
@@ -332,7 +335,8 @@ class NWO_FarmShaders(bpy.types.Operator):
                     self.exported_bitmaps.extend(str(path) for path in completed)
                     skipped_bitmaps += len(errors)
                     for image, error in errors:
-                        utils.print_warning(f"Skipping bitmap {image.name}: {error}")
+                        name = image.name if image is not None else 'generated base map'
+                        utils.print_warning(f"Skipping bitmap {name}: {error}")
                 # Wait for Bitmap export to finish
                 print("")
                 job = "Reimporting Source Tiffs"
@@ -393,7 +397,8 @@ class NWO_FarmShaders(bpy.types.Operator):
                     self.exported_bitmaps.extend(str(path) for path in completed)
                     if self.farm_type == 'both':
                         for image, error in errors:
-                            utils.print_warning(f"Skipping bitmap {image.name}: {error}")
+                            name = image.name if image is not None else 'generated base map'
+                            utils.print_warning(f"Skipping bitmap {name}: {error}")
                             if str(Path(image.nwo.filepath).with_suffix('.bitmap')) in prepared_bitmap_paths:
                                 skipped_bitmaps += 1
                         self.report({'INFO'}, f"Exported {bitmap_count - skipped_bitmaps - reused_bitmaps} Bitmaps")

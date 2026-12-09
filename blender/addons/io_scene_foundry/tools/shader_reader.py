@@ -307,6 +307,9 @@ def tag_to_nodes(corinth: bool, mat: bpy.types.Material, tag_path: str, always_e
         if mat.node_tree is not None:
             if not converted:
                 utils.update_foundry_material(mat, shader.game, arrange_nodes=False)
+            if shader.game in {'halo3', 'halo3odst'}:
+                from ..tags.bitmap_sequence_preview import optimize_material_sequences
+                optimize_material_sequences(mat)
             layout_nodes(mat.node_tree)
         return shader.sequence_drivers
     if mat.node_tree is not None:

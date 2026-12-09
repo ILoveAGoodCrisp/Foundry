@@ -1,4 +1,5 @@
 
+from collections import ChainMap
 from pathlib import Path
 import bpy
 import os
@@ -163,7 +164,7 @@ def validate_material_for_shader_build(material, game):
 
 
 def build_shader(material, corinth, folder="", report=None, *, bitmap_import_batch=None,
-                 linked_to_blender=None, target=None):
+                 linked_to_blender=None, target=None, update_bitmaps=None, bitmap_cache=None):
     if not utils.get_shader_name(material):
         return {"FINISHED"}
     if material.name != material.name_full:
@@ -192,6 +193,10 @@ def build_shader(material, corinth, folder="", report=None, *, bitmap_import_bat
         with tag_class(path=shader_path, tag_must_exist=False) as tag:
             from ..tags.imported_templates import initialize_document
             initialize_document(material, tag, "material")
+            tag.update_bitmaps = update_bitmaps
+            if bitmap_cache is not None:
+                # Keep pending bitmap paths local until the writer and any classic Tool imports succeed.
+                tag.bitmap_cache = ChainMap({}, bitmap_cache)
             if game in {'halo1', 'halo2'}:
                 tag.bitmap_import_batch = bitmap_import_batch
                 if game == 'halo2' and tag.tag_is_new and not linked_to_blender:
@@ -212,6 +217,8 @@ def build_shader(material, corinth, folder="", report=None, *, bitmap_import_bat
         report({'ERROR'}, str(exc))
         return {'CANCELLED'}
 
+    if bitmap_cache is not None:
+        bitmap_cache.update(tag.bitmap_cache.maps[0])
     if asset_export:
         # Linking the saved tag should retain the Blender nodes that built it.
         nwo.prev_shader_path = utils.clean_tag_path(path)
