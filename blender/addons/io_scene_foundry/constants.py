@@ -11,7 +11,8 @@ COLLISION_MESH_TYPES = ("_connected_geometry_mesh_type_default", "_connected_geo
 TWO_SIDED_MESH_TYPES = ("_connected_geometry_mesh_type_structure", "_connected_geometry_mesh_type_default", "_connected_geometry_mesh_type_collision", '_connected_geometry_mesh_type_object_instance', '_connected_geometry_mesh_type_water_surface')
 
 # Blender Halo Mesh Types
-VALID_MESHES = {'MESH', 'CURVE', 'META', 'SURFACE', 'FONT', 'POINTCLOUD'}
+CONVERTIBLE_MESH_TYPES = {'CURVE', 'META', 'SURFACE', 'FONT'}
+VALID_MESHES = CONVERTIBLE_MESH_TYPES | {'MESH', 'POINTCLOUD'}
 VALID_FRAMES = {'EMPTY', 'ARMATURE'}
 # Object types that we export
 VALID_OBJECTS = VALID_MESHES | {'EMPTY', 'CAMERA', 'LIGHT', 'ARMATURE'}
