@@ -3195,7 +3195,8 @@ def get_blender_shader(node_tree: bpy.types.NodeTree) -> bpy.types.Node | None:
     return
 
 def find_mapping_node(node: bpy.types.Node, start_node: bpy.types.Node) -> bpy.types.Node | None:
-    links = node.inputs['Vector'].links
+    from .tags.bitmap_sequence_preview import authored_vector
+    links = authored_vector(node).links
     if not links:
         return None, None
     next_node = links[0].from_node
@@ -6705,6 +6706,9 @@ def update_foundry_material(material, game=None, *, arrange_nodes=True, group_ov
             for link in tuple(socket.links):
                 tree.links.remove(link)
             socket.default_value = value
+    if game == 'halo1' and material.get('foundry_material_target_game') == 'halo1':
+        from .rendering.halo1_preview import update_converted_environment
+        update_converted_environment(tree)
     for group_node in tree.nodes:
         if group_node.type != 'GROUP' or group_node.node_tree is None:
             continue
@@ -7565,13 +7569,11 @@ def copy_material_nodes(existing_mat: bpy.types.Material, mat: bpy.types.Materia
             pass
 
     if existing_tree.animation_data is not None:
+        from .tags.bitmap_sequence_preview import sequence_driver_curves
         for name in existing_tree.keys():
             if name.startswith('_foundry_driver_'):
                 new_tree[name] = existing_tree[name]
-        for source in existing_tree.animation_data.drivers:
-            if not (source.data_path.endswith('.image_user.frame_offset')
-                    or source.data_path.startswith('["_foundry_driver_')):
-                continue
+        for source in sequence_driver_curves(existing_tree):
             target = new_tree.driver_add(source.data_path)
             target.driver.type = source.driver.type
             target.driver.expression = source.driver.expression

@@ -732,7 +732,7 @@ class NWO_HaloExportSettingsFlags(bpy.types.Panel):
         if game == 'halo1':
             return utils.poll_ui(('model', 'scenario', 'sky', 'animation'))
         if game in {'halo2', 'halo3', 'halo3odst'}:
-            return utils.poll_ui(('model', 'scenario', 'animation'))
+            return utils.poll_ui(('model', 'multi_model', 'scenario', 'animation'))
         return utils.poll_ui(('model', 'scenario', 'prefab', 'sky', 'particle_model', 'decorator_set', 'animation', 'multi_model', 'multi_prefab'))
 
     def draw(self, context):
@@ -759,6 +759,8 @@ class NWO_HaloExportSettingsFlags(bpy.types.Panel):
         col = flow.column()
         if actual_model or animation:
             col.prop(scene_nwo_export, "disable_automatic_suspension_computation")
+        if model and game != 'halo1':
+            col.prop(scene_nwo_export, "auto_precise")
         if utils.uses_legacy_export(scene_nwo.scene_project):
             if game == 'halo1':
                 col.prop(scene_nwo_export, "legacy_maya_order")
@@ -788,8 +790,6 @@ class NWO_HaloExportSettingsFlags(bpy.types.Panel):
                     col.prop(scene_nwo_export, "allow_proxy_decals")
         if (actual_model or animation) and h4:
             col.prop(scene_nwo_export, "debug_composites")
-        if model:
-            col.prop(scene_nwo_export, "auto_precise")
         col.prop(scene_nwo_export, "import_force", text="Force full export")
         if h4:
             if scenario or prefab:
@@ -1130,11 +1130,14 @@ class NWO_HaloExportPropertiesGroup(bpy.types.PropertyGroup):
     
     material_export: bpy.props.EnumProperty(
         name="Material Export",
-        description="Control how Blender materials are written to shader or material tags during asset export",
+        description="Control which material tags to create or update during asset export",
         items=[
-            ('NONE', 'None', 'Skip exporting Blender materials'),
-            ('CREATE_ONLY', 'Create Only', 'Create missing shader or material tags'),
-            ('ALWAYS_UPDATE', 'Always Update', 'Create missing tags and update existing tags from Blender materials'),
+            ('NONE', 'None', 'Skip exporting Blender materials', 0),
+            ('CREATE_ONLY', 'Create Only', 'Create missing shader or material tags', 1),
+            # Value 2 was saved as Always Update in older files.
+            ('UPDATE_SHADERS', 'Update Shaders', 'Create or update shader and material tags, reusing existing bitmaps', 2),
+            ('UPDATE_SHADERS_AND_BITMAPS', 'Update Shaders and Bitmaps',
+             'Create or update shader and material tags and refresh referenced bitmaps enabled for export', 3),
         ],
         default='CREATE_ONLY',
         options=set(),
@@ -1476,7 +1479,7 @@ class NWO_HaloExportPropertiesGroup(bpy.types.PropertyGroup):
     
     auto_precise: bpy.props.BoolProperty(
         name="Precise Meshes",
-        description="Adds the precise position face property to all meshes at export provided provided they don't already use the property",
+        description="Use Precise Position on export for meshes without an authored precision setting",
         default=True,
     )
     

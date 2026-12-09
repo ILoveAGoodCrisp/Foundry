@@ -139,9 +139,10 @@ def draw_export_controls(layout, nwo, settings, context=None, *, show_scope=True
     layout.prop(settings, 'export_quick', text='Use Saved Settings')
     layout.prop(settings, 'show_output', text='Open Output on Export')
     if supports_material_export(nwo):
-        row = layout.row()
-        row.enabled = settings.export_mode != 'GRANNY'
-        row.prop(settings, 'material_export')
+        column = layout.column(align=True)
+        column.enabled = settings.export_mode != 'GRANNY'
+        column.label(text='Material Export')
+        column.prop(settings, 'material_export', text='')
     if show_scope:
         layout.prop(nwo, 'workflow_export_scope_expanded', text='Export Scope',
                     icon='TRIA_DOWN' if nwo.workflow_export_scope_expanded else 'TRIA_RIGHT', emboss=False)

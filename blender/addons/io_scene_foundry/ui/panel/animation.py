@@ -2263,7 +2263,7 @@ class NWO_OT_NewAnimation(bpy.types.Operator):
     
     animation_space: bpy.props.EnumProperty(
         name="Space",
-        description="Set whether the animation is in object or local space",
+        description="Choose how the replacement animation combines with the base pose",
         items=_animation_space_items
     )
 

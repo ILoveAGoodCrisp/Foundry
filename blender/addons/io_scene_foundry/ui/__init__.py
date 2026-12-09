@@ -218,6 +218,7 @@ classes = [
     asset.NWO_UL_CinematicScenes,
     asset.NWO_OT_SetMainScene,
     material.NWO_OT_RebuildFoundryMeshPreviews,
+    material.NWO_OT_OptimizeBitmapSequences,
     material.NWO_OT_MaterialPreviewToggle,
     material.NWO_OT_EmissivePreviewToggle,
     material.NWO_OT_EmissiveAreaLights,

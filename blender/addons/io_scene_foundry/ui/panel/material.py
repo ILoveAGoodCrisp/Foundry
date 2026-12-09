@@ -9,6 +9,21 @@ from ...tags.halo1_emissive import (asset_shader_folder, localize_shader_environ
                                     write_material_emissive, read_material_emissive)
 
 
+class NWO_OT_OptimizeBitmapSequences(bpy.types.Operator):
+    bl_idname = 'nwo.optimize_bitmap_sequences'
+    bl_label = 'Optimize Bitmap Sequence Playback'
+    bl_description = 'Upgrade imported Halo 3 and ODST display textures in this scene while preserving their animation'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        from ...tags.bitmap_sequence_preview import optimize_material_sequences
+        materials = {slot.material for obj in context.scene.objects for slot in obj.material_slots
+                     if slot.material is not None}
+        count = sum(optimize_material_sequences(material) for material in materials)
+        self.report({'INFO'}, f'Optimized {count} bitmap sequences')
+        return {'FINISHED'}
+
+
 class NWO_OT_MaterialPreviewToggle(bpy.types.Operator):
     bl_idname = 'nwo.material_preview_toggle'
     bl_label = 'Simple BSDF Preview'
