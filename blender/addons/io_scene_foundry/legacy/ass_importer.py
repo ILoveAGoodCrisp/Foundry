@@ -23,7 +23,8 @@ from ..uv_channels import store_uv_w
 class ASSImporter(JMSImporter):
     def __init__(self, owner, path, legacy_type, *, parent_collection=None,
                  tag_armature=None, geometry_only=False, allowed_region_permutations=(), shader_paths=None,
-                 import_info_kind='', render_only=False, game_object_paths=(), model_instance_scopes=None, allowed_instance_names=None):
+                 import_info_kind='', render_only=False, game_object_paths=(), model_instance_scopes=None,
+                 allowed_instance_names=None, fog_planes=()):
         self.owner, self.path = owner, Path(path)
         self.ass = ASS.from_file(path)
         self.import_info_kind = import_info_kind
@@ -43,6 +44,7 @@ class ASSImporter(JMSImporter):
         self.allowed_region_permutations = set(allowed_region_permutations)
         self.shader_paths = shader_paths or {}
         self.game_object_paths = frozenset(PureWindowsPath(path) for path in game_object_paths)
+        self.fog_planes = fog_planes
         self.source_indices, self.templates, self.anchors = {}, {}, {}
         self.frame_instances = set()
         self.instance_objects = {}
@@ -164,9 +166,43 @@ class ASSImporter(JMSImporter):
         # properties are the only persisted authoring state.
         pass
 
+    def _halo2_fog_materials(self):
+        if not self.fog_planes or self.is_model or self.owner.game != 'halo2':
+            return set()
+        candidates = {i for i, material in enumerate(self.ass.materials)
+                      if material.name.strip().casefold() == '+media'}
+        fog = set()
+        if not candidates:
+            return fog
+        # Tool can adjust its compiled plane slightly across a large sheet.
+        # Compare in ASS units and require each face using this material to
+        # match, since +media alone does not uniquely identify fog.
+        planes = [(Vector((i, j, k)).normalized(), d * 100) for i, j, k, d in self.fog_planes]
+        for index in self.order:
+            instance = self.ass.instances[index]
+            if instance.geometry == -1 or not self.includes_instance(index):
+                continue
+            geometry = self.ass.geometries[instance.geometry]
+            transform = self.world[index] @ self.ass_matrix(instance.pivot)
+            for triangle in geometry.triangles:
+                material = triangle.material
+                if material not in candidates:
+                    continue
+                points = [transform @ Vector(geometry.vertices[v].position) for v in triangle.vertices]
+                a, b, c = points
+                normal = (b - a).cross(c - a).normalized()
+                if any(abs(normal.dot(axis)) > 0.999999
+                       and all(abs(axis.dot(p) - distance) <= 3.0 for p in points)
+                       for axis, distance in planes):
+                    fog.add(material)
+                else:
+                    candidates.remove(material)
+        return fog & candidates
+
     def build_materials(self):
         from ..tools.importer import JMSMaterialSlot
         self.global_materials = {}
+        fog_materials = self._halo2_fog_materials()
         for index, source in enumerate(self.ass.materials):
             if self.used_material_indices is not None and index not in self.used_material_indices:
                 continue
@@ -264,6 +300,12 @@ class ASSImporter(JMSImporter):
                 # ASS can author these independently of BM_LIGHTING_BASIC.
                 # Preserve them even on a currently non-emitting material.
                 p.emissive_power = 0.0
+            numbered_fog = (self.owner.game == 'halo2' and not self.is_model
+                            and re.fullmatch(r'\+media[0-9]+', p.material.name, re.IGNORECASE))
+            if numbered_fog or (index in fog_materials and not p.water_surface):
+                # Legacy H2 sources can identify a scenario fog plane by
+                # its media index instead of the $ material suffix.
+                p.fog_plane = True
             p.mesh_type = p._mesh_type_from_special_name()
 
     def apply_materials(self, ob, faces_by_material):
@@ -780,11 +822,11 @@ class ASSImporter(JMSImporter):
 def import_ass(owner, path, legacy_type, *, parent_collection=None, tag_armature=None,
                geometry_only=False, allowed_region_permutations=(), shader_paths=None, import_info_kind='',
                render_only=False, game_object_paths=(), model_instance_scopes=None, allowed_instance_names=None,
-               add_biped_controller=False):
+               add_biped_controller=False, fog_planes=()):
     return ASSImporter(owner, path, legacy_type, parent_collection=parent_collection,
                        tag_armature=tag_armature, geometry_only=geometry_only,
                        allowed_region_permutations=allowed_region_permutations, shader_paths=shader_paths,
                        import_info_kind=import_info_kind, render_only=render_only,
                        game_object_paths=game_object_paths, model_instance_scopes=model_instance_scopes,
-                       allowed_instance_names=allowed_instance_names).build(
+                       allowed_instance_names=allowed_instance_names, fog_planes=fog_planes).build(
                            add_biped_controller=add_biped_controller)
