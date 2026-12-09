@@ -1,4 +1,4 @@
-"""Watch loaded H1 shader/audio-environment tags in owned Sapien children.
+"""Watch loaded H1 shaders, sound environments and the active structure BSP.
 
 Only the verified MCC build is patched, while suspended. Native work runs at
 the outer editor loop, never on the Python watcher thread. The mailbox also
@@ -17,10 +17,20 @@ SHA256 = '44b1208d8c663d22654072664007e2ddcbe781bd738525ddd164125757dde4c8'
 CALL, UPDATE = 0xD8D40, 0xD7D90
 TABLE, SCENARIO, SCENARIO_DATA = 0x4CFA98C, 0x5FBEC4, 0x49EE110
 FIND, RELOAD = 0x998F0, 0x98170
+BSP = int.from_bytes(b'sbsp', 'big')
+BSP_INDEX, BSP_DATA = 0x5FBEC8, 0x49EE10C
+CURRENT_BSP, DIRTY_ENTRY = 0x2CD50, 0x36B80
+SWITCH_BSP = 0xB4480
+# Position-independent prologue before the same-index comparison. Only our
+# private entry skips that comparison. All ordinary Sapien calls stay intact.
+SWITCH_PREFIX = bytes.fromhex('55 8b ec 83 e4 f8 83 ec 1c 53 66 8b d1 c6 44 24 05 00 56 57 66 89 54 24 0e')
+EDITOR_TAG, SELECTED_BLOCK = 0x4AD8D78, 0x4AD8D54
+CLEAR_SELECTION, REBUILD_BSP = 0x2D5B0, 0x1B800
+EDITOR_WINDOWS, NOTIFY_WINDOW = 0x4AD8EE0, 0x49D450
 GET_TICK_COUNT = 0x49D184  # verified imported GetTickCount pointer
 EXPIRED, REQUEST_LIFETIME_MS = 0xfffffffe, 500
-# Eligibility is deliberately narrower than H1's native group flag. Resource
-# tags (bitmap/model/animation/sound) need separate cache/dependency handling.
+DIRTY, FAILED = 0xfffffffd, 0xffffffff
+# Only the shader and sound environment groups use native tag_reload.
 GROUPS = {
     int.from_bytes(code.encode('ascii'), 'big'): extension for code, extension in (
         ('senv', 'shader_environment'), ('soso', 'shader_model'),
@@ -28,11 +38,13 @@ GROUPS = {
         ('sotr', 'shader_transparent_generic'), ('swat', 'shader_transparent_water'),
         ('sgla', 'shader_transparent_glass'), ('smet', 'shader_transparent_meter'),
         ('spla', 'shader_transparent_plasma'), ('snde', 'sound_environment'),
+        ('sbsp', 'scenario_structure_bsp'),
     )
 }
 CONTROL, NAME, RECORDS = 0x1000, 0x1100, 0x2000
 RECORD_SIZE, MAX_RECORDS = 268, 4096
 ALLOCATION = RECORDS + RECORD_SIZE * MAX_RECORDS
+# Commands: 0 idle, 1 snapshot, 2 reload requested, 3 reload in progress.
 # Control DWORDs: command, result, epoch, expected epoch, datum, group, count,
 # previous table/scenario/data, stride, enabled, result epoch, request time. Command is
 # published last; result epoch is latched with the snapshot, unlike live epoch.
@@ -96,6 +108,8 @@ def bootstrap(base, memory):
         label(f'same{offset}')
     emit(b'\x83\x3d' + word(c) + b'\0')
     jump(b'\x0f\x84', 'tail')
+    emit(b'\x83\x3d' + word(c) + b'\x03')  # already executing, including UI callbacks
+    jump(b'\x0f\x84', 'tail')
     emit(b'\xc7\x05' + word(c + 4) + word(0xffffffff))
     emit(b'\xc7\x05' + word(c + 24) + word(0))
     emit(b'\xa1' + word(c + 8) + b'\xa3' + word(c + 48))
@@ -113,6 +127,7 @@ def bootstrap(base, memory):
     jump(b'\x0f\x85', 'done')
     emit(b'\xa1' + word(c + 8) + b'\x3b\x05' + word(c + 12))
     jump(b'\x0f\x85', 'done')
+    emit(b'\xc7\x05' + word(c) + word(3))  # claim the file lease before checking age
     emit(b'\xff\x15' + word(base + GET_TICK_COUNT))
     emit(b'\x2b\x05' + word(c + 52) + b'\x3d' + word(REQUEST_LIFETIME_MS))
     jump(b'\x0f\x86', 'timely')
@@ -131,10 +146,73 @@ def bootstrap(base, memory):
     jump(b'\x0f\x84', 'done')
     emit(b'\x3b\x05' + word(c + 16))
     jump(b'\x0f\x85', 'done')
+    emit(b'\x81\x3d' + word(c + 20) + word(BSP))
+    jump(b'\x0f\x84', 'bsp')
     emit(b'\x8b\x0d' + word(c + 20) + b'\xba' + word(memory + NAME))
     call(RELOAD)
     emit(b'\xa3' + word(c + 4))
     jump(b'\xe9', 'done')
+
+    label('bsp')
+    # Recheck the active reference on the editor thread. A normal BSP switch
+    # can change it without changing the scenario epoch.
+    emit(b'\x0f\xbf\x35' + word(base + BSP_INDEX))  # esi = signed index
+    emit(b'\x85\xf6')
+    jump(b'\x0f\x88', 'done')
+    emit(b'\x8b\x3d' + word(base + BSP_DATA) + b'\x85\xff')
+    jump(b'\x0f\x84', 'done')
+    call(CURRENT_BSP)
+    emit(b'\x3b\x05' + word(c + 16))
+    jump(b'\x0f\x85', 'done')
+    # Same per-datum dirty flag as File > Switch BSP. Never save over the
+    # newly compiled file or silently discard local edits.
+    emit(b'\x50\x54')  # local datum, &datum (callee pops pointer)
+    call(DIRTY_ENTRY)
+    emit(b'\x59\x80\x38\x00')
+    jump(b'\x0f\x84', 'clean')
+    emit(b'\xc7\x05' + word(c + 4) + word(DIRTY))
+    jump(b'\xe9', 'done')
+    label('clean')
+    # Clear selections pointing into the outgoing BSP before it is freed.
+    # These are the four editable blocks checked by the editor at RVA 78DF0.
+    for offset in (0x190, 0x1fc, 0x208, 0x1b4):
+        emit(b'\x8d\x87' + word(offset) + b'\x3b\x05' + word(base + SELECTED_BLOCK))
+        jump(b'\x0f\x84', 'deselect')
+    jump(b'\xe9', 'switch')
+    label('deselect')
+    emit(b'\x6a\xff\x33\xd2\x83\xc9\xff')
+    call(CLEAR_SELECTION)
+    emit(b'\x83\xc4\x04')
+    label('switch')
+    emit(b'\x8b\xce')
+    jump(b'\xe8', 'same_index')
+    emit(b'\x84\xc0')
+    jump(b'\x0f\x84', 'done')
+    call(CURRENT_BSP)
+    emit(b'\x83\xf8\xff')
+    jump(b'\x0f\x84', 'done')
+    emit(b'\x8b\xf0')  # replacement datum, generally a different salt
+    emit(b'\x8b\x0d' + word(c + 16) + b'\x3b\x0d' + word(base + EDITOR_TAG))
+    jump(b'\x0f\x85', 'rebuild')
+    emit(b'\xa3' + word(base + EDITOR_TAG))
+    label('rebuild')
+    # Mirror the editor's post-switch rebuild and window notifications.
+    # Omit its camera teleport so the current view stays in place.
+    call(REBUILD_BSP)
+    for index in (0, 1, 3):
+        emit(b'\xa1' + word(base + EDITOR_WINDOWS + index * 4) + b'\x85\xc0')
+        jump(b'\x0f\x84', f'no_window{index}')
+        emit(b'\x6a\x00\x6a\x00\x68' + word(0x7ed) + b'\x50')
+        emit(b'\xff\x15' + word(base + NOTIFY_WINDOW))
+        label(f'no_window{index}')
+    emit(b'\x89\x35' + word(c + 4))
+    jump(b'\xe9', 'done')
+    label('same_index')
+    emit(SWITCH_PREFIX)
+    # Resume at the signed index and bounds checks, keeping normal teardown,
+    # disk load, collision setup and all map lifecycle callbacks.
+    emit(branch(b'\xe9', memory + len(code), base + SWITCH_BSP + 0x26))
+
     label('snapshot')
     emit(b'\x0f\xb7\x50\x22\x81\xfa' + word(0x124))
     jump(b'\x0f\x82', 'done')
@@ -156,8 +234,13 @@ def bootstrap(base, memory):
     emit(b'\x8b\x86\x04\x01\0\0')
     for group in GROUPS:
         emit(b'\x3d' + word(group))
-        jump(b'\x0f\x84', 'copy')
+        jump(b'\x0f\x84', 'active_bsp' if group == BSP else 'copy')
     jump(b'\xe9', 'skip')
+    label('active_bsp')
+    emit(b'\xa1' + word(base + BSP_DATA) + b'\x85\xc0')
+    jump(b'\x0f\x84', 'skip')
+    emit(b'\x3b\x86\x1c\x01\0\0')  # tag root == active BSP root
+    jump(b'\x0f\x85', 'skip')
     label('copy')
     emit(b'\x56\x0f\xb7\x06\xc1\xe0\x10\x0b\xc3\xab')
     emit(b'\x8b\x86\x04\x01\0\0\xab\x8b\x86\x1c\x01\0\0\xab')
@@ -210,17 +293,23 @@ def signature(path):
 def fingerprint(path, group):
     """Reject incomplete headers and files that changed during the read."""
     before = signature(path)
-    if before is None or not 68 <= before[1] <= 16 * 1024 * 1024:
+    limit = (256 if group == BSP else 16) * 1024 * 1024
+    if before is None or not 68 <= before[1] <= limit:
         return None
     try:
-        data = path.read_bytes()
+        with path.open('rb') as stream:
+            header = stream.read(64)
+            if (header[36:40] != group.to_bytes(4, 'big') or header[60:64] != b'blam'
+                    or header[44:48] != b'\0\0\0\x40'):
+                return None
+            digest = hashlib.sha256(header)
+            for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                digest.update(chunk)
+            if stream.tell() != before[1] or signature(path) != before:
+                return None
     except OSError:
         return None
-    if (signature(path) != before or len(data) != before[1]
-            or data[36:40] != group.to_bytes(4, 'big') or data[60:64] != b'blam'
-            or data[44:48] != b'\0\0\0\x40'):
-        return None
-    return hashlib.sha256(data).digest()
+    return digest.digest()
 
 
 def validate_file(path, group, digest):
@@ -276,10 +365,14 @@ class Changes:
                     watched.pending = False
         return ready
 
-    def completed(self, tag, digest):
+    def completed(self, tag, digest, replacement=None):
         if tag in self.files:
-            self.files[tag].digest = digest
-            self.files[tag].pending = False
+            watched = self.files.pop(tag)
+            watched.digest = digest
+            watched.pending = False
+            # Keep the accepted stamp across the datum change. A second save
+            # before the next snapshot must not become the new baseline.
+            self.files[replacement or tag] = watched
 
 
 class Memory:
@@ -375,13 +468,17 @@ class Session:
         # A modal dialog or unfocused native editor can stop the outer loop.
         # Leave the request alone until acknowledged; never overwrite it.
         while not self.stopped.wait(0.002 if lease is not None else 0.025):
-            if lease is not None and ((self.api.k.GetTickCount() - sent) & 0xffffffff) > REQUEST_LIFETIME_MS:
-                lease.close()
             if not self.api.alive():
                 raise InterruptedError
+            expired = ((self.api.k.GetTickCount() - sent) & 0xffffffff) > REQUEST_LIFETIME_MS
             result = struct.unpack('<13I', self.api.read(c, 52))
             if result[0] == 0:
                 return result
+            # Check age before reading the claim. A claimed request may still
+            # be reading a large BSP. An unclaimed one will fail the age check.
+            if lease is not None and expired and result[0] != 3:
+                lease.close()
+                lease = None
         # Disable pending commands before releasing any file lease on stop.
         if self.api.alive():
             self.api.write(c + 44, word(0))
@@ -426,11 +523,17 @@ class Session:
                         result = self.request(2, tag, lease)
                     finally:
                         lease.close()
-                    if result[1] == tag.datum:
-                        self.changes.completed(tag, digest)
-                        self.reloads += 1
-                    elif result[1] == EXPIRED:
+                    datum = result[1]
+                    if datum == EXPIRED:
                         self.changes.files[tag].changed_at = time.monotonic()
+                    elif datum == DIRTY:
+                        # Wait for another write, even a byte-identical rebuild.
+                        self.changes.completed(tag, None)
+                        print(f'Foundry: Skipped BSP reload for {tag.name}. Sapien has unsaved BSP edits. '
+                              'Resolve those edits before rebuilding the BSP.')
+                    elif datum != FAILED and (tag.group == BSP or datum == tag.datum):
+                        self.changes.completed(tag, digest, Tag(tag.epoch, datum, tag.group, tag.name))
+                        self.reloads += 1
                     else:
                         # Do not repeatedly feed the same rejected file to the
                         # native loader. A new save will produce a new digest.
@@ -480,6 +583,9 @@ def install(handle, base, plan):
         original = branch(b'\xe8', site, base + UPDATE)
         if api.read(site, 5) != original:
             raise ValueError('H1 Sapien update instruction mismatch')
+        switch = SWITCH_PREFIX + b'\x66\x3b\x15' + word(base + BSP_INDEX) + bytes.fromhex('0f 84 25 03 00 00')
+        if api.read(base + SWITCH_BSP, len(switch)) != switch:
+            raise ValueError('H1 Sapien BSP switch instruction mismatch')
         start = (base + plan.size + 0xffff) & ~0xffff
         memory = None
         for address in range(start, min(start + 0x4000000, 2**32 - ALLOCATION), 0x10000):
