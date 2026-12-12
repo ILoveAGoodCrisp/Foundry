@@ -67,8 +67,12 @@ def foundry_game(context=None):
     return prefs.kit(context).foundry_game
 
 
-def check(context):
-    """-> '' when a terrain material can be made for the active object, else the reason."""
+H2_GAME = "halo2"
+
+
+def check(context, new_shader=False):
+    """-> '' when a terrain material can be made for the active object, else the reason.
+    Halo 2 detail blend shaders can be used from their tags, not made new (new_shader)."""
     obj = context.active_object
     if obj is None or obj.type != "MESH":
         return "Select a mesh"
@@ -77,8 +81,11 @@ def check(context):
     k = prefs.kit(context)
     if not k:
         return k.error
-    if k.foundry_game not in SUPPORTED_GAMES:
-        return "Terrain shaders are for Halo 3, ODST and Reach projects"
+    if k.foundry_game == H2_GAME:
+        if new_shader:
+            return "New Halo 2 shaders aren't supported yet: use an existing detail blend shader tag"
+    elif k.foundry_game not in SUPPORTED_GAMES:
+        return "Terrain shaders are for Halo 2, Halo 3, ODST and Reach projects"
     if fmod("utils") is None:
         return "Foundry isn't installed or enabled"
     return ""
@@ -561,7 +568,7 @@ def _copy_nwo(a, b):
 # ----------------------------------------------------------------------------
 
 class HBP_OT_terrain_from_tag(bpy.types.Operator):
-    """Import a .shader_terrain tag as a material and put it on the active object"""
+    """Import a terrain shader tag (.shader_terrain, or a Halo 2 detail blend .shader) as a material and put it on the active object"""
     bl_idname = "hbp.terrain_from_tag"
     bl_label = "Use Shader Terrain Tag"
     bl_options = {"REGISTER", "UNDO"}
@@ -589,16 +596,19 @@ class HBP_OT_terrain_from_tag(bpy.types.Operator):
         except Exception:  # noqa: BLE001
             pass
         self.filepath = start + os.sep
+        if k.foundry_game == H2_GAME:
+            self.filter_glob = "*.shader"
         context.window_manager.fileselect_add(self)
         return {"RUNNING_MODAL"}
 
     def execute(self, context):
         obj = context.active_object
         path = os.path.normpath(bpy.path.abspath(self.filepath))
-        if os.path.splitext(path)[1].lower() != ".shader_terrain" or not os.path.isfile(path):
-            self.report({"ERROR"}, "Pick a .shader_terrain tag")
-            return {"CANCELLED"}
         k = prefs.kit(context)
+        ext = ".shader" if k.foundry_game == H2_GAME else ".shader_terrain"
+        if os.path.splitext(path)[1].lower() != ext or not os.path.isfile(path):
+            self.report({"ERROR"}, "Pick a %s tag" % ext)
+            return {"CANCELLED"}
         if k.tags and not prefs.inside(path, k.tags):
             self.report({"ERROR"}, "That tag isn't in %s's tags folder" % k.project)
             return {"CANCELLED"}
@@ -615,9 +625,14 @@ class HBP_OT_terrain_from_tag(bpy.types.Operator):
             return {"CANCELLED"}
         mat = new[-1]
         where = assign_material(obj, mat)
-        has_blend = session.find_blend_image(mat)[0] is not None
-        self.report({"INFO"}, "Imported %s and assigned it to %s of %s%s" % (
-            mat.name, where, obj.name, "" if has_blend else " (it has no blend map yet: Create one in Terrain Painter)"))
+        if k.foundry_game == H2_GAME:
+            h2 = session.h2_blend(mat)
+            extra = (" (a %d-detail blend)" % len(h2.details) if h2 is not None else
+                     " (but it isn't a detail blend shader, so there's nothing to paint)")
+        else:
+            has_blend = session.find_blend_image(mat)[0] is not None
+            extra = "" if has_blend else " (it has no blend map yet: Create one in Terrain Painter)"
+        self.report({"INFO"}, "Imported %s and assigned it to %s of %s%s" % (mat.name, where, obj.name, extra))
         session.redraw_views()
         return {"FINISHED"}
 
@@ -629,7 +644,7 @@ class HBP_OT_terrain_new_shader(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        reason = check(context)
+        reason = check(context, new_shader=True)
         if reason:
             cls.poll_message_set(reason)
         return not reason

@@ -61,11 +61,13 @@ def image_abspath(image):
 
 def configure_image(image, kind="BLEND"):
     """Blend maps and global shapes are data (Non-Color); the water color texture is a
-    colour (sRGB).  Alpha is always its own channel, not transparency."""
-    try:
-        image.colorspace_settings.name = "sRGB" if kind == "COLOR" else "Non-Color"
-    except TypeError:
-        pass
+    colour (sRGB).  A Halo 2 base map keeps its colour space: its RGB is the terrain's colour and
+    only its alpha is painted.  Alpha is always its own channel, not transparency."""
+    if not (kind == "BLEND" and image.name in h2_levels):
+        try:
+            image.colorspace_settings.name = "sRGB" if kind == "COLOR" else "Non-Color"
+        except TypeError:
+            pass
     try:
         image.alpha_mode = "CHANNEL_PACKED"
     except TypeError:
@@ -606,6 +608,7 @@ _link_cache = {}
 def clear_caches(*_args):
     _group_cache.clear()
     _link_cache.clear()
+    _h2_cache.clear()
 
 
 def linked_from(sock):
@@ -731,12 +734,16 @@ def _follow_vector_input(node, depth=0):
 
 
 def find_blend_image(material):
-    """The blend map plugged into the Foundry terrain node's blend_map input.
+    """The blend map plugged into the Foundry terrain node's blend_map input, or for a Halo 2 detail
+    blend shader its base map (whose alpha is painted).
     -> (image, uv_map_name or None, note) or (None, None, reason)."""
     if material is None:
         return None, None, "no material"
     group = foundry_group(material, "terrain")
     if group is None:
+        h2 = h2_blend(material)
+        if h2 is not None:
+            return h2_base_image(material, h2)
         return None, None, "no Foundry terrain shader node"
     node, _name = linked_image(group, is_blend_input)
     if node is None:
@@ -744,6 +751,183 @@ def find_blend_image(material):
     uv, mapped = _follow_vector_input(node)
     note = "Mapping node ignored (painting uses raw UVs)" if mapped else ""
     return node.image, uv, note
+
+
+# ----------------------------------------------------------------------------
+# Halo 2 detail blend shaders
+# ----------------------------------------------------------------------------
+# H2 terrain shaders have no blend map.  They blend two or three tiling detail maps by the base
+# map's alpha (shaders/shader_passes/texture_mapping/*detail_blend*, lightmap_tex_three_detail_blend):
+#   two details:   detail = lerp(d1, d2, a)
+#   three details: detail = lerp(lerp(a_map, b_map, sat(2a)), c_map, sat(2a - 1))
+#   colour = 2 * base.rgb * detail
+# so a layer is an alpha level: 0 / 255 for two maps, 0 / 128 / 255 for three.  Foundry imports
+# these shaders as a group named after the template, with inputs "<parameter>.rgb" / ".a".
+
+H2_THREE = ("detail_map_a", "detail_map_b", "detail_map_c")
+H2_PAIRS = (("blend_detail_map_1", "blend_detail_map_2"), ("detail_map", "secondary_detail_map"))
+H2_LEVELS = {2: (0, 255), 3: (0, 128, 255)}
+
+# image name -> alpha levels, for every base map found through an H2 detail blend shader.  Painting
+# looks the levels up here; a name also keeps configure_image() off the image's colour space.
+h2_levels = {}
+
+
+class H2Blend:
+    """A Halo 2 detail blend shader node: which detail maps it blends and at what alpha levels."""
+
+    def __init__(self, node, template, details):
+        self.node_name = node.name
+        self.template = template
+        self.details = details                  # parameter names, in alpha order
+        self.levels = H2_LEVELS[len(details)]
+
+
+def _h2_template(tree):
+    """The shader template a Foundry H2 group stands for ("tex_bump_three_detail_blend")."""
+    get = getattr(tree, "get", None)
+    raw = ""
+    if callable(get):
+        raw = get("h2_template_path") or get("foundry_h2_resource_name") or ""
+    raw = str(raw or getattr(tree, "name", ""))
+    name = raw.replace("\\", "/").rsplit("/", 1)[-1]
+    name = re.sub(r"\.shader_template$", "", name)
+    name = re.sub(r"\s*\[.*\]$", "", name)          # "... [self illumination]" copies
+    return re.sub(r"\.\d{3}$", "", name).lower()
+
+
+def _input_params(node):
+    out = set()
+    for i in node.inputs:
+        name = i.name
+        for suffix in (".rgb", ".a", ".alpha"):
+            if name.endswith(suffix):
+                name = name[:-len(suffix)]
+                break
+        out.add(name)
+    return out
+
+
+def h2_details(template, params):
+    """Detail map parameter names, in alpha order (0 first), or None if this isn't a detail blend."""
+    if "base_map" not in params:
+        return None
+    if all(n in params for n in H2_THREE):
+        return H2_THREE
+    if all(n in params for n in H2_PAIRS[0]):
+        return H2_PAIRS[0]
+    # detail_map + secondary_detail_map are also in templates that overlay them (tex_bump,
+    # tex_bump_detail_overlay): only the detail blend templates mix them by the base map's alpha
+    if "detail_blend" in template and all(n in params for n in H2_PAIRS[1]):
+        return H2_PAIRS[1]
+    return None
+
+
+_h2_cache = {}
+
+
+def h2_blend(material):
+    """The Halo 2 detail blend shader node in a material (it must reach the material output),
+    or None.  Cached per material like foundry_group()."""
+    tree = getattr(material, "node_tree", None) if material is not None else None
+    if tree is None:
+        return None
+    ptr = getattr(material, "as_pointer", None)
+    key = None
+    if callable(ptr):
+        try:
+            key = (ptr(), len(tree.nodes), len(tree.links))
+        except TypeError:
+            key = None
+    if key is not None and key in _h2_cache:
+        hit = _h2_cache[key]
+        if hit is None or tree.nodes.get(hit.node_name) is not None:
+            return hit
+    found = None
+    for n in live_nodes(tree):
+        if n.type != "GROUP" or n.node_tree is None:
+            continue
+        template = _h2_template(n.node_tree)
+        details = h2_details(template, _input_params(n))
+        if details is not None:
+            found = H2Blend(n, template, details)
+            break
+    if key is not None:
+        if len(_h2_cache) > 4096:
+            _h2_cache.clear()
+        _h2_cache[key] = found
+    return found
+
+
+def h2_node(material, h2):
+    return material.node_tree.nodes.get(h2.node_name) if h2 is not None else None
+
+
+def _image_upstream(sock, depth=6):
+    """The Image Texture node feeding an input, through reroutes and Foundry's detail mip-fade
+    wrappers ("Original Color")."""
+    node = linked_from(sock) if getattr(sock, "is_linked", False) else None
+    for _ in range(depth):
+        if node is None:
+            return None
+        if node.type == "TEX_IMAGE":
+            return node if node.image is not None else None
+        if node.type == "REROUTE":
+            nxt = node.inputs[0]
+        elif node.type == "GROUP":
+            get = getattr(node.node_tree, "get", None) if node.node_tree is not None else None
+            if not (callable(get) and get("foundry_detail_mip_fade")):
+                return None
+            nxt = node.inputs.get("Original Color")
+        else:
+            return None
+        node = linked_from(nxt) if nxt is not None and nxt.is_linked else None
+    return None
+
+
+def h2_param_image(material, h2, param):
+    """The image node of one of the shader's bitmap parameters (base_map, detail_map_a, ...)."""
+    group = h2_node(material, h2)
+    if group is None:
+        return None
+    for suffix in (".a", ".rgb", ".alpha", ""):
+        sock = group.inputs.get(param + suffix)
+        if sock is not None and sock.is_linked:
+            node = _image_upstream(sock)
+            if node is not None:
+                return node
+    node = material.node_tree.nodes.get(param)        # Foundry names image nodes by parameter
+    if node is not None and node.type == "TEX_IMAGE" and node.image is not None:
+        return node
+    return None
+
+
+def h2_base_image(material, h2):
+    """-> (image, uv_map_name or None, note) like find_blend_image, for the base map."""
+    node = h2_param_image(material, h2, "base_map")
+    if node is None:
+        return None, None, "%s has no base map (its alpha picks the detail maps)" % h2.template
+    h2_levels[node.image.name] = h2.levels
+    uv, mapped = _follow_vector_input(node)
+    note = "the base map is tiled; painting uses raw UVs" if mapped else ""
+    return node.image, uv, note
+
+
+def h2_default_base(image):
+    """Is this the template's default base map (shaders\\default_bitmaps\\...gray_50_percent)?  It's
+    shared by every shader that doesn't set a base map, so it isn't painted in place."""
+    if image is None:
+        return False
+    get = getattr(image, "get", None)
+    src = str(get("foundry_source_bitmap_path", "") or "") if callable(get) else ""
+    text = (src + " " + image_abspath(image)).replace("/", "\\").lower()
+    return "default_bitmaps\\" in text
+
+
+def blend_levels(target):
+    """Alpha levels when a target is a Halo 2 base map (paint its alpha toward a level), else None
+    (a blend map: a layer is a channel)."""
+    return h2_levels.get(getattr(target, "image_name", "")) if target is not None else None
 
 
 # ----------------------------------------------------------------------------
@@ -1090,6 +1274,8 @@ def revert_targets(names):
 def _rename_key(old, new):
     if old == new:
         return
+    if old in h2_levels:
+        h2_levels[new] = h2_levels.pop(old)
     t = targets.pop(old, None)
     release_display(old)
     if t is not None:

@@ -251,6 +251,33 @@ def read_header(path):
         return None
 
 
+PHOTOSHOP_LAYERS_TAG = 37724   # ImageSourceData: Photoshop's layers, next to the flattened image
+
+
+def has_photoshop_layers(path):
+    """Does this TIFF carry Photoshop layer data?  Only the tag directory is read.  Our writer
+    saves just the flattened RGBA, so writing over such a file drops its layers."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(8)
+            bo = {b"II": "<", b"MM": ">"}.get(head[:2])
+            if bo is None or len(head) < 8:
+                return False
+            magic, ifd_off = struct.unpack_from(bo + "HI", head, 2)
+            if magic != 42:
+                return False
+            f.seek(ifd_off)
+            raw = f.read(2)
+            if len(raw) < 2:
+                return False
+            (count,) = struct.unpack_from(bo + "H", raw)
+            entries = f.read(12 * count)
+        return any(struct.unpack_from(bo + "H", entries, 12 * i)[0] == PHOTOSHOP_LAYERS_TAG
+                   for i in range(len(entries) // 12))
+    except OSError:
+        return False
+
+
 def rgba_channels(header):
     """How many of R, G, B, A the file really has once greyscale is expanded (alpha missing: 3)."""
     spp = header["spp"]

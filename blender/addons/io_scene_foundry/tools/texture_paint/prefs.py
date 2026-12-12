@@ -10,6 +10,7 @@ import bpy
 FOUNDRY_PKG = __package__.rsplit(".", 2)[0]
 
 GAMES = (
+    ("H2EK", "H2EK", "Halo 2 Editing Kit"),
     ("H3EK", "H3EK", "Halo 3 Editing Kit"),
     ("ODSTEK", "ODSTEK", "Halo 3: ODST Editing Kit"),
     ("HREK", "HREK", "Halo: Reach Editing Kit"),
@@ -19,7 +20,7 @@ GAMES = (
 GAME_LABELS = {g[0]: g[2] for g in GAMES}
 
 # Foundry project.game -> our kit key
-FOUNDRY_GAMES = {"halo3": "H3EK", "halo3odst": "ODSTEK", "reach": "HREK", "halo4": "H4EK", "halo2a": "H2AMPEK"}
+FOUNDRY_GAMES = {"halo2": "H2EK", "halo3": "H3EK", "halo3odst": "ODSTEK", "reach": "HREK", "halo4": "H4EK", "halo2a": "H2AMPEK"}
 
 
 def draw_preferences(layout, p):
