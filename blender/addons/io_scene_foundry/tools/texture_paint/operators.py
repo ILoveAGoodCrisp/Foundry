@@ -1901,7 +1901,84 @@ class HBP_OT_refresh(bpy.types.Operator):
         return {"FINISHED"}
 
 
-classes = (HBP_OT_need_texture, HBP_OT_pick_bitmaps, 
+def _launch_editor(exe, path):
+    """Start the image editor on `path`, detached from Blender.  -> '' or an error message."""
+    import subprocess
+    import sys
+    try:
+        if sys.platform == "darwin" and exe.lower().endswith(".app"):
+            subprocess.Popen(["open", "-a", exe, path])
+        else:
+            flags = 0
+            if sys.platform == "win32":
+                flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+            subprocess.Popen([exe, path], close_fds=True, creationflags=flags,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as ex:
+        return str(ex)
+    return ""
+
+
+class HBP_OT_open_in_editor(bpy.types.Operator):
+    """Open this texture's file in your image editor (set in Foundry's preferences; you're asked for
+    it the first time).  After saving it there, use Revert to File to load the changes here"""
+    bl_idname = "hbp.open_in_editor"
+    bl_label = "Open in Image Editor"
+    bl_options = {"REGISTER"}
+
+    image: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    filepath: StringProperty(subtype="FILE_PATH", options={"SKIP_SAVE"})
+    filter_glob: StringProperty(default="*.exe;*.app", options={"HIDDEN"})
+
+    def _texture(self):
+        img = bpy.data.images.get(self.image)
+        if img is None:
+            return None, ""
+        t = session.targets.get(img.name)
+        return img, (t.filepath if t else session.image_abspath(img))
+
+    def invoke(self, context, event):
+        exe = prefs.image_editor(context)
+        if exe and os.path.exists(exe):
+            return self.execute(context)
+        # no editor yet (or it moved): ask for it once, then remember it in the preferences
+        self.filepath = (os.path.dirname(exe) + os.sep) if exe else ""
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
+
+    def draw(self, context):
+        self.layout.label(text="Choose your image editor's program", icon="IMAGE")
+
+    def execute(self, context):
+        if self.filepath:
+            chosen = os.path.normpath(bpy.path.abspath(self.filepath))
+            if not os.path.exists(chosen):
+                self.report({"ERROR"}, "%s wasn't found" % chosen)
+                return {"CANCELLED"}
+            prefs.set_image_editor(context, chosen)
+        exe = prefs.image_editor(context)
+        if not exe or not os.path.exists(exe):
+            self.report({"ERROR"}, "No image editor set (Foundry preferences → Texture Painting)")
+            return {"CANCELLED"}
+        img, path = self._texture()
+        if img is None or not path or not os.path.isfile(path):
+            self.report({"ERROR"}, "%s has no file on disk to open" % (self.image or "This texture"))
+            return {"CANCELLED"}
+        err = _launch_editor(exe, path)
+        if err:
+            self.report({"ERROR"}, "Couldn't start %s: %s" % (os.path.basename(exe), err))
+            return {"CANCELLED"}
+        t = session.targets.get(img.name)
+        if t is not None and t.unsaved:
+            self.report({"WARNING"}, "Opened %s in %s; its unsaved painting isn't in the file yet (Export "
+                                     "saves it)" % (os.path.basename(path), os.path.basename(exe)))
+        else:
+            self.report({"INFO"}, "Opened %s in %s. After saving there, Revert to File loads the changes" % (
+                os.path.basename(path), os.path.basename(exe)))
+        return {"FINISHED"}
+
+
+classes = (HBP_OT_need_texture, HBP_OT_pick_bitmaps, HBP_OT_open_in_editor,
     HBP_OT_paint,
     HBP_OT_export,
     HBP_OT_create_blend_map,

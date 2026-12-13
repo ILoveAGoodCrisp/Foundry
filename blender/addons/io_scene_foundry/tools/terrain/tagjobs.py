@@ -99,15 +99,28 @@ def prepare_bitmaps(context, images, errors):
                 except Exception:  # noqa: BLE001
                     pass
     jobs = []
+    started = set()      # Halo 1/2 Tool imports a whole folder: run it once per folder
     for name, rel in batch.entries:
         no_ext = os.path.splitext(rel)[0]
-        try:
-            runner = u.prepare_tool(bu.bitmap_import_command(no_ext, game), False, True)
-        except Exception as ex:  # noqa: BLE001
-            errors.append("%s: %s" % (name, ex))
-            continue
+        command = bu.bitmap_import_command(no_ext, game)
+        key = tuple(str(c) for c in command)
+        if key in started:
+            runner = _no_op
+        else:
+            try:
+                runner = u.prepare_tool(command, False, True)
+            except Exception as ex:  # noqa: BLE001
+                errors.append("%s: %s" % (name, ex))
+                continue
+            started.add(key)
         jobs.append((owners.get(name, name), os.path.join(k.tags, rel), runner))
     return jobs
+
+
+def _no_op():
+    """Stands in for a Tool run another job already covers (its folder's import); its tag is
+    checked with the rest once every run has finished."""
+    return None
 
 
 def write_shader(context, mat, rel, notes, errors, warnings):
@@ -124,7 +137,10 @@ def write_shader(context, mat, rel, notes, errors, warnings):
             sb.build_shader(mat, corinth,
                             report=lambda t, m: (errors if "ERROR" in t else
                                                  warnings if "WARNING" in t else notes).append(m))
-        if not corinth:
+        game = u.get_game() if hasattr(u, "get_game") else ""
+        if game == "halo2":
+            h2_drop_unset_bitmaps(rel, notes, warnings)
+        elif not corinth and game != "halo1":
             prune_parameters(rel, notes, errors, warnings)
         return True
     except Exception as ex:  # noqa: BLE001
@@ -235,6 +251,33 @@ def prune_parameters(rel, notes, errors, warnings):
     if count > MAX_PARAMETERS:
         errors.append("%s still has %d parameters; the engine allows %d, so Sapien will skip it"
                       % (name, count, MAX_PARAMETERS))
+
+
+def h2_drop_unset_bitmaps(rel, notes, warnings):
+    """Halo 2: Foundry's writer adds a row for every bitmap parameter of the template, with no bitmap
+    where the material has no texture for it.  Shipped shaders store only the parameters they set,
+    and an empty row is left to chance, so drop those rows: the template's default bitmap applies."""
+    sh = _fm("tags.shader")
+    if sh is None or not hasattr(sh, "EmptyShaderTag"):
+        return
+    try:
+        with sh.EmptyShaderTag(path=rel) as tag:
+            block = tag.tag.root().field("parameters").as_block()
+            drop = []
+            for i, row in enumerate(block):
+                try:
+                    kind = row.field("type").options().current_name
+                except Exception:  # noqa: BLE001
+                    kind = ""
+                if kind == "bitmap" and tag.reference(row, "bitmap") is None:
+                    drop.append(i)
+            for i in reversed(drop):
+                block.delete(i)
+            if drop:
+                tag.tag_has_changes = True
+                notes.append("left %d unset bitmap parameter(s) to the template's defaults" % len(drop))
+    except Exception as ex:  # noqa: BLE001
+        warnings.append("Couldn't tidy %s's unset bitmap parameters: %s" % (os.path.basename(rel), ex))
 
 
 def start(context, mat, rel, images):

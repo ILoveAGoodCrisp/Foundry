@@ -27,6 +27,22 @@ def draw_preferences(layout, p):
     """The Texture Painting & Water box of Foundry's preferences."""
     layout.prop(p, "texture_import_after_export")
     layout.prop(p, "texture_undo_memory_mb")
+    if hasattr(p, "texture_image_editor"):
+        layout.prop(p, "texture_image_editor")
+
+
+def image_editor(context=None):
+    """The image editor program chosen in the preferences ('' if none)."""
+    p = _addon_prefs(context)
+    path = getattr(p, "texture_image_editor", "") if p is not None else ""
+    return os.path.normpath(bpy.path.abspath(path)) if path else ""
+
+
+def set_image_editor(context, path):
+    """Remember the image editor (kept with Blender's preferences, like every Foundry setting)."""
+    p = _addon_prefs(context)
+    if p is not None and hasattr(p, "texture_image_editor"):
+        p.texture_image_editor = path
 
 
 def _addon_prefs(context=None):

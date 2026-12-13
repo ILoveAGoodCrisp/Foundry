@@ -1137,6 +1137,9 @@ class FoundryPreferences(AddonPreferences):
     texture_undo_memory_mb: bpy.props.IntProperty(
         name="Undo Memory (MB)", default=1024, min=64, soft_max=8192,
         description="Most memory texture painting undo may use across all textures; the oldest strokes are dropped beyond this")
+    texture_image_editor: StringProperty(
+        name="Image Editor", subtype="FILE_PATH", default="",
+        description="Program that Open in Image Editor opens blend maps and base maps with (e.g. Photoshop.exe)")
 
     apply_materials : BoolProperty(
         name="Apply Materials on Setting Mesh Type",

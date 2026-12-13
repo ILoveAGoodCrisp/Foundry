@@ -336,6 +336,9 @@ class HBP_PT_main(bpy.types.Panel):
                                   text="Create Copy of %s" % bimg.name)
                 if op is not None:
                     op.image, op.material, op.kind = bimg.name, mat.name, "BLEND"
+                op = col.operator("hbp.open_in_editor", icon="IMAGE")
+                if op is not None:
+                    op.image = bimg.name
         if toolrun.status:
             layout.label(text=toolrun.status, icon="ERROR" if toolrun.status_error else
                          ("SORTTIME" if toolrun.busy() else "CHECKMARK"))
