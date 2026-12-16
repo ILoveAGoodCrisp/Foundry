@@ -80,20 +80,20 @@ def _is_child_animation_export(scene_nwo) -> bool:
     return scene_nwo.is_child_asset and scene_nwo.asset_type == 'animation'
 
 
-def _data_path(path_value: str | Path) -> Path:
+def _data_path(path_value: str | Path, data_dir=None) -> Path:
     value = Path(path_value)
     if value.is_absolute():
         return value
 
-    return Path(get_data_path(), value)
+    return Path(get_data_path() if data_dir is None else data_dir, value)
 
 
-def _legacy_marker_asset_path(scene_nwo) -> Path | None:
+def _legacy_marker_asset_path(scene_nwo, *, data_dir=None) -> Path | None:
     """Resolve a legacy asset from its sidecar, then its saved blend location."""
-    data_dir = Path(get_data_path()).resolve()
+    data_dir = Path(get_data_path() if data_dir is None else data_dir).resolve()
     sidecar = scene_nwo.sidecar_path.strip()
     if sidecar:
-        marker = _data_path(sidecar).resolve()
+        marker = _data_path(sidecar, data_dir).resolve()
         if marker.is_relative_to(data_dir) and marker.parent != data_dir:
             return marker.parent
 
@@ -109,21 +109,21 @@ def _legacy_marker_asset_path(scene_nwo) -> Path | None:
     return None
 
 
-def _child_animation_parent_asset_path(scene_nwo) -> Path | None:
+def _child_animation_parent_asset_path(scene_nwo, *, data_dir=None) -> Path | None:
     parent_sidecar = scene_nwo.parent_sidecar.strip()
     if parent_sidecar:
-        return _data_path(parent_sidecar).parent
+        return _data_path(parent_sidecar, data_dir).parent
 
     parent_asset = scene_nwo.parent_asset.strip()
     if parent_asset:
-        path = _data_path(parent_asset)
+        path = _data_path(parent_asset, data_dir)
         if path.suffix == ".blend" or path.is_file():
             return path.parent
 
         return path
 
     if scene_nwo.sidecar_path.strip():
-        return _data_path(scene_nwo.sidecar_path).parent
+        return _data_path(scene_nwo.sidecar_path, data_dir).parent
 
     return None
 
@@ -1005,6 +1005,8 @@ def export_asset(context, sidecar_path_full, sidecar_path, asset_name, asset_pat
         result = _export_asset(context, sidecar_path_full, sidecar_path, asset_name, asset_path, scene_settings,
                                export_settings, corinth, single_animation, for_cache_build, collection_view_layer,
                                object_scope=object_scope)
+    if effects:
+        effects.report()
     if attachments:
         attachments.finish()
     return result

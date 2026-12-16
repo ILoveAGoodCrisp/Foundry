@@ -309,8 +309,7 @@ class AttachedObjects:
             settings.gr2_writer = self.scene.id_data.nwo_export.gr2_writer
             with imported_templates(nwo, self.project, str(folder), relative.stem, settings,
                                     redirects=self.redirects, defer_model_attachments=True,
-                                    effect_dependencies=self.effect_dependencies,
-                                    report_sounds=self.effect_dependencies is None):
+                                    effect_dependencies=self.effect_dependencies):
                 _export_asset(self.context, str(sidecar), sidecar_relative, relative.stem, str(folder), nwo, settings,
                               self.project.corinth, False, False)
 

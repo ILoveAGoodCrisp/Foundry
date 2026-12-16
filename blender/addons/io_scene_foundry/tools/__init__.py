@@ -90,6 +90,7 @@ from .shader_builder import NWO_ListMaterialShaders, NWO_Shader_BuildSingle, NWO
 from .halo_launcher import NWO_HaloLauncherPropertiesGroup, NWO_MaterialGirl
 from .imposter_farm import NWO_ImposterBSP, NWO_OT_InstanceImposterGenerate
 from .object_imposter import NWO_OT_ObjectImposterGenerate
+from .report_missing_sounds import NWO_OT_ReportMissingSounds
 from .file_split import NWO_OT_FileAggregate, NWO_OT_FileSplit, NWO_OT_OpenLinkedCollection
 from .barebones_model_format import NWO_OT_ExportBMF
 from .new_user_debug import NWO_OT_DebugNewUserExperience, restore_new_user_debug
@@ -325,6 +326,7 @@ classes = (
     NWO_ImposterBSP,
     NWO_OT_InstanceImposterGenerate,
     NWO_OT_ObjectImposterGenerate,
+    NWO_OT_ReportMissingSounds,
     NWO_OT_FileSplit,
     NWO_OT_OpenLinkedCollection,
     NWO_OT_FileAggregate,

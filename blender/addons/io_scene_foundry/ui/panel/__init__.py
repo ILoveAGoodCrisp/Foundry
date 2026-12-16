@@ -5321,6 +5321,7 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
             self.draw_expandable_box(self.box.box(), nwo, "animation_tools")
         self.draw_expandable_box(self.box.box(), nwo, "scenario_tools", "Level Tools")
         self.draw_expandable_box(self.box.box(), nwo, "cache_tools", "Game and Cache Tools")
+        self.box.operator('nwo.report_missing_sounds', icon='SOUND')
 
     def draw_light_tools(self, box, nwo):
         box.operator_context = 'INVOKE_DEFAULT'

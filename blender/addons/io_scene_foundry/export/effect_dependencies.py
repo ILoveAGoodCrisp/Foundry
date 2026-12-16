@@ -130,7 +130,7 @@ class EffectDependencies:
             settings.gr2_writer = self.scene.id_data.nwo_export.gr2_writer
             from ..tags.imported_templates import imported_templates
             with imported_templates(nwo, self.project, str(folder), destination.stem, settings,
-                                    redirects=self.redirects, effect_dependencies=self, report_sounds=False):
+                                    redirects=self.redirects, effect_dependencies=self):
                 _export_asset(self.context, str(sidecar), nwo.sidecar_path, destination.stem,
                               str(folder), nwo, settings, self.project.corinth, False, False)
 

@@ -146,8 +146,7 @@ def upgrade(destination, project, origin, redirects, *, defer_model_attachments=
 
 @contextmanager
 def imported_templates(scene, project, asset_path, asset_name, export_settings=None, *, single_animation=False,
-                       redirects=None, defer_model_attachments=False, effect_dependencies=None,
-                       report_sounds=True):
+                       redirects=None, defer_model_attachments=False, effect_dependencies=None):
     saved = {}
     pending = []
     redirects = {} if redirects is None else redirects
@@ -189,12 +188,11 @@ def imported_templates(scene, project, asset_path, asset_name, export_settings=N
         yield
         writes_tags = project and getattr(export_settings, "export_mode", "FULL") in {"FULL", "TAGS"}
         port_reference = effect_dependencies.resolve if effect_dependencies else None
-        ai_tags = set()
-        if writes_tags:
+        if writes_tags and not single_animation and getattr(scene, "asset_type", "model") == "model":
+            from .ai_export import export_ai_templates
+
             asset = Path(project.tags_directory, utils.relative_path(asset_path), asset_name).resolve()
-            if not single_animation and getattr(scene, "asset_type", "model") == "model":
-                from .ai_export import export_ai_templates
-                ai_tags = export_ai_templates(scene, project, asset, redirects, port_reference=port_reference)
+            export_ai_templates(scene, project, asset, redirects, port_reference=port_reference)
         # Model variants must exist before resolving an object’s default variant.
         for destination, origin in sorted(pending if writes_tags else (), key=lambda item: item[0].suffix != ".model"):
             if destination.is_file():
@@ -204,17 +202,6 @@ def imported_templates(scene, project, asset_path, asset_name, export_settings=N
                             port_reference=port_reference)
                 except Exception as error:
                     utils.print_warning(f"Could not transfer metadata from {origin['path']}: {error}")
-        if writes_tags:
-            from .export_sound_report import asset_tags, report_missing_sounds
-            if effect_dependencies:
-                effect_dependencies.outputs.update(ai_tags)
-                if report_sounds:
-                    ai_tags.update(effect_dependencies.outputs)
-                    effect_dependencies.report()
-                else:
-                    effect_dependencies.outputs.update(asset_tags(project, asset))
-            if report_sounds:
-                report_missing_sounds(project, asset, ai_tags)
     finally:
         for key, path in saved.items():
             scene[key] = path

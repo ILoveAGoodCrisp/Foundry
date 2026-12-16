@@ -1,4 +1,4 @@
-"""Find missing sound references in the tags produced by an export."""
+"""Find missing sound references in an asset's existing tags."""
 from pathlib import Path
 
 from .backend import PROFILES, TagDocument, group_names, read_only_tags
@@ -29,10 +29,10 @@ def asset_tags(project, asset):
     groups = group_names(Path(__file__).parent / "definitions" / PROFILES[project.game] / "_meta.json")
     extensions = {"." + name for name in groups.values() if name != "sound"}
     return {path for path in asset.parent.iterdir()
-            if path.stem == asset.name and path.suffix in extensions and path.is_file()}
+            if path.stem.casefold() == asset.name.casefold() and path.suffix.lower() in extensions and path.is_file()}
 
 
-def report_missing_sounds(project, asset, additional_tags):
+def report_missing_sounds(project, asset, additional_tags=(), *, cancel_requested=None):
     root = Path(project.tags_directory).resolve()
     definitions = Path(__file__).parent / "definitions" / PROFILES[project.game]
     groups = group_names(definitions / "_meta.json")
@@ -43,8 +43,10 @@ def report_missing_sounds(project, asset, additional_tags):
     from blam_tags import BlamTagsError
     missing, visited = {}, set()
     while tags:
+        if cancel_requested is not None and cancel_requested():
+            raise KeyboardInterrupt
         path = tags.pop().resolve()
-        if path in visited or path.suffix not in extensions or not path.is_relative_to(root):
+        if path in visited or path.suffix.lower() not in extensions or not path.is_relative_to(root):
             continue
         visited.add(path)
         try:
