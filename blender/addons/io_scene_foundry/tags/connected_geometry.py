@@ -861,12 +861,15 @@ class ConstraintType(Enum):
     powered_chain = 6
     
 class Constraint:
+    is_physical_child = False
+
     @classmethod
     def from_native(cls, record):
         types = {'hinge constraints': Constraint, 'limited hinge constraints': LimitedHinge,
                  'ragdoll constraints': Ragdoll, 'stiff spring constraints': StiffSpring,
                  'ball and socket constraints': BallAndSocket, 'prismatic constraints': Prismatic}
         result = types[record.kind].__new__(types[record.kind])
+        result.is_physical_child = getattr(record, 'is_physical_child', False)
         for name in ('index', 'name', 'node_a_index', 'node_b_index', 'bone_parent', 'bone_child'):
             setattr(result, name, getattr(record, name))
         for side in ('a', 'b'):
@@ -883,7 +886,7 @@ class Constraint:
         self.node_a_index = self.constraint_body.Fields[1].Value
         self.node_b_index = self.constraint_body.Fields[2].Value
         self.bone_parent = nodes[self.node_a_index]
-        self.bone_child = nodes[self.node_b_index]
+        self.bone_child = None if self.node_b_index == -1 else nodes[self.node_b_index]
         
         afi, afj, afk = self.constraint_body.SelectField("a forward").Data
         ali, alj, alk = self.constraint_body.SelectField("a left").Data
@@ -922,15 +925,14 @@ class Constraint:
             (0, 0, 0, 1),
         ))
         
-    def to_object(self, armature) -> bpy.types.Object:
+    def to_object(self) -> bpy.types.Object:
         ob = bpy.data.objects.new(self.name, None)
         ob.empty_display_type = 'ARROWS'
         nwo = ob.nwo
         nwo.marker_type = "_connected_geometry_marker_type_physics_constraint"
-        nwo.physics_constraint_parent = armature
-        nwo.physics_constraint_parent_bone = self.bone_parent
-        nwo.physics_constraint_child = armature
-        nwo.physics_constraint_child_bone = self.bone_child
+        nwo.physics_constraint_child_is_world = self.bone_child is None
+        nwo.physics_constraint_is_physical_child = self.is_physical_child
+        nwo.physics_constraint_child_bone = self.bone_child or ''
         self._set_constraint_props(nwo)
         
         return ob
@@ -988,6 +990,8 @@ class BallAndSocket(Constraint):
         super().__init__(element, nodes)
         
     def _set_constraint_props(self, nwo):
+        nwo.physics_constraint_type = "_connected_geometry_marker_type_physics_socket_constraint"
+        nwo.physics_constraint_uses_limits = False
         nwo.rigid_body_type = 'HAVOK'
         nwo.havok_constraint_type = "hkNodeBallAndSocketConstraint"
         
