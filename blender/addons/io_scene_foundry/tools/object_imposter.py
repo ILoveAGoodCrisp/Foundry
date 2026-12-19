@@ -10,6 +10,7 @@ import bpy
 from ..game import object_imposter as capture, reach_imposter_shaders, reach_model, reach_remote, reach_tagtest_job, remote_farm
 from ..game.object_snapshot_patch import patch_records
 from .. import foundry_output, utils
+from ..file_browser import tag_file_filter
 from ..game.reach_remote_patch import Image, resolve_tool
 from . import tag_farm
 
@@ -298,7 +299,7 @@ class NWO_OT_ObjectImposterGenerate(tag_farm.FarmOperator, bpy.types.Operator):
     bl_options = {'INTERNAL'}
 
     filepath: bpy.props.StringProperty(name='Object Tag', subtype='FILE_PATH', options={'HIDDEN'})
-    filter_glob: bpy.props.StringProperty(default=';'.join('*.' + kind for kind in reach_model.OBJECT_TYPES),
+    filter_glob: bpy.props.StringProperty(default=tag_file_filter(*reach_model.OBJECT_TYPES),
                                          options={'HIDDEN', 'SKIP_SAVE'})
     imposter_quality: bpy.props.EnumProperty(
         name='Imposter Quality',
