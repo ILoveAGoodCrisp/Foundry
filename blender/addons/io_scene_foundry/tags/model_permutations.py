@@ -23,6 +23,10 @@ def select_model_records(records, selection):
     allowed = set()
     for region, permutations in available.items():
         names = {selection} if isinstance(selection, str) else requested.get(region, set())
+        # A variant can explicitly hide a region, e.g. cargo on an empty bed.
+        # Only unspecified or unmatched named choices should get the default.
+        if names == {''}:
+            continue
         matches = names.intersection(permutations)
         default = 'default' if 'default' in permutations else next(iter(permutations))
         allowed.update((region, name) for name in (matches or {default}))
