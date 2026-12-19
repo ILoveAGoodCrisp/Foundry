@@ -246,7 +246,7 @@ def export_bitmap(image: bpy.types.Image, report=None, *, bitmaps_data_dir=None,
     asset_path = utils.get_asset_path()
     
     if image.name != image.name_full:
-        print("Image is linked, skipping")
+        utils.print_tool_message("Image is linked, skipping")
         return
     
     user_path = Path(image.filepath_from_user())
