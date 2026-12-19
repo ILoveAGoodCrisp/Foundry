@@ -6,6 +6,7 @@ import bpy
 
 from ..game import object_debug, reach_model
 from .. import utils
+from ..file_browser import tag_file_filter
 from . import haloscript_toggle
 
 _loaded = None
@@ -365,10 +366,10 @@ class NWO_OT_HaloScriptBrowseModel(bpy.types.Operator):
     bl_description = 'Browse the project’s tags folder for an object'
     bl_options = {'INTERNAL'}
     filepath: bpy.props.StringProperty(subtype='FILE_PATH', options={'SKIP_SAVE'})
-    filter_glob: bpy.props.StringProperty(default=';'.join('*.' + t for t in reach_model.OBJECT_TYPES), options={'HIDDEN'})
+    filter_glob: bpy.props.StringProperty(default=tag_file_filter(*reach_model.OBJECT_TYPES), options={'HIDDEN'})
 
     def invoke(self, context, event):
-        self.filter_glob = ';'.join('*.' + kind for kind in reach_model.object_types(_game()))
+        self.filter_glob = tag_file_filter(*reach_model.object_types(_game()))
         self.filepath = str(Path(utils.get_tags_path())) + '\\'
         context.window_manager.fileselect_add(self)
         return {'RUNNING_MODAL'}

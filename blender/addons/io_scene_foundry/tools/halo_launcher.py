@@ -519,13 +519,13 @@ def launch_tag_editor(settings, context, report):
                 )
 
         elif nwo_asset_type() == "prefab":
-            if settings.open_prefab:
+            if settings.open_prefab and utils.is_corinth():
                 launch_args.append(get_tag_if_exists(asset_path, asset_name, "prefab"))
             if settings.open_scenario_structure_bsp:
                 launch_args.append(
                     get_tag_if_exists(asset_path, asset_name, "scenario_structure_bsp")
                 )
-            if settings.open_scenario_structure_lighting_info:
+            if settings.open_scenario_structure_lighting_info and utils.is_corinth():
                 launch_args.append(
                     get_tag_if_exists(
                         asset_path,
@@ -949,6 +949,9 @@ def launch_game(is_sapien, settings, filepath, scene_nwo, ignore_play=False, rep
             launch_options['tagtest_profile_patches'] = profile_patches
         if project.game in {'reach', 'halo4'} and tool_name in {'tag_test', 'sapien'}:
             launch_options['snapshot_tool'] = tool_name
+        if (project.game in {'halo4', 'halo2a'} and tool_name in {'tag_test', 'sapien'}
+                and getattr(settings, 'player_grabs', True)):
+            launch_options['grab_tool'] = tool_name
         if not is_sapien:
             launch_options.update(mouse_tool=tool_name,
                                   start_mouse_unlocked=settings.start_mouse_unlocked)
@@ -980,6 +983,8 @@ def launch_game(is_sapien, settings, filepath, scene_nwo, ignore_play=False, rep
                 options.append('HaloScript Connection')
             if settings.run_in_background:
                 options.append('Run in Background')
+            if 'grab_tool' in launch_options:
+                options.append('Biped and Crate Grabs')
             if is_sapien and project.game == 'halo1' and getattr(settings, 'h1_tag_reload', True):
                 options.append('Reload H1 Tags in Sapien')
             if not is_sapien and settings.start_mouse_unlocked:
@@ -1494,6 +1499,14 @@ class NWO_HaloLauncherPropertiesGroup(bpy.types.PropertyGroup):
     run_in_background: bpy.props.BoolProperty(
         name="Run in Background",
         description="Keep Sapien and tag test running when unfocused using a memory patch at launch. No HaloScript command is executed. Uncheck to keep the tool's normal behaviour",
+        default=True,
+    )
+
+    player_grabs: bpy.props.BoolProperty(
+        name="Biped and Crate Grabs",
+        description="Restore player grab interactions in Halo 4 and H2AMP TagTest and Sapien. "
+                    "Requires configured grab seats or grabbable crates and matching animation graphs. "
+                    "Applies in memory on the next launch. Play variants are excluded",
         default=True,
     )
 
