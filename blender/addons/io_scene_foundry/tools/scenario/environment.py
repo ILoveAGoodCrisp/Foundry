@@ -6,6 +6,7 @@ import uuid
 import bpy
 
 from ...tags import scenario_environment as tags, scenario_cluster_reconcile as reconcile
+from ...file_browser import tag_file_filter
 from ..game_view_sapien_clusters import changed
 
 _cache={}
@@ -165,7 +166,7 @@ class NWO_OT_EnvironmentTag(bpy.types.Operator):
         f=next((f for f in tags.fields(row.category) if f.key==self.field),None) if row else None
         if f is None:return {'CANCELLED'}
         self.filepath=str(Path(draft.root)/getattr(row,f.property))
-        self.filter_glob=';'.join('*.'+s for s in f.extensions)
+        self.filter_glob=tag_file_filter(*f.extensions)
         context.window_manager.fileselect_add(self);return {'RUNNING_MODAL'}
 
     def execute(self,context):
