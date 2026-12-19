@@ -2,6 +2,8 @@
 import json
 from math import pi
 
+from .reach_upgrade import f32
+
 
 LIGHTING_PARAMETERS = frozenset((
     'diffuse_coefficient', 'specular_coefficient', 'area_specular_contribution',
@@ -15,7 +17,7 @@ LIGHTING_PARAMETERS = frozenset((
 def power_to_roughness(power):
     # Reach's templated/materials/power_roughness_conversion.hlsl_include.
     power = min(2000., max(.01, power))
-    return min(1., .553773 * power ** -.4551)
+    return min(1., f32(f32(.553773) * f32(power ** f32(-.4551))))
 
 
 def upgrade_lighting(values, model):
