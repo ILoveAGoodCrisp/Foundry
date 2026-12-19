@@ -5,6 +5,7 @@ from bpy.props import StringProperty, BoolProperty
 
 from .mesh import NWO_FaceProperties_ListItems
 from .. import utils
+from ..tags.shader_materials import SHADER_MATERIAL_PROPERTIES, material_name_getter, read_shader_materials
 from ..tools.materials import special_materials, convention_materials
 
 
@@ -62,8 +63,19 @@ class NWO_MaterialPropertiesGroup(PropertyGroup):
         self["shader_path"] = utils.clean_tag_path(self["shader_path"])
         shader_path = self.shader_path
         full_path = Path(utils.get_tags_path(), shader_path)
-        if utils.get_prefs().update_materials_on_shader_path and self.prev_shader_path != self.shader_path and full_path.exists() and bpy.ops.nwo.shader_to_nodes.poll():
-            bpy.ops.nwo.shader_to_nodes(mat_name=self.id_data.name)
+        if self.prev_shader_path != shader_path and full_path.is_file():
+            if utils.get_prefs().update_materials_on_shader_path and bpy.ops.nwo.shader_to_nodes.poll():
+                bpy.ops.nwo.shader_to_nodes(mat_name=self.id_data.name)
+            elif full_path.suffix.lower().startswith(('.shader', '.material')):
+                # Import the tag's material channels even when node previews are disabled.
+                from ..tags.backend import read_only_tags
+                from ..tags.shader import EmptyShaderTag
+                with read_only_tags(), EmptyShaderTag(path=shader_path, raise_on_error=False) as tag:
+                    if tag.valid:
+                        # A converted node graph can already have authored names
+                        # when the user first assigns its destination tag.
+                        read_shader_materials(tag, self.id_data,
+                                              keep_edits=self.uses_blender_nodes and not self.prev_shader_path)
             
         self.prev_shader_path = self.shader_path
 
@@ -75,6 +87,14 @@ class NWO_MaterialPropertiesGroup(PropertyGroup):
     )
     
     prev_shader_path: StringProperty(options={'HIDDEN'})
+
+    for index, property_name in enumerate(SHADER_MATERIAL_PROPERTIES):
+        __annotations__[property_name] = StringProperty(
+            name="Global Material" if index == 0 else f"Global Material {index + 1}",
+            description="Material response for this shader channel, written when the tag is built",
+            get_transform=material_name_getter(index),
+            options=set(),
+        )
     
     material_props: bpy.props.CollectionProperty(
         type=NWO_FaceProperties_ListItems, override={"USE_INSERTION"}
