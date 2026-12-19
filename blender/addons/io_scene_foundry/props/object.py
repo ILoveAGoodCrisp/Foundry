@@ -6,6 +6,7 @@ import bpy
 from functools import lru_cache
 
 from ..constants import face_prop_descriptions
+from ..constraint_frames import physics_child_bones
 from ..animation_events import (CINEMATIC_ANIMATION_EVENT_TYPES, EVENT_TYPE_OBJECT_FUNCTION,
                                 OBJECT_FUNCTION_ITEMS, WRINKLE_FACE_REGIONS)
 from ..game_capabilities import ANIMATION_EVENT_ITEMS
@@ -2302,7 +2303,7 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
 
     physics_constraint_parent: bpy.props.PointerProperty(
         name="Physics Constraint Parent",
-        description="The physics object (or armature and bone) this constraint is attached to",
+        description="Parent body when the marker hierarchy does not specify it. Leave empty for a world anchor where supported",
         type=bpy.types.Object,
         poll=poll_physics_constraint_target,
         override={'LIBRARY_OVERRIDABLE'},
@@ -2310,7 +2311,21 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
 
     physics_constraint_parent_bone: bpy.props.StringProperty(
         name="Physics Constraint Parent Bone",
-        description="The bone that is attached to this constaint. The bone must have atleast one physics object child to be valid",
+        description="Parent bone with at least one physics mesh",
+        override={'LIBRARY_OVERRIDABLE'},
+    )
+
+    physics_constraint_child_is_world: bpy.props.BoolProperty(
+        name="World / External",
+        description="Leave body B outside this skeleton (node -1). Use a fixed anchor unless the constraint belongs to a physical child",
+        options=set(),
+        override={'LIBRARY_OVERRIDABLE'},
+    )
+
+    physics_constraint_is_physical_child: bpy.props.BoolProperty(
+        name="Is Physical Child",
+        description="Reach creates this joint only when this object is attached to another physical object. Preview follows the imported variant attachment",
+        options=set(),
         override={'LIBRARY_OVERRIDABLE'},
     )
 
@@ -2322,9 +2337,16 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
         override={'LIBRARY_OVERRIDABLE'},
     )
 
+    def search_physics_child_bones(self, context, text):
+        # Blender passes the saved name on opening the popup, before any typing.
+        query = '' if text == self.physics_constraint_child_bone else text.casefold()
+        return sorted(name for name in physics_child_bones(self, context) if query in name.casefold())
+
     physics_constraint_child_bone: bpy.props.StringProperty(
         name="Physics Constraint Child Bone",
-        description="The bone that is attached to this constaint. The bone must have atleast one physics object child to be valid",
+        description="Child bone with an exportable physics mesh in this view layer",
+        search=search_physics_child_bones,
+        search_options={'SORT'},
         override={'LIBRARY_OVERRIDABLE'},
     )
 
@@ -2389,7 +2411,7 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
         name="Cone Minimum",
         options=set(),
         subtype='ANGLE',
-        description="Minimum cone angle for JMS physics constraints",
+        description="Minimum cone angle for JMS constraints and external Reach joints",
         default=0,
         min=radians(-180),
         max=radians(180),
@@ -2610,18 +2632,20 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
         override={'LIBRARY_OVERRIDABLE'},
     )
 
-    def get_region_name(self):
+    def _get_set_name(self, table_name, property_name):
         scene_nwo = utils.get_scene_props()
-        regions = scene_nwo.regions_table
-        name = self.get("region_name", "")
-        if not regions:
+        entries = getattr(scene_nwo, table_name)
+        if utils.set_type_from_asset(scene_nwo) == 'SCENARIO':
+            entries = utils.scenario_set_entries(entries)
+        if not entries:
             return "default"
-        region_names = [r.name for r in regions]
-        old_region_names = [r.old for r in regions]
-        if name not in region_names and name not in old_region_names:
-            name = scene_nwo.regions_table[0].name
-        # self['region_name'] = name
-        return name
+        name = self.get(property_name, "")
+        if any(name in (entry.name, entry.old) for entry in entries):
+            return name
+        return entries[0].name
+
+    def get_region_name(self):
+        return self._get_set_name('regions_table', 'region_name')
 
     def set_region_name(self, value):
         self['region_name'] = value
@@ -2645,17 +2669,7 @@ class NWO_ObjectPropertiesGroup(bpy.types.PropertyGroup):
     )
 
     def get_permutation_name(self):
-        scene_nwo = utils.get_scene_props()
-        permutations = scene_nwo.permutations_table
-        name = self.get("permutation_name", "")
-        if not permutations:
-            return "default"
-        permutation_names = [p.name for p in permutations]
-        old_permutation_names = [p.old for p in permutations]
-        if name not in permutation_names and name not in old_permutation_names:
-            name = scene_nwo.permutations_table[0].name
-        # self['permutation_name'] = name
-        return name
+        return self._get_set_name('permutations_table', 'permutation_name')
 
     def set_permutation_name(self, value):
         self['permutation_name'] = value
