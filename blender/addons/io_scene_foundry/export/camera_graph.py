@@ -24,7 +24,7 @@ from ..granny_export.rust_writer import write_rust_file
 from ..legacy.halo1_skeleton import preserve_animation_graph
 from ..legacy.jms_format import JMS
 from ..tags.animation_graph import AnimationGraphTag
-from ..tags.animation_names import animation_name_key
+from ..tags.animation_names import animation_name_key, compiled_animation_name_key
 from ..tags.backend import read_only_tags
 from ..tools.asset_types import AssetType
 from ..tools.camera_track_sync import camera_action_track
@@ -317,8 +317,8 @@ def _compile_modern_graph(project, settings, data, tags, sidecar, graph, names):
     with read_only_tags(), AnimationGraphTag(path=graph) as tag:
         if tag.get_nodes() != [CAMERA_GRAPH_NODE]:
             raise ExportCancelled(f'{graph}: compiled skeleton does not match the camera source')
-        missing = {animation_name_key(name) for name in names} - {
-            animation_name_key(name) for name in tag.animation_names()}
+        compiled = {compiled_animation_name_key(name, project.game) for name in tag.animation_names()}
+        missing = {name for name in names if compiled_animation_name_key(name, project.game) not in compiled}
         if missing:
             raise ExportCancelled(f'{graph}: Tool did not compile {", ".join(sorted(missing))}')
 

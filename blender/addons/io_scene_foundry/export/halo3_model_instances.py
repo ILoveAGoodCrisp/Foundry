@@ -45,21 +45,32 @@ def apply_instance_scopes(destination, tags_dir, game, sources):
         if data.get('version') != 1:
             raise ExportCancelled(f'Unsupported ASS instance scope file: {path}')
         for name, scope in data['instances'].items():
-            key = name.casefold()
-            if key in scopes:
-                raise ExportCancelled(f'{name}: repeated ASS instance; run Full Export to consolidate render sources')
-            scopes[key] = scope
+            scopes.setdefault(name.casefold(), []).append(scope)
     if not scopes:
         return
     with TagDocument(destination, tags_root=tags_dir, game=game, must_exist=True) as tag:
         placements = tag.block(tag.tag.root(), 'instance placements')
-        indices = {str(tag.value(row, 'name')).casefold(): i for i, row in enumerate(placements)}
-        missing = scopes.keys() - indices.keys()
-        if missing:
-            raise ExportCancelled(f'Compiled render model is missing ASS instances: {", ".join(sorted(missing))}')
+        indices = {name: [] for name in scopes}
+        for index, row in enumerate(placements):
+            name = str(tag.value(row, 'name')).casefold()
+            if name in indices:
+                indices[name].append(index)
+        matched_scopes = {}
+        for name, authored in scopes.items():
+            if len(authored) != 1:
+                print(f'Warning: {destination}: repeated ASS instance [{name}]. Skipping its visibility update.')
+                continue
+            matches = indices[name]
+            if len(matches) != 1:
+                print(f'Warning: {destination}: cannot uniquely match instance [{name}] '
+                      f'({len(matches)} compiled matches). Skipping visibility update.')
+                continue
+            matched_scopes[name] = matches[0], authored[0]
+        if not matched_scopes:
+            return
         # Include-only permutations can have no ordinary mesh of their own.
         wanted = {}
-        for scope in scopes.values():
+        for _, scope in matched_scopes.values():
             if scope is not None:
                 wanted.setdefault(scope['region'], set()).update(scope['permutations'])
         for name, names in wanted.items():
@@ -81,8 +92,7 @@ def apply_instance_scopes(destination, tags_dir, game, sources):
             region_name = tag.value(region, 'name')
             for permutation in tag.block(region, 'permutations'):
                 permutation_name = tag.value(permutation, 'name')
-                for name, scope in scopes.items():
-                    index = indices[name]
+                for name, (index, scope) in matched_scopes.items():
                     word = index // 32
                     field = permutation.field(f'instance mask {word * 32}-{word * 32 + 31}')
                     if field is None:

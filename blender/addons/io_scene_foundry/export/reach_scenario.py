@@ -63,6 +63,13 @@ class ReachScenario(Halo3Scenario):
             return False
         for path in outputs:
             self.backup(self.path(path))
+        # Reach can skip unchanged meshes and retain previously injected rows.
+        # The scenario transaction restores the published tag if import fails.
+        from ..tags.prefab_sync import prepare_reimport
+        for structure in structures:
+            path = self.path(structure)
+            prepare_reimport(path, self.backups[path], self.destination, self.root,
+                             self.export.data_dir, self.game)
         self.bind_designs()
         with read_only_tags(), ScenarioDocument(self.destination, tags_root=self.root,
                                                 game=self.game, must_exist=True) as document:
@@ -143,6 +150,7 @@ def scenario_preservation(export):
     if export.export_settings.export_mode == 'TAGS' and export.selected_bsps:
         preservation.guard_tags_only_selection(outputs)
     structures, designs = preservation.geometry_outputs(outputs)
+    export.compiled_prefab_bsps = {path.stem for path in structures}
     if not (structures or designs) or not (
             template is not None or not preservation.fresh):
         yield

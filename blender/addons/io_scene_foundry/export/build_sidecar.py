@@ -83,6 +83,7 @@ class Sidecar:
         self.regions = []
         self.global_materials = []
         self.physics_materials = {}
+        self.world_constraints = []
         self.file_data: dict[list[SidecarFileData]] = defaultdict(list)
         self.child_sidecar_paths = []
         self.child_animation_elements = []
@@ -300,6 +301,10 @@ class Sidecar:
         if self.game == 'reach':
             from .physics_materials import write_materials
             write_materials(metadata, self.physics_materials)
+            if self.world_constraints and not graph_only:
+                constraints = ET.SubElement(metadata, "FoundryWorldConstraints")
+                for fields in self.world_constraints:
+                    ET.SubElement(constraints, "Constraint", fields)
         
         if graph_only:
             contents = ET.SubElement(metadata, "Contents")

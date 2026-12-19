@@ -12,6 +12,7 @@ from ..game.patches import ToolPatcher
 from collections import defaultdict
 from contextlib import nullcontext
 from copy import copy
+from dataclasses import dataclass
 from datetime import datetime
 from getpass import getuser
 from math import degrees
@@ -75,6 +76,7 @@ from ..tags.halo1_shader_paths import (INVALID_SHADER_PATH, LEGACY_INVALID_SHADE
                                       shader_import_paths, repair_shader_references)
 from ..tags.halo1_shader_conversion import convert_shader
 from ..tags.animation_graph import AnimationGraphTag
+from ..tags.animation_names import compiled_animation_name_key
 from ..tags.render_model import RenderModelMetadataTag
 from ..tags.model_blender import ModelTag
 from ..tags.object import ObjectDocument
@@ -224,6 +226,14 @@ def ensure_asset_marker(asset_path: Path, data_dir: Path, scene_settings) -> Pat
         temporary.unlink(missing_ok=True)
     print(f'--- Created asset marker: {marker}')
     return marker
+
+
+@dataclass(slots=True)
+class _EditableMaterial(jms.Material):
+    """Keep the Blender assignment through triangle splits and material variants."""
+    blender_material: bpy.types.Material | None = None
+    uv_names: tuple = ()
+    color_names: tuple = ()
 
 
 class LegacyExportScene(ExportScene):
@@ -745,7 +755,7 @@ class LegacyExportScene(ExportScene):
         tool_path = Path(self.project_root, tool_type).with_suffix('.exe')
         kwargs['tool_patches'] = ToolPatcher(tool_path).import_patches(
             self.target_game,
-            plane_builder=self.asset_type.name == 'SCENARIO',
+            plane_builder=self.asset_type.name in {'SCENARIO', 'PREFAB'},
         )
         return utils.run_tool(tool_args, **kwargs)
 
@@ -1026,6 +1036,7 @@ class LegacyExportScene(ExportScene):
             for source in [*structure_sources, *design_sources]:
                 compile_source(source)
             self.write_classic_scenario_tag(structure_sources, design_sources)
+            self.compiled_prefab_bsps = {self.structure_source_assignment(source)[0] for source in structure_sources}
             return
         if self.halo3_decorator:
             from .halo3_decorators import compile_decorators
@@ -2239,6 +2250,7 @@ class LegacyExportScene(ExportScene):
 
     def face_materials(self, node, asset, cache):
         mesh = node.mesh
+        for_editing = getattr(self.virtual_scene, 'for_editing', False)
         materials = {}
         regions = {v: k for k, v in self.virtual_scene.regions.items()}
         globals_ = {v: k for k, v in self.virtual_scene.global_materials.items()}
@@ -2305,10 +2317,18 @@ class LegacyExportScene(ExportScene):
                 # triangle records and permutations/LODs are JMS filenames.
                 definition = '<none>'
             key = (name, definition, lighting)
+            if for_editing:
+                # A file may collapse distinct materials using the same shader.
+                key += (mat, permutation, mesh.uv_names, mesh.color_names)
             if key not in cache:
                 cache[key] = len(asset.materials)
-                asset.materials.append(ass.Material(name, definition, lighting) if ass_version is not None
-                                       else jms.Material(name, definition, region, permutation, lod.lower()))
+                if for_editing:
+                    asset.materials.append(_EditableMaterial(
+                        name, definition, region, permutation, blender_material=mat.blender_material,
+                        uv_names=mesh.uv_names, color_names=mesh.color_names))
+                else:
+                    asset.materials.append(ass.Material(name, definition, lighting) if ass_version is not None
+                                           else jms.Material(name, definition, region, permutation, lod.lower()))
             return cache[key], region
 
         for mat, _, (start, count) in mesh.groups:
@@ -2380,7 +2400,7 @@ class LegacyExportScene(ExportScene):
             end = start + 1024
             positions = mesh.positions[start:end].tolist()
             normals = mesh.normals[start:end].tolist() if mesh.normals is not None else [(0, 0, 1)] * len(positions)
-            colors = mesh.vertex_colors[0][start:end, :3].tolist() if mesh.vertex_colors else None
+            colors = mesh.vertex_colors[0][start:end].tolist() if mesh.vertex_colors else None
             uv_layers = [uv[start:end, :3 if ass_uvs else 2].tolist() for uv in mesh.texcoords]
             if flip_v:
                 # H2 ASS stores tag-space V directly, unlike JMS. Convert only
@@ -2619,15 +2639,16 @@ class LegacyExportScene(ExportScene):
                 parent_name = node.props.get('bungie_physics_constraint_parent', '')
                 child_name = node.props.get('bungie_physics_constraint_child', '')
                 parent = self.bone_index.get(parent_name, -1)
-                child = self.bone_index.get(child_name, -1)
-                if parent < 0 or child < 0:
+                external = node.ob.nwo.physics_constraint_child_is_world
+                child = -1 if external else self.bone_index.get(child_name, -1)
+                if parent < 0 or (child < 0 and not external):
                     raise ExportCancelled(
                         f'{node.name}: physics constraint endpoints must name '
                         'bones in the exported skeleton')
                 parent_matrix = self.bones[parent].matrix_world.inverted() @ node.matrix_world
                 child_world = node.matrix_world
                 frame = node.ob.nwo.physics_constraint_child_frame
-                if self.target_game in {'halo3', 'halo3odst'} and frame is not None:
+                if (external or self.target_game in {'halo3', 'halo3odst'}) and frame is not None:
                     if frame not in self.context.scene.objects.values():
                         raise ExportCancelled(f'{node.name}: child joint frame is not in the exported scene')
                     evaluated = frame.evaluated_get(self.virtual_scene.depsgraph)
@@ -2636,7 +2657,7 @@ class LegacyExportScene(ExportScene):
                         child_world = self.virtual_scene.rotation_matrix @ model_matrix(frame, self.main_armature)
                     else:
                         child_world = self.virtual_scene.rotation_matrix @ evaluated.matrix_world
-                child_matrix = self.bones[child].matrix_world.inverted() @ child_world
+                child_matrix = child_world if external else self.bones[child].matrix_world.inverted() @ child_world
                 use_limits = bool(node.props.get(
                     'bungie_physics_constraint_use_limits', 0))
                 if marker_type.endswith('hinge_constraint'):
@@ -2646,6 +2667,10 @@ class LegacyExportScene(ExportScene):
                         float(node.props.get('bungie_physics_constraint_hinge_min', 0.0)),
                         float(node.props.get('bungie_physics_constraint_hinge_max', 0.0)),
                     )
+                elif not use_limits and self.jms_version >= 8210:
+                    # Type 0 is a ball and socket. Its three angular ranges are unused.
+                    kind = 'point_to_point'
+                    limits = (0, -45., 45., -45., 45., -45., 45., 0.)
                 else:
                     kind = 'ragdoll'
                     limits = (
@@ -2787,8 +2812,11 @@ class LegacyExportScene(ExportScene):
             if halo1_instances or halo1_proxy_faces or halo1_imported_collision:
                 try:
                     bake_instances(asset, halo1_instances, self.context, proxy_faces=halo1_proxy_faces,
-                                   imported_collision=halo1_imported_collision)
+                                   imported_collision=halo1_imported_collision,
+                                   cut_mode=self.export_settings.halo1_instance_cut_mode)
                 except ExportCancelled as error:
+                    if self.virtual_scene.for_editing:
+                        raise  # Never replace editable meshes with the unbaked fallback.
                     # The bake only updates the JMS on success. Let Tool diagnose the original geometry.
                     bake_failed = True
                     self.warnings.append(f'{error}. Exporting BSP geometry without baking instances')
@@ -3231,7 +3259,10 @@ class LegacyExportScene(ExportScene):
                 expected = {animation.name for scene in self.cinematic_scenes
                             for candidate, animations in scene.actor_animations.items()
                             if candidate.graph == graph_path for animation in animations}
-                missing = expected - set(graph.animation_names())
+                compiled = {compiled_animation_name_key(name, self.target_game)
+                            for name in graph.animation_names()}
+                missing = {name for name in expected
+                           if compiled_animation_name_key(name, self.target_game) not in compiled}
                 if missing:
                     raise ExportCancelled(f'{actor.name}: Tool did not compile cinematic animations: {", ".join(sorted(missing))}')
                 if graph.get_nodes() != list(actor.node_order or ()):
@@ -3474,10 +3505,10 @@ def export_legacy_asset(context, asset_name, asset_path, scene_settings, export_
     else:
         sources_end = 0.30 if lightmaps else 0.55
     scene_span = sources_end - 0.05
-    mapped = 0.05 + 0.25 * scene_span if write_intermediates else sources_end
+    processed = 0.05 + 0.25 * scene_span if write_intermediates else sources_end
     built = 0.05 + 0.45 * scene_span
     sampled = 0.05 + 0.75 * scene_span
-    foundry_output.operation_stage("Processing export scene", 0.05, mapped)
+    mapped = export.begin_scene_processing("Processing export scene", 0.05, processed)
     export.new_scene('default')
     try:
         export.warnings.extend(warnings)
@@ -3485,7 +3516,7 @@ def export_legacy_asset(context, asset_name, asset_path, scene_settings, export_
         export.get_initial_export_objects()
         ensure_asset_marker(path, data, scene_settings)
         export.map_halo_properties()
-        export.export_materials()
+        export.export_materials(mapped, processed)
         if project.game == 'halo1' and not single_animation and scene_settings.asset_type == 'scenario':
             export.prepare_halo1_material_shaders('shader_environment')
         if project.game == 'halo2':
@@ -3494,7 +3525,7 @@ def export_legacy_asset(context, asset_name, asset_path, scene_settings, export_
                 export.prepare_halo2_material_emissives(write_intermediates)
         if write_intermediates:
             # Legacy serializers apply a shared deterministic order without tag templates.
-            foundry_output.operation_stage("Building export scene", mapped, built)
+            foundry_output.operation_stage("Building export scene", processed, built)
             export.create_virtual_tree()
             foundry_output.operation_stage("Sampling animations", built, sampled)
             export.sample_animations(single_animation)
@@ -3518,6 +3549,10 @@ def export_legacy_asset(context, asset_name, asset_path, scene_settings, export_
                 # complete batch before animation/template preprocessing too.
                 validate_halo2_render(path / 'render')
             warnings_before_tags = len(export.warnings)
+            if export.is_prefab_donor:
+                from .prefab_asset import build_prefab
+                build_prefab(export)
+                return export
             # Classic scenario compilation creates the scenario tag later in
             # write_tags, so it cannot be opened during preprocessing.
             classic_scenario = scene_settings.asset_type == 'scenario'

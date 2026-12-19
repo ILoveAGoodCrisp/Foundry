@@ -1,6 +1,7 @@
 '''Classes to store intermediate geometry data to be passed to granny files'''
 
 from ..exceptions import ExportCancelled
+from ..constraint_frames import constraint_child, constraint_parent
 from ..legacy.coordinates import axis_rotation
 from ..uv_channels import texture_uv_layers
 from collections import defaultdict
@@ -1256,6 +1257,7 @@ class MaterialExtendedData(Structure):
 class VirtualMaterial:  
     def __init__(self, name, scene: 'VirtualScene', shader_path: str | Path | None = None):
         self.name: str = name
+        self.blender_material = None
         self.granny_material = None
         self.shader_path = "override"
         self.shader_type = "override"
@@ -1740,16 +1742,16 @@ class VirtualMesh:
             self.bone_parent = ob.parent_bone
                 
         eval_ob = ob.eval_ob
+        if eval_ob is None and not isinstance(ob.data, bpy.types.Mesh):
+            eval_ob = ob.ob.evaluated_get(scene.depsgraph)
         
         true_mesh = ob.type == 'MESH'
+        legacy = scene.game in {'halo1', 'halo2', 'halo3', 'halo3odst'}
         stabilize_render_normals = scene.game == 'halo2a' and render_mesh and not self.pca_enabled
             
         evaluated = eval_ob is not None
             
         if evaluated:
-            legacy_triangles = (true_mesh and scene.game in {'halo1', 'halo2', 'halo3', 'halo3odst'}
-                                and all(p.loop_total == 3 for p in ob.data.polygons)
-                                and not any(mod.show_viewport for mod in ob.ob.modifiers))
             if self.pca_enabled and scene.corinth:
                 # Match Maya's deformation edges, excluding the extra diagonals
                 # introduced solely for export. Capture in local rest space.
@@ -1759,29 +1761,36 @@ class VirtualMesh:
                 finally:
                     eval_ob.to_mesh_clear()
             mesh = None
-            if (true_mesh and not legacy_triangles and scene.game == 'halo1'
-                    and scene.asset_type == AssetType.SCENARIO
-                    and ob.data.nwo.mesh_type == '_connected_geometry_mesh_type_structure'):
-                from ..legacy.structure_geometry import halo1_crossed_strip_positions
-
-                positions = halo1_crossed_strip_positions(eval_ob.data)
-                if positions:
+            if true_mesh:
+                # Skip redundant triangulation to preserve legacy face order
+                # and avoid re-encoding Halo 2A custom normals.
+                preserve_triangles = stabilize_render_normals or (
+                    legacy and not any(mod.show_viewport for mod in ob.ob.modifiers))
+                repair_crossed_strips = (scene.game == 'halo1' and scene.asset_type == AssetType.SCENARIO
+                                         and ob.data.nwo.mesh_type == '_connected_geometry_mesh_type_structure')
+                if preserve_triangles or repair_crossed_strips:
                     mesh = eval_ob.to_mesh(preserve_all_data_layers=True, depsgraph=scene.depsgraph)
-                    for index, position in positions.items():
-                        mesh.vertices[index].co = position
-                    mesh.update()
-            if true_mesh and stabilize_render_normals:
-                mesh = eval_ob.to_mesh(preserve_all_data_layers=True, depsgraph=scene.depsgraph)
-                # The modifier can re-encode custom normals even when it has no
-                # faces to triangulate. Inspect the evaluated topology first.
-                if len(mesh.loops) != 3 * len(mesh.polygons):
-                    eval_ob.to_mesh_clear()
-                    mesh = None
-            if mesh is None and true_mesh and not legacy_triangles:
-                add_triangle_mod(scene, eval_ob)
+                    triangles = len(mesh.loops) == 3 * len(mesh.polygons)
+                    positions = {}
+                    if repair_crossed_strips and not triangles:
+                        from ..legacy.structure_geometry import halo1_crossed_strip_positions
+
+                        positions = halo1_crossed_strip_positions(mesh)
+                    if positions:
+                        for index, position in positions.items():
+                            mesh.vertices[index].co = position
+                        mesh.update()
+                    elif not (preserve_triangles and triangles):
+                        eval_ob.to_mesh_clear()
+                        mesh = None
+                if mesh is None:
+                    add_triangle_mod(scene, eval_ob)
 
             if mesh is None:
                 mesh = eval_ob.to_mesh(preserve_all_data_layers=True, depsgraph=scene.depsgraph)
+                if mesh is None:
+                    self.invalid = True
+                    return
             # Geometry nodes can add or replace material slots. Use the evaluated
             # object's slots to match its faces and retain object-linked overrides.
             # Resolve evaluated material copies back to their stable IDs so linked
@@ -2016,7 +2025,6 @@ class VirtualMesh:
             self.bone_weights = bone_weights[loop_vertex_indices]
             self.bone_indices = np.clip(remapped_indices, 0, 255).astype(np.uint8)[loop_vertex_indices]
         
-        legacy = scene.game in {'halo1', 'halo2', 'halo3', 'halo3odst'}
         if render_mesh or legacy:
             # Interchange special surfaces retain authored normals too. A
             # constant fallback normal changes portal and collision records.
@@ -2054,8 +2062,15 @@ class VirtualMesh:
                     consistent_loops = consistent_vertices[loop_vertex_indices]
                     self.normals[consistent_loops] = vertex_normals[loop_vertex_indices[consistent_loops]]
 
-            for layer, w_layer in texture_uv_layers(mesh):
-                if layer.name.lower() != 'lighting' and len(self.texcoords) >= 4:
+            for_editing = scene.for_editing
+            layers = texture_uv_layers(mesh)
+            if for_editing:
+                # The stitched mesh goes back to Blender. Keep even the UV
+                # maps outside the file format, including lighting and W maps.
+                self.uv_names = tuple(layer.name for layer in mesh.uv_layers)
+                layers = ((layer, None) for layer in mesh.uv_layers)
+            for layer, w_layer in layers:
+                if not for_editing and layer.name.lower() != 'lighting' and len(self.texcoords) >= 4:
                     continue
                 
                 loop_uvs = np.zeros((num_loops, 2), dtype=np.single)
@@ -2068,13 +2083,13 @@ class VirtualMesh:
                     w_layer.uv.foreach_get('vector', coordinates.ravel())
                     zeros_column[:, 0] = coordinates[:, 0]
                 combined_uvs = np.hstack((loop_uvs, zeros_column))
-                if layer.name.lower() == "lighting":
+                if not for_editing and layer.name.lower() == "lighting":
                     self.lighting_texcoords = combined_uvs
                 else:
                     self.texcoords.append(combined_uvs)
             
             for idx, layer in enumerate(mesh.color_attributes):
-                if len(self.vertex_colors) >= 2:
+                if not for_editing and len(self.vertex_colors) >= 2:
                     break
                 
                 colors = np.empty((num_vertices, 4) if layer.domain == 'POINT' else (num_loops, 4), dtype=np.single)
@@ -2082,8 +2097,8 @@ class VirtualMesh:
                 is_tension = scene.corinth and layer.name.lower() == "tension"
                 is_pca_mask = scene.corinth and layer.name.lower() == "pca_mask"
                 
-                #if not is_tension:
-                colors = colors[:, :3]
+                if not for_editing:
+                    colors = colors[:, :3]
                 if layer.domain == 'POINT':
                     colors = colors[loop_vertex_indices]
     
@@ -2093,6 +2108,13 @@ class VirtualMesh:
                     self.pca_mask = colors #np.concatenate((colors[:, 3:4], colors[:, :3]), axis=1)
                 else:
                     self.vertex_colors.append(colors)
+
+            if for_editing:
+                # The in-memory H1 corner interpolator carries a single color
+                # vector. Pack the RGBA maps together until the mesh is rebuilt.
+                self.color_names = tuple(layer.name for layer in mesh.color_attributes)
+                if self.vertex_colors:
+                    self.vertex_colors = [np.hstack(self.vertex_colors)]
                     
             if scene.corinth and self.pca_enabled:
                 # The reference pose is neutral even when an old painted
@@ -3053,6 +3075,8 @@ class VirtualModel:
             self.matrix: Matrix = ob.matrix_world.copy()
             
 class VirtualScene:
+    for_editing = False
+
     def __init__(self, asset_type: AssetType, depsgraph: bpy.types.Depsgraph, corinth: bool, tags_dir: Path, granny: Granny, export_settings, time_step: float, rotation: float, granny_textures: bool, project, light_scale: float, unit_factor: float, atten_scalar: int, context: bpy.types.Context, halo_transform_scale: float = None, scene_nwo=None, export_backend=None):
         self.nodes: dict[VirtualNode] = {}
         self.meshes: dict[VirtualMesh] = {}
@@ -3493,10 +3517,16 @@ class VirtualScene:
             raw_marker = self._raw_object(node.ob)
             marker_matrix = self._export_matrix_world(node)
 
+            child, child_bone = constraint_child(raw_marker.nwo)
+            parent, parent_bone = constraint_parent(raw_marker.nwo)
+            # Corinth stores the physical owner first and uses an empty reference for world.
+            if raw_marker.nwo.physics_constraint_child_is_world:
+                child, child_bone = parent, parent_bone
+                parent = None
             child_info = self._resolve_constraint_body(
                 node,
-                raw_marker.nwo.physics_constraint_child,
-                raw_marker.nwo.physics_constraint_child_bone,
+                child,
+                child_bone,
                 bodies_by_binding,
                 bodies_by_raw_object,
                 bodies_by_parent_bone,
@@ -3506,11 +3536,11 @@ class VirtualScene:
                 continue
 
             target_parent_info = None
-            if raw_marker.nwo.physics_constraint_parent is not None:
+            if parent is not None:
                 target_parent_info = self._resolve_constraint_body(
                     node,
-                    raw_marker.nwo.physics_constraint_parent,
-                    raw_marker.nwo.physics_constraint_parent_bone,
+                    parent,
+                    parent_bone,
                     bodies_by_binding,
                     bodies_by_raw_object,
                     bodies_by_parent_bone,
@@ -3575,11 +3605,13 @@ class VirtualScene:
                 relative = utils.relative_path(shader_path)
                 virtual_mat = VirtualMaterial(material.name, scene, relative)
                 
+        virtual_mat.blender_material = material
         self.materials[virtual_mat.name] = virtual_mat
         return virtual_mat
         
     def add_automatic_structure(self, default_region, default_permutation, scalar):
         obs = set()
+        prefab = self.asset_type == AssetType.PREFAB
         def wrap_bounding_box(nodes, padding):
             min_x, min_y, min_z, max_x, max_y, max_z = (i * scalar for i in (-10, -10, 0, 10, 10, 30))
             for node in nodes:
@@ -3633,7 +3665,15 @@ class VirtualScene:
             bottom_face = bm.faces.new([xyz, xYz, XYz, Xyz]) # Create the minimum z face
             bm.faces.new([xyZ, xYZ, XYZ, XyZ]) # Create the maximum z face
             
-            bottom_face.material_index = 1
+            if prefab:
+                # Use one ordinary fallback material and valid UVs. The box
+                # should not add sky or invisible-shader dependencies.
+                uv_layer = bm.loops.layers.uv.new('UVMap0')
+                for face in bm.faces:
+                    for loop, uv in zip(face.loops, ((0, 0), (1, 0), (1, 1), (0, 1))):
+                        loop[uv_layer].uv = uv
+            else:
+                bottom_face.material_index = 1
             
             # Calculate consistent faces
             bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
@@ -3649,7 +3689,7 @@ class VirtualScene:
             structure_mesh = bpy.data.meshes.new('autogenerated_structure')
             if self.corinth:
                 props["bungie_face_type"] = FaceType.sky.value
-            else:
+            elif not prefab:
                 sky = bpy.data.materials.get("+sky")
                 if sky is None:
                     sky = bpy.data.materials.new("+sky")
@@ -3686,13 +3726,14 @@ class VirtualScene:
         if not self.structure:
             self.structure.add(default_region)
 
-        if self.no_structure_export or self.structure == self.bsps_with_structure:
+        if (self.no_structure_export and not prefab) or self.structure == self.bsps_with_structure:
             return obs
         no_bsp_structure = self.structure.difference(self.bsps_with_structure)
         print(f"--- Adding Structure Geometry For BSPs: {[bsp for bsp in no_bsp_structure]}")
         
         for bsp in no_bsp_structure:
-            self.warnings.append(f"BSP [{bsp}] has no structure geometry. Structure geometry will be automatically generated")
+            if not prefab:
+                self.warnings.append(f"BSP [{bsp}] has no structure geometry. Structure geometry will be automatically generated")
             ob, props = wrap_bounding_box([node for node in self.nodes.values() if node.region == bsp], 0 if self.corinth else 1 * scalar)
             obs.add(ob.ob)
             self.models[ob] = VirtualModel(ob, self, props, bsp, default_permutation)

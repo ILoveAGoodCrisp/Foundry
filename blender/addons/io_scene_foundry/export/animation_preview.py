@@ -11,7 +11,7 @@ from ..exceptions import ExportCancelled
 from ..game_capabilities import validate_legacy_animation
 from ..tags.animation import AnimationTag
 from ..tags.animation_graph import AnimationGraphTag
-from ..tags.animation_names import animation_name_key
+from ..tags.animation_names import animation_name_key, compiled_animation_name_key
 from ..tags.backend import read_only_tags
 from ..tags.frame_event_list import dump_frame_animation_events
 from .cleanup import ANIMATION_EXTENSIONS
@@ -36,20 +36,22 @@ def _restore_files_on_error(paths):
         raise
 
 
-def _graph_contents(path):
+def _graph_contents(path, game):
     if not path.is_file():
         return set(), ()
     with read_only_tags(), AnimationTag(path=path) as graph:
-        names = {animation_name_key(clip.name.tag_name) for clip in graph.get_animations() if clip.name.tag_name}
+        names = {compiled_animation_name_key(clip.name.tag_name, game)
+                 for clip in graph.get_animations() if clip.name.tag_name}
         return names, tuple(graph.get_nodes())
 
 
-def _check_result(graph, name, previous_names, previous_nodes):
-    key = animation_name_key(name)
+def _check_result(graph, name, previous_names, previous_nodes, game):
+    key = compiled_animation_name_key(name, game)
     if not graph.is_file():
         raise ExportCancelled(f'Tool did not create {graph.name}')
     with read_only_tags(), AnimationTag(path=graph) as tag:
-        clips = {animation_name_key(clip.name.tag_name): clip for clip in tag.get_animations() if clip.name.tag_name}
+        clips = {compiled_animation_name_key(clip.name.tag_name, game): clip
+                 for clip in tag.get_animations() if clip.name.tag_name}
         if previous_names - clips.keys():
             raise ExportCancelled('Tool dropped existing animations. Compile from the asset with its original animation sources.')
         if previous_nodes and tuple(tag.get_nodes()) != previous_nodes:
@@ -161,7 +163,7 @@ def _legacy_compile(export, animation, clip, graph, previous_names, previous_nod
         options = {'input_data': b'y\n'} if game == 'halo1' else {}
         export._run_import_tool([command, export.asset_path_relative],
                                 event_level=export.export_settings.event_level, **options)
-        _check_result(graph, animation.name, previous_names, previous_nodes)
+        _check_result(graph, animation.name, previous_names, previous_nodes, game)
         if ik is not None:
             ik.restore()
         if bounds is not None:
@@ -175,7 +177,7 @@ def _reuse_animation_sources(export, graph, name, previous_names):
     stems = dict.fromkeys((graph.stem, export.asset_path.name, f'{graph.stem}.animation_preview'))
     paths = [export.asset_path / f'{stem}.sidecar.xml' for stem in stems]
     paths = sorted((path for path in paths if path.is_file()), key=lambda path: path.stat().st_mtime, reverse=True)
-    known = {animation_name_key(name)}
+    known = {compiled_animation_name_key(name, export.project_game)}
     graph_path = graph.relative_to(export.tags_dir).with_suffix('')
     for path in paths:
         for content in ET.parse(path).getroot().findall(".//ContentObject[@Type='model_animation_graph']"):
@@ -183,7 +185,7 @@ def _reuse_animation_sources(export, graph, name, previous_names):
             if output is None or not output.text or Path(output.text.strip()) != graph_path:
                 continue
             for network in content.findall('ContentNetwork'):
-                key = animation_name_key(network.get('Name', ''))
+                key = compiled_animation_name_key(network.get('Name'), export.project_game)
                 if key in known or key not in previous_names:
                     continue
                 intermediate = network.findtext('IntermediateFile')
@@ -217,7 +219,7 @@ def _modern_compile(export, animation, clip, graph, previous_names, previous_nod
         )
         if failed:
             raise ExportCancelled(message or 'Tool failed to import the preview animation')
-        _check_result(graph, animation.name, previous_names, previous_nodes)
+        _check_result(graph, animation.name, previous_names, previous_nodes, export.project_game)
         _write_animation_metadata(export, graph, animation, clip)
 
 
@@ -249,7 +251,7 @@ def compile_preview_animation(context, armature, animation, graph):
         if relative.parent.name != graph.stem:
             raise ExportCancelled('The legacy animation compiler requires the graph and its asset folder to have the same name')
 
-    previous_names, previous_nodes = _graph_contents(graph)
+    previous_names, previous_nodes = _graph_contents(graph, game)
     data = Path(project.data_directory)
     asset = data / relative.parent
     sidecar = asset / f'{graph.stem}.animation_preview.sidecar.xml'

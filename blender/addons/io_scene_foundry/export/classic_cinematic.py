@@ -21,7 +21,7 @@ from ..game.camera_fov import (
 from ..legacy import jms_format as jms
 from ..legacy.mirror import mirror_rotation, mirror_vector
 from ..tags.animation_graph import AnimationGraphTag
-from ..tags.animation_names import animation_name_key
+from ..tags.animation_names import compiled_animation_name_key
 from ..tags.backend import TagDocument, read_only_tags
 from ..tags.cinematic_cues import (
     CUE_PROPERTIES, HALO1_SCREEN_TYPES, HALO1_SHOT_TREATMENT_FIELDS, HALO2_RENDER_TYPES, REFLECTION_RESETS,
@@ -211,10 +211,11 @@ def compile_classic_graph(export, path, clips, nodes, *, label='cinematic animat
     verb = 'animations' if halo1 else 'model-animations'
     options = {'input_data': b'y\n'} if halo1 else {}
     event_level = export.export_settings.event_level
-    keys = {animation_name_key(clip): clip for clip in clips}
+    keys = {compiled_animation_name_key(clip, export.target_game): clip for clip in clips}
 
     def configure(graph, *, verify=False):
-        names = {animation_name_key(name): name for name in graph.animation_names()}
+        names = {compiled_animation_name_key(name, export.target_game): name
+                 for name in graph.animation_names()}
         if verify:
             missing = sorted(clip for key, clip in keys.items() if key not in names)
             if missing:

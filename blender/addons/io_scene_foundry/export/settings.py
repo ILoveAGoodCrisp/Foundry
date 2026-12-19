@@ -152,6 +152,8 @@ def print_export_settings(scene, settings, *, legacy, for_cache_build):
         print('Triangulation')
         show('triangulate_quad_method', 'Quad Method')
         show('triangulate_ngon_method', 'N-gon Method')
+        if game == 'halo1' and scenario:
+            show('halo1_instance_cut_mode')
 
     if not for_cache_build and settings.lightmap_structure and (scenario or (corinth and render)):
         print('Lightmap Settings')

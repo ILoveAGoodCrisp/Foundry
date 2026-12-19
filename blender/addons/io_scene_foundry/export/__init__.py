@@ -810,6 +810,8 @@ class NWO_ExportScene(Operator, ExportHelper):
         
         col.prop(scene_nwo_export, 'triangulate_quad_method', text="Quad Method")
         col.prop(scene_nwo_export, 'triangulate_ngon_method', text="N-gon Method")
+        if game == 'halo1' and scenario:
+            col.prop(scene_nwo_export, 'halo1_instance_cut_mode')
         
         if game in {'halo1', 'halo2', 'halo3', 'halo3odst'} and scenario:
             box = layout.box()
@@ -1114,11 +1116,11 @@ def _export_asset(context, sidecar_path_full, sidecar_path, asset_name, asset_pa
         scene_span = (sources_end - 0.05) / len(scenes)
         for index, (bscene, scene_id, cinematic_scene_settings) in enumerate(scenes):
             start = 0.05 + index * scene_span
-            mapped = start + 0.25 * scene_span
+            processed = start + 0.25 * scene_span
             built = start + 0.50 * scene_span
             sampled = start + 0.80 * scene_span
             scene_end = start + scene_span
-            foundry_output.operation_stage(f"Processing {bscene.name}", start, mapped)
+            mapped = export_scene.begin_scene_processing(f"Processing {bscene.name}", start, processed)
             print(f"\n\nProcessing {bscene.name}")
             print("-----------------------------------------------------------------------\n")
             if context.scene != bscene:
@@ -1128,13 +1130,13 @@ def _export_asset(context, sidecar_path_full, sidecar_path, asset_name, asset_pa
                 export_scene.ready_scene(collection_view_layer, object_scope=object_scope)
                 export_scene.get_initial_export_objects()
                 export_scene.map_halo_properties()
-                export_scene.export_materials()
+                export_scene.export_materials(mapped, processed)
                 if not current_scene_only or bscene == start_scene:
                     if cinematic_tags_only:
-                        foundry_output.operation_stage("Sampling cinematic shots", mapped, scene_end)
+                        foundry_output.operation_stage("Sampling cinematic shots", processed, scene_end)
                         export_scene.sample_shots(reuse_animations=True)
                     else:
-                        foundry_output.operation_stage("Building export scene", mapped, built)
+                        foundry_output.operation_stage("Building export scene", processed, built)
                         export_scene.set_template_node_order()
                         export_scene.create_virtual_tree()
                         if export_scene.asset_type == AssetType.CINEMATIC:
@@ -1167,7 +1169,7 @@ def _export_asset(context, sidecar_path_full, sidecar_path, asset_name, asset_pa
         
     if not single_animation and writes_tags:
         if export_settings.export_mode == 'TAGS' and not cinematic_tags_only:
-            foundry_output.operation_stage("Processing export scene", 0.05, sources_end)
+            mapped = export_scene.begin_scene_processing("Processing export scene", 0.05, sources_end)
             # Need to figure out what perms/bsps are selected in this case
             print("\n\nQuick Scene Process")
             print("-----------------------------------------------------------------------\n")
@@ -1176,11 +1178,15 @@ def _export_asset(context, sidecar_path_full, sidecar_path, asset_name, asset_pa
                 export_scene.ready_scene(collection_view_layer, object_scope=object_scope)
                 export_scene.get_initial_export_objects()
                 export_scene.map_halo_properties()
-                export_scene.export_materials()
+                export_scene.export_materials(mapped, sources_end)
             finally:
                 export_scene.restore_scene()
         
         foundry_output.operation_stage("Writing tags", sources_end, tags_end)
+        if export_scene.is_prefab_donor:
+            from .prefab_asset import build_prefab
+            build_prefab(export_scene)
+            return export_scene
         # Camera-only cinematic exports don't run Tool.
         if export_scene.asset_type == AssetType.CINEMATIC:
             export_scene.validate_cinematic_tags()

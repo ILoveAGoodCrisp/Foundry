@@ -1,4 +1,5 @@
 from ..exceptions import ExportCancelled
+from ..constraint_frames import constraint_child, constraint_parent
 from ..animation_events import CUSTOM_OBJECT_FUNCTION, object_function_identifier
 from ..lightmap_regions import capture_lightmap_region
 from collections import defaultdict
@@ -33,6 +34,7 @@ from ..tags.decorator_set import DecoratorSetTag
 from ..game.patches import ToolPatcher
 
 from ..tags.prefab import ScenarioStructureBspMetadataTag
+from ..tags.prefab_sync import PREFAB_GAMES
 
 from ..tags.object_blender import ObjectTag
 
@@ -113,6 +115,7 @@ class ExportScene:
         project = utils.get_project(scene_settings.scene_project)
         self.project_game = project.game if project else ('corinth' if corinth else 'reach')
         self.asset_type = AssetType[asset_type.upper()]
+        self.is_prefab_donor = self.project_game in PREFAB_GAMES and self.asset_type == AssetType.PREFAB
         self.supports_bsp = self.asset_type.supports_bsp
         self.asset_name = asset_name
         self.asset_path = asset_path
@@ -122,8 +125,8 @@ class ExportScene:
         self.tags_dir = Path(utils.get_tags_path())
         self.data_dir = Path(utils.get_data_path())
 
-        self.default_region: str = scene_settings.regions_table[0].name
-        self.default_permutation: str = scene_settings.permutations_table[0].name
+        self.default_region = self.asset_name if self.is_prefab_donor else self._set_names(scene_settings.regions_table)[0]
+        self.default_permutation = self._set_names(scene_settings.permutations_table)[0]
         
         self.models_export_dir = Path(asset_path, "export", "models")
         self.animations_export_dir = Path(asset_path, "export", "animations")
@@ -258,7 +261,7 @@ class ExportScene:
                 if self.export_settings.export_design:
                     tag_types.add('design')
             case AssetType.PREFAB | AssetType.MULTI_PREFAB:
-                if self.export_settings.export_structure:
+                if self.is_prefab_donor or self.export_settings.export_structure:
                     tag_types.add('structure')
             case AssetType.SKY:
                 tag_types.add('render')
@@ -319,15 +322,19 @@ class ExportScene:
             self._assign_cinematic_actor_export_names([ob])
 
         return self.cinematic_actor_export_names[ob]
+
+    def _set_names(self, table):
+        entries = utils.scenario_set_entries(table) if self.supports_bsp else table
+        return [entry.name for entry in entries] or ['default']
     
     def new_scene(self, scene_id: str, cinematic_scene_settings=None):
         self.depsgraph: bpy.types.Depsgraph = None
         self.virtual_scene: VirtualScene = None
         self.no_parent_objects = []
         self.objects_with_children = set()
-        self.regions = [i.name for i in self.scene_settings.regions_table]
+        self.regions = [self.default_region] if self.is_prefab_donor else self._set_names(self.scene_settings.regions_table)
         self.regions_set = frozenset(self.regions)
-        self.permutations = [i.name for i in self.scene_settings.permutations_table]
+        self.permutations = self._set_names(self.scene_settings.permutations_table)
         self.permutations_set = frozenset(self.permutations)
         self.global_materials = set()
         self.physics_materials = {}
@@ -576,6 +583,8 @@ class ExportScene:
             proxy.nwo = nwo
             proxy.data = original.data
             proxy.ob = original
+            # A generated placement is selected and replaced through its carrier.
+            proxy.placement_owner = parent
             proxy.parent = original.parent
             proxy.parent_type = "" if proxy.parent is None else original.parent_type
             proxy.parent_bone = "" if proxy.parent is None else original.parent_bone
@@ -779,6 +788,7 @@ class ExportScene:
         template, props = templates[source]
         proxy = template.copy()
         proxy.name = f'{ob.name} collision proxy'
+        proxy.placement_owner = ob.placement_owner
         proxy.matrix_world = ob.matrix_world
         self.ob_halo_data[proxy] = (props.copy(), region, permutation, tuple())
         return proxy
@@ -950,6 +960,9 @@ class ExportScene:
                         self.warnings.append(f"Light {ob.name} has power less than zero. Ignoring")
                         continue
                     if ob.data.type == 'AREA':
+                        if not face_prop_game_supported('face_mode', self.project_game, 'lightmap_only'):
+                            self.warnings.append(f"Area light [{ob.name}] requires lightmap-only faces. Skipping")
+                            continue
                         emissive_ob = utils.area_light_to_emissive(ob, self.corinth)
                         
                         new_export_ob = utils.ExportObject()
@@ -1242,7 +1255,7 @@ class ExportScene:
         tmp_region = region = default_region
         tmp_perm = permutation = default_perm
         
-        if supports_regions or supports_bsp:
+        if (supports_regions or supports_bsp) and not self.is_prefab_donor:
             # Collection instances share NWO properties but have their own export region.
             collection_region = ob.collection_region if isinstance(ob, utils.ExportObject) else nwo.collection_region
             tmp_region = collection_region or nwo.region_name
@@ -1542,7 +1555,12 @@ class ExportScene:
                 props["bungie_mesh_decorator_lod"] = lod
                     
             case AssetType.PREFAB | AssetType.MULTI_PREFAB:
-                if mesh_type == '_connected_geometry_mesh_type_collision':
+                if self.is_prefab_donor:
+                    # Like a scenario, pre-Corinth collision-only objects are
+                    # instances with collision faces, not standalone proxies.
+                    force_collision_only = mesh_type == '_connected_geometry_mesh_type_collision'
+                    mesh_type = '_connected_geometry_mesh_type_poop'
+                elif mesh_type == '_connected_geometry_mesh_type_collision':
                     mesh_type = '_connected_geometry_mesh_type_poop_collision'
                 else:
                     mesh_type = '_connected_geometry_mesh_type_poop'
@@ -1703,34 +1721,24 @@ class ExportScene:
                 
             elif marker_type == "_connected_geometry_marker_type_physics_constraint":
                 props["bungie_marker_type"] = nwo.physics_constraint_type
-                parent = nwo.physics_constraint_parent
-                if (
-                    parent is not None
-                    and parent.type == "ARMATURE"
-                    and nwo.physics_constraint_parent_bone != ""
-                ):
+                parent, parent_bone = constraint_parent(nwo)
+                if parent is not None:
                     props["bungie_physics_constraint_parent"] = (
-                        nwo.physics_constraint_parent_bone
+                        parent_bone if parent.type == "ARMATURE" else parent.parent_bone
                     )
-
-                elif parent is not None:
-                    props["bungie_physics_constraint_parent"] = str(
-                        nwo.physics_constraint_parent.parent_bone
-                    )
-                child = nwo.physics_constraint_child
-                if (
-                    child is not None
-                    and child.type == "ARMATURE"
-                    and nwo.physics_constraint_child_bone != ""
-                ):
-                    props["bungie_physics_constraint_child"] = (
-                        nwo.physics_constraint_child_bone
-                    )
-
-                elif child is not None:
-                    props["bungie_physics_constraint_child"] = str(
-                        nwo.physics_constraint_child.parent_bone
-                    )
+                child, child_bone = constraint_child(nwo)
+                # Reach Tool writes node B = -1 when the child attribute is absent.
+                # Only omit it for a deliberate external binding.
+                if nwo.physics_constraint_child_is_world:
+                    if not props.get("bungie_physics_constraint_parent") and (parent is None or not self.corinth):
+                        raise ExportCancelled(f'{ob.name}: a world constraint requires a parent bone')
+                else:
+                    if child is not None and (child.type != "ARMATURE" or child_bone):
+                        props["bungie_physics_constraint_child"] = (
+                            child_bone if child.type == "ARMATURE" else child.parent_bone
+                        )
+                    if not props.get("bungie_physics_constraint_child") and not self.legacy_export and not self.corinth:
+                        raise ExportCancelled(f'{ob.name}: choose a physics constraint child bone or World / External')
                 props["bungie_physics_constraint_use_limits"] = int(
                     nwo.physics_constraint_uses_limits
                 )
@@ -1773,6 +1781,12 @@ class ExportScene:
                 self.scenario_markers.append(ob)
                 return
             if marker_type == "_connected_geometry_marker_type_game_instance":
+                if (self.project_game in PREFAB_GAMES
+                        and nwo.marker_game_instance_tag_name.strip().lower().endswith('.prefab')):
+                    if self.is_prefab_donor:
+                        raise ExportCancelled(f'{ob.name}: nested prefabs are unsupported')
+                    # Applied to compiled structure in postprocess_tags, never as an ASS/GR2 object.
+                    return
                 ob.name = unique_game_instance_name(ob.name, self.used_game_object_names)
                 props["bungie_object_ID"] = game_instance_guid(ob.name)
                 tag_name = nwo.marker_game_instance_tag_name.lower()
@@ -2172,8 +2186,19 @@ class ExportScene:
                 else:
                     self.warnings.append(f"Tag path for cinematic actor [{actor.name}] cannot be found: {path}")
                         
-        elif (self.asset_type in {AssetType.SKY, AssetType.ANIMATION} and node_order_source
-              and Path(self.tags_dir, utils.relative_path(node_order_source)).is_file()):
+        elif (self.asset_type == AssetType.ANIMATION and self.project_game == 'reach'
+              and self.scene_settings.asset_animation_type == 'first_person'):
+            # Reach samples pose overlays using the input graph's usage indices
+            # before remapping them. The weapon render model omits the arm nodes.
+            graph_path = self.tags_dir / self.asset_path_relative / f'{self.asset_name}.model_animation_graph'
+            if not graph_path.is_file() and self.scene_settings.template_model_animation_graph:
+                graph_path = self.tags_dir / utils.relative_path(self.scene_settings.template_model_animation_graph)
+            if graph_path.is_file():
+                with AnimationGraphTag(path=graph_path) as animation:
+                    nodes = animation.get_nodes()
+
+        if (not nodes and self.asset_type in {AssetType.SKY, AssetType.ANIMATION} and node_order_source
+                and Path(self.tags_dir, utils.relative_path(node_order_source)).is_file()):
             with RenderModelMetadataTag(path=node_order_source) as render_model:
                 nodes = render_model.get_nodes()
                     
@@ -2210,15 +2235,25 @@ class ExportScene:
             if meshes:
                 self.context.view_layer.update()
 
-    def export_materials(self):
-        mode = self.export_settings.material_export
-        if (mode == 'NONE' or self.export_settings.export_mode == 'GRANNY'
-                or not supports_material_export(self.scene_settings)
-                or not self.export_tag_types.intersection({'render', 'structure', 'shared'})):
+    @property
+    def material_export_enabled(self):
+        return (self.export_settings.material_export != 'NONE' and self.export_settings.export_mode != 'GRANNY'
+                and supports_material_export(self.scene_settings)
+                and not self.export_tag_types.isdisjoint({'render', 'structure', 'shared'}))
+
+    def begin_scene_processing(self, message, start, end):
+        # Reserve the second half for material builds before mapping reports its final count.
+        mapped = (start + end) / 2 if self.material_export_enabled else end
+        foundry_output.operation_stage(message, start, mapped)
+        return mapped
+
+    def export_materials(self, start, end):
+        if not self.material_export_enabled:
             return
 
         from ..tools.shader_builder import build_shader, validate_material_for_shader_build, shader_build_target
 
+        mode = self.export_settings.material_export
         folder = Path(self.asset_path_relative, 'materials' if self.corinth else 'shaders')
         materials = set()
         for ob, (props, region, permutation, _) in self.ob_halo_data.items():
@@ -2239,9 +2274,9 @@ class ExportScene:
                             if override.enabled and override.source_material and override.destination_material:
                                 materials.update((override.source_material, override.destination_material))
 
-        update_bitmaps = {'UPDATE_SHADERS': False, 'UPDATE_SHADERS_AND_BITMAPS': True}.get(mode)
-        bitmap_cache = {} if update_bitmaps else None
-        written = set()
+        # Count each destination once, keeping duplicate materials as fallbacks if a build fails.
+        targets = []
+        pending = set()
         for material in sorted(materials, key=lambda mat: mat.name_full):
             if material.library is not None or not material.nwo.RenderMaterial or not utils.get_shader_name(material):
                 continue
@@ -2251,6 +2286,22 @@ class ExportScene:
                 target = shader_build_target(material, self.corinth, self.project_game, folder, True,
                                              preserve_tag_type=True)
                 path = (self.tags_dir / target[0]).resolve()
+                if mode != 'CREATE_ONLY' or not path.is_file():
+                    pending.add(path)
+                targets.append((material, target, path))
+            except (RuntimeError, ValueError, OSError, CalledProcessError) as error:
+                utils.print_warning(f'Skipping material {material.name}: {error}')
+
+        process = "--- Building Materials and Bitmaps"
+        total = len(pending)
+        if total:
+            foundry_output.operation_stage("Building materials and bitmaps", start, end)
+        update_bitmaps = {'UPDATE_SHADERS': False, 'UPDATE_SHADERS_AND_BITMAPS': True}.get(mode)
+        bitmap_cache = {} if update_bitmaps else None
+        written = set()
+        for material, target, path in targets:
+            foundry_output._raise_if_cancel_requested()
+            try:
                 exists = path.is_file()
                 if path in written or (exists and mode == 'CREATE_ONLY'):
                     # An unassigned material can already have a tag at its default destination.
@@ -2259,16 +2310,21 @@ class ExportScene:
                         material.nwo.prev_shader_path = relative
                         material.nwo.shader_path = relative
                     continue
-                result = build_shader(material, self.corinth, linked_to_blender=True, target=target,
-                                      update_bitmaps=update_bitmaps, bitmap_cache=bitmap_cache)
+                if path in pending:
+                    # Let the next count or diagnostic replace the live line.
+                    utils.update_job_count(process, "\r", total - len(pending), total)
+                    pending.remove(path)
+                with utils.tool_diagnostics_only():
+                    result = build_shader(material, self.corinth, linked_to_blender=True, target=target,
+                                          update_bitmaps=update_bitmaps, bitmap_cache=bitmap_cache)
                 if result == {'FINISHED'}:
                     written.add(path)
                     if not exists:
                         self.created_material_shader_paths.add(path)
-                    action = 'Updated' if exists else 'Created'
-                    print(f'--- {action} {material.nwo.shader_path}')
             except (RuntimeError, ValueError, OSError, CalledProcessError) as error:
                 utils.print_warning(f'Skipping material {material.name}: {error}')
+        if total:
+            utils.update_job_count(process, "", total, total)
 
     def can_update_material_shader(self, path):
         mode = self.export_settings.material_export
@@ -2297,7 +2353,7 @@ class ExportScene:
         if self.corinth and 'physics' in self.export_tag_types:
             self.virtual_scene.build_corinth_physics_subshapes()
 
-        if self.asset_type == AssetType.SCENARIO:
+        if self.asset_type == AssetType.SCENARIO or self.is_prefab_donor:
             obs = self.virtual_scene.add_automatic_structure(self.default_region, self.default_permutation, 1 if self.scene_settings.scale == 'blender' else 1 / 0.03048)
             for ob in obs:
                 self.temp_objects.add(ob)
@@ -3262,6 +3318,10 @@ class ExportScene:
         self.sidecar.regions = self.regions
         self.sidecar.global_materials = self.global_materials_list
         self.sidecar.physics_materials = self.physics_materials
+        if (self.project_game == 'reach' and self.is_model
+                and self.sidecar.file_data.get('physics') and self.sidecar.file_data.get('markers')):
+            from .reach_physics_constraints import world_constraints
+            self.sidecar.world_constraints = list(world_constraints(self.virtual_scene))
         self.sidecar.structure = [region for region in self.regions if region in self.virtual_scene.structure]
         self.sidecar.design = self.virtual_scene.design
         scoped_reach = self.project_game == 'reach' and self.limit_bsps_to_selection
@@ -3477,8 +3537,6 @@ class ExportScene:
                     pass
 
     def any_node_usage_override(self):
-        # if not self.corinth and self.asset_type == AssetType.ANIMATION and self.scene_settings.asset_animation_type == 'first_person':
-        #     return False # Don't want to set node usages for reach fp animations, it breaks them
         return (self.scene_settings.node_usage_physics_control
                 or self.scene_settings.node_usage_camera_control
                 or self.scene_settings.node_usage_origin_marker
@@ -3662,7 +3720,7 @@ class ExportScene:
             if self.asset_type == AssetType.MULTI_PREFAB:
                 self.sidecar.ensure_prefab_lighting_output()
         if self.has_no_virtual_scene:
-            structure = [region.name for region in self.scene_settings.regions_table if region.name.lower() != "shared"]
+            structure = [name for name in self.regions if name.lower() != "shared"]
             design = []
         else:
             structure = self.virtual_scene.structure
@@ -3767,6 +3825,8 @@ class ExportScene:
 
         if physics_materials is not None:
             physics_materials.apply()
+            from .reach_physics_constraints import apply_world_constraints
+            apply_world_constraints(physics_materials.path, self.tags_dir, Path(self.data_dir, self.sidecar_path))
         if physics_mass is not None:
             physics_mass.apply()
         if decorator_path is not None and decorator_path.is_file():
@@ -3911,7 +3971,8 @@ class ExportScene:
             with AnimationGraphTag() as animation:
                 animation.set_animation_settings(self.anims_for_tag_info)
 
-        if self.has_animations and self.scene_settings.frame_events_from_blender:
+        # Legacy imports already write inline events from their export animation data.
+        if self.has_animations and not self.legacy_export and self.scene_settings.frame_events_from_blender:
             self.print_post("--- Adding Frame Events")
             with AnimationGraphTag() as animation:
                 animation.events_from_blender()
@@ -4114,6 +4175,24 @@ class ExportScene:
                 actor.validate()
             self.print_post(f"--- Validated {len(self.cinematic_actors_all)} cinematic object tag{'s' if len(self.cinematic_actors_all) != 1 else ''}")
         
+        # Publish the BSP and its rollback snapshot last. A failed earlier tag
+        # edit can still trigger the scenario preservation context's rollback.
+        if self.asset_type == AssetType.SCENARIO and self.project_game in PREFAB_GAMES:
+            from ..tools.prefab_exporter import export_prefabs
+
+            def warn_prefab(message):
+                self.warnings.append(message)
+                # Legacy exports print new warnings after writing tags.
+                if not self.legacy_export:
+                    utils.print_warning(message)
+
+            counts = export_prefabs(
+                scenario=Path(self.tags_dir, self.asset_path_relative, self.asset_name + '.scenario'),
+                regions=self.selected_bsps if self.limit_bsps_to_selection else None,
+                rebuilt=getattr(self, 'compiled_prefab_bsps', ()), warn=warn_prefab)
+            if counts:
+                self.print_post(f'--- Exported {sum(counts.values())} prefab instances in {len(counts)} BSPs')
+
     def _model_template_components(self):
         """Components Tool will rebuild, including child-asset content and tags-only imports."""
         sidecar = ET.parse(Path(self.data_dir, self.sidecar_path))
