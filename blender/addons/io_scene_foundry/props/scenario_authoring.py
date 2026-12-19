@@ -39,7 +39,7 @@ def set_scenario_authoring_all(settings, enabled):
 
 def scenario_export_on_save_properties(settings):
     from .. import utils
-    from ..game_capabilities import CORINTH_GAMES, supports
+    from ..game_capabilities import supports
     game = utils.get_game(settings.scene_project, use_external=False)
     properties = ['scenario_objects_export_on_save', 'scenario_metadata_export_on_save',
                   'decals_export_on_save', 'decorators_export_on_save']
@@ -49,7 +49,7 @@ def scenario_export_on_save_properties(settings):
         properties.append('airprobes_export_on_save')
     if supports(game, 'structure_metadata'):
         properties.append('structure_metadata_export_on_save')
-    if game in CORINTH_GAMES:
+    if supports(game, 'prefabs'):
         properties.append('prefabs_export_on_save')
     return properties
 
