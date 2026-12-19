@@ -6,6 +6,7 @@ from pathlib import Path
 import bpy
 
 from ...tags import scenario_mission_dialogue as tags
+from ...file_browser import tag_file_filter
 from ..haloscript import _HaloScriptOperation
 from . import save_history, workspaces
 
@@ -131,7 +132,7 @@ class NWO_OT_MissionDialogueTag(bpy.types.Operator):
     bl_label = 'Choose Mission Dialogue'
     bl_options = {'UNDO'}
     filepath: bpy.props.StringProperty(subtype='FILE_PATH', options={'SKIP_SAVE'})
-    filter_glob: bpy.props.StringProperty(default='*'+tags.EXTENSION, options={'HIDDEN'})
+    filter_glob: bpy.props.StringProperty(default=tag_file_filter(tags.EXTENSION), options={'HIDDEN'})
     source: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
     clear: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
 

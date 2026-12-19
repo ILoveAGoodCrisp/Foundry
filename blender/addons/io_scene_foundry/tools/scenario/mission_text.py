@@ -9,6 +9,7 @@ import time
 import bpy
 
 from ...game.reach_model import quote
+from ...file_browser import tag_file_filter
 from ...tags import scenario_mission_text as tags
 from ..haloscript import _HaloScriptOperation
 from . import workspaces
@@ -177,7 +178,7 @@ class NWO_OT_MissionTextList(bpy.types.Operator):
                                          ('NEW', 'New List', 'Start an empty list beside the scenario on save'),
                                          ('CLEAR', 'Clear Reference', 'Remove the objective text reference from the draft')))
     filepath: bpy.props.StringProperty(subtype='FILE_PATH', options={'SKIP_SAVE'})
-    filter_glob: bpy.props.StringProperty(default='*' + tags.strings.EXTENSION, options={'HIDDEN'})
+    filter_glob: bpy.props.StringProperty(default=tag_file_filter(tags.strings.EXTENSION), options={'HIDDEN'})
 
     @classmethod
     def poll(cls, context):

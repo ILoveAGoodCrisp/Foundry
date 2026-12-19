@@ -2,6 +2,7 @@
 import bpy
 from pathlib import Path
 from bpy_extras.io_utils import ImportHelper
+from ...file_browser import tag_file_filter
 
 from . import objects, object_edits, trigger_anchors
 
@@ -79,7 +80,10 @@ class NWO_OT_BrowseScenarioPlacement(bpy.types.Operator, ImportHelper):
     bl_description = 'Load an object tag into Sapien and place its marker at the 3D cursor, without importing geometry'
     bl_options = {'REGISTER', 'UNDO'}
     filename_ext = ''
-    filter_glob: bpy.props.StringProperty(default='*.scenery;*.biped;*.vehicle;*.weapon;*.equipment;*.crate;*.device_machine;*.device_control;*.device_terminal;*.device_light_fixture;*.sound_scenery;*.effect_scenery;*.creature;*.giant', options={'HIDDEN'})
+    filter_glob: bpy.props.StringProperty(default=tag_file_filter(
+        'scenery', 'biped', 'vehicle', 'weapon', 'equipment', 'crate', 'device_machine',
+        'device_control', 'device_terminal', 'device_light_fixture', 'sound_scenery',
+        'effect_scenery', 'creature', 'giant'), options={'HIDDEN'})
     replace_selected: bpy.props.BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
     target: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
 
@@ -99,7 +103,7 @@ class NWO_OT_BrowseScenarioPlacement(bpy.types.Operator, ImportHelper):
             if ob is None or ob.nwo.marker_type != objects.SCENARIO_OBJECT: return {'CANCELLED'}
             self.target = ob.name
             self.filepath = str(c.root/ob.nwo.marker_game_instance_tag_name)
-            self.filter_glob = '*'+Path(self.filepath).suffix
+            self.filter_glob = tag_file_filter(Path(self.filepath).suffix)
         else: self.filepath = str(c.root)+'\\'
         context.window_manager.fileselect_add(self)
         return {'RUNNING_MODAL'}

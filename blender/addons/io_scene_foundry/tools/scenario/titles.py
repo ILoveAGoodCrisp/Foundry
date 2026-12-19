@@ -10,6 +10,7 @@ from uuid import uuid4
 import bpy
 
 from ...game.reach_model import quote
+from ...file_browser import tag_file_filter
 from ...tags import scenario_chapter_text as chapter, scenario_titles as tags
 from ...tags.scenario_markers import enum_options
 from ..haloscript import _HaloScriptOperation
@@ -241,7 +242,7 @@ class NWO_OT_ChapterTitleText(bpy.types.Operator):
     bl_options = {'UNDO', 'INTERNAL'}
 
     filepath: bpy.props.StringProperty(subtype='FILE_PATH', options={'SKIP_SAVE'})
-    filter_glob: bpy.props.StringProperty(default='*' + tags.EXTENSION, options={'HIDDEN'})
+    filter_glob: bpy.props.StringProperty(default=tag_file_filter(tags.EXTENSION), options={'HIDDEN'})
     clear: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
     make_copy: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
     source: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})

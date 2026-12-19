@@ -6,13 +6,14 @@ from uuid import uuid4
 import bpy
 
 from ...tags import scenario_forge as tags
+from ...file_browser import tag_file_filter
 from ...tags.backend import read_only_tags
 from ...tags.scenario import ScenarioDocument
 from . import workspaces
 
 
 BRANCHES = ('categories', 'entries', 'variants')
-FILTER = ';'.join('*.' + extension for extension in tags.EXTENSIONS)
+FILTER = tag_file_filter(*tags.EXTENSIONS)
 
 
 def draft_for(context):

@@ -9,6 +9,7 @@ import bpy
 
 from ... import import_transform
 from ...coordinate_system import CoordinateSystem
+from ...file_browser import tag_file_filter
 from ...tags import scenario_neuticles as tags
 from ..game_view_sapien_neuticles import changed
 from . import mission, save_history, workspaces
@@ -203,7 +204,7 @@ class NWO_OT_ScenarioNeuticleTag(bpy.types.Operator):
     source: bpy.props.StringProperty(options={'HIDDEN'})
     uid: bpy.props.StringProperty(options={'HIDDEN'})
     filepath: bpy.props.StringProperty(subtype='FILE_PATH')
-    filter_glob: bpy.props.StringProperty(default='*.cheap_particle_emitter', options={'HIDDEN'})
+    filter_glob: bpy.props.StringProperty(default=tag_file_filter(tags.EXTENSION), options={'HIDDEN'})
 
     @classmethod
     def poll(cls, context):

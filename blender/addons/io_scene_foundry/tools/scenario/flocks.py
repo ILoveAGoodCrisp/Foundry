@@ -7,6 +7,7 @@ from uuid import uuid4
 import bpy
 
 from ...coordinate_system import CoordinateSystem
+from ...file_browser import tag_file_filter
 from ...tags import scenario_flocks as tags
 from ..game_view_sapien_flocks import changed
 from . import mission, save_history, workspaces
@@ -529,7 +530,7 @@ class NWO_OT_FlockPaletteAdd(bpy.types.Operator):
         paths = palettes(draft)[self.family]
         self.filepath = (str(Path(draft.tags_root)/paths[self.slot]) if 0 <= self.slot < len(paths)
                          else str(Path(draft.tags_root))+'\\')
-        self.filter_glob = f'*.{tags.PALETTES[self.family][3]}'
+        self.filter_glob = tag_file_filter(tags.PALETTES[self.family][3])
         context.window_manager.fileselect_add(self)
         return {'RUNNING_MODAL'}
 

@@ -6,6 +6,7 @@ from pathlib import Path
 import bpy
 
 from ...tags import scenario_world_references as tags
+from ...file_browser import tag_file_filter
 from ...tags.backend import read_only_tags
 from ...tags.scenario import ScenarioDocument
 from . import ai_frame_preview, environment_profiles
@@ -83,7 +84,7 @@ class NWO_OT_ScenarioEnvironmentTag(bpy.types.Operator):
         if self.clear or self.restore:
             return self.execute(context)
         self.filepath = str(Path(draft.root) / self.previous) if self.previous else draft.root + '\\'
-        self.filter_glob = '*' + REFERENCE_FIELDS[self.kind][2]
+        self.filter_glob = tag_file_filter(REFERENCE_FIELDS[self.kind][2])
         context.window_manager.fileselect_add(self)
         return {'RUNNING_MODAL'}
 
