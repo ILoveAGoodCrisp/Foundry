@@ -60,9 +60,9 @@ class AutoBSPAssigner:
 
         self.collection_map = utils.create_parent_mapping(context) if collection_map is None else collection_map
         self.depsgraph = context.evaluated_depsgraph_get() if depsgraph is None else depsgraph
-        regions = [region.name for region in scene_settings.regions_table]
+        regions = [region.name for region in utils.scenario_set_entries(scene_settings.regions_table)] or ['default']
         self.region_order = {region: index for index, region in enumerate(regions)}
-        self.default_region = regions[0] if regions else "default"
+        self.default_region = regions[0]
         # Keep the same 10 cm floor allowance in either authoring scale.
         self.floor_tolerance = 0.1 / CoordinateSystem.from_scene(scene_settings).meters_per_unit
 
