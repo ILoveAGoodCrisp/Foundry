@@ -76,6 +76,11 @@ def setup_water_sampling(shader, tree, root, *, wave_uv=None, paint_uv=None):
         if sample:
             _set_coordinates(tree, sample, paint, transformed=False)
 
+    setup_wave_sampler(tree, root, wave)
+
+
+def setup_wave_sampler(tree, root, wave):
+    from .. import utils
     sample = texture(root, 'wave_slope_array')
     if sample is None or sample.image is None:
         return
@@ -84,10 +89,10 @@ def setup_water_sampling(shader, tree, root, *, wave_uv=None, paint_uv=None):
         return
     # Old locally appended libraries can still use the coordinate repair.
     if root.inputs.get('Preview wave slope') is None:
-        from .. import utils
         utils.print_warning('Reload h3_nodes.blend to enable interpolated Halo 3 water waves.')
         return
-    sampler = shader._add_group_node(tree, tree.nodes, '.H3 water animated slopes')
+    sampler = tree.nodes.new('ShaderNodeGroup')
+    sampler.node_tree = utils.add_node_from_resources('h3_nodes', '.H3 water animated slopes')
     sampler.label = 'Halo 3 main, auxiliary and detail waves'
     sampler.location = (-500, -750)
     root['h3_water_owner'] = uuid4().hex

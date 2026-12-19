@@ -206,6 +206,32 @@ def set_basic_animation(parameter, kind, value):
     mapping = struct.pack('<4B4f', 1, 0, 0, 0, float(value), float(value), 0.0, 0.0)
     set_animation(parameter, kind, ('', '', 0.0), mapping)
 
+
+def setup_sampler_addresses(tree, group):
+    """Apply each pass sampler after animation and before detail mip copies."""
+    from .shader_address import setup_address
+
+    modes = json.loads(group.get('h2_bitmap_address_modes', '{}'))
+    # Older hand-authored templates predate the sampler metadata. Their
+    # default_self_illumination_single_pass, default_transparent_multichannel
+    # and prt_simple passes explicitly clamp these textures.
+    clamped = {'illum': 'self_illum_map', 'two_alpha_env_multichannel': 'multichannel_map',
+               'prt_simple': 'specular_cube_map'}.get(group.get('h2_template'))
+    if clamped:
+        modes.setdefault(clamped, ('clamp', 'clamp'))
+    codes = {'wrap': 0, 'clamp': 1, 'clamp to edge': 1, 'border': 3, 'clamp to border': 3}
+    for image in list(tree.nodes):
+        if image.type != 'TEX_IMAGE':
+            continue
+        if image.name == 'foreground_map':
+            # Foreground emblem UVs may extend beyond the image.
+            setup_address(tree, image, (3, 3))
+            continue
+        axes = modes.get(image.name)
+        if axes and len(axes) == 2 and all(axis in codes for axis in axes):
+            setup_address(tree, image, tuple(codes[axis] for axis in axes))
+
+
 def finish_import(shader, material, group):
     """Add editable transforms and their parameter bindings."""
     tree = material.node_tree
@@ -367,5 +393,10 @@ def write_shader(shader):
             for socket_name, kind in (('Scale', 'scale'), ('Location', 'translation')):
                 values = scalar(n.inputs[socket_name])
                 for index, axis in enumerate('xy'):
-                    set_basic_animation(ensure(binding['parameter']), 'bitmap ' + kind + ' ' + axis, values[index])
+                    value = values[index]
+                    if binding.get('blender_uv') and kind == 'translation' and axis == 'y':
+                        # A converted Mapping node stores Blender coordinates.
+                        # Use the same V origin as the Texture Tiling path above.
+                        value = 1. - scalar(n.inputs['Scale'])[1] - value
+                    set_basic_animation(ensure(binding['parameter']), 'bitmap ' + kind + ' ' + axis, value)
     shader.tag_has_changes=True

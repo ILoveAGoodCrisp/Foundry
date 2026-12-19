@@ -1,7 +1,7 @@
 """H3 group dispatch uses the tag definition's ordered names, not Reach enums.
 
-Exports use the current menu sockets. Options without an authoring socket leave
-the destination tag unchanged.
+Exports use the current menu sockets. For ODST conversions some shared
+options have no authoring socket and are transferred by name.
 """
 import json
 import bpy
@@ -17,6 +17,34 @@ FALLBACKS = {'albedo':'default', 'bump_mapping':'standard', 'material_model':'co
              'environment_mapping':'dynamic', 'self_illumination':'simple'}
 SCROLLING_CUBES = {'tint_blend_mask_cubemap', 'spec_tint_cubemap'}
 SCROLLING_HELPER = 'foundry_h3.shader - scrolling cube vector'
+_SHARED_HIDDEN = ('misc', 'render_pass', 'warp')
+
+
+def transfer_hidden_options(source, target):
+    """Keep rotating bitmaps, decal passes and halogram texture warps on ODST."""
+    if not source.get('foundry_h3_method'):
+        return
+    state = json.loads(source['foundry_h3_method'])
+    for (category, choices), index in zip(state['choices'].items(), state['slots']):
+        if category in _SHARED_HIDDEN and category not in target.inputs and choices:
+            option = choices[index] if 0 <= index < len(choices) else choices[0]
+            target['foundry_h3_' + category] = option
+
+
+def warp_node(surface):
+    """Find this hologram's H3 sampler helper, including ODST's shared preview."""
+    pending = [link.from_node for port in surface.inputs if port.name.startswith(('self_illum', 'overlay'))
+               for link in port.links]
+    seen = set()
+    while pending:
+        node = pending.pop()
+        if node in seen:
+            continue
+        seen.add(node)
+        if (node.type == 'GROUP' and node.node_tree and 'warp_map' in node.inputs
+                and node.node_tree.name.startswith('foundry_h3.shader_halogram - warp')):
+            return node
+        pending.extend(link.from_node for port in node.inputs for link in port.links)
 
 
 def scrolling_vector_node(shader):
@@ -61,7 +89,7 @@ def selections(shader):
     return result
 
 def apply_options(shader):
-    """Export visible menu selections, without imported option snapshots."""
+    """Visible menus take priority over options absent from the interface."""
     selected = {}
     for index, (category, options) in enumerate(shader.category_parameters.items()):
         names = list(options)
@@ -69,8 +97,8 @@ def apply_options(shader):
             continue
         socket = option_socket(shader, category)
         value = canonical(socket.default_value) if socket is not None and socket.type == 'MENU' else None
-        if category == 'misc' and socket is None:
-            value = shader.group_node.get('foundry_h3_misc')
+        if category in _SHARED_HIDDEN and socket is None:
+            value = shader.group_node.get('foundry_h3_' + category)
         choice = next((name for name in names if canonical(name) == value), None)
         if choice is not None:
             while shader.block_options.Elements.Count <= index:
@@ -85,7 +113,6 @@ def apply_options(shader):
 
 
 RENDER_SETTINGS = ('shader flags', 'sort layer', 'Custom fog setting index')
-MATERIAL_NAMES = ('material name', 'material name 0', 'material name 1', 'material name 2', 'material name 3')
 
 
 def remember_render_settings(shader, material):
@@ -95,21 +122,13 @@ def remember_render_settings(shader, material):
         field = shader.render_method.SelectField(name)
         if field is not None:
             settings[name] = field.Data
-    for name in MATERIAL_NAMES:
-        field = shader._native_root.SelectField('StringId:' + name)
-        if field is not None:
-            settings[name] = field.GetStringData()
     material['foundry_h3_render_settings'] = json.dumps(settings)
 
 
 def apply_reach_render_settings(shader, material):
     settings = json.loads(material.get('foundry_h3_render_settings', '{}'))
     for name, value in settings.items():
-        if name in MATERIAL_NAMES:
-            field = shader._native_root.SelectField('StringId:' + name)
-            if field is not None and value:
-                field.SetStringData(value)
-        elif name in RENDER_SETTINGS:
+        if name in RENDER_SETTINGS:
             field = shader.render_method.SelectField(name)
             if field is not None:
                 if name == 'shader flags':
@@ -126,7 +145,7 @@ def to_nodes(shader,material):
     shader.shader_parameters={}
     for category,choice in selected.items():shader.shader_parameters.update(shader.category_parameters[category][choice])
     family=render_method_family(shader)
-    if shader.game == 'halo3odst':
+    if family == 'shader_decal':
         from .halo3_odst_io import normalise_parameters
         shader.shader_parameters = normalise_parameters(shader.shader_parameters, family)
     shader.true_parameters={p.ui_name:p for p in shader.shader_parameters.values()}
@@ -175,7 +194,7 @@ def to_nodes(shader,material):
         parameter=shader.true_parameters.get(socket.name[:-6])
         if parameter is not None:
             shader._setup_input_with_function(socket,shader._value_from_parameter(parameter,AnimatedParameterType.ALPHA),True)
-    if family == 'shader_water' and shader.game == 'halo3':
+    if family == 'shader_water':
         from .halo3_water import setup_water_sampling
         setup_water_sampling(shader, tree, node)
     shader._setup_h3_cubemap_reflector(tree,node)
@@ -220,6 +239,9 @@ def to_nodes(shader,material):
     if 'foundry_h3_lighting' in node:
         from ..tools.material_conversion.modern import remember_lighting_controls
         remember_lighting_controls(node)
+    if shader.game == 'halo3':
+        from .reach_conversion import remember_source
+        remember_source(shader, node, family)
     return node
 
 

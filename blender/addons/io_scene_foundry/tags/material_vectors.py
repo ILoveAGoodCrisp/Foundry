@@ -1,8 +1,25 @@
 """Texture-coordinate sampling required by H4/H2AMP material templates."""
+from math import pi
+
 import bpy
 
 from .. import utils
 from ..rendering.material_shader_library import MATERIAL_LIBRARIES, parameter_key, source_shader
+
+
+# texcoord.zw bindings for the hand-built variants. Source-compiled groups
+# already own their sampling graphs. UV selection precedes tiling and wrapping.
+SECOND_UV = {
+    'srf_blinn_detail_uv2': ('color_detail_map',),
+    'srf_blinn_reflection_detail_uv2': ('color_detail_map',),
+    'srf_layered_three_height_uv2': ('blend_map',),
+    'srf_layered_two_height_uv2': ('blend_map', 'layer1_coMap', 'layer1_nmMap', 'layer1_spMap'),
+    'srf_matcap_normal_uv2': ('normal_map',),
+    'srf_ca_skybox_cloudlayer_masked': ('cloud_mask_map',),
+    'srf_ca_skybox_halo': ('shadow_map',),
+    # USE_FIRST_UV_BLEND keeps the terrain blend map on the primary channel.
+    'srf_pbr_ca_terrain_2uv_blendon1': ('macro_normal_map',),
+}
 
 
 def _socket(node, name):
@@ -71,6 +88,88 @@ def _uv(tree, name='UVMap0'):
     return node.outputs['UV']
 
 
+def _reflection_coordinates(composite):
+    """Sample RGB and alpha along the same HLSL reflect(view, normal) ray."""
+    from ..rendering.material_lighting_nodes import Graph, layout_nodes, socket
+
+    name = 'Foundry cubemap reflection' + (' with detail' if composite else '')
+    group = bpy.data.node_groups.get(name)
+    if group and group.get('foundry_cubemap_coordinates'):
+        return group
+    group = bpy.data.node_groups.new(name, 'ShaderNodeTree')
+    group['foundry_cubemap_coordinates'] = True
+    socket(group, 'Base', 'NodeSocketColor', default=(.5, .5, 1., 1.))
+    if composite:
+        socket(group, 'Detail', 'NodeSocketColor', default=(.5, .5, 1., 1.))
+        socket(group, 'Detail amount', 'NodeSocketFloat', default=1.)
+    socket(group, 'Reflection normal', 'NodeSocketFloat', default=1.)
+    socket(group, 'Vector', 'NodeSocketVector', 'OUTPUT')
+    socket(group, 'Alpha UV', 'NodeSocketVector', 'OUTPUT')
+    g = Graph(group)
+    ins = g.node('NodeGroupInput').outputs
+    out = g.node('NodeGroupOutput')
+    encoded = ins['Base']
+    if composite:
+        blend = g.node('ShaderNodeGroup', node_tree=composite)
+        g.link(encoded, blend.inputs['Color1'])
+        g.link(1., blend.inputs['Strength1'])
+        g.link(ins['Detail'], blend.inputs['Color2'])
+        g.link(ins['Detail amount'], blend.inputs['Strength2'])
+        encoded = blend.outputs['Color']
+    mapped = g.node('ShaderNodeNormalMap')
+    g.link(encoded, mapped.inputs['Color'])
+    geometry = g.node('ShaderNodeNewGeometry').outputs
+    delta = g.vector('SUBTRACT', mapped.outputs['Normal'], geometry['Normal'])
+    normal = g.vector('ADD', geometry['Normal'], g.scale(delta, ins['Reflection normal']))
+    incident = g.scale(geometry['Incoming'], -1.)
+    twice = g.math('MULTIPLY', 2., g.vector('DOT_PRODUCT', normal, incident))
+    ray = g.vector('NORMALIZE', g.vector('SUBTRACT', incident, g.scale(normal, twice)))
+    g.link(ray, out.inputs['Vector'])
+
+    # Environment Texture exposes RGB only. Reuse the existing alpha sampler
+    # with Blender's direction_to_equirectangular projection (camera/projection.h).
+    split = g.node('ShaderNodeSeparateXYZ')
+    g.link(ray, split.inputs[0])
+    x, y, z = split.outputs
+    uv = g.node('ShaderNodeCombineXYZ')
+    g.link(g.math('SUBTRACT', .5, g.math('DIVIDE', g.math('ARCTAN2', y, x), 2 * pi)), uv.inputs[0])
+    g.link(g.math('ADD', .5, g.math('DIVIDE', g.math('ARCSINE', z), pi)), uv.inputs[1])
+    g.link(uv.outputs[0], out.inputs['Alpha UV'])
+    layout_nodes(group, group.nodes)
+    return group
+
+
+def setup_reflection_vector(tree, surface):
+    """Share the adapted normal samples of hand-built reflection templates."""
+    port = surface.inputs.get('reflection_map')
+    if port is None or not port.is_linked or 'normal_map' not in surface.inputs:
+        return
+    cubemap = port.links[0].from_node
+    if cubemap.type != 'TEX_ENVIRONMENT' or cubemap.inputs['Vector'].is_linked:
+        return
+    detail = surface.node_tree.get('foundry_composite_detail')
+    composite = None
+    if detail:
+        composite = next((n.node_tree for n in surface.node_tree.nodes if n.type == 'GROUP'
+                          and n.node_tree.name.startswith('.Foundry CompositeDetailNormalMap')), None)
+    helper = tree.nodes.new('ShaderNodeGroup')
+    helper.node_tree = _reflection_coordinates(composite)
+    for role, target in (('normal_map', 'Base'), (detail, 'Detail'), ('detail_normals', 'Detail amount'),
+                         ('reflection_normal', 'Reflection normal')):
+        if not role or role not in surface.inputs or target not in helper.inputs:
+            continue
+        source = surface.inputs[role]
+        if source.is_linked:
+            tree.links.new(source.links[0].from_socket, helper.inputs[target])
+        elif source.type in {'VALUE', 'BOOLEAN'}:
+            helper.inputs[target].default_value = float(source.default_value)
+    tree.links.new(helper.outputs['Vector'], cubemap.inputs['Vector'])
+    alpha = _texture(surface, 'reflection_map_alpha')
+    if alpha and alpha.image == cubemap.image:
+        alpha.extension = 'EXTEND'
+        tree.links.new(helper.outputs['Alpha UV'], alpha.inputs['Vector'])
+
+
 def _coordinates(tree, texture, before_transform=False):
     socket = _vector_input(texture, before_transform)
     return socket, socket.links[0].from_socket if socket.links else _uv(tree)
@@ -98,6 +197,19 @@ def setup_material_vectors(material, tree, surface, ui_parameters, true_paramete
     shader = source_shader(surface.node_tree)
     basename = shader.rsplit('/', 1)[-1]
     library = MATERIAL_LIBRARIES[material.game]
+
+    for role in SECOND_UV.get(basename, ()):
+        texture = _texture(surface, role)
+        if texture:
+            utils.insert_uv_map_node(texture, 'UVMap1')
+    if basename == 'srf_matcap_normal_uv2':
+        # The edge-map vector helper has its own normal sample.
+        for node in tree.nodes:
+            if (node.type == 'GROUP' and node.node_tree and
+                    node.node_tree.get('foundry_resource_name') == 'srf_matcap_normal_uv2 - edge_map_vector'):
+                texture = _texture(node, 'normal_map')
+                if texture:
+                    utils.insert_uv_map_node(texture, 'UVMap1')
 
     def helper(name):
         resource = utils.add_node_from_resources(library, name)

@@ -164,6 +164,36 @@ def read_material_emissive(tag_path, tags_root, game='halo1', *, include_half_li
         return (*result, float(values[2]) if game == 'halo2' else 0.0) if include_half_life else result
 
 
+def apply_material_emissive(material, power, color, half_life=0.0):
+    """Update classic shader emission in Material Attributes using scene distances."""
+    props = material.nwo.material_props
+    prop = next((p for p in props if p.type == 'emissive'), None)
+    if prop is None:
+        if power <= 0:
+            return None
+        prop = props.add()
+        prop.type = 'emissive'
+    prop.material_lighting_emissive_power = power
+    prop.material_lighting_emissive_color = color
+    prop.material_lighting_emissive_half_life = half_life
+    prop.material_lighting_attenuation_falloff = 0.0
+    prop.material_lighting_attenuation_cutoff = 0.0
+    return prop
+
+
+def copy_material_emissive(source, material):
+    """Copy the cached shader's emission, already in destination units."""
+    emission = next((p for p in source.nwo.material_props if p.type == 'emissive'), None)
+    if emission is None:
+        # A zero-power tag has no entry on a fresh material. Clear stale power
+        # on a reused material without adding an attribute to a new one.
+        apply_material_emissive(material, 0.0, (1.0, 1.0, 1.0))
+    else:
+        apply_material_emissive(material, emission.material_lighting_emissive_power,
+                                emission.material_lighting_emissive_color,
+                                emission.material_lighting_emissive_half_life)
+
+
 def _matches(pair, power, color):
     old_color = pair[1].value
     return (abs(float(pair[0].value) - power) <= 1e-5 and

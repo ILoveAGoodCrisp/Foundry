@@ -37,6 +37,7 @@ def populate(reader, surface, parameters):
     tree=surface.node_tree
     by_name={parameter_key(p.name):p for p in parameters.values()}
     images={};alpha_images={}
+    color_images = {}
     for node in list(tree.nodes):
         if node.get('foundry_preview_only'):continue
         name=node.get('foundry_material_parameter')
@@ -45,7 +46,12 @@ def populate(reader, surface, parameters):
         if parameter is None:continue
         if node.type in {'TEX_IMAGE', 'TEX_ENVIRONMENT'}:
             set_source(node, name in getattr(reader, '_camera_import_parameters', ()))
-        if name not in images:
+        # DX11 uses hardware texture gamma. For color reads in the effect
+        # library, keep the bitmap's authored color space. Masks and lookup
+        # coordinates must still read the original channels as data.
+        color_read = tree.get('foundry_effect_template') and node.get('foundry_source_gamma')
+        samples = color_images if color_read else images
+        if name not in samples:
             result=reader._image_from_parameter(parameter)
             if result and result[0] is not None:
                 image,wrap,sequence=result
@@ -53,7 +59,7 @@ def populate(reader, surface, parameters):
                 source_color_space_id = bitmap_color_space_id(image)
                 # Source sample2D/sample2DGamma explicitly controls gamma; never
                 # change the image used by another material or sampling branch.
-                if source_color_space_id != DATA:
+                if source_color_space_id != DATA and not color_read:
                     original = image
                     pixels=None
                     if image.source=='GENERATED' or image.is_dirty:
@@ -63,9 +69,9 @@ def populate(reader, surface, parameters):
                     set_bitmap_color_space(image, DATA)
                     image[EXPORT_SOURCE] = original
                     if pixels is not None:image.pixels.foreach_set(pixels)
-                images[name]=(image,wrap,sequence,source_color_space,source_color_space_id)
-            else:images[name]=None
-        result=images[name]
+                samples[name]=(image,wrap,sequence,source_color_space,source_color_space_id)
+            else:samples[name]=None
+        result=samples[name]
         if result is None:continue
         image,wrap,sequence,source_color_space,source_color_space_id=result
         node['foundry_source_color_space']=source_color_space
@@ -93,7 +99,9 @@ def populate(reader, surface, parameters):
             setup_address(tree,node,wrap)
     for node in list(tree.nodes):
         name=node.get('foundry_material_texture_size')
-        if name and images.get(name):node.outputs[0].default_value=max(1,images[name][0].size[node['foundry_texture_size_axis']])
+        sample = images.get(name) or color_images.get(name)
+        if name and sample:
+            node.outputs[0].default_value = max(1, sample[0].size[node['foundry_texture_size_axis']])
         name=node.get('foundry_material_transform')
         if not name:continue
         parameter=by_name.get(parameter_key(name))

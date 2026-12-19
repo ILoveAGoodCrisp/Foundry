@@ -46,6 +46,31 @@ SUPPORTED_BLEND_MODES = {
     "alpha_blend_additive_transparent"
 }
     
+def expose_material_bitmaps(group, names):
+    """Keep tag samplers omitted or mislabeled by a legacy preview resource."""
+    ports = {parameter_key(s.name) for s in group.interface.items_tree
+             if s.item_type == 'SOCKET' and s.in_out == 'INPUT'}
+    missing = [name for name in names if parameter_key(name) not in ports]
+    if not missing or group.get('foundry_source_compiled'):
+        return group
+    shader = source_shader(group)
+    private = group.copy()
+    private.use_fake_user = False
+    private['foundry_source_instance'] = True
+    for name in missing:
+        if name == 'specular_map' and shader.startswith('srf_phong'):
+            # The preview surface was built with a character-style name
+            # for the Phong RGB specular + A gloss texture.
+            old = private.interface.items_tree.get('control_map_spglrfsi')
+            if old is not None:
+                old.name = name
+                continue
+        socket = private.interface.new_socket(name=name, in_out='INPUT', socket_type='NodeSocketColor')
+        socket.default_value = (1., 1., 1., 1.)
+        socket.description = 'Material shader bitmap used for conversion and export'
+    return private
+
+
 class MaterialParameter:
     def __init__(self, material_shader_parameter: MaterialShaderParameter):
         self.name = material_shader_parameter.name
@@ -177,6 +202,16 @@ class MaterialTag(ShaderTag):
             if input_name == parameter_name_culled or input_name == display_name:
                 return parameter_name, value
 
+        # Some effects expose only the alpha output of a bitmap, e.g.
+        # srf_blinn_twotone_plasma's alpha_mask_map_alpha. Prefer exact
+        # scalar parameters and let paired RGB sockets own their bitmap.
+        if input.is_linked and input.name.endswith('_alpha') and input.node.inputs.get(input.name[:-6]) is None:
+            for parameter_name, value in parameters.items():
+                if parameter_name in ignored_parameters or value.type_name != 'bitmap':
+                    continue
+                if parameter_key(input.name[:-6]) in {parameter_key(parameter_name), parameter_key(value.ui_name)}:
+                    return parameter_name, value
+
         return None, None
 
     def _iter_upstream_group_nodes(self, node: bpy.types.Node):
@@ -232,27 +267,27 @@ class MaterialTag(ShaderTag):
             return
 
         parameters = self._get_info(self.reference_material_shader.Path)
-        if not parameters:
+        # Player profile emblems have no shader parameters. They still have
+        # a material shader reference and an authored blend mode.
+        if not parameters and not (
+                parameters == {} and source_shader(self.group_node.node_tree) == 'decals/emblem'):
             utils.print_warning(f"Material shader defaults missing for [{self.reference_material_shader.Path.ShortName}]. Falling back to adaptive basic mapping")
             return
         
         for i in inputs:
             if i.name == "blend mode":
-                if i.type != 'MENU':
-                    continue
-                blend_mode_items = [i.EnumName for i in self.alpha_blend_mode.Items]
-                if i.default_value in blend_mode_items:
-                    self.alpha_blend_mode.Value = blend_mode_items.index(i.default_value)
+                continue
             parameter_name, value = self._material_parameter_from_input(i, parameters, cull_chars)
             if parameter_name:
                 name_type_node_dict[parameter_name] = [value.type_name, self._source_from_input_and_parameter_type(i, value.type_name, self.group_node)]
 
         blend_input = inputs.get('blend mode')
-        if blend_input is None or (blend_input.type == 'MENU' and not blend_input.default_value):
+        mode = blend_input.default_value if blend_input and blend_input.type == 'MENU' else None
+        if not mode or mode == self.group_node.get('foundry_preview_blend_mode'):
             mode = self.group_node.get('foundry_material_blend_mode')
-            blend_modes = [item.EnumName for item in self.alpha_blend_mode.Items]
-            if mode in blend_modes:
-                self.alpha_blend_mode.Value = blend_modes.index(mode)
+        blend_modes = [item.EnumName for item in self.alpha_blend_mode.Items]
+        if mode in blend_modes:
+            self.alpha_blend_mode.Value = blend_modes.index(mode)
 
         for upstream_node in self._iter_upstream_group_nodes(self.group_node):
             for i in upstream_node.inputs:
@@ -505,7 +540,8 @@ class MaterialTag(ShaderTag):
         shader_path = self.reference_material_shader.Path.RelativePath
         material_shader_name = self.reference_material_shader.Path.ShortName.casefold()
         material_shader_parameters = self._get_info(self.reference_material_shader.Path)
-        if not material_shader_parameters:
+        if not material_shader_parameters and not (
+                material_shader_parameters == {} and group_name(shader_path) == 'decals/emblem'):
             return self._to_nodes_bsdf(blender_material)
         library = MATERIAL_LIBRARIES[self.game]
         node_tree = utils.add_node_from_resources(library, name=shader_path, check_multiple=True)
@@ -531,7 +567,24 @@ class MaterialTag(ShaderTag):
             material_parameters[parameter_key(mat_par.ui_name)] = mat_par
             material_parameters_true[parameter_key(mat_par.name)] = mat_par
 
+        if self.game in {'halo4', 'halo2a'} and not node_tree.get('foundry_source_compiled'):
+            extra = {
+                'srf_phong': 'specular_map', 'srf_phong_clip': 'specular_map',
+                'srf_phong_vertex_ao': 'specular_map', 'srf_glass': 'specular_map',
+                'srf_glass_rgrg_control_map': 'specular_map',
+                'srf_blinn_reflection_selfillum_mod': 'reflection_map',
+                'srf_ca_blinn_diffspec_reflection_selfillum': 'reflection_map',
+            }.get(material_shader_name)
+            if extra and parameter_key(extra) in material_parameters_true:
+                group_node.node_tree = expose_material_bitmaps(node_tree, (extra,))
         self.populate_chiefster_node(tree, group_node, material_parameters, material_parameters_true)
+
+        # EEVEE's dithered surface path cannot retain the destination color
+        # required by additive and premultiplied material passes.
+        mode = self.alpha_blend_mode.Items[self.alpha_blend_mode.Value].EnumName
+        if group_node.inputs.get('blend mode') is None:
+            group_node['foundry_material_blend_mode'] = mode
+        blender_material.surface_render_method = 'DITHERED' if mode == 'opaque' else 'BLENDED'
 
         if node_tree.get('foundry_source_compiled'):
             from .material_source_io import make_instance, populate
@@ -690,10 +743,15 @@ class MaterialTag(ShaderTag):
                 case 'blend mode':
                     if input.type != 'MENU':
                         continue
-                    blend_mode_items = [i.EnumName for i in self.alpha_blend_mode.Items]
-                    item = blend_mode_items[self.alpha_blend_mode.Value]
-                    if item in blend_mode_items:
-                        input.default_value = item
+                    item = self.alpha_blend_mode.Items[self.alpha_blend_mode.Value].EnumName
+                    if item not in SUPPORTED_BLEND_MODES:
+                        # Preserve unsupported framebuffer operations on export
+                        # until the user selects a different preview mode.
+                        node['foundry_material_blend_mode'] = item
+                        item = {'multiply_add': 'add_src_times_srcalpha', 'maximum': 'additive',
+                                'add_src_times_dstalpha': 'additive'}.get(item, 'alpha_blend')
+                        node['foundry_preview_blend_mode'] = item
+                    input.default_value = item
                 case 'cull shadows':
                     pass
                 case 'material is two-sided':

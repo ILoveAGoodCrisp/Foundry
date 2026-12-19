@@ -144,7 +144,44 @@ def setup_flat_environment(shader, tree, root, selected):
     tree.links.new(helper.outputs['Cube Vector' if cube else 'UV'],texture.inputs['Vector'])
 
 
+def setup_decal_tiles(shader, tree, root, selected):
+    """decal.fx keeps the single tile UV separate from tiled sprite UVs.
+
+    The mesh supplies the sprite UVs in Blender. Convert the vertical origin
+    for fractional repeat counts before applying each bitmap's own mapping.
+    """
+    if any(key not in root.inputs or key not in shader.shader_parameters for key in ('u_tiles', 'v_tiles')):
+        return  # Older appended groups and untiled emblem options.
+    for name in ('u_tiles', 'v_tiles'):
+        _ensure_value(shader, root, name)
+    u, v = (_value(root.inputs[name]) for name in ('u_tiles', 'v_tiles'))
+    if u == v == 1:
+        return
+    names = {'base_map', 'change_color_map'}
+    if selected.get('bump_mapping') == 'standard':
+        names.add('bump_map')
+    if selected.get('albedo', '').endswith('_plus_alpha'):
+        names.add('alpha_map')
+    samples = {link.from_node for port in root.inputs if port.name.partition('.')[0] in names
+               for link in port.links if link.from_node.type == 'TEX_IMAGE'}
+    if not samples:
+        return
+    scale = _xyz(tree, (u, v, 1), 'Decal repeats')
+    offset = _xyz(tree, (0, _math(tree, 'SUBTRACT', 1, v, 'Decal V origin'), 0), 'Decal UV offset')
+    tile = tree.nodes.new('ShaderNodeVectorMath')
+    tile.operation = 'MULTIPLY_ADD'
+    tile.label = 'Tiled decal UV'
+    shader.add_texcoord_node(tree, tile.inputs[0])
+    tree.links.new(scale, tile.inputs[1])
+    tree.links.new(offset, tile.inputs[2])
+    for sample in samples:
+        mapping = _mapping(sample)
+        tree.links.new(tile.outputs['Vector'], (mapping or sample).inputs['Vector'])
+
+
 def setup_sampling(shader, tree, root, selected):
+    if shader.system_path.suffix.casefold() in {'.shader_decal', '.decal_system'}:
+        setup_decal_tiles(shader, tree, root, selected)
     if selected.get('specular') == 'modulate':
         # Preserve this native control even though the receiving G-buffer is
         # unavailable and the preview deliberately leaves specular unchanged.

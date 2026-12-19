@@ -121,7 +121,7 @@ def initialize_document(owner, target, kind):
 
 def report(copier, destination, origin):
     if copier.count:
-        print(f"- {destination.name}: imported template metadata from {origin['game']}")
+        utils.print_tool_message(f"- {destination.name}: imported template metadata from {origin['game']}")
 
 
 def upgrade(destination, project, origin, redirects, *, defer_model_attachments=False,

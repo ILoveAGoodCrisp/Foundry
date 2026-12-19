@@ -173,6 +173,20 @@ def _custom_specular(shader, tree, root):
 
 
 def _palette(shader, tree, root):
+    # These inputs feed a sampler *outside* the root group. Blender can hide
+    # their sockets during ordinary parameter population, leaving only the
+    # opposite channel of the texture connected.
+    from .halo3_sampling import _ensure_texture, _ensure_value
+    for key, component in (('noise_map_a', 'rgb'), ('noise_map_b', 'rgb'), ('alpha_mask_map', 'a')):
+        port = root.inputs[key + '.' + component]
+        if port.is_linked:
+            continue
+        other = root.inputs[key + ('.a' if component == 'rgb' else '.rgb')]
+        sample = other.links[0].from_node if other.is_linked else _ensure_texture(shader, tree, root, key)
+        if sample and sample.type == 'TEX_IMAGE':
+            tree.links.new(sample.outputs['Alpha' if component == 'a' else 'Color'], port)
+    for key in ('alpha_modulation_factor', 'v_coordinate'):
+        _ensure_value(shader, root, key)
     texture = _texture(root, 'palette')
     if texture:
         helper = shader._add_group_node(tree, tree.nodes, 'foundry_h3odst.shader_halogram - palette vector')
@@ -225,7 +239,45 @@ def setup_multilayer(shader, tree, root):
         utils.print_warning('ODST multilayer preview uses up to 128 fixed samples. Reimport after changing layers_of_4; animated sample counts are not supported.')
 
 
+def _screen(shader, tree, root, selected):
+    """ODST screen.fx uses normalized UVs for both domains on PC.
+
+    Pixel-space warp affects only the second coordinate pair. Screen-space
+    warp affects both, assuming a full-frame viewport (unit screen transform).
+    """
+    from .halo3_sampling import _ensure_texture, _ensure_value
+
+    window = tree.nodes.new('ShaderNodeTexCoord').outputs['Window']
+    xy = tree.nodes.new('ShaderNodeSeparateXYZ')
+    tree.links.new(window, xy.inputs[0])
+    screen = pixel = _xyz(tree, (
+        xy.outputs['X'], _math(tree, 'SUBTRACT', 1, xy.outputs['Y'], 'Top-down screen V'), 0,
+    ), 'ODST full-frame UV')
+    mode = selected.get('warp', 'none')
+    if mode != 'none':
+        # These controls supply a dependent texture read outside the shader group.
+        warp = _ensure_texture(shader, tree, root, 'warp_map')
+        if warp is not None:
+            _ensure_value(shader, root, 'warp_amount')
+            _set_coordinates(tree, warp, screen)
+            offset = _vector(tree, 'MULTIPLY', warp.outputs['Color'], (1, 1, 0))
+            offset = _vector(tree, 'SCALE', offset, _value(root.inputs['warp_amount']))
+            pixel = _vector(tree, 'ADD', screen, offset, 'ODST screen warp')
+            if mode == 'screen_space':
+                screen = pixel
+    for name, pixel_mode in (
+            ('base_map', selected.get('base') == 'single_pixel_space'),
+            ('detail_map_a', selected.get('overlay_a') == 'detail_pixel_space'),
+            ('detail_mask_a', False)):
+        texture = _texture(root, name)
+        if texture is not None:
+            _set_coordinates(tree, texture, pixel if pixel_mode else screen)
+
+
 def setup_odst(shader, tree, root, selected):
+    if shader.system_path.suffix.casefold() == '.shader_screen':
+        _screen(shader, tree, root, selected)
+        return
     mode = selected.get('self_illumination')
     if mode == 'window_room': _window_room(shader, tree, root)
     elif mode == 'palettized_plasma': _palette(shader, tree, root)
