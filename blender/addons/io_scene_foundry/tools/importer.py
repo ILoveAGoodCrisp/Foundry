@@ -1,5 +1,6 @@
 from ..animation_events import set_animation_enum
 from ..bitmap_color_space import DATA, set_bitmap_color_space
+from ..file_browser import tag_file_filter
 
 
 from collections import defaultdict
@@ -48,6 +49,7 @@ from ..game.camera_fov import read_cinematic_film_aperture
 
 from ..tags.backend import ImportInfoSource, TagDocument, read_only_tags
 from ..tags.prefab import PrefabTag
+from ..tags.prefab_sync import PREFAB_GAMES, import_snapshot, resolve_wrapper
 from ..tags.scenario import ScenarioMetadataTag
 from ..tags.sky_blender import SkyTag
 
@@ -3631,10 +3633,11 @@ class NWO_Import(bpy.types.Operator):
     def invoke(self, context, event):
         self.show_import_options = True
         self.hide_props_region = True
-        
-        if 'bitmap' in self.scope:
+
+        scopes = set(self.scope.split(',')) if self.scope else set()
+        if 'bitmap' in scopes:
             self.directory = utils.get_tags_path()
-        elif 'camera_track' in self.scope:
+        elif 'camera_track' in scopes:
             cameras_dir = Path(utils.get_tags_path(), 'camera')
             if cameras_dir.exists():
                 self.directory = str(cameras_dir)
@@ -3645,59 +3648,18 @@ class NWO_Import(bpy.types.Operator):
             self.filepath = ''
             
         self.filename = ''
-        if not self.scope:
+        if not scopes:
             self.filter_glob = "*"
         else:
-            if 'bitmap' in self.scope:
-                self.directory = utils.get_tags_path()
-                self.filter_glob += "*.bitmap;"
-            if 'camera_track' in self.scope:
-                self.filter_glob += '*.camera_track;'
-            if 'model' in self.scope:
-                self.filter_glob += '*.model;'
-            if 'render_model' in self.scope:
-                self.filter_glob += '*.render_model;*.gbxmodel;'
-            if 'physics_model' in self.scope:
-                self.filter_glob += '*.physics_model;*.physics;'
-            if 'collision_model' in self.scope:
-                self.filter_glob += '*.collision_model;*.model_collision_geometry;'
-            if 'sky' in self.scope:
-                self.filter_glob += '*.sky;'
-            if 'scenario' in self.scope:
-                self.filter_glob += '*.scenario;'
-            if 'scenario_structure_bsp' in self.scope:
-                self.filter_glob += '*.scen*_bsp;'
-            if 'scenario_structure_lighting_info' in self.scope:
-                self.filter_glob += '*.scen*_info;'
-            if 'particle_model' in self.scope:
-                self.filter_glob += '*.particle_model;'
-            if 'object' in self.scope:
-                self.filter_glob += '*.actor;*.actor_variant;*.character;*.biped;*.crate;*.creature;*.d*_control;*.d*_dispenser;*.e*_scenery;*.equipment;*.giant;*.d*_machine;*.projectile;*.scenery;*.spawner;*.sound_scenery;*.d*_terminal;*.vehicle;*.weapon;'
-            if 'animation' in self.scope:
-                self.filter_glob += '*.mod*_*_graph;'
-            if 'prefab' in self.scope:
-                self.filter_glob += '*.prefab;'
-            if 'structure_design' in self.scope:
-                self.filter_glob += '*.stru*_design;'
-            if 'polyart_asset' in self.scope:
-                self.filter_glob += '*.polyart_a*;'
-            if 'decorator_set' in self.scope:
-                self.filter_glob += '*.decor*_set;'
-            if 'cinematic' in self.scope:
-                self.filter_glob += '*.cinematic;'
-                    
-            if 'jms' in self.scope:
+            extensions = (extension for kind, suffixes in filetype_suffixes if kind in scopes
+                          for extension in suffixes if extension.startswith('.'))
+            self.filter_glob = tag_file_filter(*extensions)
+            if 'sidecar' in scopes and self.filter_glob != '*':
+                self.filter_glob += ';sidecar.xml'
+            if scopes.intersection({'jms', 'jma'}):
                 self.legacy_okay = True
-                self.filter_glob += '*.jms;*.ass;'
-            if 'gr2' in self.scope:
-                self.filter_glob += '*.gr2;'
-            if 'sidecar' in self.scope:
-                self.filter_glob += '*.sidecar.xml;sidecar.xml;'
-            if 'wrl' in self.scope:
-                self.filter_glob += '*.wrl;'
-            if 'jma' in self.scope:
-                self.legacy_okay = True
-                self.filter_glob += '*.jmm;*.jma;*.jmt;*.jmz;*.jmv;*.jmw;*.jmo;*.jmr;*.jmrx;'
+            if len(self.filter_glob) > 255:
+                self.filter_glob = '*'
             
         context.window_manager.fileselect_add(self)
         return {"RUNNING_MODAL"}
@@ -3962,6 +3924,17 @@ def _game_object_import(import_method):
         source = args[0] if args else kwargs.get('paths', kwargs.get('file'))
         if isinstance(source, bpy.types.Object):
             # Includes nested child models and compiled, GR2, and JMS sources.
+            with utils.suspend_scene_set_registration():
+                return import_method(self, *args, **kwargs)
+        return import_method(self, *args, **kwargs)
+    return wrapped
+
+
+def _model_tag_import(import_method):
+    @wraps(import_method)
+    def wrapped(self, *args, **kwargs):
+        if not (self.setup_as_asset or self.for_cinematic) and utils.set_type_from_asset(self.scene_nwo) == 'SCENARIO':
+            # Source model sets do not define the destination's BSPs or layers.
             with utils.suspend_scene_set_registration():
                 return import_method(self, *args, **kwargs)
         return import_method(self, *args, **kwargs)
@@ -4830,6 +4803,7 @@ class NWOImporter:
     
     # Model Import
 
+    @_model_tag_import
     def import_skies(self, paths, existing_armature, parent_collection=None, make_non_export=False, *, sky_collection=None):
         imported_objects = []
         imported_animations = []
@@ -4880,6 +4854,7 @@ class NWOImporter:
             return ''
         return path
 
+    @_model_tag_import
     def import_models(self, paths, existing_armature):
         imported_objects = []
         imported_animations = []
@@ -5157,6 +5132,7 @@ class NWOImporter:
         return fp_objects, fp_arms_path, change_colors
 
     @_game_object_import
+    @_model_tag_import
     def import_object(self, paths, existing_armature, pose=None, make_non_export=False, for_instance_conversion=False, return_cin_stuff=False, blender_scene=None, parent_collection=None, *, region_permutations=(), defer_variant_child_parenting=True, sky_collection=None) -> tuple[list[bpy.types.Object], list] | bpy.types.Collection:
         imported_objects = []
         imported_animations = []
@@ -5896,6 +5872,7 @@ class NWOImporter:
  
         return imported_objects
             
+    @_model_tag_import
     def import_render_model(self, file, model_collection, existing_armature, allowed_region_permutations,
                             skip_print=False, allow_control_rig=True, *, allowed_instance_names=None,
                             unused_instance_names=None, align_reach_fp_arms=False, add_biped_controller=None):
@@ -6048,6 +6025,7 @@ class NWOImporter:
             
         return render_model_objects, armature
     
+    @_model_tag_import
     def import_standalone_model_geometry(self, file, kind, armature=None):
         model_collection = bpy.data.collections.new(Path(file).stem)
         self.scene_collection.children.link(model_collection)
@@ -6901,6 +6879,20 @@ class NWOImporter:
         bsp_name = Path(file).with_suffix("").name
         bvh = None
         utils.print_tag(f"Importing BSP {bsp_name}")
+        original, prefabs = None, ()
+        if self.tag_bsp_import_geometry and self.game in PREFAB_GAMES and not self.for_cinematic:
+            try:
+                original, prefabs = import_snapshot(file, self.tags_dir, self.game, utils.get_data_path())
+            except (OSError, ValueError, KeyError) as exc:
+                utils.print_warning(f'Could not restore prefab markers for {bsp_name}: {exc}')
+
+        def restore_markers(objects, game_objects, collection):
+            if prefabs:
+                markers = ScenarioStructureBspTag.create_prefab_markers(collection, bsp_name, prefabs)
+                objects.extend(markers)
+                game_objects.extend(markers)
+            self._import_bsp_game_objects(objects, game_objects)
+
         if self.tag_bsp_import_geometry:
             gr2_objects = self.try_import_gr2_sources(
                 file, parent_collection=scenario_collection,
@@ -6914,7 +6906,7 @@ class NWOImporter:
                         ob.nwo.region_name = collection.nwo.region
                 game_objects = [ob for ob in gr2_objects if ob.type == 'EMPTY'
                                 and ob.nwo.marker_type == '_connected_geometry_marker_type_game_instance']
-                self._import_bsp_game_objects(gr2_objects, game_objects)
+                restore_markers(gr2_objects, game_objects, collection)
                 # Embedded sources already carry authored collision and proxies.
                 # Adding compiled Havok would overlay a second collision body.
                 if self.tag_import_lights or always_get_structure_collision:
@@ -6949,7 +6941,11 @@ class NWOImporter:
                                                game_object_paths=game_object_paths, fog_planes=fog_planes)
             game_objects = [ob for ob in bsp_objects if ob.type == 'EMPTY'
                             and ob.nwo.marker_type == '_connected_geometry_marker_type_game_instance']
-            self._import_bsp_game_objects(bsp_objects, game_objects)
+            collection = scenario_collection or self.scene_collection
+            if prefabs:
+                collection = next((c for ob in bsp_objects for c in ob.users_collection
+                                   if c.nwo.type == 'region' and c.nwo.region == bsp_name), collection)
+            restore_markers(bsp_objects, game_objects, collection)
             if always_get_structure_collision:
                 with utils.TagImportMover(self.tags_dir, file) as mover:
                     with ScenarioStructureBspTag(path=mover.tag_path) as bsp:
@@ -6965,6 +6961,8 @@ class NWOImporter:
                     collection = bpy.data.collections.new(bsp_name)
                     parent = self.scene_collection if scenario_collection is None else scenario_collection
                     parent.children.link(collection)
+                if original is not None:
+                    bsp.use_prefab_baseline(original)
                 bsp_objects, game_objects, bvh = bsp.to_blend_objects(
                     collection, self.tag_bsp_render_only, info_path, self.tag_bsp_import_geometry,
                     self.tag_import_lights, always_get_structure_collision, sky_index,
@@ -6974,7 +6972,7 @@ class NWOImporter:
                 meshes = {ob.data for ob in bsp_objects if ob.type == 'MESH'}
                 self.emissive_meshes.update({me for me in meshes if any(p.type == 'emissive' for p in me.nwo.face_props)})
                 
-                self._import_bsp_game_objects(bsp_objects, game_objects)
+                restore_markers(bsp_objects, game_objects, collection)
                 # seams = bsp.get_seams(bsp_name, seams)
         
         bsp_name = utils.add_region(bsp_name, utils.SetType.SCENARIO)
@@ -7092,6 +7090,15 @@ class NWOImporter:
             
         prefab_name = Path(file).with_suffix("").name
         print(f"Importing Prefab {prefab_name}")
+        donor = self.game in PREFAB_GAMES
+        if donor:
+            # H2 needs the Foundry wrapper reader, not the classic tag parser.
+            bsp_ref = resolve_wrapper(file, self.tags_dir)
+        else:
+            with PrefabTag(path=file) as prefab:
+                bsp_ref = prefab.bsp_path()
+                if bsp_ref is None:
+                    return None if is_game_object else []
         
         collection = bpy.data.collections.new(prefab_name)
         if bsp_collection is None:
@@ -7099,14 +7106,13 @@ class NWOImporter:
         else:
             bsp_collection.children.link(collection)
             
-        with PrefabTag(path=file) as prefab:
-            bsp_ref = prefab.bsp_path()
-            if bsp_ref is None:
-                return
-
-        gr2_objects = self.try_import_gr2_sources(
-            bsp_ref, parent_collection=collection,
-            default_mesh_type='_connected_geometry_mesh_type_structure', render_only=self.tag_bsp_render_only) if self.tag_bsp_import_geometry else None
+        # ASS and GR2 sources include the temporary sealing box. Only the
+        # compiled instance definitions and placements belong to the prefab.
+        gr2_objects = None
+        if not donor and self.tag_bsp_import_geometry:
+            gr2_objects = self.try_import_gr2_sources(
+                bsp_ref, parent_collection=collection,
+                default_mesh_type='_connected_geometry_mesh_type_structure', render_only=self.tag_bsp_render_only)
         if gr2_objects is not None:
             if self.tag_import_lights:
                 with ScenarioStructureBspTag(path=bsp_ref) as bsp:
@@ -7118,7 +7124,7 @@ class NWOImporter:
                 set_asset(Path(file).suffix)
             return collection if is_game_object else gr2_objects
 
-        source_files = [
+        source_files = [] if donor else [
             path for path in self.import_info_sources_for_tag(bsp_ref)
             if Path(path).suffix.lower() in legacy_model_formats
         ]
@@ -7131,7 +7137,8 @@ class NWOImporter:
             
         with ScenarioStructureBspTag(path=bsp_ref) as bsp:
             bsp_objects, _, _ = bsp.to_blend_objects(
-                collection, self.tag_bsp_render_only, import_geometry=self.tag_bsp_import_geometry,
+                collection, self.tag_bsp_render_only or (donor and is_game_object),
+                import_geometry=self.tag_bsp_import_geometry or (donor and is_game_object),
                 import_lights=self.tag_import_lights, import_havok=self.tag_bsp_import_havok,
                 skip_structure_merge=self.tag_bsp_skip_structure_merge, for_prefab=True)
             imported_objects.extend(bsp_objects)
@@ -8720,7 +8727,7 @@ class NWO_OT_ImportShader(bpy.types.Operator):
     filepath: bpy.props.StringProperty(subtype='FILE_PATH', options={'SKIP_SAVE'})
     filename: bpy.props.StringProperty(options={'SKIP_SAVE'}, subtype='FILE_NAME')
     filter_glob: bpy.props.StringProperty(
-        default=';'.join('*' + extension for extension in IMPORT_SHADER_EXTENSIONS),
+        default='*.material;*.shader;*.shader_*',
         options={"HIDDEN"},
     )
 
@@ -8920,6 +8927,10 @@ def setup_materials(context: bpy.types.Context, importer: NWOImporter, starting_
                     mat.nwo.object_functions = existing_mat.nwo.object_functions
                     from .material_conversion import reset_conversion_metadata
                     reset_conversion_metadata(mat, existing_mat)
+                    if importer.game in {'halo1', 'halo2'} and utils.get_prefs().import_classic_shader_emission:
+                        # A preview refresh reads Material Attributes, even for copied graphs.
+                        from ..tags.halo1_emissive import copy_material_emissive
+                        copy_material_emissive(existing_mat, mat)
                     if existing_mat.get('foundry_material_target_game'):
                         mat.nwo['shader_path'] = existing_mat.nwo.shader_path
                         mat.nwo.prev_shader_path = existing_mat.nwo.prev_shader_path
@@ -8931,8 +8942,6 @@ def setup_materials(context: bpy.types.Context, importer: NWOImporter, starting_
                         mat.nwo.game_functions = existing_mat.nwo.game_functions
                         mat.nwo.object_functions = existing_mat.nwo.object_functions
                         mat.surface_render_method = existing_mat.surface_render_method
-                    
-                # TODO Add emissive node
             elif importer.build_materials_for_project and mat.node_tree is not None:
                 # Some decal-system materials are built while reading their
                 # owning tag and have no standalone shader path to rebuild.
