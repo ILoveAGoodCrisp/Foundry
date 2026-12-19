@@ -440,10 +440,32 @@ class PhysicsDocument(TagDocument):
         return [self.required_field(children[i], 'shape reference').as_struct()
                 for i in range(offset, offset + count)]
 
+    def external_constraint_edges(self):
+        """Reach stores joint flags on the node edge, even when the body's edge index is -1."""
+        if self.game != 'reach':
+            return {}
+        block = self.tag.root().field('node edges')
+        if block is None or block.as_block() is None:
+            return {}
+        entries = {}
+        for edge in block.as_block():
+            if self.value(edge, 'node b') != -1:
+                continue
+            for entry in self.block(edge, 'constraints'):
+                kind = f"{self.value(entry, 'type')} constraints"
+                if kind not in CONSTRAINT_FIELDS:
+                    continue
+                key = (kind, self.value(entry, 'index'), self.value(edge, 'node a'))
+                if key in entries:
+                    raise ValueError(f'Ambiguous physics constraint edge {key}')
+                entries[key] = entry
+        return entries
+
     def constraints(self):
         if self.uses_mass_points():
             return []
         nodes = [self.value(e, 'name') for e in self.block(self.tag.root(), 'nodes')]
+        edges = self.external_constraint_edges()
         result = []
         for kind, fields in CONSTRAINT_FIELDS.items():
             field = self.tag.root().field(kind)
@@ -454,15 +476,25 @@ class PhysicsDocument(TagDocument):
             for index, element in enumerate(self.block(self.tag.root(), kind)):
                 body = self.required_field(element, 'constraint bodies').as_struct()
                 a, b = self.value(body, 'node a'), self.value(body, 'node b')
-                if not (0 <= a < len(nodes) and 0 <= b < len(nodes)):
+                # Body B can be external to this skeleton (world or an attachment).
+                if not (0 <= a < len(nodes) and -1 <= b < len(nodes)):
                     raise ValueError(f'{kind} {index}: constraint node index is out of range')
                 axes = {name: tuple(self.value(body, name).to_array())
                         for side in ('a', 'b') for name in (f'{side} forward', f'{side} left', f'{side} up', f'{side} position')}
                 values = {attribute: self.value(element, name) for attribute, name in fields.items()}
+                if (self.game == 'halo2' and kind == 'limited hinge constraints'
+                        and values['limit_max_angle'] is None):
+                    # Older H2 records lack the four bytes before friction.
+                    # Their two angles occupy the current friction and min slots.
+                    values['limit_max_angle'] = values['limit_min_angle']
+                    values['limit_min_angle'] = self.value(element, 'limit friction')
                 if kind == 'ragdoll constraints':
                     minimum = element.field('min cone')
                     values['min_cone'] = minimum.value if minimum is not None else 0.0
+                edge = edges.get((kind, index, a)) if b == -1 else None
+                physical_child = edge is not None and self.optional_flag(edge, 'flags', 'is physical child')
                 result.append(SimpleNamespace(kind=kind, index=index, name=self.value(body, 'name'),
+                                              is_physical_child=physical_child,
                                               node_a_index=a, node_b_index=b, bone_parent=nodes[a],
-                                              bone_child=nodes[b], axes=axes, values=values))
+                                              bone_child=None if b == -1 else nodes[b], axes=axes, values=values))
         return result

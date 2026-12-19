@@ -6,6 +6,8 @@ from .model_permutations import select_model_records
 from .connected_geometry import Constraint, Sphere, Box, Pill, Polyhedron, RigidBody, HavokCollision
 from mathutils import Matrix
 from .. import import_transform
+from ..constraint_frames import configure_child_frame, uses_child_frame
+from ..marker_axis import is_joint_frame
 from .. import utils
 
 
@@ -19,9 +21,10 @@ class PhysicsTag(BlenderTag, PhysicsDocument):
     def to_blend_objects(self, collection, armature=None, variant=''):
         constraints = [Constraint.from_native(record) for record in self.constraints()]
         for constraint in constraints:
-            if armature is not None and any(bone not in armature.pose.bones for bone in
-                                      (constraint.bone_parent, constraint.bone_child)):
-                raise ValueError(f'Physics constraint {constraint.name!r} requires both armature bones')
+            if armature is not None:
+                for bone in (constraint.bone_parent, constraint.bone_child):
+                    if bone is not None and bone not in armature.pose.bones:
+                        raise ValueError(f'Physics constraint {constraint.name!r} requires armature bone {bone!r}')
         objects = []
         try:
             records = self.primitive_bodies(include_serialized=True)
@@ -67,21 +70,25 @@ class PhysicsTag(BlenderTag, PhysicsDocument):
                 collection.objects.link(ob)
                 objects.append(ob)
         for constraint in constraints:
-            ob = constraint.to_object(armature)
+            ob = constraint.to_object()
             self._parent_constraint(constraint, ob, armature)
             collection.objects.link(ob)
             objects.append(ob)
-            if self.game in {'halo3', 'halo3odst'}:
+            external = constraint.node_b_index == -1
+            if uses_child_frame(self.game, external):
                 import bpy
-                from ..constraint_frames import configure_child_frame
-                frame = configure_child_frame(ob, bpy.data.objects.new(ob.name + ':child frame', None))
+                suffix = ':world frame' if external else ':child frame'
+                frame = configure_child_frame(ob, bpy.data.objects.new(ob.name + suffix, None))
                 collection.objects.link(frame)
-                local = import_transform.object_matrix(constraint.matrix_b, rotate=armature is None)
-                if armature is not None:
+                local = import_transform.object_matrix(constraint.matrix_b, rotate=external or armature is None)
+                if armature is None:
+                    frame.matrix_world = local
+                elif external:
+                    frame.parent = armature
+                    frame.matrix_world = armature.matrix_world @ local
+                else:
                     frame.parent, frame.parent_type, frame.parent_bone = armature, 'BONE', constraint.bone_child
                     frame.matrix_world = armature.matrix_world @ armature.pose.bones[constraint.bone_child].matrix @ local
-                else:
-                    frame.matrix_world = local
                 objects.append(frame)
         return objects
 
@@ -106,10 +113,9 @@ class PhysicsTag(BlenderTag, PhysicsDocument):
         bone = constraint.bone_parent
         ob.empty_display_size *= import_transform.scale_factor()
         local_matrix = import_transform.object_matrix(constraint.matrix_a, rotate=armature is None)
-        if armature is None:
-            ob.matrix_world = import_transform.marker_local_axes(local_matrix)
-            return
-        ob.parent = armature
-        ob.parent_type = 'BONE'
-        ob.parent_bone = bone
-        ob.matrix_world = import_transform.marker_local_axes(armature.matrix_world @ armature.pose.bones[bone].matrix @ local_matrix)
+        if armature is not None:
+            ob.parent, ob.parent_type, ob.parent_bone = armature, 'BONE', bone
+            local_matrix = armature.matrix_world @ armature.pose.bones[bone].matrix @ local_matrix
+        if not is_joint_frame(ob.nwo.physics_constraint_type, self.game):
+            local_matrix = import_transform.marker_local_axes(local_matrix)
+        ob.matrix_world = local_matrix
