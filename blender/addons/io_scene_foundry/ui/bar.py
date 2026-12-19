@@ -262,6 +262,10 @@ def draw_game_launcher_settings(scene_nwo_halo_launcher, col, *, is_sapien=False
         return
     row = col.row()
     row.prop(scene_nwo_halo_launcher, "use_play")
+    if game in {'Halo4', 'Halo2A'}:
+        row = col.row()
+        row.enabled = not scene_nwo_halo_launcher.use_play
+        row.prop(scene_nwo_halo_launcher, 'player_grabs')
     if game in {'HaloReach', 'Halo4', 'Halo2A'}:
         col.prop(scene_nwo_halo_launcher, 'enable_haloscript')
     col.separator()
@@ -514,12 +518,11 @@ class NWO_HaloLauncherFoundationSettings(bpy.types.Panel):
             elif utils.nwo_asset_type() == "particle_model":
                 col.prop(scene_nwo_halo_launcher, "open_particle_model")
             elif utils.nwo_asset_type() == "prefab":
-                col.prop(scene_nwo_halo_launcher, "open_prefab")
+                if utils.is_corinth():
+                    col.prop(scene_nwo_halo_launcher, "open_prefab")
                 col.prop(scene_nwo_halo_launcher, "open_scenario_structure_bsp")
-                col.prop(
-                    scene_nwo_halo_launcher,
-                    "open_scenario_structure_lighting_info",
-                )
+                if utils.is_corinth():
+                    col.prop(scene_nwo_halo_launcher, "open_scenario_structure_lighting_info")
             elif utils.nwo_asset_type() == "animation":
                 col.prop(scene_nwo_halo_launcher, "open_model_animation_graph")
                 if not utils.uses_legacy_export():
@@ -937,6 +940,8 @@ class NWO_HaloExportTriangulation(bpy.types.Panel):
         col = flow.column()
         col.prop(scene_nwo_export, 'triangulate_quad_method', text="Quad Method")
         col.prop(scene_nwo_export, 'triangulate_ngon_method', text="N-gon Method")
+        if utils.nwo_asset_type() == 'scenario' and utils.get_game() == 'halo1':
+            col.prop(scene_nwo_export, 'halo1_instance_cut_mode')
 
 
 class NWO_HaloExport(bpy.types.Operator):
@@ -1046,6 +1051,19 @@ class NWO_HaloExportPropertiesGroup(bpy.types.PropertyGroup):
             ("BEAUTY", "Beauty", "Arrange the new triangles evenly (slow)"),
             ("CLIP", "Clip", "Split the polygons with an ear clipping algorithm")
         ]
+    )
+
+    halo1_instance_cut_mode: bpy.props.EnumProperty(
+        name="Instance Cuts",
+        description="How to finish stitched instance geometry during Halo 1 export and Stitch Instance Geometry",
+        options=set(),
+        default='BALANCED',
+        items=[
+            ('STANDARD', "Standard", "Keep the stitched seams and optimized diagonals"),
+            ('COLLISION', "Fewer Collision Surfaces", "Remove redundant seam vertices to reduce collision surfaces. This can change baked lighting"),
+            ('BALANCED', "Balanced", "Remove redundant seam vertices, then subdivide long, thin triangle fans for smoother baked lighting"),
+            ('LIGHTMAP', "Lightmap Quality", "Keep seam vertices and subdivide long, thin triangle fans for smoother baked lighting. This can increase collision surfaces"),
+        ],
     )
 
     legacy_asset_path: bpy.props.StringProperty(name="Legacy Asset Folder", subtype='DIR_PATH')

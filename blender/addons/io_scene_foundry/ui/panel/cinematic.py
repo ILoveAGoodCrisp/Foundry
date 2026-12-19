@@ -844,7 +844,7 @@ class NWO_OT_ImportClassicCinematic(bpy.types.Operator):
     bl_options = {'REGISTER', 'UNDO'}
 
     filepath: bpy.props.StringProperty(subtype='FILE_PATH')
-    filter_glob: bpy.props.StringProperty(default='*.cinematic.json', options={'HIDDEN'})
+    filter_glob: bpy.props.StringProperty(default='*.cine*tic.json', options={'HIDDEN'})
 
     @classmethod
     def poll(cls, context):

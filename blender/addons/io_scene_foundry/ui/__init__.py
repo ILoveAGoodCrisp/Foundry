@@ -223,6 +223,7 @@ classes = [
     material.NWO_OT_EmissivePreviewToggle,
     material.NWO_OT_EmissiveAreaLights,
     material.NWO_OT_UpdateHaloMaterialEmissive,
+    material.NWO_OT_ShaderMaterials,
     material.NWO_OT_MaterialOpenTag,
     material.NWO_OpenImageEditor,
     material.NWO_DuplicateMaterial,

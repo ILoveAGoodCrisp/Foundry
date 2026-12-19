@@ -261,6 +261,44 @@ class NWO_OT_UpdateHaloMaterialEmissive(bpy.types.Operator):
             return {'CANCELLED'}
 
 
+class NWO_OT_ShaderMaterials(bpy.types.Operator):
+    bl_idname = 'nwo.shader_materials'
+    bl_label = 'Shader Material Names'
+
+    write: bpy.props.BoolProperty(options={'SKIP_SAVE'})
+
+    @classmethod
+    def description(cls, context, properties):
+        if properties.write:
+            return "Write edited material names to the assigned tag without rebuilding it from nodes"
+        return "Reload all material names from the assigned tag, discarding edits to these fields"
+
+    @classmethod
+    def poll(cls, context):
+        material = context.object.active_material if context.object else None
+        return bool(utils.poll_project(cls) and material and material.is_editable and material.nwo.shader_path)
+
+    def execute(self, context):
+        from ...tags.shader import EmptyShaderTag
+        from ...tags.shader_materials import read_shader_materials, write_shader_materials
+        material = context.object.active_material
+        try:
+            with EmptyShaderTag(path=material.nwo.shader_path, tag_must_exist=True) as tag:
+                if self.write:
+                    write_shader_materials(tag, material)
+                    if not tag.tag_has_changes:
+                        self.report({'INFO'}, "No material names to update")
+                        return {'CANCELLED'}
+                    tag.save()
+                read_shader_materials(tag, material)
+        except Exception as error:
+            self.report({'ERROR'}, str(error))
+            return {'CANCELLED'}
+        if self.write:
+            self.report({'INFO'}, "Updated material names in the assigned tag")
+        return {'FINISHED'}
+
+
 class NWO_OT_MaterialOpenTag(bpy.types.Operator):
     bl_idname = "nwo.open_halo_material"
     bl_label = "Open in Tag Editor"

@@ -155,8 +155,14 @@ class NWO_OT_HaloMaterialNodes(bpy.types.Operator):
             if node_group.get('foundry_source_compiled'):
                 from ..tags.material_source_io import make_instance
                 make_instance(tree, shader)
-            if (shader.node_tree.get('h2_preview_transparent_placeholder') or
-                    shader.node_tree.get('h2_surface_mode','opaque') != 'opaque' or shader.node_tree.get('h2_multichannel_revision')):
+            blend = shader.inputs.get('blend mode')
+            if (game in {'halo4', 'halo2a'} and blend is not None and blend.type == 'MENU'
+                    and blend.default_value and blend.default_value != 'opaque'):
+                context.material.surface_render_method = 'BLENDED'
+            if game == 'halo2':
+                from ..rendering.halo2_preview import surface_render_method
+                context.material.surface_render_method = surface_render_method(node_group)
+            elif game == 'halo1' and self.node.startswith('foundry_h1.shader_transparent_'):
                 context.material.surface_render_method = 'BLENDED'
             foundry = utils.update_foundry_material(context.material, arrange_nodes=False)
             surface = next((socket for socket in shader.outputs if socket.type == 'SHADER'), None)

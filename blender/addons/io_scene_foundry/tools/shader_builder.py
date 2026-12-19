@@ -5,6 +5,7 @@ import bpy
 import os
 
 from ..tags.shader import EmptyShaderTag
+from ..tags.shader_materials import write_shader_materials
 from ..tags.shader_converter import ShaderTag, build_templates
 from ..tags.shader_custom import ShaderCustomTag
 from ..tags.shader_decal import ShaderDecalTag
@@ -52,7 +53,7 @@ REACH_GROUP_TO_CLASS.update({
     if suffix != '.shader_glass'
 })
 
-# Reach-only families must not be advertised as H3 entry groups.
+# The original Halo 3 game has none of these families. ODST adds screen effects.
 REACH_SUFFIX_TO_CLASS.update({
     '.'+cls.tag_ext:(cls,'.'+cls.tag_ext)
     for cls in (ShaderFurTag,ShaderFurStencilTag,ShaderMuxTag,ShaderMuxMaterialTag,ShaderScreenTag)
@@ -62,6 +63,7 @@ REACH_GROUP_TO_CLASS.update({'foundry_reach'+suffix:value for suffix,value in RE
 # ODST shares h3_nodes.blend, but black is not an H3 or Reach shader family.
 REACH_SUFFIX_TO_CLASS['.shader_black'] = (ShaderBlackTag, '.shader_black')
 REACH_GROUP_TO_CLASS['foundry_h3odst.shader_black'] = REACH_SUFFIX_TO_CLASS['.shader_black']
+REACH_GROUP_TO_CLASS['foundry_h3odst.shader_screen'] = REACH_SUFFIX_TO_CLASS['.shader_screen']
 
 
 def _normalize_group_name(name: str) -> str:
@@ -168,7 +170,7 @@ def build_shader(material, corinth, folder="", report=None, *, bitmap_import_bat
     if not utils.get_shader_name(material):
         return {"FINISHED"}
     if material.name != material.name_full:
-        print(f"{material.name} is linked, skipping")
+        utils.print_tool_message(f"{material.name} is linked, skipping")
         return {"FINISHED"}
 
     nwo = material.nwo
@@ -210,6 +212,7 @@ def build_shader(material, corinth, folder="", report=None, *, bitmap_import_bat
                 if game not in {'halo1', 'halo2'} and nwo.use_texture_camera:
                     from ..tags.texture_camera import write_texture_camera_source
                     write_texture_camera_source(tag, nwo.texture_camera_parameter, True)
+                write_shader_materials(tag, material)
                 path = tag.tag_path.RelativePathWithExtension
     except ValueError as exc:
         if game not in {'halo1', 'halo2'} or report is None:

@@ -47,7 +47,8 @@ from . import foundry_output, marker_axis, face_attributes
 from .coordinate_system import CoordinateSystem, axis_rotation, geometry_matrix, rotation_between
 from .exceptions import ExportCancelled
 from .path_utils import resolved_disk_path, without_windows_extended_prefix
-from .tool_process import check_tool_process, shader_prompt_error, MonitoredToolProcess, ToolOutputNormalizer
+from .tool_process import (check_tool_process, diagnostics_only, MonitoredToolProcess,
+                           shader_prompt_error, ToolOutputNormalizer)
 from .tools.node_layout import layout_nodes as arrange
 from .constants import OBJECT_TAG_EXTS, VALID_MESHES, VALID_OBJECTS, WU_SCALAR
 from .tools.materials import special_materials, convention_materials
@@ -1552,7 +1553,7 @@ def set_project_in_registry(project=None):
         pass
 
 def run_ek_cmd(args: list, in_background=False, *, reach_remote=False, background_tool=None,
-               mouse_tool=None, start_mouse_unlocked=True, version_tool=None, snapshot_tool=None,
+               mouse_tool=None, start_mouse_unlocked=True, version_tool=None, snapshot_tool=None, grab_tool=None,
                sapien_plan=None, h1_tag_reload=False, reach_font_scale=1.0, start_hidden=False, close_with_parent=False,
                tagtest_profile_patches=()):
     """Executes a cmd line argument at the root editing kit directory"""
@@ -1614,6 +1615,14 @@ def run_ek_cmd(args: list, in_background=False, *, reach_remote=False, backgroun
         records = patch_records(executable, project.game, snapshot_tool)
         if not records:
             print_warning(f'No verified object_snapshot fix for {executable.name}; using its native behaviour')
+        runtime_patches.extend(records)
+    if project.game in {'halo4', 'halo2a'} and grab_tool in {'tag_test', 'sapien'}:
+        if not in_background:
+            raise ValueError('Player grabs require an asynchronous editor/game launch')
+        from .game.corinth_grab_patch import patch_records
+        records = patch_records(executable, project.game, grab_tool)
+        if not records:
+            print_warning(f'No verified player grab patch for {executable.name}. Using native interactions.')
         runtime_patches.extend(records)
     if reach_remote:
         if project.game not in {'halo1', 'halo2', 'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'} or not in_background:
@@ -1775,6 +1784,21 @@ def get_prop_from_collection(ob, valid_type):
             return matches[-1]
             
     return ''
+
+@contextmanager
+def tool_diagnostics_only():
+    """Suppress routine Tool and tag messages while an export reports its own progress."""
+    token = diagnostics_only.set(True)
+    try:
+        yield
+    finally:
+        diagnostics_only.reset(token)
+
+
+def print_tool_message(message):
+    if not diagnostics_only.get():
+        print(message)
+
 
 def print_warning(string="Warning"):
     print("\033[93m" + str(string) + "\033[0m")
@@ -5112,6 +5136,8 @@ def add_region(region, set_type=SetType.DEFAULT) -> str:
         entry.old = region
         entry.name = region
         entry.set_type = set_type.name
+    elif set_type == SetType.SCENARIO and entry.set_type == 'MODEL':
+        entry.set_type = 'SCENARIO'
         
     return entry.name
 
@@ -5130,6 +5156,8 @@ def add_permutation(permutation, set_type=SetType.DEFAULT) -> str:
         entry.old = permutation
         entry.name = permutation
         entry.set_type = set_type.name
+    elif set_type == SetType.SCENARIO and entry.set_type == 'MODEL':
+        entry.set_type = 'SCENARIO'
         
     return entry.name
         
@@ -5146,6 +5174,9 @@ def set_type_from_asset(scene_nwo):
             return 'SCENARIO'
         
     return 'DEFAULT'
+
+def scenario_set_entries(table):
+    return [entry for entry in table if getattr(entry, 'set_type', 'DEFAULT') != 'MODEL']
     
 def new_face_prop(data, attribute_name, display_name, override_prop, other_props={}) -> str:
     face_props = data.nwo.face_props
@@ -6551,7 +6582,8 @@ def setup_emissive_attributes(mesh, game=None):
 def update_classic_emissive_material(material, game, *, arrange_nodes=True):
     for mesh in {ob.data for ob in bpy.data.objects if ob.type == 'MESH'
                  and any(slot.material == material for slot in ob.material_slots)}:
-        update_foundry_mesh(mesh, game, arrange_nodes=arrange_nodes)
+        # Other slots may already use a different engine after import conversion.
+        update_foundry_mesh(mesh, game, arrange_nodes=arrange_nodes, update_materials=False)
     update_foundry_material(material, game, arrange_nodes=arrange_nodes)
 
 

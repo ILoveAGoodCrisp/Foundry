@@ -1,6 +1,7 @@
 """Classes for Object Panel UI"""
 
 from collections import defaultdict
+from functools import lru_cache
 from pathlib import Path
 from typing import cast
 import bpy
@@ -16,7 +17,7 @@ from ...constants import VALID_MESHES, WATER_SURFACE_FACE_PROPS, face_prop_type_
 from ...icons import get_icon_id
 from ... import utils, face_attributes
 
-from ...tags.globals import GlobalsTag
+from ...tags.shader_materials import SHADER_MATERIAL_PROPERTIES, global_material_names
 from ...tags.model_blender import ModelTag
 from ...tags.object_blender import ObjectTag
 from ...tags.render_model import RenderModelMetadataTag
@@ -1243,8 +1244,6 @@ class NWO_OT_GlobalMaterialMenuMaterial(bpy.types.Menu):
                 icon="VIEWZOOM",
             ).type = 'MATERIAL'
             
-global_mats_items = []
-
 # SETS MENUS
 class NWO_MT_RegionsMenu(bpy.types.Menu):
     bl_label = "Regions"
@@ -1499,13 +1498,21 @@ class NWO_OT_GlobalMaterialRegionList(NWO_OT_RegionList):
         context.object.nwo.global_material = self.region
         return {"FINISHED"}
     
+@lru_cache(maxsize=8)
+def _global_material_items(names):
+    # Blender needs the strings of dynamic enum items to stay alive.
+    return [(name, name, '') for name in names]
+
+
 class NWO_OT_GlobalMaterialGlobals(NWO_OT_RegionList):
     bl_idname = "nwo.global_material_globals"
-    bl_label = "Collision Material List"
-    bl_description = "Applies a global material to the selected object"
+    bl_label = "Global Material List"
+    bl_description = "Choose a material from the current project's global materials"
     bl_property = "material"
+    bl_options = {'UNDO'}
     
-    type: bpy.props.StringProperty()
+    type: bpy.props.StringProperty(options={'SKIP_SAVE'})
+    shader_slot: bpy.props.IntProperty(min=0, max=len(SHADER_MATERIAL_PROPERTIES) - 1, options={'SKIP_SAVE'})
 
     @classmethod
     def poll(cls, context):
@@ -1514,18 +1521,7 @@ class NWO_OT_GlobalMaterialGlobals(NWO_OT_RegionList):
     def get_materials(self, context):
         if not utils.current_project_valid():
             return []
-        global global_mats_items
-        if global_mats_items:
-            return global_mats_items
-        global_mats_items = []
-        with GlobalsTag(path=Path('globals', 'globals.globals'), tag_must_exist=True) as globals:
-            global_materials = globals.get_global_materials()
-
-        global_materials.sort()
-        for mat in global_materials:
-            global_mats_items.append((mat, mat, ""))
-
-        return global_mats_items
+        return _global_material_items(global_material_names(utils.get_project(use_external=False)))
             
     material : bpy.props.EnumProperty(
         items=get_materials,
@@ -1541,13 +1537,21 @@ class NWO_OT_GlobalMaterialGlobals(NWO_OT_RegionList):
                 ob.data.nwo.face_props[ob.data.nwo.face_props_active_index].global_material = self.material
             case 'MATERIAL':
                 material.nwo.material_props[material.nwo.material_props_active_index].global_material = self.material
+            case 'SHADER':
+                if material is None or not material.is_editable:
+                    return {'CANCELLED'}
+                setattr(material.nwo, SHADER_MATERIAL_PROPERTIES[self.shader_slot], self.material)
             case _:
                 ob.nwo.global_material = self.material
-        context.area.tag_redraw()
+        if context.area:
+            context.area.tag_redraw()
         return {"FINISHED"}
     
     def invoke(self, context, event):
         if not utils.require_project(self):
+            return {'CANCELLED'}
+        if not self.get_materials(context):
+            self.report({'WARNING'}, "No global materials found in the current project's globals.globals")
             return {'CANCELLED'}
         wm = context.window_manager
         wm.invoke_search_popup(self)

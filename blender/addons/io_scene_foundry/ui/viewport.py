@@ -728,6 +728,13 @@ def object_context_apply_types(self, context):
                 layout.operator("nwo.mesh_to_marker", text="Convert to Frame", icon_value=get_icon_id('frame')).called_once = False
             else:
                 layout.operator_menu_enum("nwo.mesh_to_marker", property="marker_type", text="Convert to Marker", icon='EMPTY_AXIS').called_once = False
+            if asset_type == 'scenario' and utils.get_game() == 'halo1' and any(
+                utils.is_mesh(obj) and obj.nwo.mesh_type == '_connected_geometry_mesh_type_default'
+                for obj in context.selected_objects
+            ):
+                row = layout.row()
+                row.operator_context = 'INVOKE_DEFAULT'
+                row.operator("nwo.stitch_instance_geometry", icon_value=get_icon_id('structure'))
         elif markers_valid:
             layout.operator_menu_enum("nwo.mesh_to_marker", property="marker_type", text="Set Marker Type", icon='EMPTY_AXIS').called_once = False
         from ..tools.importer import NWO_OT_InstancerToInstance

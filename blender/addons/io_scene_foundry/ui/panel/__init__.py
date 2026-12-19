@@ -22,6 +22,7 @@ from ...tools.asset_types import draw_asset_type_menu, is_camera_animation_graph
 from ...tools.animation.current_preview import draw_current_preview
 from ...tools.animation.preview import animation_panel_companions
 from ...tools.physics_preview import PREVIEW_SOURCE
+from .physics import draw_constraint, draw_physics_preview
 
 FOUNDRY_DOCS = r"https://halomods.com/Tools/Foundry"
 FOUNDRY_GITHUB = r"https://github.com/ILoveAGoodCrisp/Foundry"
@@ -31,9 +32,36 @@ from mathutils import Vector
 
 from ...tags.connected_material import functions_list
 from ...tags.halo1_shader_conversion import shader_path_warning
+from ...tags.shader_materials import SHADER_MATERIAL_PROPERTIES, shader_material_fields
 from ...tags.halo2_water import WATER_APPEARANCE_FIELDS
 from ...constants import FORCED_SHADER_PERMUTATION
 game_functions = {func.name for func in functions_list}
+
+
+def draw_shader_materials(layout, nwo, game, has_valid_path):
+    suffix = Path(nwo.shader_path).suffix.lower() or nwo.get_shader_type(game)
+    fields = shader_material_fields(game, suffix)
+    if has_valid_path and 'shader_material_defaults' in nwo:
+        fields = fields[:len(nwo['shader_material_defaults'])]
+    if not fields:
+        return
+    col = layout.column(align=True)
+    col.enabled = nwo.id_data.is_editable
+    label = 'Physics Material' if suffix == '.material' else 'Global Material'
+    actions = col.row(align=True)
+    if len(fields) > 1:
+        actions.label(text=label + 's')
+    for index, prop in enumerate(SHADER_MATERIAL_PROPERTIES[:len(fields)]):
+        channel = index + 1 if suffix == '.material' else index
+        row = col.row(align=True) if len(fields) > 1 else actions
+        row.use_property_split = True
+        row.prop(nwo, prop, text=f'Channel {channel}' if len(fields) > 1 else label)
+        picker = row.operator('nwo.global_material_globals', text='', icon='DOWNARROW_HLT')
+        picker.type = 'SHADER'
+        picker.shader_slot = index
+    if has_valid_path:
+        actions.operator('nwo.shader_materials', text='', icon='FILE_REFRESH').write = False
+        actions.operator('nwo.shader_materials', text='', icon='FILE_TICK').write = True
 
 
 def draw_halo2_water(layout, nwo):
@@ -453,6 +481,9 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         if not startup.load_handler_complete:
             layout.operator('nwo.launch_foundry')
             return
+        if context.scene.get(PREVIEW_SOURCE):
+            draw_physics_preview(layout, context)
+            return
         self.h4 = utils.get_game(use_external=False) in {'halo4', 'halo2a'}
         self.scene = context.scene
         self.scene_nwo = utils.get_scene_props()
@@ -591,12 +622,6 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
 
     def draw_asset_editor(self):
         box = self.box
-        if self.context.scene.get(PREVIEW_SOURCE):
-            box.label(text='Physics Preview', icon='PHYSICS')
-            box.label(text='Play the timeline to simulate.')
-            box.label(text='Socket limits approximate game physics.')
-            box.operator('nwo.clear_physics_preview', icon='LOOP_BACK')
-            return
         nwo = self.scene_nwo
         project = utils.get_project(nwo.scene_project, use_external=False)
         col = box.column()
@@ -1079,7 +1104,7 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                 game = utils.get_game(nwo.scene_project, use_external=False)
                 if capabilities.supports(game, 'structure_metadata'):
                     sections.append(('structure_metadata', "Structure Metadata"))
-                if self.h4:
+                if capabilities.supports(game, 'prefabs'):
                     sections.append(('prefabs', "Prefabs"))
             case 'lighting':
                 sections = [('lighting', "Lightmapping & Lights")]
@@ -1213,6 +1238,10 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
     def draw_prefabs(self, box: bpy.types.UILayout, nwo):
         box.operator("nwo.export_prefabs", icon='EXPORT')
         box.prop(nwo, "prefabs_export_on_save", text="Export on Save")
+        if not self.h4:
+            tip(box, "Prefab placement", "Place a Game Object marker in a BSP and choose a .prefab tag. "
+                "Export Prefabs updates existing BSPs directly. Keep the .foundry folder in the BSP's data "
+                "directory so Foundry can move and remove placements.")
     
     # def draw_zone_sets(self, box: bpy.types.UILayout, nwo):
     #     row = box.row()
@@ -3343,10 +3372,6 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                 if utils.get_game() == 'reach' and nwo.physics_material_name:
                     col.prop(nwo, "physics_material_override_global")
                 col.prop(nwo, "mesh_primitive_type", text="Primitive Type")
-                if utils.get_game() in {'halo3', 'halo3odst'}:
-                    col.prop(nwo, "physics_constraint_child_frame", text="Child Frame")
-                    if nwo.physics_constraint_child_frame:
-                        col.label(text="Edit the child frame object's transform")
                 use_havok = nwo.rigid_body_type == 'HAVOK' and self.h4
                 if self.h4:
                     row = col.row()
@@ -3509,9 +3534,13 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                         col.prop(nwo, "poop_collision_type")
                     if game != 'halo1':
                         col.prop(nwo, "poop_pathfinding", text="Pathfinding Policy")
-                elif (game == 'halo1' and nwo.mesh_type == "_connected_geometry_mesh_type_default"
-                      and ob.data.nwo.proxy_collision is None):
-                    col.prop(nwo, "poop_render_only", text="Render Only")
+                elif game == 'halo1' and nwo.mesh_type == "_connected_geometry_mesh_type_default":
+                    if ob.data.nwo.proxy_collision is None:
+                        col.prop(nwo, "poop_render_only", text="Render Only")
+                    if self.asset_type == 'scenario' and utils.is_mesh(ob):
+                        row = col.row()
+                        row.operator_context = 'INVOKE_DEFAULT'
+                        row.operator("nwo.stitch_instance_geometry", icon_value=get_icon_id('structure'))
                 elif game != 'halo1' and (nwo.mesh_type in {"_connected_geometry_mesh_type_default", "_connected_geometry_mesh_type_collision"} or (
                     nwo.mesh_type == "_connected_geometry_mesh_type_structure"
                     and h4
@@ -3762,7 +3791,7 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                 project = utils.get_project()
                 if project and project.game in {'halo2', 'halo3', 'halo3odst'}:
                     from ...legacy.references import ass_game_object_extensions
-                    if tag_name and tag_name not in ass_game_object_extensions(project.game):
+                    if tag_name and tag_name != '.prefab' and tag_name not in ass_game_object_extensions(project.game):
                         row = col.row()
                         row.alert = True
                         kinds = 'Scenery, Device Machine or Crate' if project.game in {'halo3', 'halo3odst'} else 'Scenery or Device Machine'
@@ -3779,7 +3808,7 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                     if h4:
                         col.prop(nwo, "marker_always_run_scripts")
                         
-                elif tag_name == ".prefab":
+                elif tag_name == ".prefab" and h4:
                     col.separator()
                     tip(col, "Prefab Overrides", "Prefab overrides will override the default properties of the referenced prefab tag for this specific prefab instance")
                     col.prop(nwo, "prefab_lighting")
@@ -3848,136 +3877,7 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                 nwo.marker_type
                 == "_connected_geometry_marker_type_physics_constraint"
             ):
-                col.operator('nwo.preview_physics', icon='PHYSICS')
-                col.prop(
-                    nwo,
-                    "physics_constraint_parent",
-                    text="Constraint Parent",
-                )
-                parent = nwo.physics_constraint_parent
-                if parent is not None and parent.type == "ARMATURE":
-                    col.prop_search(
-                        nwo,
-                        "physics_constraint_parent_bone",
-                        parent.data,
-                        "bones",
-                        text="Bone",
-                    )
-                col.prop(
-                    nwo,
-                    "physics_constraint_child",
-                    text="Constraint Child",
-                )
-                child = nwo.physics_constraint_child
-                if child is not None and child.type == "ARMATURE":
-                    col.prop_search(
-                        nwo,
-                        "physics_constraint_child_bone",
-                        child.data,
-                        "bones",
-                        text="Bone",
-                    )
-                    
-                use_havok = nwo.rigid_body_type == 'HAVOK' and self.h4
-                if self.h4:
-                    row = col.row()
-                    row.prop(nwo, "rigid_body_type", expand=True)
-                    col.separator()
-                if use_havok:
-                    row = col.row()
-                    row.prop(nwo, "havok_constraint_type")
-                    match nwo.havok_constraint_type:
-                        case 'hkNodeBallAndSocketConstraint':
-                            col.prop(nwo, "point_change_rest_length")
-                            row = col.row()
-                            row.enabled = nwo.point_change_rest_length
-                            row.prop(nwo, "point_rest_length")
-                        case 'hkNodeStiffSpringConstraint':
-                            col.prop(nwo, "point_rest_length")
-                        case 'hkNodeHingeConstraint':
-                            col.prop(nwo, "physics_constraint_uses_limits", text="Uses Limits")
-                            if nwo.physics_constraint_uses_limits:
-                                col.prop(nwo, "hinge_constraint_minimum", text="Minimum")
-                                col.prop(nwo, "hinge_constraint_maximum", text="Maximum")
-                        case 'hkNodePrismaticConstraint':
-                            col.prop(nwo, "prismatic_change_min")
-                            row = col.row()
-                            row.enabled = nwo.prismatic_change_min
-                            row.prop(nwo, "prismatic_limit_min")
-                            col.prop(nwo, "prismatic_change_max")
-                            row = col.row()
-                            row.enabled = nwo.prismatic_change_max
-                            row.prop(nwo, "prismatic_limit_max")
-                            col.prop(nwo, "prismatic_limit_friction")
-                        case 'hkNodeRagDollConstraint':
-                            col.prop(nwo, "physics_constraint_uses_limits", text="Uses Limits")
-                            if nwo.physics_constraint_uses_limits:
-                                col.prop(nwo, "twist_constraint_start", text="Twist Start")
-                                col.prop(nwo, "twist_constraint_end", text="Twist End")
-                                col.separator()
-                                col.prop(nwo, "cone_angle", text="Cone Angle")
-                                col.separator()
-                                col.prop(nwo,"plane_constraint_minimum", text="Plane Minimum")
-                                col.prop(nwo, "plane_constraint_maximum",text="Plane Maximum")
-                else:
-                    row = col.row()
-                    row.prop(
-                        nwo,
-                        "physics_constraint_type",
-                        text="Constraint Type",
-                        expand=True,
-                    )
-                    col.prop(
-                        nwo,
-                        "physics_constraint_uses_limits",
-                        text="Uses Limits",
-                    )
-
-                    if nwo.physics_constraint_uses_limits:
-                        if (
-                            nwo.physics_constraint_type
-                            == "_connected_geometry_marker_type_physics_hinge_constraint"
-                        ):
-                            col.prop(
-                                nwo,
-                                "hinge_constraint_minimum",
-                                text="Minimum",
-                            )
-                            col.prop(
-                                nwo,
-                                "hinge_constraint_maximum",
-                                text="Maximum",
-                            )
-
-                        elif (
-                            nwo.physics_constraint_type
-                            == "_connected_geometry_marker_type_physics_socket_constraint"
-                        ):
-                            col.prop(
-                                nwo,
-                                "twist_constraint_start",
-                                text="Twist Start",
-                            )
-                            col.prop(
-                                nwo,
-                                "twist_constraint_end",
-                                text="Twist End",
-                            )
-                            col.separator()
-                            if legacy:
-                                col.prop(nwo, "cone_angle_minimum", text="Cone Minimum")
-                            col.prop(nwo, "cone_angle", text="Cone Maximum" if legacy else "Cone Angle")
-                            col.separator()
-                            col.prop(
-                                nwo,
-                                "plane_constraint_minimum",
-                                text="Plane Minimum",
-                            )
-                            col.prop(
-                                nwo,
-                                "plane_constraint_maximum",
-                                text="Plane Maximum",
-                            )
+                draw_constraint(col, ob, game, context)
 
 
             # elif (
@@ -4414,6 +4314,9 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
                             row.operator("nwo.get_material_shaders", icon="VIEWZOOM", text="")
                         else:
                             col_props.prop(nwo, nwo.shader_type_property(), text="Shader Type")
+
+                if project:
+                    draw_shader_materials(box, nwo, project.game, has_valid_path)
 
             if mat.node_tree:
                 box.operator('nwo.convert_material_game', text='Convert Nodes to Project Game', icon='NODETREE').material_name = mat.name
