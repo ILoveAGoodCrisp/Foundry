@@ -209,7 +209,7 @@ def save_object_positions_to_tags(dummy):
     if nwo.structure_metadata_export_on_save and utils.supports_game_feature('structure_metadata'):
         sync("Structure Metadata", export_structure_metadata, bpy.context)
 
-    if nwo.prefabs_export_on_save and utils.is_corinth():
+    if nwo.prefabs_export_on_save and utils.supports_game_feature('prefabs'):
         sync("Prefabs", export_prefabs)
 
     if nwo.lights_export_on_save and utils.supports_game_feature('lighting_info'):
