@@ -25,7 +25,7 @@ class NWO_OT_ConvertMaterialGame(bpy.types.Operator):
     bl_idname = 'nwo.convert_material_game'
     bl_label = 'Convert Materials to Project Game'
     bl_description = ('Convert current Blender materials to the project game in place, keeping their names. '
-                      'No source shader tags are reread or overwritten')
+                      'Older materials can use their original shader tags as read-only conversion sources')
     bl_options = {'REGISTER', 'UNDO'}
 
     scope: bpy.props.EnumProperty(name='Materials', items=(
@@ -35,6 +35,12 @@ class NWO_OT_ConvertMaterialGame(bpy.types.Operator):
     source_game: bpy.props.EnumProperty(name='Source Game', items=[
         ('AUTO', 'Detect from Nodes', 'Identify the game from shader group metadata'),
         *((game, profile.name, '') for game, profile in GAME_PROFILES.items())])
+    h3_mode: bpy.props.EnumProperty(name='Halo 3 Shaders', items=(
+        ('PRESERVE', 'Preserve Halo 3 Textures and Fresnel',
+         'Use first-load Fresnel values and retain Halo 3 texture inputs for specular masks, foliage and painted water banks'),
+        ('SAVED', 'Reach Saved Upgrade', 'Match the shader Reach saves and reopens'),
+        ('DIRECT', 'Reach Direct Load', 'Use native slots and the Fresnel exponent Reach reads on first load')),
+        default='PRESERVE', options={'SKIP_SAVE'})
     material_name: bpy.props.StringProperty(options={'HIDDEN'})
 
     @classmethod
@@ -50,6 +56,8 @@ class NWO_OT_ConvertMaterialGame(bpy.types.Operator):
         self.layout.label(text='Destination: ' + GAME_PROFILES[project.game].name)
         self.layout.prop(self, 'scope')
         self.layout.prop(self, 'source_game')
+        if project.game == 'reach' and self.source_game in {'AUTO', 'halo3'}:
+            self.layout.prop(self, 'h3_mode')
         self.layout.label(text='Unsupported effects use an approximate surface.')
         self.layout.label(text='Materials are updated in place for all objects using them.')
 
@@ -79,7 +87,8 @@ class NWO_OT_ConvertMaterialGame(bpy.types.Operator):
                 unchanged += 1
                 reports.append({'material': material.name, **ConversionResult(source_game, project.game).as_dict()})
                 continue
-            result = convert_material(material, source_game, project.game, project=project)
+            result = convert_material(material, source_game, project.game, project=project,
+                                      h3_mode=self.h3_mode)
             reports.append({'material': material.name, **result.as_dict()})
             if not result.converted:
                 skipped += 1

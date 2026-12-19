@@ -114,6 +114,16 @@ class Inputs:
         port = self.port(*names)
         return port is not None and port.is_linked
 
+    def bitmap_alpha(self, key):
+        """Prefer explicit mask edits, then the image associated with an RGB-only link."""
+        port = self.port(key + '.a')
+        if port is not None and (port.is_linked or port.default_value != 1.):
+            return signal(port)
+        rgb = self.get(key + '.rgb', None)
+        if getattr(rgb, 'node', None) and rgb.node.type == 'TEX_IMAGE':
+            return rgb.node.outputs['Alpha']
+        return 1.
+
 
 def require_option(inputs, key, allowed):
     value = inputs.constant(key, '')

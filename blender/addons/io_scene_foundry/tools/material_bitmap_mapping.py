@@ -53,10 +53,59 @@ def _is_texture_tiling(node):
                     ('Vector', 'Translate X', 'Translate Y', 'Scale Multiplier', 'Scale X', 'Scale Y')))
 
 
+def _check_static_transform(node):
+    animation = node.id_data.animation_data
+    if animation and (animation.action or animation.nla_tracks or any(
+            driver.data_path.startswith(node.path_from_id() + '.') for driver in animation.drivers)):
+        raise ValueError('Animated texture transforms cannot be resampled')
+
+
+def _texture_scale(socket):
+    if not socket.is_linked:
+        return socket.default_value
+    # CE glass imports a tag value through a zero-means-one switch. Only
+    # accept the static Compare/Mix wiring built by halo1_transparent_io.
+    mix = socket.links[0].from_node
+    if (mix.type == 'MIX' and mix.data_type == 'FLOAT' and not mix.mute and not socket.node.mute
+            and mix.inputs[0].is_linked and mix.inputs[2].is_linked and _input(mix.inputs[3]) == 1.):
+        compare = mix.inputs[0].links[0].from_node
+        value = mix.inputs[2].links[0].from_socket
+        if (value.node.type == 'VALUE' and not value.node.mute and value.node.get('h1_value_binding')
+                and compare.type == 'MATH' and compare.operation == 'COMPARE' and not compare.mute
+                and _input(compare.inputs[0]) == value and _input(compare.inputs[1]) == 0.
+                and not compare.inputs[2].is_linked):
+            for control in (mix, compare, value.node):
+                _check_static_transform(control)
+            return 1. if abs(value.default_value) <= compare.inputs[2].default_value else value.default_value
+    raise ValueError('Animated/procedural texture transforms cannot be resampled')
+
+
+def _h2_static_vector(socket):
+    """H2 uses the same bound XYZ controls for constant and animated tag values."""
+    if not socket.is_linked:
+        return None
+    combine = socket.links[0].from_node
+    if (combine.type != 'COMBXYZ' or combine.mute or not combine.get('h2_animation_controls')
+            or any(s.is_linked for s in combine.inputs)):
+        return None
+    _check_static_transform(combine)
+    return tuple(s.default_value for s in combine.inputs)
+
+
 def _vector_math_transform(node):
     """Reduce one UV input and constant operands to per-axis scale and offset."""
     operation = node.operation
-    inputs = [port for port in node.inputs if port.enabled and port.is_linked]
+    inputs = [port for port in node.inputs if port.enabled and port.is_linked
+              and (operation != 'SCALE' or port.name != 'Scale')]
+    if operation == 'ADD' and len(inputs) == 2 and not node.mute:
+        # finish_import in halo2_shader_io flips the tag's V translation.
+        flip = inputs[1].links[0].from_node
+        if (flip.type == 'VECT_MATH' and flip.operation == 'MULTIPLY' and not flip.mute
+                and not flip.inputs[1].is_linked and tuple(flip.inputs[1].default_value) == (1., -1., 1.)):
+            _check_static_transform(flip)
+            shift = _h2_static_vector(flip.inputs[0])
+            if shift is not None:
+                return inputs[0], np.array([[1., 0., shift[0]], [0., 1., -shift[1]], [0., 0., 1.]])
     if len(inputs) != 1 or inputs[0].type != 'VECTOR':
         raise ValueError('Vector Math needs one UV input and constant operands')
     vector = inputs[0]
@@ -78,7 +127,7 @@ def _vector_math_transform(node):
     elif operation == 'DIVIDE' and vector == first and np.all(constant):
         scale = 1. / constant
     elif operation == 'SCALE':
-        scale *= node.inputs['Scale'].default_value
+        scale *= _texture_scale(node.inputs['Scale'])
     elif operation == 'MULTIPLY_ADD':
         if vector == third:
             offset = constant * np.array(second.default_value[:2])
@@ -116,10 +165,19 @@ def _uv_transform(node, *, include_tiling=False):
             return '', np.eye(3)
         if source.type == 'UVMAP':
             return source.uv_map, np.eye(3)
-        animation = source.id_data.animation_data
-        if animation and (animation.action or animation.nla_tracks or any(
-                driver.data_path.startswith(source.path_from_id() + '.') for driver in animation.drivers)):
-            raise ValueError('Animated texture transforms cannot be resampled')
+        _check_static_transform(source)
+        if source.type == 'COMBXYZ':
+            # H4's float2 compiler wraps mesh UVs and Texture Tiling outputs
+            # in Separate XYZ -> Combine XYZ. Only unwrap an identity XY pair.
+            x, y, z = source.inputs
+            if x.is_linked and y.is_linked and not z.is_linked and z.default_value == 0.:
+                u, v = x.links[0].from_socket, y.links[0].from_socket
+                if u.node == v.node and u.node.type == 'SEPXYZ' and u.name == 'X' and v.name == 'Y':
+                    return walk(u.node.inputs[0])
+        if (source.type == 'GROUP' and source.node_tree and 'foundry_address_modes' in node
+                and tuple(source.node_tree.get('foundry_address_modes', ())) == tuple(node['foundry_address_modes'])):
+            # The sampler's address modes are carried separately from the UV transform.
+            return walk(source.inputs['Vector'])
         if source.type == 'VECT_MATH':
             vector, transform = _vector_math_transform(source)
             uv, matrix = walk(vector)
@@ -127,7 +185,8 @@ def _uv_transform(node, *, include_tiling=False):
         tiling = _is_texture_tiling(source)
         if not tiling and (source.type != 'MAPPING' or source.vector_type != 'POINT'):
             raise ValueError(f'{source.name} cannot be represented by static UV scale and offset')
-        if any(s.is_linked for s in source.inputs if s.name != 'Vector'):
+        h2_scale = None if tiling or source.mute else _h2_static_vector(source.inputs['Scale'])
+        if any(s.is_linked for s in source.inputs if s.name != 'Vector' and not (s.name == 'Scale' and h2_scale)):
             raise ValueError('Animated/procedural texture transforms cannot be resampled')
         if tiling:
             animation = source.node_tree.animation_data
@@ -148,7 +207,7 @@ def _uv_transform(node, *, include_tiling=False):
         if any(abs(v) > 1e-7 for v in source.inputs['Rotation'].default_value):
             raise ValueError('Rotated texture mapping is not supported by shader export')
         uv, matrix = walk(source.inputs['Vector'])
-        scale = source.inputs['Scale'].default_value
+        scale = h2_scale or source.inputs['Scale'].default_value
         offset = source.inputs['Location'].default_value
         transform = np.array([[scale[0], 0, offset[0]], [0, scale[1], offset[1]], [0, 0, 1]])
         return uv, transform @ matrix
@@ -187,6 +246,38 @@ def texture_is_uniform(node):
     return bool(np.all(pixels == pixels[0]))
 
 
+def _shared_repeat_scale(nodes, notes):
+    """Choose one complete repeat for channels with different tiling rates."""
+    from fractions import Fraction
+    from math import isclose, lcm
+
+    if len(nodes) < 2 or any(n.extension != 'REPEAT' for n in nodes):
+        return None
+    scales = {n: np.abs(_uv_transform(n)[1].diagonal()[:2]) for n in nodes}
+    first = next(iter(scales.values()))
+    if np.all(first) and all(np.allclose(s / first, np.rint(s / first), atol=1e-6) for s in scales.values()):
+        return None
+    # Uniform detail/default textures place no constraints on the period.
+    varying = [s for n, s in scales.items() if not texture_is_uniform(n)]
+    if len(varying) < 2:
+        return None
+    periods = []
+    for axis in zip(*varying):
+        anchor = next((s for s in axis if s), 1.)
+        repeats = 1
+        for scale in axis:
+            ratio = scale / anchor
+            fraction = Fraction(float(ratio)).limit_denominator(64)
+            repeats = lcm(repeats, fraction.denominator)
+            if repeats > 64 or not isclose(ratio, float(fraction), rel_tol=1e-6):
+                notes.add('Texture tiling has no short shared repeat. Combined maps cover one mesh UV tile')
+                return (1., 1.)
+        periods.append(anchor / repeats)
+    if np.allclose(periods, varying[0]) and np.all(varying[0]):
+        return None
+    return tuple(periods)
+
+
 class DataTextureBaker:
     # Bound combined color bakes, not lossless single-image channel extraction.
     max_resampled_size = 4096
@@ -197,6 +288,7 @@ class DataTextureBaker:
         self.directory = Path(data_directory) if data_directory else None
         self.cache = {}
         self.notes = set()
+        self.approximate_uv_sets = False
         self.created_files = []
         self.created_images = []
 
@@ -246,6 +338,10 @@ class DataTextureBaker:
             uv, anchor_matrix = _uv_transform(anchor)
             if uv_scale is not None:
                 anchor_matrix = np.diag((*uv_scale, 1.))
+            if self.approximate_uv_sets and not np.linalg.det(anchor_matrix):
+                # A zero scale is a fixed lookup, so sample it over a unit tile.
+                anchor_matrix = np.eye(3)
+                self.notes.add('Fixed texture coordinates were sampled over the destination tile')
             inverse = np.linalg.inv(anchor_matrix)
             desired = np.array(size if uv_scale is None else (4, 4), dtype=float)
             for node in sources:
@@ -253,10 +349,12 @@ class DataTextureBaker:
                 if node.projection != 'FLAT':
                     raise ValueError('Different UV sets or non-flat projection need a mesh bake')
                 if source_uv != uv:
-                    if not is_uniform(node):
+                    if is_uniform(node):
+                        transforms[node] = np.eye(3)
+                        continue
+                    if not self.approximate_uv_sets:
                         raise ValueError('Different UV sets or non-flat projection need a mesh bake')
-                    transforms[node] = np.eye(3)
-                    continue
+                    self.notes.add('Static surface assumes matching UV layouts when combining maps. Different layouts need a mesh bake')
                 relative = matrix @ inverse
                 transforms[node] = relative
                 desired = np.maximum(desired, np.abs(relative[:2, :2]).T @ np.array(node.image.size))
@@ -332,6 +430,11 @@ class DataTextureBaker:
                 result = evaluate(_input(node.inputs[0]))
             elif node.type in {'RGB', 'VALUE'}:
                 result = evaluate(value.default_value)
+            elif node.type == 'GAMMA':
+                rgb, gamma = (evaluate(_input(s)) for s in node.inputs)
+                if gamma.shape[1] != 1:
+                    raise ValueError('Gamma must be a scalar channel')
+                result = np.power(np.maximum(rgb, 0.), gamma)
             elif node.type == 'SEPARATE_COLOR' and node.mode == 'RGB':
                 rgb = evaluate(_input(node.inputs[0]))
                 channel = list(node.outputs).index(value)
@@ -345,6 +448,7 @@ class DataTextureBaker:
                 a, b = (evaluate(_input(s)) for s in node.inputs[:2])
                 operations = {'MULTIPLY': np.multiply, 'SUBTRACT': np.subtract, 'ADD': np.add,
                               'MAXIMUM': np.maximum, 'MINIMUM': np.minimum,
+                              'LESS_THAN': lambda a, b: np.less(a, b).astype(np.float32),
                               'DIVIDE': lambda a, b: np.divide(a, b, out=np.zeros_like(a + b), where=b != 0),
                               'POWER': lambda a, b: np.power(np.maximum(a, 0), b),
                               'SQRT': lambda a, b: np.sqrt(np.maximum(a, 0))}
@@ -388,6 +492,8 @@ class DataTextureBaker:
     def bake(self, value, name, alpha=None, *, color=False, resample=False, reference=None, usage='Material Map', uv_scale=None):
         if self.directory is None:
             raise ValueError('Current project has no data directory')
+        if resample and reference is None and uv_scale is None:
+            uv_scale = _shared_repeat_scale(texture_sources(value, alpha), self.notes)
         rgb, opacity, size, anchor = self.evaluate(value, alpha, color=color, resample=resample, reference=reference, uv_scale=uv_scale)
         pixels = np.empty((size[0] * size[1], 4), dtype=np.float32)
         if np.any(rgb > 1) or np.any(rgb < 0):
@@ -450,6 +556,8 @@ class DataTextureBaker:
         if anchor:
             node.interpolation = anchor.interpolation
             node.extension = anchor.extension
+            if uv_scale is None and 'foundry_address_modes' in anchor:
+                node['foundry_address_modes'] = list(anchor['foundry_address_modes'])
             node.projection = anchor.projection
             node.projection_blend = anchor.projection_blend
             if uv_scale is None and anchor.inputs['Vector'].is_linked:

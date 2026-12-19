@@ -1,6 +1,6 @@
 """Declared family policies and explicit approximations; never guess from sockets alone."""
 from dataclasses import dataclass
-from .model import Diagnostic, MaterialDescription, UnsupportedMaterial, expression as expr
+from .model import GEN3_GAMES, H3_GAMES, Diagnostic, MaterialDescription, UnsupportedMaterial, expression as expr
 from .common import (Inputs, WHITE, BLACK, NORMAL, PREFIXES, name, mul, channel, mix,
                      new_group, lighting_note)
 
@@ -15,6 +15,18 @@ class FamilyCapability:
 
 MODERN = ('halo3', 'halo3odst', 'reach')
 MATERIALS = ('halo4', 'halo2a')
+
+# H3's color texture variant still reads the alpha channel of
+# specular_mask_texture. Both masked bump modes can use a single baked
+# detail normal. A missing option here must take the usual fallback route.
+_H3_TO_ODST = {
+    ('specular_mask', 'specular_mask_from_color_texture'): 'specular_mask_from_texture',
+    ('bump_mapping', 'detail_masked'): 'detail',
+    ('bump_mapping', 'detail_plus_detail_masked'): 'detail',
+    ('bump_mapping', 'detail_unorm'): 'detail',
+}
+
+
 FAMILY_CAPABILITIES = {
     'surface': FamilyCapability('Surface', tuple(PREFIXES) + ('halo2',) + MATERIALS, '', ''),
     'glass': FamilyCapability('Glass', ('halo1', 'halo2', 'reach') + MATERIALS, 'surface', 'Refraction, background tint and Fresnel opacity become a static translucent surface'),
@@ -48,51 +60,74 @@ def family(source):
     return 'surface'
 
 
-def direct(source, source_game, target_game, builder, *, project=None):
+def direct(source, source_game, target_game, builder, *, project=None, material=None, h3_mode='PRESERVE', allow_static=False):
     """Keep native implementations when their authored controls really match."""
     from ..material_game_mapping import _equivalent_material_group, Mapping
-    if source_game in {'halo3', 'halo3odst'} and target_game == 'reach':
+    authored = {}
+    if source_game == 'halo3odst':
+        from .modern import authored_options
+        authored = authored_options(source)
+        # The H3 shader library predates screen shaders. Neither destination
+        # exposes an ODST black-shader group, so let the surface reader run.
+        template = name(source)
+        if template == 'foundry_h3odst.shader_black' or (
+                template == 'foundry_h3odst.shader_screen' and target_game == 'halo3'):
+            return None
+        if (template == 'foundry_h3odst.shader_decal'
+                and authored.get('albedo', source.inputs['albedo'].default_value) == 'emblem_change_color'):
+            # H3's Blender template lacks these samplers. Reach's emblem
+            # uses different runtime data. Flatten the two ODST maps.
+            return None
+    if source_game in H3_GAMES and target_game == 'reach':
         from .modern import transfer_to_reach
         suffix = name(source).split('.', 1)[-1]
+        from ...tags.reach_conversion import source_data
+        original = source_data(material, source, suffix) if source_game == 'halo3' else None
         # The stock Reach kit omits Cortana's render method options.
-        if suffix == 'shader_cortana':
+        if suffix == 'shader_cortana' and original is None:
             suffix = 'shader'
         target = new_group(builder, target_game, PREFIXES[target_game] + suffix)
-        transfer_to_reach(source, target, builder)
+        transfer_to_reach(source, target, builder, project, original, h3_mode=h3_mode)
         return target
     animation = source.id_data.animation_data
     if animation and (animation.action or animation.nla_tracks or any(
             d.data_path.startswith(source.path_from_id()) for d in animation.drivers)):
         return None  # Socket animation must be remapped, not copied as a value.
     if source_game in MATERIALS and target_game in MATERIALS:
-        target = _equivalent_material_group(builder.tree, source, source_game, target_game,
-                                             set(), builder.baker, builder.groups)
-        if target is not None:
-            from ...rendering.material_shader_library import find_shader_tag, source_shader
-            root = getattr(project, 'tags_directory', None)
-            if root and not find_shader_tag(root, source_shader(target.node_tree)):
-                raise UnsupportedMaterial('The destination kit has no matching material_shader tag')
-            native = source.get('foundry_transferred_parameters') or source.get('foundry_native_parameters')
-            if native:
-                target['foundry_transferred_parameters'] = native
-            if 'foundry_material_blend_mode' in source:
-                target['foundry_material_blend_mode'] = source['foundry_material_blend_mode']
-        return target
+        if source_game == 'halo2a' and target_game == 'halo4' and allow_static:
+            from .halo4 import color_warp
+            target = color_warp(source, builder, project)
+            if target is not None:
+                return target
+        return _equivalent_material_group(builder.tree, source, source_game, target_game,
+                                          set(), builder.baker, builder.groups, project=project)
+    if source_game == 'reach' and target_game in H3_GAMES:
+        from .reach_to_h3 import native
+        return native(source, target_game, builder, allow_static=allow_static)
     # H3 and ODST share parameter semantics, including water, skin and terrain.
-    # Reach can also keep specialised families with identical interfaces.
-    if source_game in MODERN and target_game in MODERN:
+    if source_game in H3_GAMES and target_game in H3_GAMES:
         suffix = name(source).split('.', 1)[-1]
         target = new_group(builder, target_game, PREFIXES[target_game] + suffix)
-        siblings = {source_game, target_game} == {'halo3', 'halo3odst'}
+        siblings = {source_game, target_game} == H3_GAMES
         if siblings or family(source) in {'water', 'terrain', 'decal', 'skin', 'hologram', 'foliage'}:
             from .graph import put
             from ...rendering.material_shader_library import parameter_key
             notes = set()
-            copied = Mapping(builder.tree, source, target, notes, builder.baker).matching_inputs()
+            to_odst = source_game == 'halo3' and target_game == 'halo3odst'
+            overrides = {(key, source.inputs[key].default_value): value for key, value in authored.items()}
+            copied = Mapping(builder.tree, source, target, notes, builder.baker).matching_inputs(
+                menu_overrides=_H3_TO_ODST if to_odst else overrides)
             if any("='' is unavailable" not in note for note in notes):
                 builder.tree.nodes.remove(target)
                 return None  # Never change an unsupported render-method option.
             defaults = {s.identifier: s for s in source.node_tree.interface.items_tree if s.item_type == 'SOCKET'}
+            # ODST exposes the warp controls twice. H3 uses the dedicated
+            # texture-coordinate group already wired into the sampled layers.
+            if source_game == 'halo3odst' and suffix == 'shader_halogram':
+                from ...tags.halo3_shader_io import warp_node
+                if warp_node(source) is not None:
+                    copied.update(s.identifier for s in source.inputs if s.name in {
+                        'warp_map.rgb', 'warp_map.a', 'warp_amount_x', 'warp_amount_y'})
             def key(socket):
                 text = socket.name
                 if 'bump' in text or 'normal' in text:
@@ -104,14 +139,17 @@ def direct(source, source_game, target_game, builder, *, project=None):
             for socket in source.inputs:
                 if socket.identifier in copied:
                     continue
+                if to_odst and socket.name in {'bump_detail_coefficient', 'bump_detail_masked_coefficient',
+                                               'bump_detail_mask_map', 'bump_detail_masked_map', 'invert_mask'}:
+                    continue  # Handled after confirming the rest of the native template matches.
                 if socket.type == 'MENU' and not socket.default_value:
                     continue  # The source resource has no control for this option.
                 destination = next((s for s in target.inputs if key(s) == key(socket)), None)
                 if siblings and destination is None:
                     from .modern import reach_socket
                     destination = reach_socket(target, socket)
-                    if socket.name == 'misc' and destination is None:
-                        target['foundry_h3_misc'] = socket.default_value
+                    if socket.name in {'misc', 'render_pass', 'warp'} and destination is None:
+                        target['foundry_h3_' + socket.name] = authored.get(socket.name, socket.default_value)
                         continue
                     # Some groups expose only one channel of a shared sampler.
                     # The linked sibling carries the same image and transform.
@@ -122,6 +160,12 @@ def direct(source, source_game, target_game, builder, *, project=None):
                             continue
                 if destination is not None:
                     from .common import signal
+                    # ODST has paired bitmap inputs such as bump_map.rgb as
+                    # well as an exact bump_map socket. Never replace a linked
+                    # exact match with an inactive alias's default.
+                    if siblings and (destination.is_linked or (not socket.is_linked
+                            and source.inputs.get(destination.name) is not None)):
+                        continue
                     put(builder.tree, destination, signal(socket))
                     continue
                 # H3 terrain illumination was removed from later variants.
@@ -157,6 +201,11 @@ def direct(source, source_game, target_game, builder, *, project=None):
                         builder.tree.links.new(sample.node.outputs['Color' if channel == 'rgb' else 'Alpha'], port)
                 if source.get('h3_dependent_textures'):
                     target['h3_dependent_textures'] = source['h3_dependent_textures']
+                from .modern import transfer_h3_bitmaps
+                if to_odst:
+                    from ...tags.halo3_shader_io import transfer_hidden_options
+                    transfer_hidden_options(source, target)
+                transfer_h3_bitmaps(source, target, builder)
                 return target
             builder.strategy = 'native_family'
             builder.diagnostics.append(Diagnostic('native_family',
@@ -187,6 +236,14 @@ def capabilities(source_game, target_game):
 
 def approximate(material, source, source_game, feature):
     """A user-selected static fallback with named losses, not a silent downgrade."""
+    if name(source) in {'foundry_h3odst.shader_screen', 'foundry_reach.shader_screen'}:
+        from .halo3_odst import screen
+        d = MaterialDescription(source_game, name(source), family='unlit', specular_intensity=0.)
+        screen(Inputs(source), d)
+        return d
+    if source_game == 'reach' and feature == 'effects':
+        from . import reach
+        return reach.fur(source)
     rule = FAMILY_CAPABILITIES[feature]
     if not rule.fallback:
         raise UnsupportedMaterial(f'{rule.label}: {rule.losses}')
@@ -195,17 +252,17 @@ def approximate(material, source, source_game, feature):
         material_reader.validate_implementation(source, source_game)
     i = material_reader.MaterialInputs(source) if source_game in MATERIALS else Inputs(source)
     d = MaterialDescription(source_game, name(source), family=rule.fallback)
-    if feature == 'terrain':
+    if source_game == 'reach' and feature == 'terrain':
+        from . import reach
+        reach.terrain(i, d)
+        lighting_note(d)
+        return d
+    if source_game in GEN3_GAMES and feature in {'terrain', 'water', 'decal'}:
+        from . import halo3
+        {'terrain': halo3.terrain, 'water': halo3.water, 'decal': halo3.decal}[feature](i, d)
+    elif feature == 'terrain':
         d.base_color = BLACK
-        if source_game in MODERN:
-            weights = i.get('blend_map.rgb', WHITE)
-            active = 4 if i.constant('material_3', 'off') != 'off' else 3
-            for index in range(active):
-                color = mul(mul(i.get(f'base_map_m_{index}.rgb', WHITE), i.get(f'detail_map_m_{index}.rgb', (.5, .5, .5, 1.))), 2.)
-                weight = i.get('blend_map.a', 0.) if index == 3 else channel(weights, index)
-                d.base_color = expr('ADD_COLOR', d.base_color, mul(color, weight))
-            d.normal = i.get('bump_map_m_0', NORMAL)
-        elif source_game in MATERIALS and 'layered_three' in name(source):
+        if source_game in MATERIALS and 'layered_three' in name(source):
             weights = i.texture('blend_map', WHITE)
             for index, key in enumerate('rgb'):
                 color = mul(i.texture(key + '_color'), i.get(key + '_color_tint', WHITE))
@@ -214,6 +271,30 @@ def approximate(material, source, source_game, feature):
             d.normal_convention = 'OPENGL'
         else:
             raise UnsupportedMaterial('This terrain packing needs a reviewed layer reader; no layer has been silently discarded')
+    elif feature == 'water' and source_game == 'halo2':
+        halo2.water(i, d)
+    elif feature == 'water' and source_game == 'halo1':
+        # CE multiplies the transmitted background by RGB. Approximate the
+        # reflected fraction once through blend coverage. The midpoint of
+        # the visible N·E range maps to 0.75 in CE's unsigned view factor.
+        def water_view(key, default):
+            parallel = i.constant('parallel ' + key, default)
+            perpendicular = i.constant('perpendicular ' + key, default)
+            if isinstance(parallel, tuple):
+                return tuple(.25 * a + .75 * b for a, b in zip(parallel, perpendicular))
+            return .25 * parallel + .75 * perpendicular
+
+        d.blend_mode = 'alpha_blend'
+        d.base_color = i.get('base map', WHITE) if i.constant('base map color modulates background') else BLACK
+        if i.constant('base map alpha modulates reflection'):
+            d.opacity = expr('MULTIPLY', i.get('base map alpha', 1.), water_view('brightness', 1.))
+        if i.linked('reflection map'):
+            d.reflection = i.get('reflection map')
+            d.reflection_color = water_view('tint color', WHITE)
+        if not halo1.animated_ripples(source):
+            d.normal = i.get('ripples maps', NORMAL)
+        d.diagnostics.append(Diagnostic('ce_water',
+            'Water uses opacity and reflection tint at a fixed 60° view angle. Background modulation becomes surface color and animated ripples are omitted'))
     elif feature == 'water':
         d.base_color = i.get(('water_color_pure', 'water_color', 'water color', 'albedo_tint'), (.05, .12, .15, 1.))
         d.opacity = i.get(('opacity', 'water_opacity'), .5)

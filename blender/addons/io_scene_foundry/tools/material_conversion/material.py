@@ -1,14 +1,31 @@
-"""Read reviewed H4/H2AMP Blinn and constant materials, including internal samples."""
+"""Read H4/H2AMP material parameters, including internal samples."""
 from ...rendering.material_shader_library import parameter_key, source_shader
-from .model import MaterialDescription, TextureSample, Diagnostic, UnsupportedMaterial, expression as expr
-from .common import Inputs, WHITE, BLACK, NORMAL, NEUTRAL_DETAIL, mul, mix, channel, lighting_note
+from .model import TextureSample, UnsupportedMaterial
+from .common import Inputs, WHITE
 from ..material_bitmap_mapping import _is_texture_tiling, _uv_transform
 
-SURFACES = {'srf_blinn', 'srf_blinn_clip', 'srf_blinn_detail', 'srf_blinn_twotone_detail',
-            'srf_blinn_twotone_detail_reflection', 'srf_blinn_reflection', 'srf_blinn_reflection_clip',
-            'srf_blinn_selfillum_mod', 'srf_blinn_selfillum', 'srf_blinn_selfillum_clip',
-            'srf_char_blinn', 'srf_char_blinn_clip', 'srf_char_blinn_reflection_selfillum',
-            'srf_constant', 'srf_constant_clip', 'srf_glass'}
+
+def _uv_source(port):
+    """Follow reroutes and the compiler's float2 -> (u, v, 0) packing."""
+    def upstream(socket):
+        seen = set()
+        while socket.is_linked:
+            value = socket.links[0].from_socket
+            if value.node.type != 'REROUTE':
+                return value
+            if value.node in seen:
+                break
+            seen.add(value.node)
+            socket = value.node.inputs[0]
+
+    value = upstream(port)
+    if value is not None and value.node.type == 'COMBXYZ':
+        x, y, z = value.node.inputs
+        u, v = upstream(x), upstream(y)
+        if (u is not None and v is not None and u.node == v.node and u.node.type == 'SEPXYZ'
+                and u.name == 'X' and v.name == 'Y' and not z.is_linked and z.default_value == 0.):
+            return upstream(u.node.inputs[0])
+    return value
 
 
 def recognizes(source):
@@ -90,10 +107,10 @@ class MaterialInputs(Inputs):
                 scale, location = tuple(constant(transform.inputs['Scale'])), tuple(constant(transform.inputs['Location']))
                 vector = transform.inputs['Vector']
                 if vector.is_linked:
-                    upstream = vector.links[0].from_node
-                    if upstream.type == 'UVMAP':
-                        uv = upstream.uv_map
-                    elif upstream.type != 'TEX_COORD' or vector.links[0].from_socket.name != 'UV':
+                    origin = _uv_source(vector)
+                    if origin is not None and origin.node.type == 'UVMAP':
+                        uv = origin.node.uv_map
+                    elif origin is None or origin.node.type != 'TEX_COORD' or origin.name != 'UV':
                         raise UnsupportedMaterial(f'{name}: internal projection requires a mesh bake')
             elif transform.get('foundry_transform_components'):
                 ports = transform.inputs
@@ -118,79 +135,6 @@ def validate_implementation(source, source_game):
             raise UnsupportedMaterial('Source-built shader implementations differ; a reviewed mapping is required')
 
 
-def read(material, source, *, source_game='halo4'):
-    template = source_shader(source.node_tree)
-    if template not in SURFACES:
-        raise UnsupportedMaterial(f'{template}: use a matching native template or a specialised conversion')
-    validate_implementation(source, source_game)
-    i = MaterialInputs(source)
-    d = MaterialDescription(source_game, template, two_sided=bool(i.constant('material is two-sided', False)))
-    base = i.texture('color_map')
-    base_alpha = i.texture('color_map', 1., alpha=True)
-    if 'detail' in template:
-        base = mul(mul(base, i.texture('color_detail_map', NEUTRAL_DETAIL)), 2. ** 2.2)
-    albedo = mul(base, i.get('albedo_tint', WHITE))
-    d.base_color = mul(albedo, i.get('diffuse_intensity', 1.))
-    d.blend_mode = i.constant('blend mode', 'opaque') or source.get('foundry_material_blend_mode', 'alpha_blend' if template == 'srf_glass' else 'opaque')
-    d.alpha_test = 'clip' in template
-    d.alpha_threshold = float(i.constant('clip_threshold', .5))
-    d.opacity = base_alpha
-    d.normal = i.texture('normal_map', NORMAL)
-    d.normal_convention = i.normal_convention('normal_map', d.normal)
-    control_name = next((key for key in ('control_map_spglrfsi', 'control_map_spglsi', 'control_map_spglrf') if i.has_texture(key)), 'control_map_spglrf')
-    control = i.texture(control_name, WHITE)
-    has_control = 'reflection' in template or 'selfillum' in template or template.startswith('srf_char') or template == 'srf_glass'
-    has_specular = not template.startswith('srf_char') and template not in {'srf_glass', 'srf_blinn_selfillum'}
-    d.specular_mask = channel(i.texture('specular_map', WHITE)) if has_specular else 1.
-    if has_control:
-        d.specular_mask = expr('MULTIPLY', d.specular_mask, channel(control))
-    d.specular_mask = expr('MULTIPLY', d.specular_mask, expr('ADD',
-        expr('MULTIPLY', base_alpha, i.get('diffuse_alpha_mask_specular', 0.)), expr('SUBTRACT', 1., i.get('diffuse_alpha_mask_specular', 0.))))
-    gloss = channel(control, 1) if has_control else i.texture('specular_map', 1., alpha=True)
-    inverse = expr('ADD', expr('MULTIPLY', i.get('specular_power_min', .01), gloss), expr('MULTIPLY', i.get('specular_power_max', .01), expr('SUBTRACT', 1., gloss)))
-    d.specular_power = expr('DIVIDE', 1., expr('MAXIMUM', inverse, 1e-5))
-    d.specular_color = i.constant('specular_color', WHITE)
-    d.glancing_specular_color = i.constant('glancing_specular_color', d.specular_color)
-    d.specular_intensity = float(i.constant('specular_intensity', 1.))
-    if blend := i.get('specular_mix_albedo', 0.):
-        d.extensions['specular_albedo_blend'] = (albedo, blend)
-    reflection = i.texture('reflection_map', BLACK)
-    if isinstance(reflection, TextureSample) or hasattr(reflection, 'is_output'):
-        d.reflection = reflection
-        d.reflection_color = i.constant('reflection_color', WHITE)
-        d.reflection_intensity = float(i.constant('reflection_intensity', 1.))
-        if control_name in {'control_map_spglrf', 'control_map_spglrfsi'}:
-            # These shaders use control R for direct highlights and B for the cube.
-            d.reflection_mask = channel(control, 2)
-        if i.port('fresnel_mask_reflection') is not None:
-            # At normal incidence and grazing incidence, N·V is 1 and 0 respectively.
-            try:
-                weight = i.constant('fresnel_mask_reflection', 0.)
-                invert = min(1., max(0., i.constant('fresnel_inv', 1.)))
-                power = max(0., i.constant('fresnel_power', 3.))
-                intensity = i.constant('fresnel_intensity', 1.)
-            except UnsupportedMaterial as exc:
-                d.diagnostics.append(Diagnostic('reflection_fresnel', f'Used the base cubemap gain. {exc}'))
-            else:
-                d.extensions['reflection_fresnel_endpoints'] = tuple(
-                    1. - weight + weight * intensity * cosine ** power for cosine in (1. - invert, invert)
-                )
-    if template.startswith('srf_constant'):
-        d.family = 'unlit'
-        d.emission = expr('ADD_COLOR', d.base_color, mul(mul(i.texture('selfillum_map'), i.get('si_color', BLACK)), i.get('si_intensity', 1.)))
-    elif 'selfillum' in template:
-        mask = channel(control, 2) if control_name == 'control_map_spglsi' else i.texture(control_name, 0., alpha=True)
-        if template.endswith('_mod'):
-            mask = expr('MULTIPLY', mask, channel(i.texture('selfillum_mod_map')))
-        d.emission = mul(mul(mul(d.base_color, i.get('si_color', BLACK)), i.get('si_intensity', 1.)), mask)
-    if template == 'srf_glass':
-        d.family = 'glass'
-    if i.constant('detail_normals', False):
-        for key in ('detail_normal_map', 'normal_detail_map'):
-            if i.has_texture(key):
-                detail = i.texture(key, NORMAL)
-                d.extensions['detail_normal'] = detail
-                d.extensions['detail_normal_convention'] = i.normal_convention(key, detail)
-                break
-    lighting_note(d)
-    return d
+def read(material, source, *, source_game='halo4', allow_static=False, texture_overrides=None):
+    from . import halo4_source
+    return halo4_source.read(source, source_game=source_game, allow_static=allow_static, texture_overrides=texture_overrides)

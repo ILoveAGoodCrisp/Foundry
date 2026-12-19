@@ -17,6 +17,12 @@ class GameProfile:
     writer: str = ''
 
 
+H3_GAMES = frozenset({'halo3', 'halo3odst'})
+GEN3_GAMES = H3_GAMES | {'reach'}
+MATERIAL_GAMES = frozenset({'halo4', 'halo2a'})
+LINEAR_SOURCES = GEN3_GAMES | MATERIAL_GAMES
+
+
 GAME_PROFILES = {
     'halo1': GameProfile('Halo CE', 'h1_nodes', reader='halo1', writer='halo1'),
     'halo2': GameProfile('Halo 2', 'h2_nodes', reader='halo2', writer='halo2'),

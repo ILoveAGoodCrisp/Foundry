@@ -8,7 +8,7 @@ from ..shader_nodes import connected_nodes, constant_input
 from . import finish_conversion
 from .common import WHITE, mul, channel, SPECULAR_TINTS, GLANCING_SPECULAR_TINTS
 from .graph import GraphBuilder
-from .model import GAME_PROFILES, ConversionResult, Diagnostic, MaterialDescription, Status, expression
+from .model import GAME_PROFILES, H3_GAMES, ConversionResult, Diagnostic, MaterialDescription, Status, expression
 
 
 _BASE = ('base_map', 'color_map', 'base_color', 'diffuse_map', 'alpha_blend_map',
@@ -17,7 +17,11 @@ _NORMAL = ('bump_map', 'normal_map', 'normal', 'bump_map_m_0', 'r_normal', 'laye
 _EMISSION = ('self_illum_map', 'selfillum_map', 'selfillum_mod_map', 'emission_color')
 _ALPHA = ('alpha_test_map', 'alpha', 'opacity_map', 'alpha_blend_map')
 _MASK = ('specular_mask_texture', 'specular_mask_mult_texture', 'specular_map')
-_MAP_NAMES = set(_BASE + _NORMAL + _EMISSION + _ALPHA + _MASK)
+_MAP_NAMES = set(_BASE + _NORMAL + _EMISSION + _ALPHA + _MASK + ('multipurpose_map',))
+_H2_EFFECT_MAPS = {
+    'cloud_map': 'base_map', 'waves1': 'base_map', 'foreground_map': 'base_map',
+    'alpha_map_texture': 'alpha_blend_map', 'alpha_map.a': 'opacity_map',
+}
 
 
 def _map_role(name):
@@ -56,14 +60,21 @@ def _surface_inputs(tree):
     colors = {}
     controls = {}
     layers = {}
+    has_h2_template = False
     for node in connected_nodes(tree):
         if not any(port.type == 'SHADER' for port in node.outputs):
             continue
+        h2 = node.type == 'GROUP' and node.node_tree and node.node_tree.get('h2_template')
+        if h2:
+            has_h2_template = True
         for port in node.inputs:
             key, layer = _map_role(port.name)
+            if h2:
+                key = _H2_EFFECT_MAPS.get(key, key)
             if key.removesuffix('.a') in _MASK + ('alpha_test_map',):
                 key = key.removesuffix('.a')
             if key in {'alpha_test', 'alpha_tested', 'blend_mode', 'self_illumination',
+                       'multipurpose_map_uses_og_xbox_channel_order',
                        'emission_strength', 'material_is_two_sided', 'two_sided', 'specular_mask',
                        'material_model', 'specular_coefficient', 'specular_intensity', 'specular_ior_level',
                        'point_specular_contribution', 'analytical_specular_contribution',
@@ -90,8 +101,9 @@ def _surface_inputs(tree):
                     if layer < layers.get(key, float('inf')):
                         textures[key] = sample
                         layers[key] = layer
-    if not textures:
-        # A custom shader may use arbitrary socket names.
+    if not textures and not has_h2_template:
+        # Custom shaders may use arbitrary socket names. On H2 templates
+        # this would promote plasma noise or packed meter data to albedo.
         image = _image(connected_nodes(tree))
         if image is not None:
             textures['base_map'] = image
@@ -151,7 +163,8 @@ def build_fallback(material, source_game, target_game, project, reason, *, layou
     tint = next((colors[key] for key in ('albedo_color', 'color_tint', 'alpha_blend_color')
                  if key in colors), WHITE)
     if base is None:
-        tint = next((colors[key] for key in ('base_color', 'water_color', 'color') if key in colors),
+        keys = ('base_map', 'diffuse_map') if source_game == 'halo1' else ()
+        tint = next((colors[key] for key in keys + ('base_color', 'water_color', 'color') if key in colors),
                     tint if tint != WHITE else tuple(material.diffuse_color))
     original = set(tree.nodes)
     builder = GraphBuilder(tree, getattr(project, 'data_directory', None), target_game)
@@ -180,10 +193,20 @@ def build_fallback(material, source_game, target_game, project, reason, *, layou
             key = 'specular_mask_mult_texture' if mask_mode == 'specular_mask_mult_diffuse' else 'specular_mask_texture'
             if key in textures:
                 mask = _sample(builder, textures[key], result.diagnostics)
-                description.specular_mask = (channel(mask.outputs['Color']) if mask_mode == 'specular_mask_from_color_texture'
+                description.specular_mask = (channel(mask.outputs['Color']) if mask_mode == 'specular_mask_from_color_texture' and source_game not in H3_GAMES
                                              else mask.outputs['Alpha'])
                 if mask_mode == 'specular_mask_mult_diffuse':
                     description.specular_mask = expression('MULTIPLY', description.opacity, description.specular_mask)
+        elif source_game == 'halo1' and 'multipurpose_map' in textures:
+            # Even when another input forced a simplified surface, a packed
+            # control bitmap must never become the fallback diffuse texture.
+            from .halo1 import model_channels
+            packed = _sample(builder, textures['multipurpose_map'], result.diagnostics)
+            xbox = controls.get('multipurpose_map_uses_og_xbox_channel_order')
+            if xbox is not None:
+                _, _, description.specular_mask, _ = model_channels(packed.outputs['Color'], packed.outputs['Alpha'], xbox)
+            result.diagnostics.append(Diagnostic('ce_multipurpose',
+                'The simplified surface omits multipurpose detail, illumination and change color'))
         elif source_game in {'halo4', 'halo2a'} and 'specular_map' in textures:
             mask = _sample(builder, textures['specular_map'], result.diagnostics)
             description.specular_mask = channel(mask.outputs['Color'])
@@ -259,4 +282,4 @@ def build_fallback(material, source_game, target_game, project, reason, *, layou
     for node in set(tree.nodes) - original - set(connected_nodes(tree)):
         if node.type != 'OUTPUT_MATERIAL':
             tree.nodes.remove(node)
-    return finish_conversion(material, result, layout=layout)
+    return finish_conversion(material, result, project=project, layout=layout)

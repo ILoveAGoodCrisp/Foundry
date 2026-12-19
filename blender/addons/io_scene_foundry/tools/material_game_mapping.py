@@ -1,17 +1,15 @@
 """Translate imported material graphs without changing the source tag context.
 
-The source reader owns bitmap extraction, UVs and animation. Equivalent H4/H2AMP
-templates transfer directly; other families use Reach as a semantic bridge.
+The source reader owns bitmap extraction, UVs and animation. Mixed CE, H2 and H3
+graphs use the same writers as their standalone materials. Equivalent
+H4/H2AMP templates transfer directly. Other previews go through Reach.
 """
 
 from collections import Counter, defaultdict
 import re
 
-import bpy
-
 from .. import utils
 from ..rendering.material_shader_library import MATERIAL_LIBRARIES, source_shader
-from .material_bitmap_mapping import DataTextureBaker
 
 
 GAME_LIBRARIES = {
@@ -199,7 +197,7 @@ class Mapping:
             return self.split(value)[0] if value.type == 'RGBA' else value
         return value[0] if isinstance(value, (tuple, list)) else value
 
-    def matching_inputs(self):
+    def matching_inputs(self, *, menu_overrides=None):
         # Several resource groups have duplicate names for different material
         # models. Preserve their occurrence order instead of repeatedly copying
         # the first socket returned by inputs.get().
@@ -221,118 +219,16 @@ class Mapping:
                 continue
             source = candidates[min(index, len(candidates) - 1)]
             try:
-                _put(self.tree, socket, _signal(source))
+                value = _signal(source)
+                if menu_overrides and socket.type == 'MENU':
+                    value = menu_overrides.get((source.name, value), value)
+                _put(self.tree, socket, value)
                 copied.add(source.identifier)
             except (TypeError, ValueError):
                 if socket.type != 'MENU':
                     raise
                 self.notes.add(f'{socket.name}={source.default_value!r} is unavailable; using {socket.default_value!r}')
         return copied
-
-
-def _halo1_to_modern(m):
-    """Decode classic packing before assigning independent modern channels."""
-    s = m.source
-    model = _family(s) == 'shader_model'
-    m.set('albedo', 'default')
-    m.bitmap('detail_map.rgb', (0.5, 0.5, 0.5, 1.0), usage='Detail Map')
-    m.set('bump_mapping', 'standard' if _linked(s, 'Bump Map') else 'off')
-    m.set('alpha_test', 'simple' if (not _value(s, 'Not Alpha-Tested', True) if model
-                                   else _value(s, 'Alpha Tested', False)) else 'none')
-    m.copy('Base Map Alpha', 'alpha_test_map.a')
-    m.set('blend_mode', 'alpha_blend' if _value(s, 'Alpha-Blended Decal', False) else 'opaque')
-    m.set('material_model', 'two_lobe_phong')
-    m.set('point_specular_contribution', 0.5)
-    m.set('analytical_specular_contribution', 0.5)
-    m.set('environment_mapping', 'per_pixel' if _linked(s, 'Reflection Cube Map') else 'none')
-    m.copy('Perpendicular Tint Color' if model else 'Perpendicular Color', 'env_tint_color')
-    base = m.get('Base Map', (1, 1, 1, 1))
-
-    if model:
-        red, green, blue = m.split(m.get('Multipurpose Map', (1, 0, 1, 1)))
-        alpha = m.get('Multipurpose Map Alpha', 1.0)
-        xbox = _value(s, 'Multipurpose Map Uses OG Xbox Channel Order', False)
-        auxiliary, reflection, change = (alpha, red, blue) if xbox else (red, blue, alpha)
-        m.set('specular_mask', 'specular_mask_from_texture')
-        m.bitmap('specular_mask_texture.a', reflection)
-        if _linked(s, 'Primary Change Color'):
-            m.set('albedo', 'two_change_color')
-            m.bitmap('change_color_map.rgb', m.combine(change, 0.0, 0.0))
-            m.copy('Primary Change Color', 'Primary Color')
-        emission = m.mix(m.get('Animation Color Lower Bound'),
-                         m.get('Animation Color Upper Bound'),
-                         m.get('Animation Color Bound Factor'), 'MIX')
-        m.set('self_illumination', 'simple')
-        m.bitmap('self_illum_map.rgb', green)
-        m.set('self_illum_color', emission)
-        masks = {'none': 1.0, 'reflection mask': reflection,
-                 'self-illumination mask': green, 'change-color mask': change,
-                 'multipurpose map alpha': auxiliary}
-        mask_name = _value(s, 'Detail Mask', 'none')
-        mask = masks.get(mask_name.removesuffix(' inverse'), 1.0)
-        if mask_name.endswith(' inverse'):
-            mask = m.math('SUBTRACT', 1.0, mask)
-        details = [('Detail Map', 'Detail Function', mask)]
-        if _value(s, 'Detail After Reflections', False):
-            m.notes.add('Halo 1 detail-after-reflection ordering is approximated in albedo')
-    else:
-        details = [('Primary Detail Map', 'Detail Map Function', 1.0)]
-        if _linked(s, 'Secondary Detail Map'):
-            # Primary/secondary detail are interpolated by base alpha in the
-            # common classic environment mode, retaining each texture's UVs.
-            primary = m.get('Primary Detail Map', (0.5, 0.5, 0.5, 1))
-            secondary = m.get('Secondary Detail Map')
-            detail = m.mix(primary, secondary, m.get('Base Map Alpha', 1), 'MIX')
-            details = [(detail, 'Detail Map Function', 1.0)]
-            m.notes.add('Halo 1 environment detail blend is approximated using base alpha')
-        details.append(('Micro Detail Map', 'Micro Detail Map Function', 1.0))
-        channels = m.split(m.get('Self-Illumination Map', (1, 1, 1, 1)))
-        emission = (0, 0, 0, 1)
-        for layer, channel in zip(('Primary', 'Secondary', 'Plasma'), channels):
-            tint = m.mix(m.get(f'{layer} Off Color'), m.get(f'{layer} On Color'),
-                         m.get(f'{layer} Self-Illumination Activation Level'), 'MIX')
-            emission = m.mix(emission, m.mix(tint, channel), mode='ADD')
-        m.set('self_illumination', 'simple')
-        m.bitmap('self_illum_map.rgb', emission, color=True, usage='Self-Illum Map')
-        m.set('self_illum_color', (1, 1, 1, 1))
-        m.set('specular_mask', 'specular_mask_from_diffuse')
-        m.copy('Brightness', 'specular_coefficient')
-
-    active_details = [(detail, function, mask) for detail, function, mask in details
-                      if not isinstance(detail, str) or _linked(s, detail)]
-    effective_detail = (0.5, 0.5, 0.5, 1)
-    bake_base = False
-    for detail, function, mask in active_details:
-        if isinstance(detail, str):
-            detail = m.get(detail)
-        mode = _value(s, function, 'double/biased multiply')
-        if len(active_details) == 1 and mode == 'double/biased multiply' and not hasattr(mask, 'is_output') and mask == 1:
-            # Reach natively multiplies base by twice the detail map. Keep both
-            # original texture nodes and their independent tiling in this case.
-            m.set('detail_map.rgb', detail)
-            break
-        if mode == 'double/biased add':
-            blended = m.mix(m.mix(base, detail, mode='ADD'), (0.5, 0.5, 0.5, 1), mode='SUBTRACT')
-            bake_base = True
-        else:
-            blended = m.mix(base, detail)
-            if mode == 'double/biased multiply':
-                blended = m.mix(blended, (2, 2, 2, 1))
-            # Fold masked detail into a TIFF, not the base-map input graph.
-            # Native default albedo applies the resulting detail exactly once.
-            detail_factor = m.mix(detail, (2, 2, 2, 1)) if mode == 'double/biased multiply' else detail
-            effective_detail = m.mix(effective_detail, m.mix((1, 1, 1, 1), detail_factor, mask, 'MIX'))
-        base = m.mix(base, blended, mask, 'MIX')
-    else:
-        if active_details:
-            if bake_base:
-                baked = m.bitmap('base_map.rgb', base, m.get('Base Map Alpha', 1), color=True,
-                                  reference=m.get('Base Map'), usage='Diffuse Map')
-                m.set('base_map.a', baked.outputs['Alpha'])
-            else:
-                m.bitmap('detail_map.rgb', effective_detail, color=True,
-                         reference=m.get('Base Map'), usage='Detail Map')
-    m.notes.add('Classic lighting, reflection brightness and animation use closest native shader equivalents')
 
 
 def _modern_to_modern(m):
@@ -567,34 +463,87 @@ def _new_group(tree, library, name):
     return group
 
 
-def _equivalent_material_group(tree, source, source_game, target_game, notes, baker, created_groups):
+def _equivalent_material_group(tree, source, source_game, target_game, notes, baker, created_groups, *, project=None):
     if (source_game not in MATERIAL_LIBRARIES or target_game not in MATERIAL_LIBRARIES
             or source.type != 'GROUP'):
         return None
     shader = source_shader(source.node_tree)
+    # H2AMP bundles Blender groups for a number of H4 shaders that its
+    # editing kit does not ship. Let the reader repack those for a usable tag.
+    tags = getattr(project, 'tags_directory', None)
+    if tags:
+        from ..rendering.material_shader_library import find_shader_tag
+        if not find_shader_tag(tags, shader):
+            return None
     resource = utils.add_node_from_resources(MATERIAL_LIBRARIES[target_game], shader)
     if resource is None:
         return None
-    target = tree.nodes.new('ShaderNodeGroup')
-    target.node_tree = resource
     source_compiled = bool(source.node_tree.get('foundry_source_compiled'))
     if source_compiled != bool(resource.get('foundry_source_compiled')):
-        tree.nodes.remove(target)
         return None
-    source_inputs = Counter((s.name, s.type) for s in source.inputs)
+    legacy_phong = False
+    if source_compiled:
+        from .material_source_mapping import compatible_source_files, copy_source_samples
+        if not compatible_source_files(source, source_game, resource):
+            return None
+    elif shader in {'srf_phong', 'srf_glass', 'srf_ca_blinn_diffspec_reflection_selfillum'}:
+        # These legacy previews omit (or, for Phong, mislabel) an actual
+        # tag sampler. Preserve the importer's extra socket on a private
+        # destination too, keeping its texture and UV branch intact.
+        slot = 'reflection_map' if shader == 'srf_ca_blinn_diffspec_reflection_selfillum' else 'specular_map'
+        legacy_phong = shader == 'srf_phong' and source.inputs.get('control_map_spglrfsi') is not None
+        if source.inputs.get(slot) is not None or legacy_phong:
+            from ..tags.material import expose_material_bitmaps
+            private = expose_material_bitmaps(resource, (slot,))
+            if private != resource:
+                created_groups.append(private)
+                resource = private
+    target = tree.nodes.new('ShaderNodeGroup')
+    target.node_tree = resource
+    # H2AMP previews simulate depth and perimeter data with extra inputs.
+    # These are not material parameters. The H4 shaders read them in-engine.
+    ignored = set()
+    if source_game == 'halo2a' and target_game == 'halo4':
+        if source_compiled and shader in {'srf_ca_boundary', 'srf_ca_softedge', 'srf_ca_shield_symmetrical'}:
+            ignored.update(s.identifier for s in source.inputs if not s.is_linked
+                           and s.name in {'Preview perimeter offset', 'Preview perimeter height', 'Preview surface gap'}
+                           and target.inputs.get(s.name) is None)
+        if shader in {'srf_ca_color_warp', 'srf_ca_color_warp_vertmask'}:
+            # H4 uses the non-inverted Fresnel term. Keep the four authored
+            # samplers and their coordinate animation in the native effect.
+            inverse = source.inputs.get('fresnelInverse')
+            if inverse is not None and not inverse.is_linked and target.inputs.get(inverse.name) is None:
+                ignored.add(inverse.identifier)
+                if inverse.default_value:
+                    baker.notes.add('Halo 4 color warp uses non-inverted Fresnel')
+    source_inputs = Counter((s.name, s.type) for s in source.inputs if s.identifier not in ignored)
+    if legacy_phong:
+        source_inputs['specular_map', 'RGBA'] = source_inputs.pop(('control_map_spglrfsi', 'RGBA'))
     target_inputs = Counter((s.name, s.type) for s in target.inputs)
     if source_inputs - target_inputs:
         tree.nodes.remove(target)
         return None
     if source_compiled:
-        from .material_source_mapping import copy_source_samples
-        copy_source_samples(source, target, created_groups)
+        copy_source_samples(source, target, created_groups, preview_constants={
+            s.name: s.default_value for s in source.inputs if s.identifier in ignored})
     m = Mapping(tree, source, target, notes, baker)
     copied = m.matching_inputs()
-    missing = [s.name for s in source.inputs if s.identifier not in copied]
+    if legacy_phong:
+        # Older .blend files use a character control name for RGB
+        # specular + gloss alpha. The bitmap itself is already correct.
+        old = source.inputs['control_map_spglrfsi']
+        _put(tree, target.inputs['specular_map'], _signal(old))
+        copied.add(old.identifier)
+    missing = [s.name for s in source.inputs if s.identifier not in copied and s.identifier not in ignored]
     if missing:
         raise ValueError(f'Equivalent material could not preserve controls: {", ".join(missing)}')
     target['foundry_material_shader_path'] = source_shader(resource)
+    native = source.get('foundry_transferred_parameters') or source.get('foundry_native_parameters')
+    if native:
+        target['foundry_transferred_parameters'] = native
+    for key in ('foundry_material_blend_mode', 'foundry_preview_blend_mode'):
+        if key in source:
+            target[key] = source[key]
     # Preserve linked non-surface outputs too, particularly vertex displacement.
     for socket in source.outputs:
         if socket.is_linked and not any(s.name == socket.name and s.type == socket.type for s in target.outputs):
@@ -633,6 +582,7 @@ def _target_group(tree, source, target_game):
 
 def _surface_nodes(tree):
     """Find supported surfaces through wrappers (e.g. shield/add shaders)."""
+    from .material_conversion import halo2
     pending = [link.from_node for node in tree.nodes if node.type == 'OUTPUT_MATERIAL'
                for socket in node.inputs if socket.name == 'Surface' for link in socket.links]
     seen = set()
@@ -644,7 +594,7 @@ def _surface_nodes(tree):
         name = _name(node)
         if node.type == 'BSDF_PRINCIPLED' or (node.type == 'GROUP' and node.node_tree and
                 any(s.type == 'SHADER' for s in node.outputs) and
-                (node.node_tree.get('foundry_material_shader') or
+                (halo2.recognizes(node) or node.node_tree.get('foundry_material_shader') or
                  name.startswith(('foundry_h1.', 'foundry_h3.', 'foundry_h3odst.', 'foundry_reach.', 'srf_')))):
             yield node
             continue
@@ -745,25 +695,73 @@ def convert_material_game(material, source_game, target_game, *, layout=True):
 
 
 def convert_preview(material, source_game, target_game, project, *, layout):
-    """Map Principled previews and mixed legacy graphs through Reach."""
-    from .material_conversion import finish_conversion
-    from .material_conversion.model import ConversionResult, Diagnostic, UnsupportedMaterial
+    """Map Principled previews and mixed legacy graphs."""
+    from importlib import import_module
+    from .material_conversion import finish_conversion, halo1, halo2, halo3, halo4_source, modern
+    from .material_conversion import material as material_reader
+    from .material_conversion.graph import GraphBuilder, validate_static
+    from .material_conversion.model import GAME_PROFILES, ConversionResult, Diagnostic, UnsupportedMaterial
 
     tree = material.node_tree
     sources = list(_surface_nodes(tree)) if tree else []
-    if not sources or target_game not in GAME_LIBRARIES:
+    def gen3_source(node):
+        if modern.recognizes(node):
+            if _name(node).startswith('foundry_h3odst.'):
+                return 'halo3odst'
+            if _name(node).startswith('foundry_h3.'):
+                return 'halo3'
+            if _name(node).startswith('foundry_reach.'):
+                return 'reach'
+
+    def h4_source(node):
+        return source_game in MATERIAL_LIBRARIES and material_reader.recognizes(node)
+
+    to_h2 = target_game == 'halo2' and all(halo1.recognizes(s) or gen3_source(s) or h4_source(s) for s in sources)
+    if not sources or (target_game not in GAME_LIBRARIES and not to_h2):
         raise UnsupportedMaterial('This preview needs a simplified destination surface')
     if target_game not in MATERIAL_LIBRARIES and any(
-            source.type == 'GROUP' and source.node_tree.get('foundry_source_compiled') for source in sources):
+            source.type == 'GROUP' and source.node_tree.get('foundry_source_compiled') and not h4_source(source) for source in sources):
         raise UnsupportedMaterial('Source-built material textures require an explicit target-game mapping')
     original_nodes = set(tree.nodes)
     replacements = []
-    created_groups = []
     notes = set()
-    baker = DataTextureBaker(tree, project.data_directory if project else None, game=target_game)
+    builder = GraphBuilder(tree, project.data_directory if project else None, target_game)
+    baker = builder.baker
     try:
         for source in sources:
-            direct = _equivalent_material_group(tree, source, source_game, target_game, notes, baker, created_groups)
+            gen3 = gen3_source(source)
+            if gen3 or halo1.recognizes(source) or halo2.recognizes(source) or h4_source(source):
+                # A surface underneath an Add/Mix Shader needs the same
+                # bitmap packing as a standalone surface, including H4 control maps.
+                if (gen3 and target_game in MODERN_GAMES) or (h4_source(source) and target_game in MATERIAL_LIBRARIES):
+                    from .material_conversion.families import direct as transfer
+                    direct = transfer(source, gen3 or source_game, target_game, builder, project=project, material=material)
+                    if direct is not None:
+                        direct.location = source.location
+                        replacements.append((source, direct, [], True))
+                        notes.update(note.message for note in builder.diagnostics)
+                        continue
+                validate_static(source, omitted_inputs=halo4_source.preview_inputs(source) if h4_source(source) else ())
+                writer = import_module('.material_conversion.' + GAME_PROFILES[target_game].writer, __package__)
+                if h4_source(source):
+                    description = halo4_source.read(source, source_game=source_game)
+                    halo4_source.resolve_bitmap_controls(description, builder)
+                elif gen3:
+                    description = modern.read(material, source, source_game=gen3)
+                    halo3.resolve_bitmap_controls(description, builder)
+                else:
+                    reader = halo2 if halo2.recognizes(source) else halo1
+                    description = reader.read(material, source)
+                    if reader is halo2:
+                        halo2.resolve_bitmap_controls(description, builder)
+                plan = writer.plan(description, project, target_game=target_game)
+                target = writer.write(plan, builder)
+                target.location = source.location
+                notes.update(note.message for note in plan.diagnostics)
+                notes.update(baker.notes)
+                replacements.append((source, target, [], False))
+                continue
+            direct = _equivalent_material_group(tree, source, source_game, target_game, notes, baker, builder.groups, project=project)
             if direct is not None:
                 direct.location = source.location
                 replacements.append((source, direct, [], True))
@@ -771,7 +769,7 @@ def convert_preview(material, source_game, target_game, project, *, layout):
             if source.type == 'GROUP' and source.node_tree.get('foundry_source_compiled'):
                 raise ValueError('Source-built material has no compatible target template; an explicit mapping is required')
             current = source
-            # A Reach surface is the common semantic bridge for classic/H4
+            # A Reach surface is the common semantic bridge for Principled/H4
             # graphs. Intermediate groups are removed after final wiring.
             intermediates = []
             if source_game not in MODERN_GAMES or source.type == 'BSDF_PRINCIPLED':
@@ -780,8 +778,6 @@ def convert_preview(material, source_game, target_game, project, *, layout):
                 m.matching_inputs()
                 if source.type == 'BSDF_PRINCIPLED':
                     _principled_to_modern(m)
-                elif _name(source).startswith('foundry_h1.'):
-                    _halo1_to_modern(m)
                 else:
                     _h4_to_modern(m)
                 intermediates.append(current)
@@ -808,10 +804,7 @@ def convert_preview(material, source_game, target_game, project, *, layout):
         for node in list(tree.nodes):
             if node not in original_nodes:
                 tree.nodes.remove(node)
-        for group in created_groups:
-            if group.users == 0:
-                bpy.data.node_groups.remove(group)
-        baker.rollback()
+        builder.rollback()
         raise
 
     source_render_method = material.surface_render_method
@@ -837,4 +830,4 @@ def convert_preview(material, source_game, target_game, project, *, layout):
     material['foundry_material_conversion_notes'] = '\n'.join(sorted(notes))
     result = ConversionResult(source_game, target_game, template=template, strategy='preview',
                               diagnostics=[Diagnostic('preview_mapping', note) for note in sorted(notes)])
-    return finish_conversion(material, result, layout=layout)
+    return finish_conversion(material, result, project=project, layout=layout)
