@@ -16,13 +16,12 @@ from mathutils.geometry import closest_point_on_tri, delaunay_2d_cdt, normal as 
 from .. import utils
 from ..exceptions import ExportCancelled
 from ..foundry_output import _raise_if_cancel_requested
-from .jms_format import Vertex
 
 
 # Enable detailed H1 geometry repair messages during export.
 VERBOSE_EXPORT_FIXUP = False
-# Retain the stitched triangles by default for lightmapping tests.
-DISSOLVE_INSTANCE_CUT_TRIANGLES = False
+# Change only internal diagonals when Tool is likely to combine more collision faces.
+OPTIMIZE_INSTANCE_CUT_SURFACES = True
 
 
 def log_export_fixup(message):
@@ -33,8 +32,12 @@ def log_export_fixup(message):
 _SOURCE_FACE = 'foundry_halo1_source_face'
 _WELD_DISTANCE = 0.1  # Halo 1 Tool uses JMS units.
 _SEAM_TOLERANCE = 0.001  # Only absorb coordinate roundoff at an authored seam.
+_DISSOLVE_TOLERANCE = 5e-5  # JMS position roundoff at generated seam points.
 # Tool rechecks triangle shape after converting JMS positions to tag units.
 _MIN_STITCH_ALTITUDE = 1.1 * _WELD_DISTANCE
+_LONG_CUT_EDGE = 800.0  # JMS, eight world units.
+_MIN_CUT_ASPECT = 16.0  # Long edge length relative to the triangle's minimum height.
+_MIN_FAN_EDGES = 6
 _HELPER_MATERIALS = {'+portal', '+exactportal', '+unused', '+weatherpoly', '+sound'}
 
 
@@ -1079,10 +1082,14 @@ def _corner(position, source_vertices, source_points, normal_sign):
     weights = (1 - v - w, v, w)
     normal = sum((Vector(vertex.normal) * weight for vertex, weight in zip(source_vertices, weights)),
                  Vector((0, 0, 0))).normalized() * normal_sign
-    # JMS 8200 stores one UV layer and a single implied BSP root.
-    uvs = tuple(vertex.uvs[0] if vertex.uvs else (0, 0) for vertex in source_vertices)
-    uv = tuple(sum(weight * coord for weight, coord in zip(weights, axis)) for axis in zip(*uvs))
-    return Vertex(position, tuple(normal), source_vertices[0].influences, (uv,))
+    # JMS 8200 writes only UV0, but the editable result needs every map.
+    def interpolate(values):
+        return tuple(sum(weight * coord for weight, coord in zip(weights, axis)) for axis in zip(*values))
+
+    uvs = tuple(interpolate(layer) for layer in zip(*(v.uvs for v in source_vertices)))
+    colors = [v.color for v in source_vertices]
+    color = interpolate(colors) if all(colors) else None
+    return replace(source_vertices[0], position=position, normal=tuple(normal), uvs=uvs, color=color)
 
 
 def _has_evaluated_volume(room, context) -> bool | None:
@@ -2226,9 +2233,129 @@ def repair_halo1_touching_edges(triangles, vertices, materials, *, exclude=()):
 
 def _edge_corner(first, second, position, fraction):
     normal = tuple(Vector(first.normal).lerp(Vector(second.normal), fraction).normalized())
-    uv = tuple(x + fraction * (y - x) for x, y in zip(
-        first.uvs[0] if first.uvs else (0, 0), second.uvs[0] if second.uvs else (0, 0)))
-    return replace(first, position=position, normal=normal, uvs=(uv,))
+
+    def interpolate(a, b):
+        return tuple(x + fraction * (y - x) for x, y in zip(a, b))
+
+    uvs = tuple(interpolate(a, b) for a, b in zip(first.uvs, second.uvs))
+    color = interpolate(first.color, second.color) if first.color and second.color else None
+    return replace(first, position=position, normal=normal, uvs=uvs, color=color)
+
+
+def _long_cut_fans(triangles, vertices, materials, points, cut_points):
+    """Find long shared edges between flat faces, including both sides of UV seams."""
+    uses = defaultdict(list)
+    shapes = {}
+    for i, face in enumerate(triangles):
+        ids = face.vertices
+        if not any(points[k] in cut_points for k in ids):
+            continue
+        for u, v in zip(ids, ids[1:] + ids[:1]):
+            a, b = points[u], points[v]
+            if (a in cut_points or b in cut_points) and dist(a, b) >= _LONG_CUT_EDGE:
+                uses[min(a, b), max(a, b)].append((i, u, v))
+        name = materials[face.material].name
+        if not name.startswith('+') and _seals_bsp(name) and '@' not in _material_flags(name):
+            normal, height = _triangle_shape(*(Vector(points[k]) for k in ids))
+            shapes[i] = normal.normalized(), height
+
+    def can_split(u, v):
+        a, b = vertices[u], vertices[v]
+        return (a.region == b.region and a.influences == b.influences
+                and len(a.uvs) == len(b.uvs) and all(len(x) == len(y) for x, y in zip(a.uvs, b.uvs))
+                and len(a.color or ()) == len(b.color or ()) and a.normal == b.normal)
+
+    # Count only internal spokes of thin triangles. A broad triangle can share
+    # one of these with the fan, so both faces must receive the same samples.
+    candidates = {}
+    for edge, sides in uses.items():
+        if len(sides) != 2:
+            continue
+        (i, u, v), (j, x, y) = sides
+        first, second = triangles[i], triangles[j]
+        if (i not in shapes or j not in shapes or i == j
+                or first.material != second.material or first.region != second.region
+                or shapes[i][0].dot(shapes[j][0]) < .999999
+                or min(shapes[i][1], shapes[j][1]) * _MIN_CUT_ASPECT > dist(*edge)
+                or vertices[u].position != vertices[y].position or vertices[v].position != vertices[x].position
+                or not can_split(u, v) or not can_split(x, y)):
+            continue
+        start, end = (u, v) if points[u] == edge[0] else (v, u)
+        candidates[edge] = i, j, vertices[start].position, vertices[end].position
+
+    degree = Counter(p for edge in candidates for p in edge)
+    for (a, b), (i, j, start, end) in candidates.items():
+        if max(degree[a], degree[b]) >= _MIN_FAN_EDGES:
+            yield (a, b), ((i, shapes[i][0]), (j, shapes[j][0])), start, end
+
+
+def _subdivide_long_cut_edges(triangles, vertices, materials, cut_points):
+    """Give long, thin fans on flat cuts extra lighting samples near both ends."""
+    points = [_tool_point(v.position) for v in vertices]
+    # A midpoint still spreads a shadowed corner's direction across half
+    # the edge. Localize it without uniformly tessellating the whole face.
+    fractions = (1 / 16, 15 / 16)
+    samples = {}
+    sides = {}
+    for edge, faces, start, end in _long_cut_fans(triangles, vertices, materials, points, cut_points):
+        sides[edge] = faces
+        samples[edge] = [tuple(s + t * (e - s) for s, e in zip(start, end)) for t in fractions]
+    if not samples:
+        return 0
+
+    # Check Tool's weld radius against both existing and proposed points.
+    tree = KDTree(len(vertices) + 2 * len(samples))
+    for k, p in enumerate(points):
+        tree.insert(p, k)
+    for pair in samples.values():
+        for p in pair:
+            tree.insert(_tool_point(p), len(vertices))
+    tree.balance()
+
+    def plan(i, normal):
+        ids = triangles[i].vertices
+        rim = []
+        extra = []
+        for u, v in zip(ids, ids[1:] + ids[:1]):
+            a, b = points[u], points[v]
+            rim.append(a)
+            pair = splits.get((a, b), ()) if a < b else reversed(splits.get((b, a), ()))
+            for p, t in zip(pair, fractions):
+                rim.append(_tool_point(p))
+                extra.append((u, v, p, t))
+        cells = _triangulate_seam(rim, normal)
+        if cells and all(_triangle_shape(*map(Vector, c))[1] >= _MIN_STITCH_ALTITUDE for c in cells):
+            return cells, extra
+
+    # Commit each shared edge only if both sides still triangulate safely,
+    # including any earlier splits on the other edges of the same triangle.
+    splits = {}
+    plans = {}
+    for edge in sorted(samples):
+        pair = samples[edge]
+        if any(len(tree.find_range(_tool_point(p), _WELD_DISTANCE)) != 1 for p in pair):
+            continue
+        (i, first), (j, second) = sides[edge]
+        splits[edge] = pair
+        left, right = plan(i, first), plan(j, second)
+        if left and right:
+            plans[i], plans[j] = left, right
+        else:
+            del splits[edge]
+
+    output = []
+    for i, face in enumerate(triangles):
+        if i not in plans:
+            output.append(face)
+            continue
+        cells, extra = plans[i]
+        corners = {points[k]: k for k in face.vertices}
+        for u, v, p, t in extra:
+            corners[_tool_point(p)] = len(vertices)
+            vertices.append(_edge_corner(vertices[u], vertices[v], p, t))
+        output.extend(replace(face, vertices=tuple(corners[p] for p in tri)) for tri in cells)
+    triangles[:] = output
+    return len(splits)
 
 
 def _subdivide_thin_steps(triangles, vertices, materials):
@@ -2476,11 +2603,61 @@ def _subdivide_near_contacts(triangles, vertices, materials):
     return len(divided)
 
 
-def _flat_fan(center, fan, vertices, points):
-    # The edges opposite the center form either a closed ring or a chain
-    # along a patch boundary. A chain may close only across a straight seam.
+def _seam_interpolation_matches(vertices, rim, corners, normal, samples):
+    # Use the entire new seam as the base of a well-conditioned triangle.
+    # Check the original (unrounded) corners, including every copy of the
+    # midpoint. Each side may have its own UV islands and shading.
+    drop = max(range(3), key=lambda k: abs(normal[k]))
+    x, y = (k for k in range(3) if k != drop)
+    a, b = (vertices[corners[p]] for p in (rim[0], rim[-1]))
+    dx, dy = b.position[x] - a.position[x], b.position[y] - a.position[y]
+
+    def area(v):
+        return dx * (v.position[y] - a.position[y]) - dy * (v.position[x] - a.position[x])
+
+    c = max((vertices[corners[p]] for p in rim[1:-1]), key=lambda v: abs(area(v)))
+    determinant = area(c)
+    if not determinant:
+        return False
+    cx, cy = c.position[x] - a.position[x], c.position[y] - a.position[y]
+    length = dist(a.position, b.position)
+    direction = tuple(q - p for p, q in zip(a.position, b.position))
+    for index in samples.union(corners.values()):
+        v = vertices[index]
+        if (v.region != a.region or v.influences != a.influences or v.color != a.color
+                or len(v.uvs) != len(a.uvs)):
+            return False
+        if index in samples:
+            along, error = _edge_projection(v.position, a.position, direction, length)
+            if not 0 < along < length or error > _DISSOLVE_TOLERANCE:
+                return False
+            s, t = along / length, 0.0
+        else:
+            s = ((v.position[x] - a.position[x]) * cy - (v.position[y] - a.position[y]) * cx) / determinant
+            t = area(v) / determinant
+            depth = a.position[drop] + s * direction[drop] + t * (c.position[drop] - a.position[drop])
+            if abs(v.position[drop] - depth) > _DISSOLVE_TOLERANCE:
+                return False
+        # Normals must interpolate without renormalization. Permit only
+        # bounded float32 roundoff on positions and tiled UV coordinates.
+        for p, q, r, value in zip(a.normal, b.normal, c.normal, v.normal):
+            if abs(value - (p + s * (q - p) + t * (r - p))) > 1e-6:
+                return False
+        for layer in zip(a.uvs, b.uvs, c.uvs, v.uvs):
+            if len(set(map(len, layer))) != 1:
+                return False
+            for p, q, r, value in zip(*layer):
+                tolerance = min(5e-5, max(1e-6, max(abs(p), abs(q), abs(r), abs(value)) * 2**-23))
+                if abs(value - (p + s * (q - p) + t * (r - p))) > tolerance:
+                    return False
+    return True
+
+
+def _flat_fan(center, fan, vertices, points, history):
+    # Only an open chain whose missing boundary is a straight seam qualifies.
     following = {}
     corners = {}
+    samples = set()
     reference = None
     area = 0.0
     for face in fan:
@@ -2488,11 +2665,13 @@ def _flat_fan(center, fan, vertices, points):
         tri = tuple(points[i] for i in ids)
         k = tri.index(center)
         a, b = tri[(k + 1) % 3], tri[(k + 2) % 3]
-        if a in following:
+        if a in following or len(set(tri)) != 3:
             return
         following[a] = b
+        samples.add(ids[k])
         for p, i in zip(tri, ids):
-            if not _matching_corner(vertices[corners.setdefault(p, i)], vertices[i]):
+            previous = corners.setdefault(p, i)
+            if p != center and vertices[previous] != vertices[i]:
                 return
         normal, _ = _triangle_shape(*map(Vector, tri))
         if normal.length_squared > area:
@@ -2501,38 +2680,35 @@ def _flat_fan(center, fan, vertices, points):
     if not area or len(following) < 2 or len(set(following.values())) != len(following):
         return
     starts = following.keys() - set(following.values())
-    if len(starts) > 1:
+    if len(starts) != 1:
         return
-    rim = [next(iter(starts or following))]
+    rim = [next(iter(starts))]
     while rim[-1] in following:
         rim.append(following.pop(rim[-1]))
     if following:
         return
-    seam = None
-    if starts:
-        if _project_onto_edge(center, rim[0], rim[-1]) is None:
-            return
-        seam = rim[0], rim[-1]
-    else:
-        rim.pop()
-    if len(rim) < 3:
+    start, end = rim[0], rim[-1]
+    length = dist(start, end)
+    along, error = _edge_projection(center, start, tuple(b - a for a, b in zip(start, end)), length)
+    if not 0 < along < length or error > _DISSOLVE_TOLERANCE:
         return
-
-    # Matching values on a shared edge alone do not imply matching UV
-    # gradients. Check the entire patch against its best conditioned triangle.
-    ids = reference.vertices
-    coords = [points[i] for i in ids]
+    # Recheck earlier removals against the new, longer edge. Otherwise UV
+    # roundoff can accumulate as successive midpoints disappear.
+    samples.update(history.get((start, center), ()))
+    samples.update(history.get((center, end), ()))
+    coords = [points[i] for i in reference.vertices]
     normal, _ = _triangle_shape(*map(Vector, coords))
     normal.normalize()
-    if not _fan_matches_interpolation(corners, vertices, ids, points, normal):
+    if not _seam_interpolation_matches(vertices, rim, corners, normal, samples):
         return
 
     cells = _triangulate_rim(rim, normal)
     if cells:
-        return seam, [replace(reference, vertices=tuple(corners[p] for p in tri)) for tri in cells]
+        replacement = [replace(reference, vertices=tuple(corners[p] for p in tri)) for tri in cells]
+        return (start, end), replacement, samples
 
 
-def _dissolve_cut_vertices(triangles, vertices, protected):
+def _dissolve_cut_vertices(triangles, vertices, protected, *, candidates=None, sealing=None):
     # Work on the final JMS corners, after interpolation. All incident faces
     # must agree to remove a point, including the far side of a material seam.
     points = [_tool_point(v.position) for v in vertices]
@@ -2540,12 +2716,18 @@ def _dissolve_cut_vertices(triangles, vertices, protected):
     for i, face in enumerate(triangles):
         for v in face.vertices:
             incident[points[v]].add(i)
+    history = {}
     removed = 0
-    for step, center in enumerate(sorted(incident.keys() - protected)):
+    if candidates is None:
+        candidates = incident.keys()
+    for step, center in enumerate(sorted(candidates - protected)):
         if step % 512 == 0:
             _raise_if_cancel_requested()
-        ids = sorted(incident[center])
-        if len(ids) < 2:
+        ids = sorted(incident.get(center, ()))
+        if len(ids) < 4 or (sealing is not None and any(not sealing[triangles[i].material] for i in ids)):
+            continue
+        # Two sides of a manifold seam must form a single ring at the midpoint.
+        if len({points[v] for i in ids for v in triangles[i].vertices}) != len(ids) + 1:
             continue
         groups = defaultdict(list)
         for i in ids:
@@ -2560,17 +2742,16 @@ def _dissolve_cut_vertices(triangles, vertices, protected):
             else:
                 groups[face.material, face.region].append((normal, [face]))
         fans = [fan for group in groups.values() for _, fan in group]
-        if len(fans) > 2:
+        if len(fans) != 2:
             continue
-        first = _flat_fan(center, fans[0], vertices, points)
+        first = _flat_fan(center, fans[0], vertices, points, history)
         if not first:
             continue
-        seam, replacement = first
-        if len(fans) == 2:
-            second = _flat_fan(center, fans[1], vertices, points)
-            if not seam or not second or second[0] != seam[::-1]:
-                continue
-            replacement.extend(second[1])
+        seam, replacement, samples = first
+        second = _flat_fan(center, fans[1], vertices, points, history)
+        if not second or second[0] != seam[::-1]:
+            continue
+        replacement.extend(second[1])
 
         # A new diagonal must not already belong to another part of the mesh.
         rim = {frozenset(points[v] for v in triangles[i].vertices if points[v] != center) for i in ids}
@@ -2578,6 +2759,8 @@ def _dissolve_cut_vertices(triangles, vertices, protected):
                  for a, b in zip(face.vertices, (*face.vertices[1:], face.vertices[0]))]
         if any(incident[a] & incident[b] for a, b in edges if frozenset((a, b)) not in rim):
             continue
+        history[seam] = samples
+        history[seam[::-1]] = second[2]
         for i in ids:
             for v in triangles[i].vertices:
                 incident[points[v]].discard(i)
@@ -2635,7 +2818,7 @@ def _deduplicate_two_sided_faces(output, materials, vertices):
     return [face for index, face in enumerate(output) if index not in omitted]
 
 
-def bake_instances(asset, placements, context, *, proxy_faces=None, imported_collision=False):
+def bake_instances(asset, placements, context, *, proxy_faces=None, imported_collision=False, cut_mode='BALANCED'):
     """Stitch sealing instances and add detached render and collision surfaces."""
     bsp_label = f'BSP [{asset.name}]'
     triangles = list(asset.triangles)
@@ -2805,6 +2988,7 @@ def bake_instances(asset, placements, context, *, proxy_faces=None, imported_col
 
     replacement_faces = defaultdict(list)
     corner_indices = {}
+    cut_points = set()
     for index, triangle_points in baked:
         source = triangles[index]
         source_vertices = [vertices[vertex] for vertex in source.vertices]
@@ -2814,6 +2998,8 @@ def bake_instances(asset, placements, context, *, proxy_faces=None, imported_col
         for point in triangle_points:
             key = index, point
             if key not in corner_indices:
+                if sealing[source.material] and point not in positions:
+                    cut_points.add(point)
                 position = positions.get(point, point)
                 if normal_sign == 1 and point in source_points:
                     vertex_index = source.vertices[source_points.index(point)]
@@ -2832,21 +3018,33 @@ def bake_instances(asset, placements, context, *, proxy_faces=None, imported_col
               for result in replacement_faces.get(index, () if index in allowed_sources else (triangle,))]
     if imported_collision:
         output = _deduplicate_two_sided_faces(output, asset.materials, vertices)
-    if DISSOLVE_INSTANCE_CUT_TRIANGLES:
-        protected = set(points)
-        protected.update(p for _, tri in faces for p in tri)
-        output = _dissolve_cut_vertices(output, vertices, protected)
+    if OPTIMIZE_INSTANCE_CUT_SURFACES and cut_points:
+        from .halo1_collision_surfaces import optimize_cut_surfaces
+        tool_points = points + [_tool_point(v.position) for v in vertices[len(points):]]
+        saved = optimize_cut_surfaces(output, vertices, tool_points, sealing, cut_points, _MIN_STITCH_ALTITUDE)
+        if saved:
+            log_export_fixup(f'{bsp_label}: estimated collision surfaces saved by changing cut diagonals: {saved}')
     repaired = repair_halo1_planar_slivers(output, vertices, asset.materials)
     if repaired:
         log_export_fixup(f'{bsp_label}: retriangulated {repaired} thin collision patches')
     contacts = repair_halo1_touching_edges(output, vertices, asset.materials)
     _inset_exported_collision_sheets(output, vertices, asset.materials)
+    # Keep the original wall tessellation for the player-clip overlap tests.
+    if cut_points and cut_mode in {'COLLISION', 'BALANCED'}:
+        protected = set(points)
+        protected.update(p for _, tri in faces for p in tri)
+        output = _dissolve_cut_vertices(output, vertices, protected, candidates=cut_points, sealing=sealing)
     contacts += _subdivide_near_contacts(output, vertices, asset.materials)
     if contacts:
         log_export_fixup(f'{bsp_label}: subdivided {contacts} edge-only collision contacts')
     steps = _subdivide_thin_steps(output, vertices, asset.materials)
     if steps:
         log_export_fixup(f'{bsp_label}: subdivided {steps} thin steps for Tool plane projection')
+    # Sample the final cut edges after any redundant seam points have been removed.
+    if cut_points and cut_mode in {'LIGHTMAP', 'BALANCED'}:
+        splits = _subdivide_long_cut_edges(output, vertices, asset.materials, cut_points)
+        if splits:
+            log_export_fixup(f'{bsp_label}: subdivided {splits} long cut edges for lighting')
     remap = {}
     asset.triangles = [replace(t, vertices=tuple(remap.setdefault(v, len(remap)) for v in t.vertices))
                        for t in output]

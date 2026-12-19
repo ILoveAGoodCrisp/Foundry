@@ -897,28 +897,34 @@ class JMSImporter:
             self.place(ob, shape.transform, shape.parent)
 
     def build_constraints(self):
+        from ..constraint_frames import configure_child_frame, uses_child_frame
         for constraint in self.jms.constraints:
             ob = self.object(constraint.name.lstrip('$'))
             ob.empty_display_type = 'ARROWS'
             ob.empty_display_size = self.scale * 5
             self.place(ob, constraint.parent_transform, constraint.parent)
-            if constraint.kind not in {'hinge', 'ragdoll'}:
+            ball_socket = constraint.kind == 'point_to_point' and constraint.limits[0] == 0
+            if constraint.kind not in {'hinge', 'ragdoll'} and not ball_socket:
                 ob.nwo.export_this = False
                 utils.print_warning(f'JMS {constraint.kind} constraint {constraint.name}: not exported; Foundry supports hinge and socket constraints')
                 continue
             ob.nwo.marker_type = '_connected_geometry_marker_type_physics_constraint'
             ob.nwo.physics_constraint_type = '_connected_geometry_marker_type_physics_' + ('hinge_constraint' if constraint.kind == 'hinge' else 'socket_constraint')
-            for side, index in (('parent', constraint.parent), ('child', constraint.child)):
-                if index != -1:
-                    setattr(ob.nwo, 'physics_constraint_' + side, self.armature)
-                    setattr(ob.nwo, 'physics_constraint_' + side + '_bone',
-                            self.tag_bone_names.get(index, self.jms.nodes[index].name))
-            if self.owner.game in {'halo3', 'halo3odst'}:
-                from ..constraint_frames import configure_child_frame
-                frame = configure_child_frame(ob, self.object(ob.name + ':child frame'))
+            external = constraint.child == -1
+            ob.nwo.physics_constraint_child_is_world = external
+            if not external:
+                if ob.parent_type != 'BONE':
+                    ob.nwo.physics_constraint_child = self.armature
+                ob.nwo.physics_constraint_child_bone = self.tag_bone_names.get(
+                    constraint.child, self.jms.nodes[constraint.child].name)
+            if uses_child_frame(self.owner.game, external):
+                suffix = ':world frame' if external else ':child frame'
+                frame = configure_child_frame(ob, self.object(ob.name + suffix))
                 self.place(frame, constraint.child_transform, constraint.child)
             limits = constraint.limits
-            if constraint.kind == 'hinge':
+            if ball_socket:
+                ob.nwo.physics_constraint_uses_limits = False
+            elif constraint.kind == 'hinge':
                 ob.nwo.physics_constraint_uses_limits = bool(limits[0])
                 ob.nwo.hinge_constraint_minimum = radians(limits[2])
                 ob.nwo.hinge_constraint_maximum = radians(limits[3])
