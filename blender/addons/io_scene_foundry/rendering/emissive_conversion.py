@@ -4,7 +4,7 @@ from math import isfinite
 import re
 import bpy
 import numpy as np
-from .lighting import h2_color_curve
+from .lighting import emissive_power_scale, h2_color_curve, h3_emissive_density
 
 SOURCE = 'foundry_original_emissive_group'
 SIMPLE = 'foundry_simple_emissive_group'
@@ -156,12 +156,11 @@ def _signature(profile, face=None, *, patch_area=None):
             area = face_area
     if patch_area is not None:
         area = patch_area
+    power *= emissive_power_scale(game)
     if game in {'halo3', 'halo3odst'}:
-        power *= (1. if per_unit else .3 / max(area, 1e-8)) * (1 - blend)
+        power = h3_emissive_density(power, area, per_unit, blend)
     elif game == 'halo2':
-        color, power = h2_color_curve(color), power * 24.
-    else:
-        power *= .1524 if game == 'halo1' else .5
+        color = h2_color_curve(color)
     if not isfinite(power) or power <= 0 or not all(isfinite(c) for c in color) or max(color) <= 0:
         return None
     return (*[round(max(0., float(c)), 6) for c in color], round(float(power), 6))
