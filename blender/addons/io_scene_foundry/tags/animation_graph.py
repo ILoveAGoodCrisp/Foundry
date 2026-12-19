@@ -18,6 +18,7 @@ from .animation_names import (
     REACH_PLUS_GAMES,
     REGIONS,
     animation_name_key,
+    compiled_animation_name_key,
     convert_animation_copy_for_project,
     convert_animation_name_for_project,
     copies_from_paths,
@@ -1306,10 +1307,10 @@ class AnimationGraphTag(BlenderTag, TagDocument):
         """Return matching frame indices in the graph's native sample rate."""
         from .frame_event_list import FrameEventListTag
 
-        key = animation_name_key(animation_name)
+        key = compiled_animation_name_key(animation_name, self.game)
         frames = set()
         for animation in self.block(self._definitions(), 'animations'):
-            if animation_name_key(str(self.value(animation, 'name'))) != key:
+            if compiled_animation_name_key(str(self.value(animation, 'name')), self.game) != key:
                 continue
             holder = animation
             if animation.field('frame events') is None:
@@ -1470,29 +1471,37 @@ class AnimationGraphTag(BlenderTag, TagDocument):
                 f'{self.path}: inline event writing is only for Halo 1 through ODST')
 
         animations = self.block(self._definitions(), 'animations')
-        compiled_names = [str(self.value(element, 'name')) for element in animations]
-        name_indices: dict[str, int] = {}
-        for index, name in enumerate(compiled_names):
-            for candidate in (name, name.replace(':', ' '), name.replace(' ', ':')):
-                key = candidate.casefold()
-                if key in name_indices and name_indices[key] != index:
-                    raise ValueError(
-                        f'{self.path}: ambiguous compiled animation name {candidate!r}')
-                name_indices[key] = index
+        name_indices: dict[str, list[int]] = {}
+        for index, element in enumerate(animations):
+            key = compiled_animation_name_key(str(self.value(element, 'name')), self.game)
+            name_indices.setdefault(key, []).append(index)
 
-        owned: list[tuple[int, object, dict[str, object]]] = []
+        authored: dict[str, list[tuple[str, object]]] = {}
+        for name, animation in blender_animations.items():
+            key = compiled_animation_name_key(name, self.game)
+            authored.setdefault(key, []).append((name, animation))
+
+        owned: dict[int, tuple[str, dict[str, object]]] = {}
         sound_keys: set[tuple[object, ...]] = set()
         effect_keys: set[tuple[object, ...]] = set()
-        for supplied_name, blender_animation in blender_animations.items():
-            index = next((name_indices[candidate.casefold()] for candidate in (
-                supplied_name, supplied_name.replace(':', ' '),
-                supplied_name.replace(' ', ':'),
-            ) if candidate.casefold() in name_indices), None)
-            if index is None:
+        for key, candidates in authored.items():
+            if len(candidates) != 1:
+                utils.print_warning(
+                    f'{self.path}: multiple Blender animations match {key!r}; skipping their events')
+                continue
+            supplied_name, blender_animation = candidates[0]
+            matches = name_indices.get(key, [])
+            if not matches:
                 utils.print_warning(
                     f'{self.path}: skipping events for {supplied_name!r} because '
                     'the animation is missing from the compiled graph')
                 continue
+            if len(matches) != 1:
+                utils.print_warning(
+                    f'{self.path}: ambiguous compiled animation name {supplied_name!r} '
+                    f'({len(matches)} matches); skipping its events')
+                continue
+            index = matches[0]
             record: dict[str, object] = {
                 'slots': {},
                 'frames': [], 'sounds': [], 'effects': [], 'dialogues': [],
@@ -1583,14 +1592,14 @@ class AnimationGraphTag(BlenderTag, TagDocument):
                         effect_keys.add(key)
                     if self.game == 'halo1':
                         sound_keys.add(key)
-            owned.append((index, blender_animation, record))
+            owned[index] = supplied_name, record
 
         if not owned:
             return 0
         sound_indices = self._classic_reference_indices('sound', sound_keys)
         effect_indices = (self._classic_reference_indices('effect', effect_keys)
                           if self.game != 'halo1' else {})
-        for index, _, record in owned:
+        for index, (_, record) in owned.items():
             animation = self.block(self._definitions(), 'animations')[index]
             if self.game == 'halo1':
                 slots = cast(dict[str, int], record['slots'])
@@ -1928,16 +1937,19 @@ class AnimationGraphTag(BlenderTag, TagDocument):
                         forced: str) -> None:
         if self.game == 'halo1':
             return
-        requested = {animation.name.replace(' ', ':'): export_animation_compression(
-                        animation.compression, forced, self.game)
-                     for animation in animations}
+        requested = {
+            compiled_animation_name_key(animation.name, self.game):
+                export_animation_compression(animation.compression, forced, self.game)
+            for animation in animations
+        }
         compression_values = {'Medium': 0, 'Rough': 1, 'Uncompressed': 2}
         if self.game in {'halo2', 'halo3', 'halo3odst'}:
             # Best score, best compression, best fullframe respectively.
             # Fullframe is the export policy for Uncompressed, not a lossless guarantee.
             compression_values = {'Medium': 0, 'Rough': 1, 'Uncompressed': 3}
         for element in self.block(self._definitions(), 'animations'):
-            compression = requested.get(str(self.value(element, 'name')))
+            key = compiled_animation_name_key(str(self.value(element, 'name')), self.game)
+            compression = requested.get(key)
             target = compression_values.get(compression)
             if target is None:
                 continue
@@ -2051,7 +2063,7 @@ class AnimationGraphTag(BlenderTag, TagDocument):
     def set_animation_settings(
             self, animations: Iterable[AnimationSettingsInput]) -> None:
         requested = {
-            animation.name.lower().replace(':', ' '): animation
+            compiled_animation_name_key(animation.name, self.game): animation
             for animation in animations
         }
         definitions = self._definitions()
@@ -2059,7 +2071,7 @@ class AnimationGraphTag(BlenderTag, TagDocument):
         pca_data = None if pca_data_field is None else pca_data_field.as_struct()
         for element in self.block(definitions, 'animations'):
             name = str(self.value(element, 'name'))
-            settings = requested.get(name.lower().replace(':', ' '))
+            settings = requested.get(compiled_animation_name_key(name, self.game))
             if settings is None:
                 continue
             self.required_field(element, 'weight').set(settings.weight)
@@ -2128,11 +2140,9 @@ class AnimationGraphTag(BlenderTag, TagDocument):
             self.tag_has_changes = True
 
     def set_world_animations(self, animation_names: Iterable[str], *, enabled: bool = True) -> None:
-        # Sidecar/export names use colon-separated graph paths, while H1 Tool
-        # writes the same names with spaces into model_animations.
-        targets = {name.replace(' ', ':') for name in animation_names}
+        targets = {compiled_animation_name_key(name, self.game) for name in animation_names}
         for element in self.block(self._definitions(), 'animations'):
-            if str(self.value(element, 'name')).replace(' ', ':') not in targets:
+            if compiled_animation_name_key(str(self.value(element, 'name')), self.game) not in targets:
                 continue
             shared_field = element.field('shared animation data')
             shared = None if shared_field is None else shared_field.as_block()

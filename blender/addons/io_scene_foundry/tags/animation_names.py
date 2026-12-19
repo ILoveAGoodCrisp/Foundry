@@ -257,6 +257,14 @@ def animation_name_key(name: str) -> str:
     return ':'.join((name or '').replace(':', ' ').split()).casefold()
 
 
+def compiled_animation_name_key(name: str | None, game: str) -> str:
+    """Compare authored and compiled names using Tool's spelling rules."""
+    name = name or ''
+    if game != 'halo1':
+        name = name.replace('-', '_')
+    return name.replace(' ', ':').casefold()
+
+
 def animation_rename_token_error(name: str, *, game: str) -> str | None:
     """Check required graph tokens without restricting custom labels."""
     key = animation_name_key(name)

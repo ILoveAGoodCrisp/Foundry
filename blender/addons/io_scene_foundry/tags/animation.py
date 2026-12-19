@@ -27,7 +27,7 @@ from ..tags.animation_graph import (
 from ..tags.animation_names import (
     DIRECTIONS as directions,
     REGIONS as regions,
-    animation_name_key,
+    compiled_animation_name_key,
     animation_rename_map,
     convert_animation_name_for_project,
     normalized_animation_graph_path,
@@ -4644,10 +4644,10 @@ class AnimationTag(AnimationGraphTag):
             transforms[frame] = pose
         return transforms, frame_end
 
-    @staticmethod
-    def _preview_clip(animations, name):
-        name_key = animation_name_key(name)
-        matches = [animation for animation in animations if animation_name_key(animation.name.tag_name) == name_key]
+    def _preview_clip(self, animations, name):
+        name_key = compiled_animation_name_key(name, self.game)
+        matches = [animation for animation in animations
+                   if compiled_animation_name_key(animation.name.tag_name, self.game) == name_key]
         if len(matches) != 1:
             raise ValueError(f'Choose a unique animation from the graph: {name}')
         animation = matches[0]
