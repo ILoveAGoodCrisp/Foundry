@@ -977,7 +977,7 @@ class ExportStatus:
         if counts:
             if self.operation:
                 label, completed, total = counts.groups()
-                self._set_progress(label, int(completed), int(total))
+                self._set_progress(f"{label} ({completed} / {total})", int(completed), int(total))
             else:
                 self._activate()
                 self.finished = False
