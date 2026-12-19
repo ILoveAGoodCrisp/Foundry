@@ -8,6 +8,7 @@ import bpy
 from mathutils import Matrix
 
 from ... import utils
+from ...file_browser import tag_file_filter
 from ...tags.animation import AnimationTag, AnimationType
 from ...tags.animation_graph import AnimationGraphTag
 from ...tags.animation_names import REACH_PLUS_GAMES, animation_name_key
@@ -452,7 +453,7 @@ class NWO_OT_BrowsePreviewAnimationGraph(bpy.types.Operator):
         self._target = context.animation_preview_options
         self._tags_root = utils.get_tags_path()
         self.directory = self._tags_root
-        self.filter_glob = '*.model_animations' if utils.get_game() == 'halo1' else '*.model_animation_graph'
+        self.filter_glob = tag_file_filter('model_animations' if utils.get_game() == 'halo1' else 'model_animation_graph')
         context.window_manager.fileselect_add(self)
         return {'RUNNING_MODAL'}
 

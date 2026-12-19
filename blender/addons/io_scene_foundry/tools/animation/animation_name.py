@@ -9,14 +9,32 @@ from ... import halo1_animation_names as halo1, utils
 from ...tags.animation_graph import AnimationGraphTag
 from ...tags.animation_names import REACH_PLUS_GAMES
 from ...tags.object_blender import ObjectTag
-from .graph_descriptions import MODE_DESCRIPTIONS, STATE_DESCRIPTIONS
+from .graph_descriptions import MODE_DESCRIPTIONS, MODE_UPDATE_NAMES, STATE_DESCRIPTIONS
 from .graph_labels import HALO1_STATES, MODES, MODE_MENU_GROUPS, STATES, STATE_MENU_GROUPS, group_animation_labels
 
-HARD_CODED_SET_OPTIONS = [("sync_actions", "sync_actions", "For ai sync actions"),]
+HALO1_CLASS_OPTIONS = [
+    ("unarmed", "unarmed", "Conventional weapon group name in Halo 1 unit graphs"),
+]
+HALO1_TYPE_OPTIONS = [
+    ("unarmed", "unarmed", "Type requested when no weapon is equipped. An empty type label can also match"),
+]
+WEAPON_CLASS_OPTIONS = [
+    ("dual", "dual", "Dual wielding selects this class and keeps the weapon type"),
+    ("unarmed", "unarmed", "Default or unset class before the graph applies any type-based remapping"),
+]
+GRAB_OBJECT_CLASS = (
+    "grab_object", "grab_object",
+    "Class used to carry a crate. Its grab animation set supplies the weapon type and must match a biped grab object animation set",
+)
+SET_PRESETS = [
+    ("sync_actions", "sync_actions", "Synchronized action set used in original graphs. A fixed runtime request remains unverified"),
+]
 
 BUNKER_SET_OPTIONS = [
     ("center_crouch_closed", "center_crouch_closed", "Closed center crouch bunker set"),
     ("center_crouch_open", "center_crouch_open", "Open center crouch bunker set"),
+    ("center_stand_closed", "center_stand_closed", "Closed center standing bunker set"),
+    ("center_stand_open", "center_stand_open", "Open center standing bunker set"),
     ("left_crouch_closed", "left_crouch_closed", "Closed left crouch bunker set"),
     ("left_crouch_open", "left_crouch_open", "Open left crouch bunker set"),
     ("left_stand_closed", "left_stand_closed", "Closed left standing bunker set"),
@@ -59,7 +77,7 @@ BUNKER_OPEN_OVERLAY_OPTIONS = [
 
 USEFUL_TAG_EXTS = ".biped", ".vehicle", ".giant", ".weapon"
 PICKER_PLACEHOLDER = ("__pick__", "Choose...", "Choose a predefined graph value")
-ANY_OPTION = ("any", "any", "No restrictions on use; exact matches have higher priority")
+ANY_OPTION = ("any", "any", "Wildcard fallback when a more specific graph entry does not match")
 
 ANIMATION_NAME_TYPE_ACTION = (
     "action",
@@ -122,7 +140,14 @@ def _built_in_mode_options(game):
     else:
         modes = sorted(MODES.get(game, ("combat", "crouch")))
         fallback = "Built-in animation graph mode"
-    return [(mode, mode, MODE_DESCRIPTIONS.get(mode, fallback)) for mode in modes]
+    items = []
+    for mode in modes:
+        description = MODE_DESCRIPTIONS.get(mode, fallback)
+        if game != 'halo1' and mode in MODE_UPDATE_NAMES:
+            target = MODE_UPDATE_NAMES[mode]
+            description += f". Tool's update-animations command can rename this mode to {target} if {target} is absent"
+        items.append((mode, mode, description))
+    return items
 
 
 @cache
@@ -343,21 +368,26 @@ def _get_external_graph_info() -> ExternalGraphInfo:
         literal_labels=is_halo1,
     )
     _build_vehicle_mode_groups(info)
+    class_options = HALO1_CLASS_OPTIONS if is_halo1 else []
+    if game in MODES and not is_halo1:
+        class_options = WEAPON_CLASS_OPTIONS
+        if game in {'halo4', 'halo2a'}:
+            class_options = [*class_options, GRAB_OBJECT_CLASS]
     info.weapon_class_items = _build_option_items(
-        [('unarmed', 'unarmed', 'Built-in Halo 1 weapon class')] if is_halo1 else [],
+        class_options,
         info.weapon_classes,
         "Tags using this class" if is_halo1 else "Weapon tags using this class",
         include_any=not is_halo1,
         literal_labels=is_halo1,
     )
     info.weapon_type_items = _build_option_items(
-        [],
+        HALO1_TYPE_OPTIONS if is_halo1 else [],
         info.weapon_types,
         "Tags using this type" if is_halo1 else "Weapon tags using this type",
         include_any=not is_halo1,
         literal_labels=is_halo1,
     )
-    info.set_items = _build_option_items(HARD_CODED_SET_OPTIONS, {}, "")
+    info.set_items = _build_option_items(SET_PRESETS, {}, "")
     info_cache = info
     info_cache_key = cache_key
     return info_cache
