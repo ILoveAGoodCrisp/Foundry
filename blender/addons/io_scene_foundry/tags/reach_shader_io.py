@@ -20,7 +20,15 @@ def canonical(name):
     return {'from_opacity_alpha_and_albedo_alpha':'from_opacity_map_alpha_and_albedo_alpha'}.get(name,name)
 
 def apply_options(shader):
-    """Export visible menu selections, without imported option snapshots."""
+    """Keep unset and hidden upgrade slots until their visible menu is edited."""
+    node = shader.group_node
+    state = json.loads(node.get('foundry_reach_method', '{}'))
+    if state.get('family') != render_method_family(shader) or not node.get('foundry_reach_parameters'):
+        state = {}
+    shader.reach_upgrade = state
+    if state:
+        while shader.block_options.Elements.Count > len(shader.category_parameters):
+            shader.block_options.RemoveElement(shader.block_options.Elements.Count - 1)
     selected = {}
     for index, (category, options) in enumerate(shader.category_parameters.items()):
         names = list(options)
@@ -29,10 +37,17 @@ def apply_options(shader):
         socket = shader.group_node.inputs.get(category)
         value = canonical(socket.default_value) if socket is not None and socket.type == 'MENU' else None
         choice = next((name for name in names if canonical(name) == value), None)
-        if choice is not None:
+        slot = state.get('slots', {}).get(category)
+        if slot is not None and (socket is None or socket.default_value == state['inputs'].get(socket.identifier)):
+            if not 0 <= slot < len(names):
+                slot = -1
+            choice = names[max(0, slot)]
+        else:
+            slot = names.index(choice) if choice is not None else None
+        if slot is not None:
             while shader.block_options.Elements.Count <= index:
                 shader.block_options.AddElement()
-            shader.block_options.Elements[index].SelectField('short').SetStringData(str(names.index(choice)))
+            shader.block_options.Elements[index].SelectField('short').SetStringData(str(slot))
         else:
             # No authoring control: leave an existing destination value alone.
             raw = shader._option_value_from_index(index)
@@ -240,9 +255,12 @@ def to_nodes(shader,material):
     shader.has_rotating_bitmaps='rotating_bitmaps' in selected.get('misc','')
     shader.shader_parameters={}
     for category,option in selected.items():shader.shader_parameters.update(shader.category_parameters[category][option])
+    family = render_method_family(shader)
+    if family == 'shader_decal':
+        from .halo3_odst_io import normalise_parameters
+        shader.shader_parameters = normalise_parameters(shader.shader_parameters, family)
     shader.true_parameters={p.ui_name:p for p in shader.shader_parameters.values()}
     shader.true_parameters.update(shader.shader_parameters)
-    family = render_method_family(shader)
     group_name = 'foundry_reach.' + family
     group = utils.add_node_from_resources('reach_nodes', group_name)
     if group is None:

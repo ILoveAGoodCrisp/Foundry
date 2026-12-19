@@ -96,7 +96,11 @@ def _screen(shader,tree,root,selected):
 
 def setup_sampling(shader,tree,root,selected):
     proxy=_Helpers(shader)
-    if shader.system_path.suffix!='.shader_decal':setup_parallax(proxy,tree,root,selected)
+    if shader.system_path.suffix.casefold() in {'.shader_decal', '.decal_system'}:
+        from .halo3_sampling import setup_decal_tiles
+        setup_decal_tiles(shader,tree,root,selected)
+    else:
+        setup_parallax(proxy,tree,root,selected)
     if shader.system_path.suffix == '.shader_water':
         from .reach_water import setup_water_sampling
         setup_water_sampling(shader, tree, root)
