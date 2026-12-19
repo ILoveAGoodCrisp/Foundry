@@ -2,6 +2,7 @@
 import io
 import os
 from concurrent.futures import Future, TimeoutError
+from contextvars import ContextVar, copy_context
 import queue
 import re
 import subprocess
@@ -11,6 +12,8 @@ import threading
 from .exceptions import ExportCancelled
 from . import scenario_build_logs
 
+
+diagnostics_only = ContextVar("tool_diagnostics_only", default=False)
 
 SHADER_PROMPT = re.compile(rb"choose\s+a\s+type\s+for\s+the\s+shader\s+['\"]([^'\"\r\n]+)['\"]", re.I)
 TOOL_PERCENT_PROGRESS = re.compile(
@@ -31,6 +34,8 @@ TOOL_DIAGNOSTIC_TEXT = re.compile(
     rb"\b(?:warn(?:ing)?|errors?|fail(?:ed|ure)?|fatal|critical|assert(?:ion)?|"
     rb"exception|invalid|missing|unable|cannot|can't|couldn't|corrupt(?:ed)?|"
     rb"degenerate|not found)\b", re.I)
+TOOL_DIAGNOSTIC_MARKUP = re.compile(
+    rb"<(?:alert|ask_user)\b|\x1b\[(?:\d+;)*(?:31|33|91|93)m", re.I)
 TOOL_ANSI_ESCAPE = re.compile(rb"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 TOOL_FATAL_OUTPUT = re.compile(
     rb"^[ \t]*(?:EXCEPTION(?:[ \t]+halt\b|_[A-Z_]+\b|[ \t]+\(that's all I know!\))|"
@@ -150,6 +155,7 @@ def check_tool_process(launch, command, cwd, stdout=None, stderr=None,
 
 
 def monitor_tool_process(process, command, stdout=None, stderr=None, *, build_log=None):
+    quiet = diagnostics_only.get()
     if build_log is None:
         build_log = scenario_build_logs.current()
     if build_log is not None:
@@ -175,6 +181,7 @@ def monitor_tool_process(process, command, stdout=None, stderr=None, *, build_lo
     normalizers = [ToolOutputNormalizer(), ToolOutputNormalizer()]
     pending = [b'', b'']
     fatal_error = None
+    reported = False
 
     def write(source, data):
         sink = sinks[source]
@@ -191,7 +198,7 @@ def monitor_tool_process(process, command, stdout=None, stderr=None, *, build_lo
         sink.flush()
 
     def forward(source, data):
-        nonlocal fatal_error
+        nonlocal fatal_error, reported
         # A progress update on the other pipe must not replace a diagnostic
         # that has only partially arrived. Forward complete records together.
         pending[source] += data
@@ -200,9 +207,12 @@ def monitor_tool_process(process, command, stdout=None, stderr=None, *, build_lo
         if build_log is not None and records:
             build_log.write(b''.join(records))
         for record in records:
-            write(source, record)
             if fatal_error is None:
                 fatal_error = tool_fatal_error(record)
+            if (not quiet or fatal_error is not None or TOOL_DIAGNOSTIC_MARKUP.search(record)
+                    or TOOL_DIAGNOSTIC_TEXT.search(ToolOutputNormalizer.visible_text(record))):
+                write(source, record)
+                reported = True
 
     try:
         while len(closed) < 2:
@@ -221,6 +231,12 @@ def monitor_tool_process(process, command, stdout=None, stderr=None, *, build_lo
         if fatal_error is not None:
             raise fatal_error
         if returncode:
+            # Some compilers fail with an unlabelled message. Keep the bounded
+            # output tail when no diagnostic explained a non-zero exit.
+            if quiet and not reported:
+                for source, tail in enumerate(tails):
+                    if tail.strip():
+                        write(source, tail.rstrip() + b'\n')
             raise subprocess.CalledProcessError(returncode, command)
         return 0
     finally:
@@ -266,7 +282,8 @@ class MonitoredToolProcess:
             else:
                 self._result.set_result(result)
 
-        threading.Thread(target=run, daemon=True).start()
+        # Background template compilers share the caller's output settings.
+        threading.Thread(target=copy_context().run, args=(run,), daemon=True).start()
 
     def __getattr__(self, name):
         return getattr(self._process, name)
