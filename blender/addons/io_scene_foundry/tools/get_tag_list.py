@@ -3,6 +3,7 @@
 from pathlib import Path
 import bpy
 from .. import utils
+from ..file_browser import tag_file_filter
 import os
 from ..utils import get_prefs, get_project, get_project_path, get_scene_props, get_tags_path, is_corinth, open_in_explorer, os_sep_partition, redraw_area, relative_path
 
@@ -237,7 +238,7 @@ def extensions_from_type(list_type):
         case "marker_game_instance_tag_name":
             if project is not None and project.game in {'halo2', 'halo3', 'halo3odst'}:
                 from ..legacy.references import ass_game_object_extensions
-                return ass_game_object_extensions(project.game)
+                return (*ass_game_object_extensions(project.game), '.prefab')
             return (".crate", ".scenery", ".effect_scenery", ".device_control", ".device_machine", ".device_terminal",
                         ".device_dispenser", ".biped", ".creature", ".giant", ".vehicle", ".weapon", ".equipment",
                         ".prefab", ".light", ".cheap_light", ".leaf")
@@ -502,14 +503,14 @@ def get_glob_from_prop(prop):
             return '*.sky;*.scenery'
         case 'marker_game_instance_tag_name':
             if project is not None and project.game in {'halo2', 'halo3', 'halo3odst'}:
-                return ';'.join('*' + extension for extension in extensions_from_type(prop))
+                return tag_file_filter(*extensions_from_type(prop))
             return "*.biped;*.crate;*.creature;*.device_*;*.effect_sc*;*.equipment;*.giant;*.scenery;*.vehicle;*.weapon;*.prefab;*.cheap_light;*.light"
         case 'marker_decal_tag_name':
             return '*.decal' if project and project.game in {'halo1', 'halo2'} else '*.decal_system'
         case 'marker_decorator_tag_name':
-            return '*.detail_object_collection' if halo1 else '*.decorator_set'
+            return tag_file_filter('detail_object_collection' if halo1 else 'decorator_set')
         case 'scenario_object_tag_name':
-            return ';'.join('*' + extension for extension in extensions_from_type(prop))
+            return tag_file_filter(*extensions_from_type(prop))
         case 'attachment_type':
             return "*.biped;*.crate;*.creature;*.device_*;*.effect_sc*;*.equipment;*.giant;*.scenery;*.vehicle;*.weapon;*.prefab;*.cheap_light;*.light;dec*_set"
         case 'fog_appearance_tag':
@@ -533,19 +534,17 @@ def get_glob_from_prop(prop):
         case 'template_render_model':
             return "*.model;*.gbxmodel" if halo1 else "*.render_model"
         case 'template_collision_model':
-            return "*.model_collision_geometry" if halo1 else "*.collision_mo*"
-        case 'template_model_animation_graph':
-            return "*.model_animations" if halo1 else "*.model_*_graph"
-        case 'parent_animation_graph':
-            return "*.model_animations" if halo1 else "*.model_*_graph"
+            return tag_file_filter('model_collision_geometry' if halo1 else 'collision_model')
+        case 'template_model_animation_graph' | 'parent_animation_graph':
+            return tag_file_filter('model_animations' if halo1 else 'model_animation_graph')
         case 'template_physics_model':
             return "*.physics" if halo1 else "*.physics_model"
         case 'template_particle_model':
-            return '*.particle_model'
+            return tag_file_filter('particle_model')
         case 'template_decorator_set':
             return '*.decorator_set'
         case 'template_character' | 'template_actor' | 'template_actor_variant' | 'template_style':
-            return '*.' + prop.removeprefix('template_')
+            return tag_file_filter(prop.removeprefix('template_'))
         case 'template_polyart_asset':
             return '*.polyart_asset'
         case 'render_model_path':
@@ -591,7 +590,7 @@ def get_glob_from_prop(prop):
         case 'animation_cmd_path':
             return "*.model_*_graph"
         case 'sound_tag' | 'female_sound_tag':
-            return ';'.join('*' + extension for extension in extensions_from_type(prop))
+            return tag_file_filter(*extensions_from_type(prop))
         case 'effect':
             return "*.effect"
         case 'script_damage_tag':
@@ -607,7 +606,7 @@ def get_glob_from_prop(prop):
         case 'cubemap':
             return "*.bitmap"
         case 'cinematic_transition_settings':
-            return "*.cinematic_transition"
+            return tag_file_filter('cinematic_transition')
         case 'event_sound_tag':
             return "*.sound"
         case 'event_effect_tag':
