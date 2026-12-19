@@ -5,7 +5,7 @@ import bpy
 
 from .blender import BlenderTag
 from .backend import TagDocument
-from .animation_names import animation_name_key
+from .animation_names import compiled_animation_name_key
 from .. import utils
 from ..animation_events import canonical_frame_event
 
@@ -413,12 +413,62 @@ class FrameEventListTag(BlenderTag, TagDocument):
         # Child blends only own a subset of the graph. Keep other animations and
         # their reference indices intact when updating this blend's events.
         if blender_animations is None:
-            blender_animations = {a.name.replace(":", " "): a for a in self.scene_nwo.animations if a.export_this}
+            blender_animations = {a.name: a for a in self.scene_nwo.animations if a.export_this}
+        authored = {}
+        for name, animation in blender_animations.items():
+            key = compiled_animation_name_key(name, self.game)
+            authored.setdefault(key, []).append((name, animation))
+
+        compiled = {}
+        for animation in animations:
+            name = animation.name.tag_name
+            key = compiled_animation_name_key(name, self.game)
+            if key in authored:
+                compiled.setdefault(key, []).append(animation)
+
+        owned = {}
+        for key, candidates in authored.items():
+            if len(candidates) != 1:
+                utils.print_warning(
+                    f'{self.path}: multiple Blender animations match {key!r}; skipping their events')
+                continue
+            name, blender_animation = candidates[0]
+            matches = compiled.get(key, [])
+            if not matches:
+                utils.print_warning(
+                    f'{self.path}: skipping events for {name!r} because '
+                    'the animation is missing from the compiled graph')
+                continue
+            if len(matches) != 1:
+                utils.print_warning(
+                    f'{self.path}: ambiguous compiled animation name {name!r} '
+                    f'({len(matches)} matches); skipping its events')
+                continue
+            owned[key] = matches[0], blender_animation
+
+        # Append new event rows in the compiled animation order.
+        owned = {key: owned[key] for key in compiled if key in owned}
+        rows = self._root_block('frame events')
+        existing = {}
+        for index, row in enumerate(rows):
+            key = compiled_animation_name_key(self.value(row, 'animation name'), self.game)
+            if key in owned:
+                existing.setdefault(key, []).append(index)
+        # Preserve ambiguous rows and check script events before gathering references.
+        for key, indices in existing.items():
+            if len(indices) != 1:
+                utils.print_warning(
+                    f'{self.path}: duplicate animation rows match {key!r}; skipping their events')
+                del owned[key]
+                continue
+            self._check_scripts(rows[indices[0]])
+        if not owned:
+            return
         
         unique_sounds_set = set()
         unique_effects_set = set()
 
-        for b_animation in blender_animations.values():
+        for _, b_animation in owned.values():
             if getattr(b_animation, "external", False):
                 
                 to_remove = []
@@ -478,32 +528,11 @@ class FrameEventListTag(BlenderTag, TagDocument):
             unique_effects[u] = effect
             
 
-        owned = []
-        for animation in animations:
-            blender_animation = blender_animations.get(animation.name.data_name)
-            if blender_animation is None:
-                blender_animation = blender_animations.get(animation.name.tag_name)
-            if blender_animation is not None:
-                owned.append((animation, blender_animation))
-        owned_names = {animation.name.tag_name for animation, _ in owned}
-        rows = self._root_block('frame events')
-        existing = {}
-        # Refuse unrepresented script events before changing any tag data.
-        for index, row in enumerate(rows):
-            name = self.value(row, 'animation name')
-            if name not in owned_names:
-                continue
-            if name in existing:
-                raise ValueError(f'{self.path}: duplicate animation row {name!r}')
-            self._check_scripts(row)
-            existing[name] = index
         self._write_references('sound', unique_sounds)
         self._write_references('effect', unique_effects)
-        for animation, blender_animation in owned:
-            index = existing.get(animation.name.tag_name)
-            if index is None:
-                index = rows.add()
-                existing[animation.name.tag_name] = index
+        for key, (animation, blender_animation) in owned.items():
+            indices = existing.get(key)
+            index = indices[0] if indices else rows.add()
             row = rows[index]
             self.required_field(row, 'animation name').set(animation.name.tag_name)
             self.required_field(row, 'animation frame count').set(animation.frame_count)
@@ -554,10 +583,10 @@ class FrameEventListTag(BlenderTag, TagDocument):
             raise NotImplementedError(f'{self.path}: script events for {name!r} have no Blender mapping')
 
     def frame_event_offsets(self, animation_name: str, event_type: str) -> list[int]:
-        key = animation_name_key(animation_name)
+        key = compiled_animation_name_key(animation_name, self.game)
         return [int(self.value(event, 'frame')) + int(self.value(event, 'frame offset'))
                 for row in self._root_block('frame events')
-                if animation_name_key(str(self.value(row, 'animation name'))) == key
+                if compiled_animation_name_key(str(self.value(row, 'animation name')), self.game) == key
                 for event in self.block(row, 'animation events')
                 if canonical_frame_event(self._enum(event, 'type')) == event_type]
 
