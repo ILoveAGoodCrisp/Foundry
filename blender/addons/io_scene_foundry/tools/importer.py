@@ -1,6 +1,6 @@
 from ..animation_events import set_animation_enum
 from ..bitmap_color_space import DATA, set_bitmap_color_space
-from ..file_browser import tag_file_filter
+from ..file_browser import MAX_FILTER_LENGTH, tag_file_filter
 
 
 from collections import defaultdict
@@ -325,6 +325,12 @@ IMPORT_SHADER_EXTENSIONS = utils.shader_exts + (
     '.shader_transparent_chicago_extended', '.shader_transparent_generic',
     '.shader_transparent_glass', '.shader_transparent_meter',
     '.shader_transparent_plasma', '.shader_transparent_water',
+)
+# Group related shader classes to fit Blender's combined filter length limit.
+IMPORT_SHADER_FILTER = (
+    '*.material;*.shader;*.shader_black;*.shader_cor*;*.shader_cus*;*.shader_d*;'
+    '*.shader_env*;*.shader_f*;*.shader_g*;*.shader_h*;*.shader_m*;*.shader_s*;'
+    '*.shader_terr*;*.shader_tr*;*.shader_water'
 )
 legacy_animation_formats = '.jmm', '.jma', '.jmt', '.jmz', '.jmv', '.jmw', '.jmo', '.jmr', '.jmrx'
 legacy_poop_prefixes = '%', '+', '-', '?', '!', '>', '*', '&', '^', '<', '|',
@@ -3658,7 +3664,7 @@ class NWO_Import(bpy.types.Operator):
                 self.filter_glob += ';sidecar.xml'
             if scopes.intersection({'jms', 'jma'}):
                 self.legacy_okay = True
-            if len(self.filter_glob) > 255:
+            if len(self.filter_glob) > MAX_FILTER_LENGTH:
                 self.filter_glob = '*'
             
         context.window_manager.fileselect_add(self)
@@ -8727,7 +8733,7 @@ class NWO_OT_ImportShader(bpy.types.Operator):
     filepath: bpy.props.StringProperty(subtype='FILE_PATH', options={'SKIP_SAVE'})
     filename: bpy.props.StringProperty(options={'SKIP_SAVE'}, subtype='FILE_NAME')
     filter_glob: bpy.props.StringProperty(
-        default='*.material;*.shader;*.shader_*',
+        default=IMPORT_SHADER_FILTER,
         options={"HIDDEN"},
     )
 
