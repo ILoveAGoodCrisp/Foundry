@@ -154,6 +154,26 @@ def angular(g, model, normal, view, light, roughness, power, color):
     nv = g.vector('DOT_PRODUCT', normal, view)
     half = g.vector('NORMALIZE', g.vector('ADD', light, view))
     nh = g.saturate(g.vector('DOT_PRODUCT', normal, half))
+    if model == 'PBR_H2AMP':
+        # specular_models.fxh, calc_specular_blinnphong_inner_loop. The
+        # parameter named "rough" in the materials is the log of the exponent.
+        gloss = power
+        exponent = g.math('POWER', 2048., gloss)
+        alpha = g.math('ADD', g.math('MULTIPLY', gloss, .5), .0001)
+
+        def visibility(cosine):
+            cosine = g.saturate(cosine)
+            return g.math('DIVIDE', cosine, g.mix(cosine, alpha, 1.))
+
+        visible = g.math('MULTIPLY', visibility(nl), visibility(nv))
+        lh = g.saturate(g.vector('DOT_PRODUCT', light, half))
+        weight = g.math('POWER', g.math('SUBTRACT', 1., lh), 5.)
+        delta = g.vector('SUBTRACT', g.vector('MAXIMUM', color, gloss), color)
+        fresnel = g.vector('ADD', color, g.scale(delta, weight))
+        # Unlike calc_specular_blinn, this loop uses light intensity directly.
+        scale = g.math('MULTIPLY', g.math('ADD', exponent, 2.), pi / 8.)
+        lobe = g.math('MULTIPLY', g.math('POWER', nh, exponent), visible)
+        return g.scale(fresnel, g.math('MULTIPLY', scale, lobe))
     if model.startswith('COOK'):
         # Halo's Beckmann D and geometric attenuation; roughness is RMS slope,
         # not Blender's perceptual roughness. Source adds epsilon to D's divisor.
@@ -252,6 +272,29 @@ def unreroute(value):
     return value
 
 
+def h2amp_pbr(tree, game):
+    shader = tree.get('foundry_material_shader', '').rsplit('/', 1)[-1]
+    return game == 'halo2a' and (shader == 'srf_pbr' or shader.startswith('srf_pbr_'))
+
+
+def pbr_tint(g, tint):
+    """Keep a shared post-lighting mask (cavity, clearcoat) outside Fresnel."""
+    color = unreroute(tint)
+    if not isinstance(color, bpy.types.NodeSocket) or color.node.type != 'COMBXYZ':
+        return tint, 1.
+    channels = [unreroute(source(s)) for s in color.node.inputs]
+    if not all(isinstance(c, bpy.types.NodeSocket) and c.node.type == 'MATH'
+               and c.node.operation == 'MULTIPLY' for c in channels):
+        return tint, 1.
+    masks = [unreroute(source(c.node.inputs[1])) for c in channels]
+    if masks[0] != masks[1] or masks[0] != masks[2]:
+        return tint, 1.
+    result = g.node('ShaderNodeCombineXYZ', 'Specular tint before occlusion')
+    for channel, socket in zip(channels, result.inputs):
+        g.link(source(channel.node.inputs[0]), socket)
+    return result.outputs[0], masks[0]
+
+
 def model_parameters(tree, node, game):
     """Recognise the analytical lobes; leave captured environment branches alone."""
     g = Graph(tree)
@@ -260,6 +303,22 @@ def model_parameters(tree, node, game):
         return None, None, None
     if game in {'halo4', 'halo2a'}:
         rough = unreroute(source(node.inputs['Roughness']))
+        if h2amp_pbr(tree, game) and isinstance(rough, bpy.types.NodeSocket):
+            if tree.get('foundry_source_compiled'):
+                gloss = rough
+            elif (rough.node.type == 'MATH' and rough.node.operation == 'SUBTRACT'
+                  and source(rough.node.inputs[0]) == 1.):
+                gloss = source(rough.node.inputs[1])
+            else:
+                return None, None, None
+            gloss = g.saturate(gloss)
+            # Match the peak width with a native GGX lobe for Cycles. Blender
+            # squares perceptual roughness to obtain the microfacet slope.
+            exponent = g.math('POWER', 2048., gloss, 'H2AMP Blinn-Phong exponent')
+            slope2 = g.math('DIVIDE', 2., g.math('ADD', exponent, 2.))
+            native = g.math('POWER', slope2, .25, 'Cycles GGX roughness')
+            g.link(native, node.inputs['Roughness'])
+            return 'PBR_H2AMP', gloss, native
         if isinstance(rough, bpy.types.NodeSocket) and rough.node.type == 'GROUP' and rough.node.node_tree and rough.node.node_tree.name.startswith('calc_specular_blinn'):
             conversion = rough.node
             gloss = source(conversion.inputs['gloss_map_value'])
@@ -289,8 +348,8 @@ def model_parameters(tree, node, game):
     return None, None, None
 
 
-def replace_lobe(tree, node, game):
-    model, power, roughness = model_parameters(tree, node, game)
+def replace_lobe(tree, node, game, parameters=None):
+    model, power, roughness = parameters or model_parameters(tree, node, game)
     if model is None:
         return None
     g = Graph(tree)
@@ -309,6 +368,10 @@ def replace_lobe(tree, node, game):
         # Use the source RMS slope, not the native closure's perceptual input.
         g.link(roughness, replacement.inputs['Roughness'])
     color = unreroute(source(node.inputs['Color']))
+    if model == 'PBR_H2AMP':
+        tint, multiplier = pbr_tint(g, color)
+        g.link(tint, replacement.inputs['Color'])
+        g.link(multiplier, replacement.inputs['Multiplier'])
     if isinstance(color, bpy.types.NodeSocket) and 'specular preview response' in color.node.label.lower():
         # Legacy preview calibration is not part of the game equation.
         g.link(source(color.node.inputs[6]), replacement.inputs['Color'])
@@ -392,38 +455,51 @@ per light. Nonlinear indirect-light interactions remain an approximation.
     return g.add(g.accumulate(direct, 'Diffuse'), g.emission(base))
 
 
-def convert_tree(tree, game):
-    """Add EEVEE branches while keeping native closures on parallel outputs."""
-    if tree.get('foundry_material_lighting') or tree.get('foundry_material_lighting_helper'):
+def convert_tree(tree, game, *, extra_lobes=None):
+    """Add EEVEE branches while keeping native closures on parallel outputs.
+
+    An incremental library migration can provide specific native nodes and
+    their model parameters without converting previously separated branches.
+    """
+    # Some PBR templates already have an EEVEE-only subsurface or ice branch.
+    # Upgrade just the shared glossy lobe and preserve their native output.
+    upgrade = bool(extra_lobes) or (h2amp_pbr(tree, game) and tree.get('foundry_material_lighting')
+                                    and not tree.get('foundry_pbr_lighting'))
+    if (tree.get('foundry_material_lighting') and not upgrade) or tree.get('foundry_material_lighting_helper'):
         return 0
     nodes = tuple(tree.nodes)
     original_pointers = {n.as_pointer() for n in nodes}
     # Do not build unreachable lobes or replace BSDFs intentionally sampled
     # through Shader to RGB; the latter cannot consume Light Accumulation.
-    pending = [link.from_node for node in nodes if node.type == 'GROUP_OUTPUT'
-               for input in node.inputs if input.type == 'SHADER' for link in input.links]
+    # Socket.links scans the entire tree. A single snapshot also keeps native
+    # connections intact as new EEVEE branches are attached during traversal.
+    incoming = {link.to_socket.as_pointer(): link.from_socket for link in tree.links}
+    pending = [incoming[s.as_pointer()].node for node in nodes if node.type == 'GROUP_OUTPUT'
+               for s in node.inputs if s.type == 'SHADER' and s.as_pointer() in incoming]
     reachable = set()
     while pending:
         node = pending.pop()
         if node in reachable:
             continue
         reachable.add(node)
-        pending.extend(link.from_node for input in node.inputs if input.type in {'SHADER', 'BUNDLE'}
-                       for link in input.links)
+        pending.extend(incoming[s.as_pointer()].node for s in node.inputs
+                       if s.type in {'SHADER', 'BUNDLE'} and s.as_pointer() in incoming)
     replacements = {}
     for node in nodes:
         if node not in reachable:
             continue
-        if node.type in {'BSDF_DIFFUSE', 'BSDF_TRANSLUCENT', 'BSDF_GLOSSY', 'BSDF_ANISOTROPIC'}:
+        if extra_lobes:
+            if node not in extra_lobes:
+                continue
+            replacement = replace_lobe(tree, node, game, extra_lobes[node])
+        elif node.type in {'BSDF_DIFFUSE', 'BSDF_TRANSLUCENT', 'BSDF_GLOSSY', 'BSDF_ANISOTROPIC'}:
             replacement = replace_lobe(tree, node, game)
-        elif node.type == 'EMISSION' and tree.get('foundry_source_compiled'):
+        elif not upgrade and node.type == 'EMISSION' and tree.get('foundry_source_compiled'):
             replacement = source_lighting(tree, node)
         else:
             continue
         if replacement is not None:
             replacements[node.outputs[0].as_pointer()] = (replacement, node.outputs[0])
-    # Snapshot source links: traversal may reroute native shader inputs.
-    incoming = {s.as_pointer(): s.links[0].from_socket for n in nodes for s in n.inputs if s.is_linked}
     cache = dict(replacements)
 
     def branches(value):
@@ -465,7 +541,7 @@ def convert_tree(tree, game):
     for output in outputs:
         for target in tuple(output.inputs):
             original = incoming.get(target.as_pointer())
-            if target.type != 'SHADER' or original is None:
+            if target.type != 'SHADER' or original is None or target.name.startswith(NATIVE_PREFIX):
                 continue
             eevee, native = branches(original)
             if eevee == native:
@@ -473,7 +549,8 @@ def convert_tree(tree, game):
             name = NATIVE_PREFIX + target.name
             if name not in output.inputs:
                 socket(tree, name, 'NodeSocketShader', 'OUTPUT')
-            tree.links.new(native, output.inputs[name])
+            if not upgrade or not output.inputs[name].is_linked:
+                tree.links.new(native, output.inputs[name])
             tree.links.new(eevee, target)
             changed = True
     if changed:
@@ -481,6 +558,8 @@ def convert_tree(tree, game):
             if node.get('foundry_retired_lighting_menu'):
                 tree.nodes.remove(node)
         tree['foundry_material_lighting'] = VERSION
+        if h2amp_pbr(tree, game):
+            tree['foundry_pbr_lighting'] = VERSION
         tree['foundry_material_lighting_note'] = (
             'EEVEE: source analytical lobes evaluated per scene light. Existing diffuse, broad/probe '
             'approximations and cubemap branches are retained. Cycles outputs retain native closures. '
