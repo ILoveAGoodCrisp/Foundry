@@ -18,6 +18,7 @@ from ..bitmap_color_space import DATA, bitmap_as_data, bitmap_color_space_id, se
 from .backend import TagDocument, TagReference
 from .blender import BlenderTag
 from .field_view import NativeTagStruct
+from .shader_materials import read_shader_materials, write_shader_materials
 import os
 from .bitmap import BitmapTag, bitmap_to_image, matching_sequence_bitmap
 from .scene_time import scene_time_node
@@ -49,6 +50,29 @@ def _linked_render_function(socket):
         seen.add(node)
         socket = node.inputs[0]
     return None
+
+
+def _converted_rotation(texture):
+    """H3 and Reach store a rotating bitmap's angle in scale X and pivot in translation XY."""
+    from .bitmap_sequence_preview import authored_vector
+
+    vector = authored_vector(texture)
+    if not vector.is_linked:
+        return None
+    node = vector.links[0].from_node
+    if (node.type == 'GROUP' and node.node_tree and node.node_tree.get('foundry_address_modes')
+            and node.inputs['Vector'].is_linked):
+        node = node.inputs['Vector'].links[0].from_node
+    if (node.type != 'GROUP' or not node.node_tree or not node.node_tree.name.startswith('Texture Rotate')
+            or tuple(port.name for port in node.inputs) != ('Center X', 'Center Y', 'Angle', 'Vector')):
+        return None
+    values = {}
+    for parameter in RotateNodeInputs:
+        port = node.inputs[parameter.value]
+        value = _linked_render_function(port) if port.is_linked else port.default_value
+        if value is not None:
+            values[AnimatedParameterType[parameter.name]] = value
+    return values
 
 
 def _converted_uv_transform(texture):
@@ -89,9 +113,6 @@ def _write_sampler_address(element, texture):
 
 class _EmptyReference:
     Path = None
-
-SK_TEST_CUBEMAP = r"objects\weapons\h2a_assault_rifle\bitmaps\test_textures\sk_test_cubemap.bitmap"
-DEFAULT_CUBEMAP = r"shaders\default_bitmaps\bitmaps\default_cube.bitmap"
 
 # supports_time_period = {"shader": ("self_illum_color", "self_illum_intensity"),
 #                         "shader_terrain": tuple(),
@@ -326,7 +347,7 @@ class ShaderTag(BlenderTag, TagDocument):
     h3_group_families = frozenset({
         'shader', 'shader_custom', 'shader_decal', 'shader_halogram',
         'shader_terrain', 'shader_cortana', 'shader_foliage', 'shader_skin',
-        'shader_water', 'shader_black',
+        'shader_water', 'shader_black', 'shader_screen',
     })
     group_option_start_input = 8
     palette_vector_node_name = "palettized_plasma - palette_vector"
@@ -518,12 +539,6 @@ class ShaderTag(BlenderTag, TagDocument):
     def write_tag(self, blender_material, linked_to_blender, material_shader=''):
         self.blender_material = blender_material
         self.material_shader = material_shader
-        physics = blender_material.get('foundry_source_physics_material')
-        if (physics and self.tag_is_new and blender_material.get('foundry_material_target_game') == self.game
-                and self.game in {'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'}):
-            field = self._native_root.SelectField('StringId:physics material name' if self.corinth else 'StringId:material name')
-            if field is not None:
-                field.SetStringData(physics)
         if (self.game in {'halo3', 'halo3odst', 'reach'} and self.tag_is_new
                 and blender_material.get('foundry_material_source_game') in {'halo3', 'halo3odst'}
                 and blender_material.get('foundry_h3_render_settings')):
@@ -563,6 +578,7 @@ class ShaderTag(BlenderTag, TagDocument):
                 names.update(name.strip() for name in nwo.texture_camera_parameter.split(',') if name.strip())
             if linked_to_blender or nwo.use_texture_camera:
                 write_texture_camera_source(self, ', '.join(sorted(names)), bool(names))
+        write_shader_materials(self, blender_material)
             
         return self.tag_path.RelativePathWithExtension
         
@@ -898,9 +914,9 @@ class ShaderTag(BlenderTag, TagDocument):
 
             self.shader_parameters.update(option_parameters)
 
-        if self.game == 'halo3odst':
+        if self.game in {'halo3', 'halo3odst', 'reach'} and self.system_path.suffix.casefold() == '.shader_decal':
             from .halo3_odst_io import normalise_parameters
-            self.shader_parameters = normalise_parameters(self.shader_parameters, self.system_path.suffix.lstrip('.').casefold())
+            self.shader_parameters = normalise_parameters(self.shader_parameters, 'shader_decal')
         self.true_parameters = {option.ui_name: option for option in self.shader_parameters.values()}
 
         alias_map: dict[str, tuple[str, OptionParameter]] = {}
@@ -912,6 +928,14 @@ class ShaderTag(BlenderTag, TagDocument):
                 key = utils.remove_chars(alias.lower(), cull_chars)
                 if key and key not in alias_map:
                     alias_map[key] = (parameter_name, parameter)
+        if self.game == 'halo3' and self.blender_material.get('foundry_material_source_game') in {'halo2', 'halo3odst', 'reach'}:
+            # The H3 group exposes "Primary Color" without ODST and Reach's separate
+            # primary_change_color control. Keep literal overrides editable.
+            # Linked object attributes still produce no constant override.
+            for ordinal in ('primary', 'secondary', 'tertiary', 'quaternary'):
+                name = ordinal + '_change_color'
+                if name in self.shader_parameters:
+                    alias_map.setdefault(ordinal + 'color', (name, self.shader_parameters[name]))
         if self.game == 'reach' and self.group_node.node_tree.get('reach_parameter_sockets'):
             import json
             for name,ports in json.loads(self.group_node.node_tree['reach_parameter_sockets']).items():
@@ -930,6 +954,11 @@ class ShaderTag(BlenderTag, TagDocument):
             scrolling_node = scrolling_vector_node(self)
             if scrolling_node is not None:
                 parameter_nodes.append((scrolling_node, list(scrolling_node.inputs)))
+            if self.group_node.get('foundry_h3_warp') == 'from_texture':
+                from .halo3_shader_io import warp_node
+                warp = warp_node(self.group_node)
+                if warp is not None:
+                    parameter_nodes.append((warp, list(warp.inputs)))
 
         converted_lighting = (
             self.game == 'reach' and self.system_path.suffix.lower() == '.shader'
@@ -942,6 +971,10 @@ class ShaderTag(BlenderTag, TagDocument):
             from . import reach_shader_io
             lighting_defaults = json.loads(self.group_node.get('foundry_reach_lighting_defaults', '{}'))
 
+        edited_parameters = None
+        if self.game == 'reach' and getattr(self, 'reach_upgrade', None):
+            from .reach_conversion import prepare_export
+            edited_parameters, written = prepare_export(self, self.reach_upgrade)
         parameter_nodes.append((self.group_node, self._group_parameter_inputs(selected_options)))
 
         seen_parameters = set()
@@ -958,6 +991,8 @@ class ShaderTag(BlenderTag, TagDocument):
                     continue
 
                 parameter_name, parameter = match
+                if edited_parameters is not None and parameter_name not in edited_parameters:
+                    continue
                 if parameter_name in seen_parameters:
                     continue
 
@@ -1001,6 +1036,8 @@ class ShaderTag(BlenderTag, TagDocument):
 
         if converted_lighting:
             reach_shader_io.finish_converted_lighting(self)
+        if edited_parameters is not None:
+            self.group_node['foundry_reach_written'] = written
         return True
     
     def _get_basic_mapping(self, blender_material, *, strict=True):
@@ -1564,6 +1601,10 @@ class ShaderTag(BlenderTag, TagDocument):
                 if isinstance(source, bpy.types.Node):
                     if (self.game in {'halo3', 'halo3odst', 'reach'} and source.type == 'TEX_IMAGE'
                             and self.blender_material.get('foundry_material_target_game') == self.game):
+                        rotation = _converted_rotation(source)
+                        if rotation is not None:
+                            mapping.update(rotation)
+                            return mapping
                         matrix = _converted_uv_transform(source)
                         if matrix is not None:
                             mapping[AnimatedParameterType.SCALE_X] = float(matrix[0, 0])
@@ -1578,6 +1619,13 @@ class ShaderTag(BlenderTag, TagDocument):
                     # preview group can pick up a sibling detail or height map's scale.
                     from .bitmap_sequence_preview import authored_vector
                     vector = authored_vector(source) if source.inputs.get('Vector') else None
+                    if (source.type == 'TEX_ENVIRONMENT' and self.game in {'halo3', 'halo3odst', 'reach'}
+                            and self.blender_material.get('foundry_material_source_game') == 'halo2'
+                            and vector and vector.is_linked and vector.links[0].from_node.type == 'TEX_COORD'
+                            and vector.links[0].from_socket.name == 'Reflection'):
+                        # The converted cube uses the reflection vector directly.
+                        # A graph-wide search can pick a sibling mask's UV scale.
+                        return mapping
                     if vector and vector.is_linked and vector.links[0].from_node.get('h3_parallax_vector'):
                         return mapping
                     scale_node, is_texture_tiling = utils.find_mapping_node(source, self.group_node)
@@ -1756,8 +1804,7 @@ class ShaderTag(BlenderTag, TagDocument):
         self.sequence_drivers = {}
         self.has_rotating_bitmaps = False
         self.generated_uvs = generated_uvs
-        if self.game in {'halo3', 'halo3odst', 'reach', 'halo4', 'halo2a'}:
-            blender_material['foundry_source_physics_material'] = self.get_global_material()
+        read_shader_materials(self, blender_material)
         self.decal_bitmap_index = (blender_material.get('halo1_decal_bitmap_index', 0)
                                    if decal_bitmap_index is None else decal_bitmap_index)
         if self.game == 'halo1':
@@ -1832,25 +1879,17 @@ class ShaderTag(BlenderTag, TagDocument):
         """Apply tag emission after building the classic shader's surface nodes."""
         if not utils.get_prefs().import_classic_shader_emission:
             return
-        from .halo1_emissive import HALO1_EMISSIVE_SHADER_EXTENSIONS, read_material_emissive
+        from .halo1_emissive import HALO1_EMISSIVE_SHADER_EXTENSIONS, apply_material_emissive, read_material_emissive
 
         extensions = HALO1_EMISSIVE_SHADER_EXTENSIONS if self.game == 'halo1' else {'.shader'}
         if self.system_path.suffix.casefold() not in extensions:
             return
         power, color, half_life = read_material_emissive(self.system_path, self.tags_dir, self.game, include_half_life=True)
-        prop = next((p for p in blender_material.nwo.material_props if p.type == 'emissive'), None)
-        if prop is None:
-            if power <= 0:
-                return
-            prop = blender_material.nwo.material_props.add()
-            prop.type = 'emissive'
-        prop.material_lighting_emissive_power = power
-        prop.material_lighting_emissive_color = color
-        if self.game == 'halo2':
+        if half_life:
             from .. import import_transform
-            prop.material_lighting_emissive_half_life = import_transform.distance(half_life)
-        prop.material_lighting_attenuation_falloff = 0.0
-        prop.material_lighting_attenuation_cutoff = 0.0
+            half_life = import_transform.distance(half_life)
+        if apply_material_emissive(blender_material, power, color, half_life) is None:
+            return
         if self.game != 'halo1' or H1_WRITE_RADIOSITY_TO_NODES:
             utils.update_classic_emissive_material(blender_material, self.game, arrange_nodes=False)
 
@@ -2231,6 +2270,8 @@ class ShaderTag(BlenderTag, TagDocument):
                     function = ('micro detail map function' if name == 'micro detail map'
                                 else 'detail map function')
                     neutral = 1.0 if enum_name(diffuse, function) == 'multiply' else 0.5
+                    if group.node_tree.get('h1_legacy_rgb_arithmetic'):
+                        neutral = neutral ** 2.2
                     group.inputs[name.title()].default_value = (neutral, neutral, neutral, 1.0)
                     group.inputs[name.title() + ' Alpha'].default_value = 1.0
             environment_input('Use Detail Maps', any(detail_nodes[name] is not None
@@ -2264,11 +2305,16 @@ class ShaderTag(BlenderTag, TagDocument):
                     group.node_tree.use_fake_user = False
                     resource = group.node_tree
                     ri = resource.nodes['Group Input'].outputs
-                    detail = ri['Base Map'] if missing_main else resource.nodes['Group'].outputs[0]
+                    encoded = resource.nodes.get('Encoded base map')
+                    linear = resource.nodes.get('Linear albedo')
+                    base_sample = encoded.outputs[0] if encoded else ri['Base Map']
+                    detail = base_sample if missing_main else resource.nodes['Group'].outputs[0]
                     if missing_main:
                         resource.links.new(detail, resource.nodes['Group.001'].inputs['R'])
                     if missing_micro:
-                        resource.links.new(detail, resource.nodes['Diffuse BSDF'].inputs['Color'])
+                        # Bypass just the absent stage. Keep the final RGB decode.
+                        target = linear if linear else resource.nodes['Diffuse BSDF']
+                        resource.links.new(detail, target.inputs['Color'])
                     resource['h1_missing_detail_maps'] = json.dumps({'main': missing_main, 'micro': missing_micro})
                     if illumination_node is not None:
                         # The existing plasma activation input carries the
@@ -2570,6 +2616,7 @@ class ShaderTag(BlenderTag, TagDocument):
         base = bump = emission = detail = multipurpose = environment = None
         detail_layers = []
         material_color = None
+        decal_blend = None
         change_color_source = ''
         self_illumination = None
         reflection_properties = None
@@ -2656,11 +2703,9 @@ class ShaderTag(BlenderTag, TagDocument):
             appearance = child(root, 'appearance')
             shader = child(root, 'shader')
             base = bitmap(shader, 'map')
-            if (base is not None and base.image is not None
-                    and enum_name(shader, 'framebuffer blend function') == 'double multiply'):
-                # 0.5 is the neutral multiplier in this blend. Treat the map
-                # as numeric factors so sRGB decoding does not darken it.
-                base.image = base.image.copy()
+            decal_blend = enum_name(shader, 'framebuffer blend function', 'alpha blend')
+            if base is not None and decal_blend in {'multiply', 'double multiply'}:
+                # The combiner operates on encoded texture values.
                 base.image = bitmap_as_data(base.image)
             if base is not None and self.generated_uvs:
                 coordinates = nodes.new(type='ShaderNodeTexCoord')
@@ -2744,11 +2789,24 @@ class ShaderTag(BlenderTag, TagDocument):
             if material_color is not None:
                 tint = nodes.new(type='ShaderNodeRGB')
                 tint.outputs['Color'].default_value = material_color
-                multiply_material = nodes.new(type='ShaderNodeVectorMath')
-                multiply_material.operation = 'MULTIPLY'
-                tree.links.new(base_color, multiply_material.inputs[0])
-                tree.links.new(tint.outputs['Color'], multiply_material.inputs[1])
-                base_color = multiply_material.outputs['Vector']
+                if decal_blend in {'multiply', 'double multiply'}:
+                    # decal_shader.psh branches Y and Z interpolate each
+                    # channel between the neutral multiplier and the sample.
+                    tint_mix = nodes.new('ShaderNodeMix')
+                    tint_mix.data_type = 'VECTOR'
+                    tint_mix.factor_mode = 'NON_UNIFORM'
+                    tint_mix.label = 'Decal tint around neutral'
+                    neutral = .5 if decal_blend == 'double multiply' else 1.
+                    tint_mix.inputs[4].default_value = (neutral,) * 3
+                    tree.links.new(tint.outputs['Color'], tint_mix.inputs[1])
+                    tree.links.new(base_color, tint_mix.inputs[5])
+                    base_color = tint_mix.outputs[1]
+                else:
+                    multiply_material = nodes.new(type='ShaderNodeVectorMath')
+                    multiply_material.operation = 'MULTIPLY'
+                    tree.links.new(base_color, multiply_material.inputs[0])
+                    tree.links.new(tint.outputs['Color'], multiply_material.inputs[1])
+                    base_color = multiply_material.outputs['Vector']
 
             if multipurpose is not None:
                 multipurpose.location = (-520, -380)
@@ -2877,10 +2935,7 @@ class ShaderTag(BlenderTag, TagDocument):
                 # Use the upper bound, like the preview tint. H1 treats 0..0 as 1..1.
                 intensity = (1.0 if bounds.lower == bounds.upper == 0 else
                              max(0.0, min(1.0, float(bounds.upper))))
-                self._halo1_decal_surface(
-                    tree, output, bsdf, base, base_color,
-                    enum_name(shader, 'framebuffer blend function', 'alpha blend'),
-                    intensity, alpha_tested)
+                self._halo1_decal_surface(tree, output, bsdf, base, base_color, decal_blend, intensity, alpha_tested)
                 return
             elif transparent:
                 alpha_output = base.outputs.get('Alpha')
@@ -2911,15 +2966,22 @@ class ShaderTag(BlenderTag, TagDocument):
         materials and Cycles. Double multiply is limited by the transparent
         closure's energy range; subtract/min/max require framebuffer access.
         """
+        from ..rendering.legacy_radiance import restrict_emission
+
         nodes, links = tree.nodes, tree.links
         coverage = None
         if alpha_tested:
+            # _alpha_test.h uses clip(alpha - ref), retaining equality.
+            below = nodes.new('ShaderNodeMath')
+            below.operation = 'LESS_THAN'
+            below.inputs[1].default_value = .5
+            links.new(bitmap.outputs['Alpha'], below.inputs[0])
             coverage = nodes.new('ShaderNodeMath')
-            coverage.operation = 'GREATER_THAN'
+            coverage.operation = 'SUBTRACT'
             coverage.label = 'Decal alpha test'
             coverage.location = (-300, -180)
-            coverage.inputs[1].default_value = .5
-            links.new(bitmap.outputs['Alpha'], coverage.inputs[0])
+            coverage.inputs[0].default_value = 1.
+            links.new(below.outputs[0], coverage.inputs[1])
         if blend in {'multiply', 'double multiply'}:
             if blend == 'double multiply':
                 scale = nodes.new('ShaderNodeVectorMath')
@@ -2945,9 +3007,13 @@ class ShaderTag(BlenderTag, TagDocument):
                 links.new(factor.outputs[0], fade.inputs[0])
             fade.inputs[1].default_value = (1.0, 1.0, 1.0, 1.0)
             links.new(color, fade.inputs[2])
+            linear = nodes.new('ShaderNodeGamma')
+            linear.label = 'H1 multiplier to linear'
+            linear.inputs['Gamma'].default_value = 2.2
+            links.new(fade.outputs['Color'], linear.inputs['Color'])
             transparent = nodes.new('ShaderNodeBsdfTransparent')
             transparent.location = (360, 220)
-            links.new(fade.outputs['Color'], transparent.inputs['Color'])
+            links.new(linear.outputs['Color'], transparent.inputs['Color'])
             links.new(transparent.outputs[0], output.inputs['Surface'])
             nodes.remove(bsdf)
         elif blend in {'add', 'alpha multiply add'}:
@@ -2969,6 +3035,7 @@ class ShaderTag(BlenderTag, TagDocument):
                     links.new(alpha.outputs[0], mask.inputs[0])
                 links.new(coverage.outputs[0], mask.inputs[1])
                 links.new(mask.outputs[0], emission.inputs['Strength'])
+            restrict_emission(tree, emission)
             transparent = nodes.new('ShaderNodeBsdfTransparent')
             transparent.location = (140, -40)
             add = nodes.new('ShaderNodeAddShader')
@@ -2988,6 +3055,7 @@ class ShaderTag(BlenderTag, TagDocument):
             emission = nodes.new('ShaderNodeEmission')
             emission.location = (140, 220)
             links.new(color, emission.inputs['Color'])
+            restrict_emission(tree, emission)
             transparent = nodes.new('ShaderNodeBsdfTransparent')
             transparent.location = (140, -40)
             mix = nodes.new('ShaderNodeMixShader')
@@ -3066,6 +3134,8 @@ class ShaderTag(BlenderTag, TagDocument):
                     utils.print_warning('Halo 2 maximum decal blend uses an additive preview')
                 emission = nodes.new('ShaderNodeEmission')
                 tree.links.new(multiply.outputs['Vector'], emission.inputs['Color'])
+                from ..rendering.legacy_radiance import restrict_emission
+                restrict_emission(tree, emission)
                 transparent = nodes.new('ShaderNodeBsdfTransparent')
                 add = nodes.new('ShaderNodeAddShader')
                 tree.links.new(transparent.outputs[0], add.inputs[0])
@@ -3079,7 +3149,7 @@ class ShaderTag(BlenderTag, TagDocument):
                          if template_reference is not None else '')
         # As with H4, prefer the named template resource. Keep the basic shader
         # available as the established fallback for templates not reviewed yet.
-        from ..rendering.halo2_preview import import_resource
+        from ..rendering.halo2_preview import import_resource, surface_render_method
         group_tree = (import_resource('h2_nodes', template_name)
                       if template_name else None)
         if group_tree is None and template_name == 'illum_detail':
@@ -3095,9 +3165,7 @@ class ShaderTag(BlenderTag, TagDocument):
         group = nodes.new('ShaderNodeGroup')
         group.node_tree = group_tree
         group.location = (0, 0)
-        if (group_tree.get('h2_preview_transparent_placeholder') or
-                group_tree.get('h2_multichannel_revision') or group_tree.get('h2_surface_mode','opaque') != 'opaque'):
-            blender_material.surface_render_method = 'BLENDED'
+        blender_material.surface_render_method = surface_render_method(group_tree)
         if group.inputs.get('Active Camo amount') is not None:
             group.inputs['Active Camo amount'].default_value = 0.0
         tree.links.new(group.outputs['Shader'], output.inputs['Surface'])
@@ -3131,7 +3199,7 @@ class ShaderTag(BlenderTag, TagDocument):
         imported_maps = set()
         data_maps = {'change_color_map', 'multichannel_map', 'bump_map', 'active_camo_bump_map'}
         data_maps.update(json.loads(group_tree.get('h2_data_maps', '[]')))
-        address_modes = json.loads(group_tree.get('h2_bitmap_address_modes', '{}'))
+        pass_bitmaps = json.loads(group_tree.get('h2_pass_bitmaps', '{}'))
         for socket in group.inputs:
             name, separator, channel = socket.name.rpartition('.')
             if not separator or channel not in {'rgb', 'a', 'alpha'}:
@@ -3140,7 +3208,7 @@ class ShaderTag(BlenderTag, TagDocument):
                 name = 'active_camo_amount'
             element = parameters.get(name)
             template_item = template_defaults.get(name)
-            is_bitmap = (name.endswith('_map') or
+            is_bitmap = (name.endswith('_map') or name in pass_bitmaps or
                          (template_item is not None and template_item.field('type').options().current_name == 'bitmap'))
             if is_bitmap:
                 if name in imported_maps:
@@ -3156,6 +3224,11 @@ class ShaderTag(BlenderTag, TagDocument):
                         if bitmap_default and bitmap_default[1]:
                             from .backend import TagReference
                             reference = TagReference(template_reference.root, bitmap_default[1], 'bitmap')
+                    elif name in pass_bitmaps and template_reference is not None:
+                        from .backend import TagReference
+                        default = TagReference(template_reference.root, pass_bitmaps[name], 'bitmap')
+                        if default.IsTagFileAccessible():
+                            reference = default
                 if reference is None or not reference.RelativePath:
                     continue
                 result = bitmap_to_image(reference.Filename, self.always_extract_bitmaps)
@@ -3182,16 +3255,6 @@ class ShaderTag(BlenderTag, TagDocument):
                     # an all-zero alpha channel, including the Elite's arms.
                     image.image = image.image.copy()
                     image.image.alpha_mode = 'CHANNEL_PACKED'
-                if image.type == 'TEX_IMAGE':
-                    modes = address_modes.get(name)
-                    if name == 'foreground_map':
-                        # Emblem UVs extend beyond the foreground image; keep
-                        # those areas transparent instead of repeating it.
-                        image.extension = 'CLIP'
-                    elif modes == ['clamp', 'clamp']:
-                        image.extension = 'EXTEND'
-                    elif modes == ['clamp to border', 'clamp to border']:
-                        image.extension = 'CLIP'
                 self._setup_sequence_driver(tree, image, result.sequence_length,
                                             self._halo2_parameter_function(element, 'bitmap index') if element is not None else None)
                 image.location = (-400, -row * 280)
@@ -3283,6 +3346,8 @@ class ShaderTag(BlenderTag, TagDocument):
         if group_tree.get('h2_priority_revision') or detail_parameters(self, group):
             from .halo2_shader_io import finish_import
             finish_import(self, blender_material, group)
+        from .halo2_shader_io import setup_sampler_addresses
+        setup_sampler_addresses(tree, group_tree)
         setup_detail_fade(self, tree, group)
 
         from .bitmap_source_normals import preserve_source_normal_channels
@@ -3459,11 +3524,6 @@ class ShaderTag(BlenderTag, TagDocument):
                 
         if bitmap_path is None:
             return
-        
-        # EVIL exception for an EVIL cubemap
-        if bitmap_path.RelativePathWithExtension == SK_TEST_CUBEMAP:
-            return
-            #bitmap_path = self._TagPath_from_string(DEFAULT_CUBEMAP)
         
         if not os.path.exists(bitmap_path.Filename):
             return
