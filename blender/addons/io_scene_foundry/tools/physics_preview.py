@@ -7,29 +7,42 @@ import bpy
 from mathutils import Matrix, Vector
 
 from .. import utils
+from ..constraint_frames import (
+    PHYSICS, body_binding, constraint_child, constraint_parent, is_physics_body, physical_parent_body,
+    uses_child_frame, uses_cone_minimum,
+)
 from ..coordinate_system import CoordinateSystem, METERS_PER_WORLD_UNIT, axis_rotation
 from ..marker_axis import is_joint_frame
 
 
-PHYSICS = '_connected_geometry_mesh_type_physics'
 CONSTRAINT = '_connected_geometry_marker_type_physics_constraint'
 PREVIEW_SOURCE = '_foundry_physics_preview_source'
 PREVIEW_OBJECT = '_foundry_physics_preview_object'
+PREVIEW_MARKER = '_foundry_physics_preview_marker'
+PREVIEW_ENDPOINTS = '_foundry_physics_preview_endpoints'
+PREVIEW_GAME = '_foundry_physics_preview_game'
+INITIAL_SETTINGS = '_foundry_physics_preview_initial'
+# Only these fields can travel back to the asset. Endpoints, frames, transforms
+# and export settings belong to the original marker.
+JOINT_SETTINGS = (
+    'rigid_body_type', 'physics_constraint_type', 'havok_constraint_type',
+    'physics_constraint_uses_limits', 'hinge_constraint_minimum', 'hinge_constraint_maximum',
+    'twist_constraint_start', 'twist_constraint_end', 'cone_angle_minimum', 'cone_angle',
+    'plane_constraint_minimum', 'plane_constraint_maximum', 'point_change_rest_length',
+    'prismatic_change_min', 'prismatic_limit_min', 'prismatic_change_max', 'prismatic_limit_max',
+)
 SHAPES = {'box': 'BOX', 'sphere': 'SPHERE', 'pill': 'CAPSULE', 'none': 'CONVEX_HULL'}
 
 
 def physics_objects(context):
-    return [ob for ob in context.view_layer.objects
-            if utils.is_mesh(ob) and ob.nwo.mesh_type == PHYSICS
-            and not ob.nwo.ignore_for_export]
+    return [ob for ob in context.view_layer.objects if is_physics_body(ob)]
 
 
-def body_binding(ob):
-    """Shapes attached to the same bone constitute one rigid body."""
-    if (ob.parent and ob.parent.type == 'ARMATURE' and ob.parent_type == 'BONE'
-            and ob.parent_bone in ob.parent.data.bones):
-        return ob.parent, ob.parent_bone
-    return ob, ''
+def body_name(binding):
+    if binding is None:
+        return 'World'
+    target, bone = binding
+    return bone or target.name
 
 
 def remove_preview(scene):
@@ -103,6 +116,8 @@ def world_anchor(context, matrix):
 
 def joint_kind(nwo, corinth):
     if corinth and nwo.rigid_body_type == 'HAVOK':
+        if nwo.havok_constraint_type == 'hkNodeBallAndSocketConstraint' and nwo.point_change_rest_length:
+            return None
         return {'hkNodeHingeConstraint': 'HINGE', 'hkNodeRagDollConstraint': 'GENERIC',
                 'hkNodeBallAndSocketConstraint': 'POINT',
                 'hkNodePrismaticConstraint': 'SLIDER'}.get(nwo.havok_constraint_type)
@@ -116,7 +131,7 @@ def validate_limits(marker, kind, game=None):
         ranges = [(nwo.hinge_constraint_minimum, nwo.hinge_constraint_maximum)]
     elif kind == 'GENERIC' and nwo.physics_constraint_uses_limits:
         ranges = [(nwo.twist_constraint_start, nwo.twist_constraint_end),
-                  (nwo.cone_angle_minimum if game in {'halo2', 'halo3', 'halo3odst'} else -nwo.cone_angle, nwo.cone_angle),
+                  (nwo.cone_angle_minimum if uses_cone_minimum(game, nwo) else -nwo.cone_angle, nwo.cone_angle),
                   (nwo.plane_constraint_minimum, nwo.plane_constraint_maximum)]
     elif kind == 'SLIDER':
         # These are raw tag distances, unlike geometry in scene authoring units.
@@ -149,8 +164,9 @@ def configure_joint(joint, nwo, ranges):
         joint.limit_lin_x_lower, joint.limit_lin_x_upper = ranges[0]
 
 
-def build_preview(context, *, add_ground=True, default_mass=1.0):
+def build_preview(context, *, add_ground=True, default_mass=1.0, anchor_unattached=False):
     source = context.scene
+    active = context.object
     sources = physics_objects(context)
     if not sources:
         raise ValueError('No exportable physics meshes in the active view layer')
@@ -162,48 +178,64 @@ def build_preview(context, *, add_ground=True, default_mass=1.0):
     for ob in sources:
         groups[body_binding(ob)].append(ob)
 
-    # Resolve every endpoint before creating anything. A missing parent means world.
+    # Unset parents have always meant world. Body B requires an explicit choice.
     def resolve(marker, side):
-        target = getattr(marker.nwo, 'physics_constraint_' + side)
-        if target is None and side == 'parent':
-            return None
-        bone = getattr(marker.nwo, 'physics_constraint_' + side + '_bone')
-        key = ((target, bone) if target and target.type == 'ARMATURE'
-               else body_binding(target) if target else None)
+        if side == 'parent':
+            target, bone = constraint_parent(marker.nwo)
+            if target is None:
+                return None
+        else:
+            if marker.nwo.physics_constraint_child_is_world:
+                return None
+            target, bone = constraint_child(marker.nwo)
+        key = body_binding(target, bone)
         if key not in groups:
             raise ValueError(f'{marker.name}: {side} must reference an exported physics mesh '
                              'or a bone with physics meshes in this view layer')
         return key
 
     joints = []
+    attached_bodies = set()
     warnings = []
     for marker in context.view_layer.objects:
         if not utils.is_marker(marker) or marker.nwo.marker_type != CONSTRAINT or marker.nwo.ignore_for_export:
             continue
         kind = joint_kind(marker.nwo, corinth)
-        if kind is None or (kind == 'POINT' and marker.nwo.point_change_rest_length):
+        if kind is None:
             warnings.append(f'{marker.name}: spring/rest-length constraints are not supported by this preview')
             continue
         parent, child = resolve(marker, 'parent'), resolve(marker, 'child')
+        if parent is None and child is None:
+            raise ValueError(f'{marker.name}: a world constraint requires a parent physics body')
+        if game == 'reach' and child is None and marker.nwo.physics_constraint_is_physical_child:
+            child = physical_parent_body(marker.nwo)
+            if child not in groups:
+                if not anchor_unattached:
+                    warnings.append(f'{marker.name}: no attached parent physics body. Leaving the child free')
+                    continue
+                child = None
+            else:
+                attached_bodies.add(parent)
         if parent == child:
             raise ValueError(f'{marker.name}: both endpoints resolve to the same rigid body')
         ranges = validate_limits(marker, kind, game)
         if kind == 'SLIDER' and marker.nwo.prismatic_limit_friction:
             warnings.append(f'{marker.name}: prismatic friction torque is not supported by this preview')
         matrix = marker.matrix_world.copy()
+        if not is_joint_frame(marker.nwo.physics_constraint_type, game):
+            matrix = matrix @ axis_rotation(-coordinates.to_halo_rotation)
         child_frame = marker.nwo.physics_constraint_child_frame
-        if game in {'halo3', 'halo3odst'} and child_frame is not None:
+        if uses_child_frame(game, child is None) and child_frame is not None:
             if any(abs(matrix[r][c] - child_frame.matrix_world[r][c]) > 1e-5
                    for r in range(4) for c in range(4)):
                 warnings.append(f'{marker.name}: Blender preview uses the parent joint frame; the independent child frame is used on export')
-        if not is_joint_frame(marker.nwo.physics_constraint_type, game):
-            matrix = matrix @ axis_rotation(-coordinates.to_halo_rotation)
         matrix = Matrix.LocRotScale(matrix.translation * factor, matrix.to_quaternion(), Vector((1, 1, 1)))
         joints.append((marker, kind, parent, child, ranges, matrix))
 
     depsgraph = context.evaluated_depsgraph_get()
     preview = bpy.data.scenes.new(f'{source.name} - Physics Preview')
     preview[PREVIEW_SOURCE] = source
+    preview[PREVIEW_GAME] = game
     preview.nwo.asset_type = 'model'
     preview.nwo.scale = 'blender'
     preview.nwo.forward_direction = coordinates.forward
@@ -234,7 +266,7 @@ def build_preview(context, *, add_ground=True, default_mass=1.0):
                 mesh.transform(transform.inverted() @ world)
                 mesh.update()
                 ob.matrix_world = transform
-                ob.color = (0.25, 0.65, 1.0, 1.0)
+                ob.color = (1.0, 0.49, 0.14, 1.0) if key in attached_bodies else (0.25, 0.65, 1.0, 1.0)
                 copies.append((original, ob))
                 shape_objects.append(ob)
             bodies[key] = copies
@@ -283,14 +315,32 @@ def build_preview(context, *, add_ground=True, default_mass=1.0):
                     ob.matrix_world = world
                 bodies[key] = parent
 
+        active_joint = None
         for marker, kind, parent, child, ranges, matrix in joints:
             ob = new_object(preview, marker.name + ' [Joint]')
+            ob[PREVIEW_MARKER] = marker
+            # The second body exists only in this preview. Keep external joint
+            # settings (including asymmetric cone limits) on the editable copy.
+            ob.nwo.physics_constraint_child_is_world = marker.nwo.physics_constraint_child_is_world
+            ob.nwo.physics_constraint_is_physical_child = marker.nwo.physics_constraint_is_physical_child
+            if ob.nwo.physics_constraint_child_is_world and child:
+                ob[PREVIEW_ENDPOINTS] = f'{parent[0].name} → {child[0].name}'
+            else:
+                ob[PREVIEW_ENDPOINTS] = f'{body_name(parent)} → {body_name(child)}'
+            settings = {key: getattr(marker.nwo, key) for key in JOINT_SETTINGS}
+            ob[INITIAL_SETTINGS] = settings
+            for key, value in settings.items():
+                setattr(ob.nwo, key, value)
+            if active_joint is None or marker == active:
+                active_joint = ob
             ob.empty_display_type = 'ARROWS'
             ob.empty_display_size = 0.15
+            ob.show_in_front = True
             ob.matrix_world = matrix
             parent_body = bodies[parent] if parent else world_anchor(context, matrix)
-            joint = add_joint(context, ob, kind, parent_body, bodies[child])
-            configure_joint(joint, marker.nwo, ranges)
+            child_body = bodies[child] if child else world_anchor(context, matrix)
+            joint = add_joint(context, ob, kind, parent_body, child_body)
+            configure_joint(joint, ob.nwo, ranges)
 
         context.view_layer.update()
         if add_ground:
@@ -319,6 +369,11 @@ def build_preview(context, *, add_ground=True, default_mass=1.0):
             if region:
                 with context.temp_override(region=region):
                     bpy.ops.view3d.view_selected(use_all_regions=False)
+        if active_joint:
+            for ob in context.selected_objects:
+                ob.select_set(False)
+            active_joint.select_set(True)
+            context.view_layer.objects.active = active_joint
     except Exception:
         context.window.scene = source
         remove_preview(preview)
@@ -327,6 +382,105 @@ def build_preview(context, *, add_ground=True, default_mass=1.0):
         if old != preview and old.get(PREVIEW_SOURCE) == source:
             remove_preview(old)
     return len(bodies), len(joints), warnings
+
+
+def joint_changes(ob):
+    original = ob[INITIAL_SETTINGS]
+    return {key: getattr(ob.nwo, key) for key in JOINT_SETTINGS
+            if getattr(ob.nwo, key) != original[key]}
+
+
+def preview_joints(scene):
+    return (ob for ob in scene.objects if ob.get(PREVIEW_OBJECT) and INITIAL_SETTINGS in ob)
+
+
+def edited_preview(source):
+    return next((scene for scene in bpy.data.scenes if scene.get(PREVIEW_SOURCE) == source
+                 and any(joint_changes(ob) for ob in preview_joints(scene))), None)
+
+
+def checked_joints(scene):
+    """Validate all edits before changing any Bullet joint or asset marker."""
+    game = scene.get(PREVIEW_GAME)
+    for ob in preview_joints(scene):
+        kind = joint_kind(ob.nwo, game in {'halo4', 'halo2a'})
+        if kind is None:
+            raise ValueError(f'{ob.name}: spring/rest-length constraints cannot be previewed')
+        if ob.rigid_body_constraint is None:
+            raise ValueError(f'{ob.name}: missing rigid body constraint')
+        yield ob, kind, validate_limits(ob, kind, game)
+
+
+def apply_joint_changes(scene):
+    source = scene[PREVIEW_SOURCE]
+    changes = []
+    for ob, _, _ in checked_joints(scene):
+        values = joint_changes(ob)
+        if not values:
+            continue
+        marker = ob.get(PREVIEW_MARKER)
+        if (marker is None or source.objects.get(marker.name) != marker
+                or marker.nwo.marker_type != CONSTRAINT):
+            raise ValueError(f'{ob.name}: original constraint is no longer in the asset')
+        if not marker.is_editable or any(marker.nwo.is_property_readonly(key) for key in values):
+            raise ValueError(f'{marker.name}: original constraint is read-only')
+        if any(getattr(marker.nwo, key) != ob[INITIAL_SETTINGS][key] for key in JOINT_SETTINGS):
+            raise ValueError(f'{marker.name}: original settings changed since starting the preview')
+        changes.append((marker, values))
+    for marker, values in changes:
+        for key, value in values.items():
+            setattr(marker.nwo, key, value)
+    return len(changes)
+
+
+class NWO_OT_ResetPhysicsJoint(bpy.types.Operator):
+    bl_idname = 'nwo.reset_physics_joint'
+    bl_label = 'Reset Joint'
+    bl_description = 'Restore the selected joint to its settings at the start of this preview'
+    bl_options = {'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return (context.scene.get(PREVIEW_SOURCE) is not None and context.object is not None
+                and INITIAL_SETTINGS in context.object)
+
+    def execute(self, context):
+        ob = context.object
+        for key in JOINT_SETTINGS:
+            setattr(ob.nwo, key, ob[INITIAL_SETTINGS][key])
+        return {'FINISHED'}
+
+
+class NWO_OT_RestartPhysicsPreview(bpy.types.Operator):
+    bl_idname = 'nwo.restart_physics_preview'
+    bl_label = 'Update and Replay'
+    bl_description = 'Test all edited constraints from the start of the simulation without changing the asset'
+    bl_options = {'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return (context.mode == 'OBJECT' and context.scene.get(PREVIEW_SOURCE) is not None
+                and PREVIEW_GAME in context.scene and context.scene.rigidbody_world is not None)
+
+    def execute(self, context):
+        scene = context.scene
+        if scene.rigidbody_world.point_cache.is_baked:
+            self.report({'WARNING'}, 'Free the baked rigid body cache before replaying')
+            return {'CANCELLED'}
+        try:
+            joints = list(checked_joints(scene))
+        except ValueError as error:
+            self.report({'WARNING'}, str(error))
+            return {'CANCELLED'}
+        for ob, kind, ranges in joints:
+            joint = ob.rigid_body_constraint
+            if joint.type != kind:
+                joint.type = kind
+            configure_joint(joint, ob.nwo, ranges)
+        scene.frame_set(scene.frame_start)
+        if not bpy.app.background and not context.screen.is_animation_playing:
+            bpy.ops.screen.animation_play()
+        return {'FINISHED'}
 
 
 class NWO_OT_PreviewPhysics(bpy.types.Operator):
@@ -339,6 +493,9 @@ class NWO_OT_PreviewPhysics(bpy.types.Operator):
                                       description='Add a passive ground plane below the physics shapes')
     default_mass: bpy.props.FloatProperty(name='Default Body Mass', default=1, min=0.001,
                                          description='Mass in kilograms when no Havok mass override is set')
+    anchor_unattached: bpy.props.BoolProperty(
+        name='Anchor Unattached Children', default=False, options={'SKIP_SAVE'},
+        description='Test a physical child by itself against a fixed world anchor when its parent is missing')
 
     @classmethod
     def poll(cls, context):
@@ -347,23 +504,44 @@ class NWO_OT_PreviewPhysics(bpy.types.Operator):
                 and utils.get_scene_props().asset_type == 'model')
 
     def invoke(self, context, event):
+        if edited_preview(context.scene):
+            return self.execute(context)
+        self.show_anchor_unattached = False
+        if utils.get_game() == 'reach':
+            bindings = {body_binding(ob) for ob in physics_objects(context)}
+            self.show_anchor_unattached = any(
+                utils.is_marker(ob) and ob.nwo.marker_type == CONSTRAINT and not ob.nwo.ignore_for_export
+                and ob.nwo.physics_constraint_child_is_world and ob.nwo.physics_constraint_is_physical_child
+                and physical_parent_body(ob.nwo) not in bindings for ob in context.view_layer.objects)
         return context.window_manager.invoke_props_dialog(self)
 
     def draw(self, context):
         self.layout.prop(self, 'add_ground')
         self.layout.prop(self, 'default_mass')
+        if getattr(self, 'show_anchor_unattached', False):
+            self.layout.prop(self, 'anchor_unattached')
         self.layout.label(text='Preview physics shapes at the current pose.')
+        self.layout.label(text='Test constraint edits before applying them to the asset.')
         self.layout.label(text='Blender approximates game physics and socket limits.')
 
     def execute(self, context):
+        # The user may have switched scenes directly, leaving in-progress edits.
+        previous = edited_preview(context.scene)
+        if previous:
+            context.window.scene = previous
+            self.report({'INFO'}, 'Resumed the preview with unapplied joint edits')
+            return {'FINISHED'}
         try:
-            bodies, joints, warnings = build_preview(context, add_ground=self.add_ground, default_mass=self.default_mass)
+            bodies, joints, warnings = build_preview(context, add_ground=self.add_ground, default_mass=self.default_mass,
+                                                     anchor_unattached=self.anchor_unattached)
         except (ValueError, RuntimeError) as error:
             self.report({'WARNING'}, str(error))
             return {'CANCELLED'}
         for warning in dict.fromkeys(warnings):
             self.report({'WARNING'}, warning)
-        self.report({'INFO'}, f'Physics preview ready: {bodies} bodies, {joints} joints. Play the timeline to simulate')
+        body_label = 'body' if bodies == 1 else 'bodies'
+        joint_label = 'joint' if joints == 1 else 'joints'
+        self.report({'INFO'}, f'Physics preview ready: {bodies} {body_label}, {joints} {joint_label}. Play the timeline to simulate')
         return {'FINISHED'}
 
 
@@ -373,6 +551,16 @@ class NWO_OT_ClearPhysicsPreview(bpy.types.Operator):
     bl_description = 'Return to the original asset and remove this generated physics preview'
     bl_options = {'UNDO'}
 
+    apply_changes: bpy.props.BoolProperty(
+        name='Apply Constraint Changes', options={'SKIP_SAVE'},
+        description='Copy edited joint types and limits to the original markers before returning')
+
+    @classmethod
+    def description(cls, context, properties):
+        if properties.apply_changes:
+            return 'Apply all edited joint settings to the original markers and remove this preview'
+        return 'Remove this preview and leave all original markers unchanged'
+
     @classmethod
     def poll(cls, context):
         return context.window is not None and bool(context.scene.get(PREVIEW_SOURCE))
@@ -380,6 +568,13 @@ class NWO_OT_ClearPhysicsPreview(bpy.types.Operator):
     def execute(self, context):
         preview = context.scene
         source = preview.get(PREVIEW_SOURCE)
+        if self.apply_changes:
+            try:
+                count = apply_joint_changes(preview)
+            except ValueError as error:
+                self.report({'WARNING'}, str(error))
+                return {'CANCELLED'}
+            self.report({'INFO'}, f'Updated {count} physics constraints')
         if context.screen and context.screen.is_animation_playing:
             bpy.ops.screen.animation_cancel(restore_frame=False)
         context.window.scene = source
