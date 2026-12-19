@@ -205,6 +205,15 @@ def _copy_field(source, destination):
         # Retain raw enum values, including renamed legacy display labels, and
         # unnamed scalar metadata. set(value) interprets enum strings by label.
         destination.copy_value_from(source)
+    elif (source.type_name == 'int64 integer' and kind == 'long integer'
+          and source.clean_name in {
+              'field pointer skip', 'child shape vtable', 'child shape pointer',
+              'm_data pointer', 'mopp code pointer', 'mopp data skip',
+              'collision bsp reference pointer0', 'collision bsp reference pointer1',
+          }):
+        # Old BSP layouts have 32-bit slots for these runtime Havok
+        # pointers. Sapien rebuilds them when loading the shape.
+        destination.set(0)
     else:
         destination.set(source.value)
 
