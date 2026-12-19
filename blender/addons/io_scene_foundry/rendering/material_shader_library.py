@@ -20,6 +20,7 @@ LEGACY_NAMES = {
     **{name[8:]: name for name in LONG_NAMES},
 }
 COLLIDING_NAMES = {'srf_constant_meter', 'srf_energy_sword'}
+EFFECT_PATHS = ('decals/', 'fx/', 'screen/', 'explicit_shaders/')
 
 
 def parameter_key(name):
@@ -38,6 +39,9 @@ def shader_key(path):
 
 def group_name(shader_path):
     key = shader_key(shader_path)
+    # E.g. screen/base and decals/base are independent shader programs.
+    if key.startswith(EFFECT_PATHS):
+        return key
     if key in PATH_GROUPS:
         return PATH_GROUPS[key]
     name = key.rsplit('/', 1)[-1]
@@ -68,7 +72,7 @@ def resolve_group_name(available, shader_path, *, fallback=False):
     name = group_name(shader_path)
     if name.casefold() in names:
         return names[name.casefold()]
-    if fallback and key.rsplit('/', 1)[-1] not in COLLIDING_NAMES:
+    if fallback and not key.startswith(EFFECT_PATHS) and key.rsplit('/', 1)[-1] not in COLLIDING_NAMES:
         while len(name) >= 7:
             name = name[:-1]
             if name.casefold() in names:
@@ -90,7 +94,7 @@ def find_shader_tag(tags_dir, source):
     exact = [p for p in candidates if shader_key(p.relative_to(root)) == key]
     if len(exact) == 1:
         return str(exact[0].relative_to(root))
-    if not exact and len(candidates) == 1 and basename not in COLLIDING_NAMES:
+    if not exact and len(candidates) == 1 and not key.startswith(EFFECT_PATHS) and basename not in COLLIDING_NAMES:
         return str(candidates[0].relative_to(root))
     return ''
 
