@@ -63,13 +63,39 @@ def linear_window(distance, start, end):
     return min(1.0, max(0.0, (end - distance) / (end - start)))
 
 
+def _h2_color_scale(color):
+    luminance = sum(c * w for c, w in zip(color, (0.2126, 0.7152, 0.0722)))
+    # Cancel luminance below the clamp so the scale is defined even for black.
+    return 1.0 / (4.5 - 3.5 * luminance) if luminance <= 1.0 else 1.0 / luminance
+
+
 def h2_color_curve(linear_color):
     """Input has already been gamma-2.2 decoded by the tag importer."""
     color = tuple(max(0.0, c) for c in linear_color[:3])
-    luminance = sum(c * w for c, w in zip(color, (0.2126, 0.7152, 0.0722)))
-    limited = min(luminance, 1.0)
-    multiplier = limited / (4.5 - 3.5 * limited) / luminance if luminance > 0 else 0.0
+    multiplier = _h2_color_scale(color)
     return tuple(c * multiplier for c in color)
+
+
+def emissive_power_scale(game):
+    """Surface strength per unit of authored power in the Foundry Node."""
+    if game == 'halo1':
+        return .1524
+    if game == 'halo2':
+        return 24.
+    if game in {'halo3', 'halo3odst'}:
+        return 1.
+    return .5  # Reach and Corinth
+
+
+def convert_emissive_power(power, linear_color, source_game, target_game):
+    """Match emission per unit area before distance attenuation, keeping the editable RGB."""
+    scale = emissive_power_scale(source_game) / emissive_power_scale(target_game)
+    # H2's photon color curve is a uniform gain across all three channels.
+    if source_game == 'halo2':
+        scale *= _h2_color_scale(linear_color)
+    if target_game == 'halo2':
+        scale /= _h2_color_scale(linear_color)
+    return power * scale
 
 
 def h2_half_life(distance, half_life):
