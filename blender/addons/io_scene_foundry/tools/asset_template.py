@@ -5,6 +5,7 @@ from pathlib import Path
 import bpy
 
 from .. import utils
+from ..file_browser import tag_file_filter
 from .asset_creation import MODEL_OUTPUTS, template_tag_extensions, resolve_template_tag
 from .asset_types import SUPPORTED_ASSETS
 from .get_tag_list import walk_tags_dir
@@ -82,7 +83,7 @@ class NWO_OT_AssetWizardTagBrowse(bpy.types.Operator):
             self.report({'WARNING'}, str(exc))
             restore_picker(self)
             return {'CANCELLED'}
-        self.filter_glob = ';'.join('*' + extension for extension in extensions)
+        self.filter_glob = tag_file_filter(*extensions)
         self.filepath = str(Path(project.tags_directory)) + '/'
         if settings['template_tag']:
             try:

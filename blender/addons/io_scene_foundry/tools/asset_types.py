@@ -39,7 +39,8 @@ animation_description = "Animation graphs enable animations to play on objects.\
 camera_track_set_description = "Camera tracks represent the position of a third person camera on a unit (such as a vehicle) at different look angles"
 resource_description = "Resource assets cannot be exported but offer access to all object/mesh/marker types and tools.\n\nThey are designed to contain data (such as materials of meshes) that can then be referenced in other scenes"
 cinematic_description = "Create cinematic scenes with camera shots and animated actors"
-prefab_description = "Prefabs act like standalone bits of instanced geometry that can be referenced in BSPs.\n\nTo reference a prefab in a Scenario asset, add a Game Object Marker and add the relative tag path to your the tag path field"
+prefab_description = ("Reusable instanced geometry. In a Scenario asset, place a Game Object marker "
+                      "and choose the exported .prefab tag")
 single_animation_description = "Exports a single gr2 with the same name as this blend file. Animation properties can be found in the asset editor panel. Does not use the animation action track system to load actions, just exports animations as is. What you see is what you get"
 multi_model_description = "Exports a crate tag for each collection that is a direct child of the scene collection (excluding collections that have been set to a halo collection type). The name of the asset created will match the name of collection, with any '.' characters replaced by '_'\nThis asset type does not support lights"
 multi_prefab_description = "Exports a prefab tag for each collection that is a direct child of the scene collection (excluding collections that have been set to a halo collection type). The name of the asset created will match the name of collection, with any '.' characters replaced by '_'\nThis asset type does not support lights"
@@ -54,7 +55,7 @@ animation = NWOAsset("animation", "Animation Graph", "animation", False, animati
 camera_track_set = NWOAsset("camera_track_set", "Camera Track Set", "camera_track_set", False, camera_track_set_description)
 resource = NWOAsset("resource", "Resource", "resource", False, resource_description)
 cinematic = NWOAsset("cinematic", "Cinematic", "cinematic", False, cinematic_description)
-prefab = NWOAsset("prefab", "Prefab", "prefab", True, prefab_description)
+prefab = NWOAsset("prefab", "Prefab", "prefab", False, prefab_description)
 single_animation = NWOAsset("single_animation", "Single Animation", "animation_single", False, single_animation_description)
 multi_model = NWOAsset("multi_model", "Crates", "crates", False, multi_model_description)
 multi_prefab = NWOAsset("multi_prefab", "Multiple Prefabs", "prefabs", True, multi_prefab_description)
@@ -85,13 +86,13 @@ _COMMON_ASSETS = frozenset({
     'model', 'sky', 'animation', 'single_animation', 'camera_track_set', 'resource',
 })
 _HALO3_ASSETS = _COMMON_ASSETS | {
-    'scenario', 'decorator_set', 'particle_model', 'cinematic', 'multi_model',
+    'scenario', 'decorator_set', 'particle_model', 'cinematic', 'multi_model', 'prefab',
 }
 _REACH_ASSETS = frozenset(a.internal_name for a in asset_types if not a.corinth_only)
 _ALL_ASSETS = frozenset(a.internal_name for a in asset_types)
 SUPPORTED_ASSETS = {
     'halo1': _COMMON_ASSETS | {'scenario', 'cinematic'},
-    'halo2': _COMMON_ASSETS | {'scenario', 'cinematic', 'particle_model', 'decorator_set', 'multi_model'},
+    'halo2': _COMMON_ASSETS | {'scenario', 'cinematic', 'particle_model', 'decorator_set', 'multi_model', 'prefab'},
     'halo3': _HALO3_ASSETS,
     'halo3odst': _HALO3_ASSETS,
     'reach': _REACH_ASSETS,

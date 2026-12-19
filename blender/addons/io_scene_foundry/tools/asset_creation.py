@@ -79,6 +79,8 @@ def expected_tag_files(game, asset_type, name, *, model_outputs=(), halo1_model_
             return (*files, f'{name}.particle_emitter_custom_points')
         return files
     if asset_type in {'prefab', 'multi_prefab'}:
+        if not corinth:
+            return (f'{name}.prefab', f'{name}.scenario_structure_bsp')
         if asset_type == 'multi_prefab':
             name = r'<collection>\<collection>'
         return (f'{name}.prefab', f'{name}.scenario_structure_bsp', f'{name}.scenario_structure_lighting_info')
