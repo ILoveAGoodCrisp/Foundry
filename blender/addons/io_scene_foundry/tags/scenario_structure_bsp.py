@@ -21,6 +21,7 @@ from ..utils import jstr
 from .. import face_attributes
 from .. import utils
 from .prefab import ScenarioStructureBspMetadataTag, StructureBspHavokGeometry
+from .prefab_sync import PREFAB_GAMES
 from .classic_geometry import merge_classic_surfaces, weld_classic_vertices
 from .halo2_geometry import (bsp_mappings as halo2_bsp_mappings,
                             instance_placements as halo2_instance_placements)
@@ -162,7 +163,7 @@ class ScenarioStructureBspTag(ScenarioStructureBspMetadataTag):
 
     def _classic_render_objects(
         self, collection: bpy.types.Collection, skip_structure_merge=False,
-        *, merge_render_collision=True, import_collision=True,
+        *, merge_render_collision=True, import_collision=True, instances_only=False,
     ) -> tuple[list[bpy.types.Object], list[bpy.types.Object]]:
         material_names, material_paths, mesh_records, instances = self.classic_render_scene(
             import_collision=import_collision)
@@ -202,11 +203,13 @@ class ScenarioStructureBspTag(ScenarioStructureBspMetadataTag):
             halo2_instances = {id(native): records[index] for index, (native, _) in
                                enumerate(halo2_instance_placements(self, instances, mesh_records))}
             halo2_mappings, halo2_collision, structure_collision = self._halo2_surface_data(
-                mesh_records, instances, materials)
+                mesh_records, instances, materials, instances_only=instances_only)
         instance_sources = {instance['object_index'] for instance in instances if id(instance) in halo2_instances}
         native_collision_indices = {i['object_index'] for i in instances if i['mesh_type'] == 'collision'}
         source_objects: dict[int, list[bpy.types.Object]] = {}
         for index, record in enumerate(mesh_records):
+            if instances_only and index not in instance_sources:
+                continue
             if record is None or not record.parts or not record.positions:
                 if index in halo2_collision:
                     source_objects[index] = [halo2_collision[index]]
@@ -243,6 +246,8 @@ class ScenarioStructureBspTag(ScenarioStructureBspMetadataTag):
         game_objects: list[bpy.types.Object] = []
         for instance in instances:
             halo2_instance = halo2_instances.get(id(instance))
+            if instances_only and halo2_instance is None:
+                continue
             name = instance['name']
             mesh_type = instance['mesh_type']
             is_weather = (mesh_type == 'helper'
@@ -319,7 +324,7 @@ class ScenarioStructureBspTag(ScenarioStructureBspMetadataTag):
             merge_render_collision=merge_render_collision and self.game != 'halo2')
         return objects, game_objects
 
-    def _halo2_surface_data(self, mesh_records, instances, materials):
+    def _halo2_surface_data(self, mesh_records, instances, materials, *, instances_only=False):
         by_path = {mat.nwo.shader_path.replace('/', '\\').casefold(): mat for mat in materials.values()}
         collision_materials = []
         for index, element in enumerate(self.block(self.tag.root(), 'collision materials')):
@@ -338,6 +343,8 @@ class ScenarioStructureBspTag(ScenarioStructureBspMetadataTag):
 
         source_mappings, source_collision, structure_collision = {}, {}, []
         for record, native_mappings, sources, is_structure in halo2_bsp_mappings(self, mesh_records, instances):
+            if instances_only and is_structure:
+                continue
             collision = StructureCollision.from_native(record, collision_materials, -1)
             mappings = [SurfaceMapping.from_native(m, collision.surfaces[m.surface_index]) for m in native_mappings]
             for section, source in sources.items():
@@ -740,6 +747,7 @@ class ScenarioStructureBspTag(ScenarioStructureBspMetadataTag):
             return objects, game_objects, bvh
         
         self.collection = collection
+        instances_only = for_prefab and self.game in PREFAB_GAMES
 
         if self.game in {'halo1', 'halo2'}:
             # The importer also uses for_cinematic for Render Geometry Only.
@@ -749,6 +757,7 @@ class ScenarioStructureBspTag(ScenarioStructureBspMetadataTag):
             if import_geometry:
                 classic_objects, classic_game_objects = self._classic_render_objects(
                     collection, skip_structure_merge,
+                    instances_only=instances_only,
                     import_collision=import_collision,
                     merge_render_collision=merge_render_collision if self.game == 'halo1' else True)
                 objects.extend(classic_objects)
@@ -782,7 +791,7 @@ class ScenarioStructureBspTag(ScenarioStructureBspMetadataTag):
                         if mesh.nwo.mesh_type == '_connected_geometry_mesh_type_poop':
                             # Check the shared definition in local space once for all placements.
                             mark_local_mesh_precise(mesh, units_per_world)
-                if not for_cinematic:
+                if not for_cinematic and not instances_only:
                     objects.extend(self._create_tag_portals(collection, structure_objects=classic_objects))
                 if self.game == 'halo2':
                     from .bsp_precise import mark_compiled_world_precise
@@ -827,27 +836,28 @@ class ScenarioStructureBspTag(ScenarioStructureBspMetadataTag):
         structure_lighting_info = self.structure_lighting_info()
         native_emissives = self.emissive_materials() if import_geometry else []
         native_render_materials = self.render_materials() if import_geometry else []
-        native_portals = self.portals() if import_geometry and not for_cinematic else []
-        native_markers = self.markers() if import_geometry and not for_cinematic else []
+        import_structure = import_geometry and not instances_only
+        native_portals = self.portals() if import_structure and not for_cinematic else []
+        native_markers = self.markers() if import_structure and not for_cinematic else []
         native_environment_objects = (
             self.environment_objects()
-            if import_geometry and not for_cinematic and not self.corinth else []
+            if import_structure and not for_cinematic and not self.corinth else []
         )
         native_cookie_cutters = (
-            self.cookie_cutters() if import_geometry and not for_cinematic else []
+            self.cookie_cutters() if import_structure and not for_cinematic else []
         )
         native_havok_geometry = (
             self.havok_geometry() if import_havok and not for_cinematic else []
         )
         native_structure_collision = (
             self.structure_collision()
-            if always_get_structure_collision or (import_geometry and not for_cinematic) else None
+            if always_get_structure_collision or (import_structure and not for_cinematic) else None
         )
         native_surface_mappings = (
             self.surface_triangle_mappings()
-            if import_geometry and not for_cinematic else []
+            if import_structure and not for_cinematic else []
         )
-        native_cluster_mesh_indices = self.cluster_mesh_indices() if import_geometry else []
+        native_cluster_mesh_indices = self.cluster_mesh_indices() if import_structure else []
         native_instances = self.instances() if import_geometry else []
         native_instance_definitions = (
             self.instance_definitions() if import_geometry else []
@@ -873,7 +883,7 @@ class ScenarioStructureBspTag(ScenarioStructureBspMetadataTag):
             else:
                 lighting_info_path = Path(self.tag_path.Filename).with_suffix(".scenario_structure_lighting_info")
         
-        if lighting_info_path is not None and lighting_info_path.exists():
+        if not instances_only and lighting_info_path is not None and lighting_info_path.exists():
             with ScenarioStructureLightingInfoTag(path=str(lighting_info_path)) as info:
                 if not self.corinth:
                     emissives.extend(
@@ -988,7 +998,7 @@ class ScenarioStructureBspTag(ScenarioStructureBspMetadataTag):
         collision = None
         merged_collision_geometry = False
         
-        structure_collection = new_structure_collection()
+        structure_collection = self.collection if instances_only else new_structure_collection()
         structure_surface_triangle_mapping = []
         clusters = [
             Cluster.from_native(
@@ -1536,23 +1546,34 @@ class ScenarioStructureBspTag(ScenarioStructureBspMetadataTag):
                 utils.print_step(f'Repaired {count} narrow compiled collision triangulation(s)')
         return objects, game_objects, bvh
     
+    def use_prefab_baseline(self, original):
+        """Import the original clusters and native instances, omitting the baked copies."""
+        from .prefab_sync import _load
+        self.read_only = True
+        self._tag = _load(original, self.game)
+
     def _import_prefabs(self, parent_collection):
-        objects = []
         with ScenarioStructureBspMetadataTag(
                 path=self.tag_path.RelativePathWithExtension) as native_bsp:
             prefabs = native_bsp.prefabs()
+        return self.create_prefab_markers(parent_collection, self.tag_path.ShortName, prefabs)
+
+    @staticmethod
+    def create_prefab_markers(parent_collection, bsp_name, prefabs):
+        objects = []
         if not prefabs:
             return objects
         
         utils.print_step("Importing Prefabs")
         layer = utils.add_permutation("prefabs", utils.SetType.SCENARIO)
-        prefabs_collection = bpy.data.collections.new(name=f"{self.tag_path.ShortName}_prefabs")
+        prefabs_collection = bpy.data.collections.new(name=f"{bsp_name}_prefabs")
         prefabs_collection.nwo.type = "permutation"
         prefabs_collection.nwo.permutation = layer
         parent_collection.children.link(prefabs_collection)
         
         for prefab in prefabs:
-            ref = prefab.reference.Filename
+            ref = (Path(utils.get_tags_path(), prefab.reference) if isinstance(prefab.reference, str)
+                   else prefab.reference.Filename)
             if not Path(ref).exists():
                 continue
 
@@ -1562,6 +1583,9 @@ class ScenarioStructureBspTag(ScenarioStructureBspMetadataTag):
             
             ob.nwo.marker_type = '_connected_geometry_marker_type_game_instance'
             ob.nwo.marker_game_instance_tag_name = utils.relative_path(ref)
+            if hasattr(prefab, 'identity'):
+                ob.nwo['prefab_id'] = prefab.identity
+                ob.nwo.region_name = bsp_name
             
             matrix = Matrix((
                 (prefab.forward[0], prefab.left[0], prefab.up[0], prefab.position[0] * 100),
