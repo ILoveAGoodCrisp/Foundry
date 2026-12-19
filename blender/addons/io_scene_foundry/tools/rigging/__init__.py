@@ -414,55 +414,18 @@ class HaloRig:
                 con.use_transform_limit = True
                 con.owner_space = 'LOCAL'
                 
-                # When invert True
-                if reverse_control:
-                    self.rig_ob.nwo.invert_control_aim = True
-                    con = aim_control.constraints.new('COPY_ROTATION')
+                # Match the limit above in both directions. Keeping the locked
+                # X axis in the middle preserves yaw at both pitch extremes.
+                self.rig_ob.nwo.invert_control_aim = reverse_control
+                for bone, is_pitch in ((pitch, True), (yaw, False)):
+                    owner, target = (aim_control, bone) if reverse_control else (bone, aim_control)
+                    con = owner.constraints.new('COPY_ROTATION')
                     con.target = self.rig_ob
-                    con.subtarget = pitch.name
+                    con.subtarget = target.name
+                    con.euler_order = 'YXZ'
                     con.use_x = False
-                    con.use_z = False
-                    con.target_space = 'LOCAL_OWNER_ORIENT'
-                    con.owner_space = 'LOCAL'
-                    
-                    con = aim_control.constraints.new('COPY_ROTATION')
-                    con.target = self.rig_ob
-                    con.subtarget = yaw.name
-                    con.use_x = False
-                    con.use_y = False
-                    con.target_space = 'LOCAL_OWNER_ORIENT'
-                    con.owner_space = 'LOCAL'
-                
-                # When invert false
-                else:
-                    self.rig_ob.nwo.invert_control_aim = False
-                    con = pitch.constraints.new('COPY_ROTATION')
-                    con.target = self.rig_ob
-                    con.subtarget = aim_control.name
-                    con.use_x = False
-                    con.use_z = False
-                    con.target_space = 'LOCAL_OWNER_ORIENT'
-                    con.owner_space = 'LOCAL'
-                    
-                    con = yaw.constraints.new('COPY_ROTATION')
-                    con.target = self.rig_ob
-                    con.subtarget = aim_control.name
-                    con.use_x = False
-                    con.use_y = False
-                    con.target_space = 'LOCAL_OWNER_ORIENT'
-                    con.owner_space = 'LOCAL'
-                    
-                    # constraint to handle gimbal lock scenario where X becomes our yaw
-                    con = yaw.constraints.new('TRANSFORM')
-                    con.target = self.rig_ob
-                    con.subtarget = aim_control.name
-                    con.map_from = 'ROTATION'
-                    con.from_min_x_rot = radians(-90)
-                    con.from_max_x_rot = radians(90)
-                    con.map_to = 'ROTATION'
-                    con.map_to_z_from = 'X'
-                    con.to_min_z_rot = radians(-90)
-                    con.to_max_z_rot = radians(90)
+                    con.use_y = is_pitch
+                    con.use_z = not is_pitch
                     con.target_space = 'LOCAL_OWNER_ORIENT'
                     con.owner_space = 'LOCAL'
     
