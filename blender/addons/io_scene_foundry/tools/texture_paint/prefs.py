@@ -10,6 +10,7 @@ import bpy
 FOUNDRY_PKG = __package__.rsplit(".", 2)[0]
 
 GAMES = (
+    ("H2EK", "H2EK", "Halo 2 Editing Kit"),
     ("H3EK", "H3EK", "Halo 3 Editing Kit"),
     ("ODSTEK", "ODSTEK", "Halo 3: ODST Editing Kit"),
     ("HREK", "HREK", "Halo: Reach Editing Kit"),
@@ -19,13 +20,29 @@ GAMES = (
 GAME_LABELS = {g[0]: g[2] for g in GAMES}
 
 # Foundry project.game -> our kit key
-FOUNDRY_GAMES = {"halo3": "H3EK", "halo3odst": "ODSTEK", "reach": "HREK", "halo4": "H4EK", "halo2a": "H2AMPEK"}
+FOUNDRY_GAMES = {"halo2": "H2EK", "halo3": "H3EK", "halo3odst": "ODSTEK", "reach": "HREK", "halo4": "H4EK", "halo2a": "H2AMPEK"}
 
 
 def draw_preferences(layout, p):
     """The Texture Painting & Water box of Foundry's preferences."""
     layout.prop(p, "texture_import_after_export")
     layout.prop(p, "texture_undo_memory_mb")
+    if hasattr(p, "texture_image_editor"):
+        layout.prop(p, "texture_image_editor")
+
+
+def image_editor(context=None):
+    """The image editor program chosen in the preferences ('' if none)."""
+    p = _addon_prefs(context)
+    path = getattr(p, "texture_image_editor", "") if p is not None else ""
+    return os.path.normpath(bpy.path.abspath(path)) if path else ""
+
+
+def set_image_editor(context, path):
+    """Remember the image editor (kept with Blender's preferences, like every Foundry setting)."""
+    p = _addon_prefs(context)
+    if p is not None and hasattr(p, "texture_image_editor"):
+        p.texture_image_editor = path
 
 
 def _addon_prefs(context=None):

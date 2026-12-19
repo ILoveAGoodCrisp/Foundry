@@ -159,6 +159,11 @@ def draw_layers(layout, context):
         material = obj.active_material
 
     group = session.foundry_group(material, "terrain")
+    if group is None:
+        h2 = session.h2_blend(material)
+        if h2 is not None:
+            draw_h2_layers(layout, s, material, h2)
+            return
     icons = []
     if group is not None:
         options = terrain_edit.option_values(group)
@@ -183,6 +188,41 @@ def draw_layers(layout, context):
         thumbnail.alignment = "CENTER"
         thumbnail.template_icon(icon_value=icon, scale=2.4)
         col.prop_enum(s, "layer", layer)
+
+
+H2_LEVEL_TEXT = {0: "Black", 128: "Grey", 255: "White"}
+
+
+def draw_h2_layers(layout, s, material, h2):
+    """Halo 2 detail blend: one button per detail map, with its texture, labelled by the base map
+    alpha it shows at.  Picking one paints the base map's alpha toward that level."""
+    n = len(h2.levels)
+    cols = []
+    for param, level in zip(h2.details, h2.levels):
+        node = session.h2_param_image(material, h2, param)
+        icon = 0
+        if node is not None and node.image is not None:
+            try:
+                icon = layout.icon(node.image)
+            except Exception:  # noqa: BLE001
+                icon = 0
+        cols.append((param, level, icon))
+    grid = layout.grid_flow(row_major=True, columns=n, even_columns=True, align=True)
+    for i, (param, level, icon) in enumerate(cols):
+        col = grid.column(align=True)
+        thumbnail = col.row()
+        thumbnail.alignment = "CENTER"
+        if icon:
+            thumbnail.template_icon(icon_value=icon, scale=2.4)
+        else:
+            thumbnail.label(text="", icon="IMAGE_DATA")
+        col.prop_enum(s, "layer", str(i), text="%d · %s" % (i + 1, H2_LEVEL_TEXT.get(level, str(level))))
+    sub = layout.column(align=True)
+    sub.scale_y = 0.75
+    i = min(int(s.layer), n - 1)
+    sub.label(text="%s: base map alpha %d" % (h2.details[i], h2.levels[i]), icon="INFO")
+    if int(s.layer) >= n:
+        sub.label(text="Layer %d isn't used by this shader; painting uses %d" % (int(s.layer) + 1, n), icon="ERROR")
 
 
 class HBP_PT_main(bpy.types.Panel):
@@ -260,8 +300,20 @@ class HBP_PT_main(bpy.types.Panel):
         row.operator("hbp.redo", icon="LOOP_FORWARDS", text="Redo")
 
         folder = prefs.export_folder(context, "BLEND")
+        # where each texture an export would write goes: its own folder when it's a .tif in the data
+        # folder, else the bitmaps export folder
+        dirs, need_folder = [], False
+        for img in operators._export_candidates(context, "BLEND"):
+            own = operators.own_folder_path(context, img, "BLEND", p)
+            d = os.path.dirname(own) if own else folder
+            need_folder = need_folder or not own
+            if d and d not in dirs:
+                dirs.append(d)
         row = layout.row(align=True)
-        if folder:
+        if dirs and not (need_folder and not folder):
+            more = " (+%d more)" % (len(dirs) - 1) if len(dirs) > 1 else ""
+            row.label(text="Exports to %s%s" % (_short(dirs[0]), more), icon="EXPORT")
+        elif folder:
             row.label(text="Exports to %s" % _short(folder), icon="EXPORT")
         else:
             row.label(text="No bitmaps folder next to the .blend", icon="ERROR")
@@ -277,13 +329,16 @@ class HBP_PT_main(bpy.types.Panel):
         op = col.operator("hbp.revert", icon="FILE_REFRESH")
         if op is not None:
             op.mode = "BLEND"
-        if mat is not None and session.foundry_group(mat, "terrain") is not None:
+        if mat is not None and (session.foundry_group(mat, "terrain") is not None or session.h2_blend(mat)):
             bimg = session.find_blend_image(mat)[0]
             if bimg is not None:
                 op = col.operator("hbp.copy_texture", icon="DUPLICATE",
                                   text="Create Copy of %s" % bimg.name)
                 if op is not None:
                     op.image, op.material, op.kind = bimg.name, mat.name, "BLEND"
+                op = col.operator("hbp.open_in_editor", icon="IMAGE")
+                if op is not None:
+                    op.image = bimg.name
         if toolrun.status:
             layout.label(text=toolrun.status, icon="ERROR" if toolrun.status_error else
                          ("SORTTIME" if toolrun.busy() else "CHECKMARK"))
@@ -461,8 +516,15 @@ class HBP_PT_fill(bpy.types.Panel):
     def draw(self, context):
         layout = self.layout
         s = context.scene.hbp
-        layout.label(text="Fills with layer %s at %d%% (set above)" % (
-            dict((k, n) for k, n, _d in LAYER_ITEMS)[s.layer], s.opacity))
+        obj = context.active_object
+        h2 = session.h2_blend(obj.active_material) if obj is not None and obj.type == "MESH" else None
+        if h2 is not None:
+            i = min(int(s.layer), len(h2.levels) - 1)
+            layout.label(text="Fills toward %s (alpha %d) at %d%% (set above)" % (
+                h2.details[i], h2.levels[i], s.opacity))
+        else:
+            layout.label(text="Fills with layer %s at %d%% (set above)" % (
+                dict((k, n) for k, n, _d in LAYER_ITEMS)[s.layer], s.opacity))
         layout.prop(s, "fill_falloff")
         if s.fill_falloff != "CONSTANT":
             layout.row().prop(s, "fill_width_mode", expand=True)
@@ -503,12 +565,14 @@ class HBP_PT_detect(bpy.types.Panel):
             return
         seen = set()
         box = layout.box()
+        p = prefs.get(context)      # once per redraw, not per material
         for o in objs[:8]:
             for slot in o.material_slots:
                 m = slot.material
                 if m is None or m.name in seen:
                     continue
-                if session.foundry_group(m, "terrain") is None:
+                h2 = session.h2_blend(m) if session.foundry_group(m, "terrain") is None else None
+                if session.foundry_group(m, "terrain") is None and h2 is None:
                     if session.unconnected_note(m, "terrain"):   # a terrain material, wired wrong
                         seen.add(m.name)
                         box.column(align=True).label(
@@ -520,11 +584,18 @@ class HBP_PT_detect(bpy.types.Panel):
                 if img is None:
                     row = r.row(align=True)
                     row.label(text=m.name, icon="MATERIAL")
-                    _op(row, "hbp.create_blend_map", text="Create", icon="ADD").material = m.name
+                    if h2 is not None:
+                        r.label(text="   " + note, icon="ERROR")
+                    else:
+                        _op(row, "hbp.create_blend_map", text="Create", icon="ADD").material = m.name
                     continue
                 t = session.targets.get(img.name)
                 r.label(text=m.name, icon="MATERIAL")
-                p = prefs.get(context)
+                if h2 is not None:
+                    r.label(text="   Halo 2 %d-detail blend (%s): paints the base map's alpha"
+                                 % (len(h2.details), h2.template))
+                    if session.h2_default_base(img):
+                        r.label(text="   Template default base map: Create Copy to paint it", icon="ERROR")
                 rel = toolrun.data_relative(session.image_abspath(img), p.data) if p else None
                 if p and rel is None:
                     r.label(text="   Outside the %s data folder" % p.game, icon="ERROR")

@@ -1,6 +1,7 @@
 import math
 import os
 import random
+import shutil
 import time
 
 import blf
@@ -41,6 +42,16 @@ def settings_of(context, mode="BLEND"):
     return context.scene.hbp
 
 
+def h2_level(target, s):
+    """(alpha level 0-255, level index) for painting a Halo 2 base map with the selected layer, or
+    None for a blend map.  Layers past the last detail map paint the last one."""
+    levels = session.blend_levels(target)
+    if not levels:
+        return None
+    i = min(int(getattr(s, "layer", 0)), len(levels) - 1)
+    return levels[i], i
+
+
 def _circle_points(cx, cy, r, n=64):
     return [(cx + r * math.cos(2 * math.pi * i / n), cy + r * math.sin(2 * math.pi * i / n), 0.0) for i in range(n + 1)]
 
@@ -76,7 +87,9 @@ def texture_status(context, kind):
         if o is act and o.active_material is not None:
             mats.insert(0, o.active_material)
         for m in mats:
-            if m is None or m in candidates or session.foundry_group(m, shader) is None:
+            if m is None or m in candidates:
+                continue
+            if session.foundry_group(m, shader) is None and not (kind == "BLEND" and session.h2_blend(m)):
                 continue
             candidates.append(m)
     if any(_find_texture(m, kind) is not None for m in candidates):
@@ -217,6 +230,7 @@ class HBP_OT_paint(bpy.types.Operator):
         self.shift_held = False    # for the cursor preview
         self.alt_held = False
         self.start_mode = context.mode
+        self.h2 = None             # H2Blend of the material last under the cursor (header text)
 
         session.push_all(force=True)
         session.modal_running = True
@@ -334,6 +348,11 @@ class HBP_OT_paint(bpy.types.Operator):
             return None
         if getattr(target, "note", ""):
             self.warn_once(target.note)
+        if self.mode == "BLEND" and session.blend_levels(target) and session.h2_default_base(image):
+            if primary:
+                self.hover = ("%s uses the template's default base map (%s): use Create Copy to paint "
+                              "your own" % (mat.name if mat else "?", img_name))
+            return None
         frame = session.surface_frame(cache, tri, loc, uv_name, (target.width, target.height), region, region.data,
                                       with_world=True)
         if frame is None:
@@ -343,6 +362,7 @@ class HBP_OT_paint(bpy.types.Operator):
             self.hover = "%s → %s" % (mat.name if mat else "?", img_name)
             if self.mode == "BLEND":
                 session.terrain_material_name = mat.name
+                self.h2 = session.h2_blend(mat) if session.blend_levels(target) else None
         return {"target": target, "centre": centre, "j": j, "wt": wt, "cache": cache, "tri": tri, "loc": loc}
 
     # ---------------------------------------------------------------- painting
@@ -414,8 +434,12 @@ class HBP_OT_paint(bpy.types.Operator):
         if target.image_name not in self.stroke_names:
             target.history.begin(target.buf)
             self.stroke_names.add(target.image_name)
+        level = h2_level(target, s) if self.mode == "BLEND" else None
         if self.smear:
             rows = self.smear_dab(s, target, centre, m, p_opac, key)
+        elif self.blur and level is not None:   # a base map: only its alpha (its RGB is the colour)
+            rows = core.blur_dab(target.buf, centre, m, self.value_fn, s.blur_strength * p_opac, 3,
+                                 s.blur_radius, chans=[3])
         elif self.blur:
             chans = color_ui.paint_channels(s) if self.mode == "COLOR" else None
             rows = core.blur_dab(target.buf, centre, m, self.value_fn, s.blur_strength * p_opac,
@@ -428,6 +452,9 @@ class HBP_OT_paint(bpy.types.Operator):
         elif self.mode == "WATER":
             rows = core.dab_value(target.buf, centre, m, self.value_fn, s.opacity * p_opac, int(s.layer),
                                   s.paint_value, stroke=target.history.stroke_buffers())
+        elif level is not None:
+            rows = core.dab_value(target.buf, centre, m, self.value_fn, s.opacity * p_opac, 3,
+                                  level[0] * 100.0 / 255.0, stroke=target.history.stroke_buffers())
         else:
             rows = core.dab(target.buf, centre, m, self.value_fn, s.opacity * p_opac, int(s.layer),
                             stroke=target.history.stroke_buffers())
@@ -453,6 +480,8 @@ class HBP_OT_paint(bpy.types.Operator):
             return None  # jumped to another UV island (or didn't move)
         if self.mode == "COLOR":
             chans = color_ui.paint_channels(s)
+        elif self.mode == "BLEND" and session.blend_levels(target):
+            chans = [3]
         elif s.smear_all_channels:
             chans = [0, 1, 2, 3]
         else:
@@ -518,6 +547,7 @@ class HBP_OT_paint(bpy.types.Operator):
         session.record_stroke(changed)
         self.stroke_names = set()
         self.flush(force=True)
+        self.redraw_all(full=True)   # sidebars / Properties: modified counts, status
 
     def flush(self, force=False):
         now = time.time()
@@ -537,15 +567,24 @@ class HBP_OT_paint(bpy.types.Operator):
         if pushed:
             cost = time.perf_counter() - t0
             self.flush_cost = cost if prev == 0.0 else 0.7 * prev + 0.3 * cost
-            self.redraw_all()
+            self.redraw_all(full=not self.painting)
         self.last_flush = time.time()
 
-    def redraw_all(self):
+    def redraw_all(self, full=True):
+        """full: whole 3D Views, Image Editors and Properties editors (sidebars, counters, status).
+        Otherwise just the viewports and image canvases, for the pixel pushes during a stroke."""
         scr = bpy.context.screen
-        if scr:
-            for a in scr.areas:
-                if a.type in {"VIEW_3D", "IMAGE_EDITOR", "PROPERTIES"}:
-                    a.tag_redraw()
+        if not scr:
+            return
+        for a in scr.areas:
+            if a.type not in {"VIEW_3D", "IMAGE_EDITOR", "PROPERTIES"}:
+                continue
+            if full:
+                a.tag_redraw()
+            elif a.type != "PROPERTIES":
+                for r in a.regions:
+                    if r.type == "WINDOW":
+                        r.tag_redraw()
 
     # ---------------------------------------------------------------- UI
     def update_header(self, context):
@@ -559,17 +598,39 @@ class HBP_OT_paint(bpy.types.Operator):
             what = "Water Color  |  #%02X%02X%02X  %s at %d%%%s" % (
                 round(c[0] * 255), round(c[1] * 255), round(c[2] * 255),
                 core_blend_label(s.blend), s.opacity, "  (alpha locked)" if s.lock_alpha else "")
+        elif self.h2 is not None:
+            i = min(int(s.layer), len(self.h2.levels) - 1)
+            what = "Terrain Painter (Halo 2)  |  Detail %d (%s, base map alpha %d)  |  Strength %d%%" % (
+                i + 1, self.h2.details[i], self.h2.levels[i], s.opacity)
         else:
             what = "Terrain Painter  |  Layer %d (%s)  |  Opacity %d%%" % (
                 int(s.layer) + 1, self.channel_names()[int(s.layer)], s.opacity)
         lmb = "LMB smear" if s.tool == "SMEAR" else "LMB paint · Alt+LMB smear"
-        keys = "X swap colours · S sample" if self.mode == "COLOR" else "1-4 layer"
+        keys = ("X swap colours · S sample" if self.mode == "COLOR" else
+                "1-%d detail" % len(self.h2.levels) if self.h2 is not None else "1-4 layer")
         txt = what + "  |  Radius %s  |  %s  |  %s · Shift+LMB blur · Ctrl+drag ←→ size, ↑↓ hardness · RMB brush menu · %s · Ctrl+Z undo · Esc exit" % (size, self.hover or "—", lmb, keys)
         session.status_line = self.hover
-        try:
-            self.area.header_text_set(txt)
-        except ReferenceError:
-            pass
+        if txt != getattr(self, "_header_text", None):     # unchanged text: no header redraw
+            self._header_text = txt
+            try:
+                self.area.header_text_set(txt)
+            except ReferenceError:
+                pass
+        # The sidebar shows the hover line, the material's layers and the brush values: redraw it
+        # only when one of those changed (the viewport redraws on its own, see redraw_cursor)
+        key = (txt, session.terrain_material_name, getattr(s, "hardness", None), getattr(s, "falloff", None))
+        if key != getattr(self, "_sidebar_key", None):
+            self._sidebar_key = key
+            self.redraw_panels()
+
+    def redraw_panels(self):
+        """The 3D View sidebar(s) only (the painter's panels), not the viewport."""
+        scr = bpy.context.screen
+        for a in scr.areas if scr else ():
+            if a.type == "VIEW_3D":
+                for r in a.regions:
+                    if r.type == "UI":
+                        r.tag_redraw()
 
     def draw_cursor(self):
         ctx = bpy.context
@@ -606,6 +667,8 @@ class HBP_OT_paint(bpy.types.Operator):
         if (blurring or smearing) and self.adjust is None:
             if self.mode == "COLOR":
                 what = "RGB" if s.lock_alpha else "RGBA"
+            elif self.h2 is not None:
+                what = "base map alpha"
             elif blurring:
                 what = "all channels" if s.blur_all_channels else self.channel_names()[int(s.layer)]
             else:
@@ -814,10 +877,26 @@ class HBP_OT_paint(bpy.types.Operator):
         return {"PASS_THROUGH"}
 
     def redraw_cursor(self):
+        """The viewport region(s) the cursor is drawn in (now and before), not the whole area: tagging
+        the area would redraw the sidebar's panels on every mouse move."""
+        regions = [r for r in (getattr(self, "mouse_region", None), getattr(self, "_cursor_region", None))
+                   if r is not None]
+        self._cursor_region = getattr(self, "mouse_region", None)
         try:
-            self.area.tag_redraw()
+            if not regions:
+                self.area.tag_redraw()
+                return
+            seen = set()
+            for r in regions:
+                ptr = r.as_pointer()
+                if ptr not in seen:
+                    seen.add(ptr)
+                    r.tag_redraw()
         except ReferenceError:
-            pass
+            try:
+                self.area.tag_redraw()
+            except ReferenceError:
+                pass
 
     def switch_mode(self, context, mode):
         """Swap what the running painter paints (Paint panel buttons) without stopping it."""
@@ -856,14 +935,38 @@ def core_blend_label(mode):
     return next((it[1] for it in core.BLEND_MODES if it and it[0] == mode), mode.title())
 
 
+def _current_path(img):
+    t = session.targets.get(img.name)
+    return t.filepath if t else session.image_abspath(img)
+
+
+def own_folder_path(context, img, mode="BLEND", kit=None):
+    """Where a blend map (or Halo 2 base map) that is a .tif in the kit's data folder exports: in place.
+    '' otherwise (it goes to the export folder), and always for the water textures."""
+    if mode != "BLEND":
+        return ""
+    p = kit if kit is not None else prefs.get(context)
+    cur = _current_path(img)
+    if not cur or not p or toolrun.data_relative(cur, prefs.data_dir(p)) is None:
+        return ""
+    return cur if os.path.splitext(cur)[1].lower() in session.TIFF_EXTS else ""
+
+
+def needs_export_folder(context, mode="BLEND"):
+    """Does any texture an export would write need the bitmaps export folder?"""
+    kit = prefs.get(context)
+    return any(not own_folder_path(context, img, mode, kit) for img in _export_candidates(context, mode))
+
+
 def _copy_conflicts(context, mode, folder):
     """File names an export would copy over: textures stored outside the export folder whose name is
     already taken there."""
     out = []
     for img in _export_candidates(context, mode):
-        t = session.targets.get(img.name)
-        cur = t.filepath if t else session.image_abspath(img)
-        if cur and prefs.inside(cur, folder):
+        cur = _current_path(img)
+        if own_folder_path(context, img, mode):
+            continue
+        if not folder or (cur and prefs.inside(cur, folder)):
             continue
         name = os.path.basename(cur) if cur else img.name
         dest = os.path.normpath(os.path.join(folder, name))
@@ -896,6 +999,8 @@ def _export_candidates(context, mode="BLEND"):
                 img, _note = water.find_watercolor(slot.material)
             else:
                 img, _uv, _note = session.find_blend_image(slot.material)
+                if img is not None and img.name in session.h2_levels and session.h2_default_base(img):
+                    continue      # the shared default base map: never exported over
             if img is not None:
                 images[img.name] = img
     return list(images.values())
@@ -956,7 +1061,8 @@ def foundry_export(context, image, path, kind, uncompressed=False):
             _copy_nwo(image, proxy)
         except Exception:  # noqa: BLE001
             pass
-        proxy.colorspace_settings.name = ("Non-Color" if kind in DATA_KINDS
+        h2_base = kind == "BLEND" and image.name in session.h2_levels
+        proxy.colorspace_settings.name = ("Non-Color" if kind in DATA_KINDS and not h2_base
                                           else image.colorspace_settings.name)
         p = prefs.get(context)
         proxy.nwo.filepath = toolrun.data_relative(path, p.data) or ""
@@ -967,7 +1073,9 @@ def foundry_export(context, image, path, kind, uncompressed=False):
         except Exception:  # noqa: BLE001
             pass
         if chosen in {"default", "usage:default"}:
-            proxy.nwo.bitmap_type = TAG_USAGE.get(kind, "Diffuse Map")
+            # a Halo 2 base map is the terrain's colour (+ the detail blend in alpha), not a blend map
+            # (Halo 2's usage menu is the classic one: its plain diffuse usage is "usage:default")
+            proxy.nwo.bitmap_type = "usage:default" if h2_base else TAG_USAGE.get(kind, "Diffuse Map")
         with u.ExportManager():
             eb.export_bitmap(proxy, None, import_batch=batch)
         if not batch.entries:
@@ -982,6 +1090,9 @@ def foundry_export(context, image, path, kind, uncompressed=False):
             pass
 
     tag_rel = batch.entries[0]
+    if kind == "BLEND" and image.name in session.h2_levels:
+        for msg in point_h2_shaders(context, image, tag_rel):
+            toolrun._write_log([msg.lstrip("!")], "warning" if msg.startswith("!") else "info")
     if uncompressed and bm is not None:
         try:
             with bm.BitmapTag(path=tag_rel) as tag:
@@ -1013,6 +1124,70 @@ def foundry_export(context, image, path, kind, uncompressed=False):
     return ""
 
 
+def point_h2_shaders(context, image, bitmap_rel):
+    """After a Halo 2 base map is exported to a (possibly new) bitmap tag, make the .shader tags of
+    the materials that use it reference that tag as their base_map, so the painting shows in game.
+    Shaders already pointing there are left alone.  -> log lines ("!" first: a warning)."""
+    sh = _foundry_import("tags.shader")
+    if sh is None or not hasattr(sh, "EmptyShaderTag"):
+        return ["!Foundry's tag reader wasn't found, so no shader was pointed at %s" % bitmap_rel]
+    bitmap_rel = os.path.splitext(str(bitmap_rel))[0] + ".bitmap"
+    want = bitmap_rel.replace("/", "\\").lower()
+    out, done = [], set()
+    for mat in bpy.data.materials:
+        h2 = session.h2_blend(mat)
+        if h2 is None:
+            continue
+        node = session.h2_param_image(mat, h2, "base_map")
+        if node is None or node.image != image:
+            continue
+        rel = (getattr(getattr(mat, "nwo", None), "shader_path", "") or "").strip()
+        if not rel:
+            out.append("!%s has no shader tag path in Foundry's material properties, so its shader still "
+                       "uses the old base map" % mat.name)
+            continue
+        if not os.path.splitext(rel)[1]:
+            rel += ".shader"
+        key = rel.replace("/", "\\").lower()
+        if key in done:
+            continue
+        done.add(key)
+        try:
+            with sh.EmptyShaderTag(path=rel) as tag:
+                block = tag.tag.root().field("parameters").as_block()
+                row = next((r for r in block if str(r.field("name").value) == "base_map"), None)
+                if row is None:
+                    row = block[block.add()]
+                    row.field("name").set("base_map")
+                    row.field("type").set(0)          # bitmap
+                    tag.tag_has_changes = True
+                ref = tag.reference(row, "bitmap")
+                old = (ref.RelativePath + "." + ref.Extension) if ref is not None and ref.RelativePath else ""
+                if old.replace("/", "\\").lower() == want:
+                    continue
+                tag.set_reference(row, "bitmap", bitmap_rel)
+            out.append("%s: base_map now uses %s (was %s)" % (os.path.basename(rel), bitmap_rel, old or "the default"))
+        except Exception as ex:  # noqa: BLE001
+            out.append("!Couldn't point %s at %s: %s" % (os.path.basename(rel), bitmap_rel, ex))
+    return out
+
+
+def _layered_overwrites(context, mode, folder):
+    """File names of layered Photoshop TIFFs an export would save over (modified textures saved in
+    place; ones copied into the export folder leave their original alone)."""
+    out = []
+    for img in _export_candidates(context, mode):
+        t = session.targets.get(img.name)
+        if t is None or not t.unsaved:
+            continue
+        cur = t.filepath
+        if not (own_folder_path(context, img, mode) or (folder and prefs.inside(cur, folder))):
+            continue
+        if cur and os.path.isfile(cur) and tiff_io.has_photoshop_layers(cur):
+            out.append(os.path.basename(cur))
+    return out
+
+
 class HBP_OT_export(bpy.types.Operator):
     """Save the modified textures to the export folder, write their bitmap tags and import them with Tool (if Import with Tool after Export is on)"""
     bl_idname = "hbp.export"
@@ -1022,6 +1197,11 @@ class HBP_OT_export(bpy.types.Operator):
     overwrite: BoolProperty(default=False, options={"HIDDEN", "SKIP_SAVE"},
                             description="Replace files already in the export folder")
     conflicts: StringProperty(default="", options={"HIDDEN", "SKIP_SAVE"})
+    layered: StringProperty(default="", options={"HIDDEN", "SKIP_SAVE"})
+    keep_layers: BoolProperty(
+        name="Keep a Layered Copy", default=True, options={"SKIP_SAVE"},
+        description="Before saving, copy each layered .tif to <name>_layers.tif next to it, so its "
+                    "Photoshop layers aren't lost")
 
     @classmethod
     def poll(cls, context):
@@ -1029,30 +1209,48 @@ class HBP_OT_export(bpy.types.Operator):
 
     def invoke(self, context, event):
         prefs.invalidate()  # export decisions use a fresh look at the disk
-        if not prefs.bitmaps_root(context):
-            # no bitmaps folder next to the .blend: ask where it is, then export
+        if not prefs.bitmaps_root(context) and needs_export_folder(context, self.mode):
+            # a texture outside the data folder and no bitmaps folder next to the .blend: ask where
+            # it is, then export (textures already in the data folder export where they are)
             bpy.ops.hbp.pick_bitmaps("INVOKE_DEFAULT", mode=self.mode)
             return {"CANCELLED"}
         folder = prefs.export_folder(context, self.mode)
-        clashes = _copy_conflicts(context, self.mode, folder) if folder and not self.overwrite else []
-        if clashes:
-            # a texture from elsewhere would be copied over a file already in the export folder: ask first
+        clashes = _copy_conflicts(context, self.mode, folder) if not self.overwrite else []
+        layered = _layered_overwrites(context, self.mode, folder)
+        if clashes or layered:
+            # a texture from elsewhere would be copied over a file already in the export folder, or
+            # a save would flatten a layered Photoshop TIFF: ask first
             self.conflicts = "\n".join(clashes)
-            self.overwrite = True
+            self.layered = "\n".join(layered)
+            self.overwrite = bool(clashes) or self.overwrite
             return context.window_manager.invoke_props_dialog(
-                self, width=420, title="Overwrite existing files?", confirm_text="Overwrite")
+                self, width=440, title="Overwrite existing files?" if clashes else "Flatten layered TIFFs?",
+                confirm_text="Export")
         return self.execute(context)
 
     def draw(self, context):
-        col = self.layout.column(align=True)
-        col.label(text="These files are already in the export folder:", icon="ERROR")
+        layout = self.layout
         names = [n for n in self.conflicts.split("\n") if n]
-        for n in names[:8]:
-            col.label(text="    " + n)
-        if len(names) > 8:
-            col.label(text="    ...and %d more" % (len(names) - 8))
-        col.separator()
-        col.label(text="Overwrite them with the textures being exported?")
+        if names:
+            col = layout.column(align=True)
+            col.label(text="These files are already in the export folder:", icon="ERROR")
+            for n in names[:8]:
+                col.label(text="    " + n)
+            if len(names) > 8:
+                col.label(text="    ...and %d more" % (len(names) - 8))
+            col.separator()
+            col.label(text="Overwrite them with the textures being exported?")
+        layered = [n for n in self.layered.split("\n") if n]
+        if layered:
+            col = layout.column(align=True)
+            col.label(text="These TIFFs have Photoshop layers:", icon="ERROR")
+            for n in layered[:8]:
+                col.label(text="    " + n)
+            if len(layered) > 8:
+                col.label(text="    ...and %d more" % (len(layered) - 8))
+            col.separator()
+            col.label(text="Export saves only the flattened image, so their layers will be lost.")
+            layout.prop(self, "keep_layers")
 
     def execute(self, context):
         s = settings_of(context, self.mode)
@@ -1061,24 +1259,27 @@ class HBP_OT_export(bpy.types.Operator):
         if self.mode in {"WATER", "COLOR"} and p and p.game not in water.WATER_GAMES:
             self.report({"ERROR"}, "Water textures are for H3EK, ODSTEK and HREK projects (this is %s)" % p.game)
             return {"CANCELLED"}
-        folder = prefs.export_folder(context, self.mode, create=True)
-        if not folder:
-            self.report({"ERROR"}, "No bitmaps folder next to the .blend; choose one in Export & Paths")
-            return {"CANCELLED"}
         images = _export_candidates(context, self.mode)
         if not images:
             self.report({"WARNING"}, "No %s to export on the selected meshes" % what)
             return {"CANCELLED"}
+        own = {img.name: own_folder_path(context, img, self.mode) for img in images}
+        folder = ""
+        if not all(own.values()):
+            folder = prefs.export_folder(context, self.mode, create=True)
+            if not folder:
+                self.report({"ERROR"}, "No bitmaps folder next to the .blend; choose one in Export & Paths")
+                return {"CANCELLED"}
 
         written, files, path_images = [], [], {}
         for img in images:
             # textures that live somewhere else are copied into the export folder (the original
             # stays where it is, so other files using it aren't affected) and use the copy from now on
-            cur = session.image_abspath(img)
-            t = session.targets.get(img.name)
-            if t:
-                cur = t.filepath
-            if not prefs.inside(cur, folder):
+            cur = _current_path(img)
+            dest = own.get(img.name, "")
+            if dest:
+                pass    # a .tif already in the data folder: export where it is
+            elif not prefs.inside(cur, folder):
                 name = os.path.basename(cur) if cur else img.name
                 ok, msg = session.relocate_image(img, os.path.join(folder, name), keep_original=True,
                                                  overwrite=self.overwrite)
@@ -1090,6 +1291,12 @@ class HBP_OT_export(bpy.types.Operator):
             path = t.filepath if t else session.image_abspath(img)
             try:
                 if t and t.unsaved:
+                    if self.keep_layers and os.path.isfile(path) and tiff_io.has_photoshop_layers(path):
+                        stem, ext = os.path.splitext(path)
+                        keep = pathchoice.unique_path(stem + "_layers" + ext)
+                        shutil.copy2(path, keep)
+                        self.report({"INFO"}, "Kept %s's Photoshop layers in %s" % (
+                            os.path.basename(path), os.path.basename(keep)))
                     t.save(keep_backup=s.keep_backup)
                     written.append(os.path.basename(path))
                 elif not os.path.isfile(path):
@@ -1100,10 +1307,12 @@ class HBP_OT_export(bpy.types.Operator):
                 self.report({"ERROR"}, "%s: %s" % (img.name, ex))
 
         if not p.import_after_export:
-            self.report({"INFO"}, "Saved %d %s to %s; Tool import is off in preferences" % (len(written), what, folder))
+            self.report({"INFO"}, "Saved %d %s to %s; Tool import is off in preferences" % (
+                len(written), what, folder or "their own folders"))
             return {"FINISHED"}
         if not p:
-            self.report({"WARNING"}, "Saved %d %s to %s, but didn't import: %s" % (len(written), what, folder, p.error))
+            self.report({"WARNING"}, "Saved %d %s to %s, but didn't import: %s" % (
+                len(written), what, folder or "their own folders", p.error))
             return {"FINISHED"}
         tool = prefs.tool_path(p)
         if not tool or not os.path.isfile(tool):
@@ -1122,7 +1331,8 @@ class HBP_OT_export(bpy.types.Operator):
                 self.report({"ERROR"}, "%s: %s" % (os.path.basename(path), err))
                 continue
             queued += 1
-        self.report({"INFO"}, "Saved %d to %s, importing %d with %s Tool" % (len(written), folder, queued, p.game))
+        self.report({"INFO"}, "Saved %d to %s, importing %d with %s Tool" % (
+            len(written), folder or "their own folders", queued, p.game))
         return {"FINISHED"}
 
 
@@ -1389,9 +1599,15 @@ class HBP_OT_fill_faces(bpy.types.Operator):
 
         changed = []
         for name, (target, islands) in jobs.items():
+            level = h2_level(target, s)
+            if level is not None and session.h2_default_base(target.image):
+                self.report({"WARNING"}, "%s is the template's default base map: use Create Copy to paint "
+                                         "your own" % name)
+                continue
             target.history.begin(target.buf)
-            rows = core.fill_islands(target.buf, islands, s.opacity, int(s.layer), s.fill_falloff,
-                                     s.fill_hardness, lut, s.fill_width_mode, s.fill_width)
+            rows = core.fill_islands(target.buf, islands, s.opacity, 3 if level else int(s.layer), s.fill_falloff,
+                                     s.fill_hardness, lut, s.fill_width_mode, s.fill_width,
+                                     value=level[0] if level else None)
             target.history.touch(rows)
             aux = session.record_manual(target, target.history.stroke_buffers()[0])
             if target.history.end(target.buf):
@@ -1525,6 +1741,12 @@ class HBP_OT_copy_texture(bpy.types.Operator):
         if self.use_copy:
             kind = t.kind if t is not None else self.kind
             new = bpy.data.images.load(path, check_existing=False)
+            if img.name in session.h2_levels:     # a Halo 2 base map: the copy is one too (keeps sRGB)
+                session.h2_levels[new.name] = session.h2_levels[img.name]
+                try:
+                    new.colorspace_settings.name = img.colorspace_settings.name
+                except TypeError:
+                    pass
             session.configure_image(new, kind)
             try:
                 from ..terrain.terrain_mat import _copy_nwo
@@ -1679,7 +1901,84 @@ class HBP_OT_refresh(bpy.types.Operator):
         return {"FINISHED"}
 
 
-classes = (HBP_OT_need_texture, HBP_OT_pick_bitmaps, 
+def _launch_editor(exe, path):
+    """Start the image editor on `path`, detached from Blender.  -> '' or an error message."""
+    import subprocess
+    import sys
+    try:
+        if sys.platform == "darwin" and exe.lower().endswith(".app"):
+            subprocess.Popen(["open", "-a", exe, path])
+        else:
+            flags = 0
+            if sys.platform == "win32":
+                flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+            subprocess.Popen([exe, path], close_fds=True, creationflags=flags,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as ex:
+        return str(ex)
+    return ""
+
+
+class HBP_OT_open_in_editor(bpy.types.Operator):
+    """Open this texture's file in your image editor (set in Foundry's preferences; you're asked for
+    it the first time).  After saving it there, use Revert to File to load the changes here"""
+    bl_idname = "hbp.open_in_editor"
+    bl_label = "Open in Image Editor"
+    bl_options = {"REGISTER"}
+
+    image: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    filepath: StringProperty(subtype="FILE_PATH", options={"SKIP_SAVE"})
+    filter_glob: StringProperty(default="*.exe;*.app", options={"HIDDEN"})
+
+    def _texture(self):
+        img = bpy.data.images.get(self.image)
+        if img is None:
+            return None, ""
+        t = session.targets.get(img.name)
+        return img, (t.filepath if t else session.image_abspath(img))
+
+    def invoke(self, context, event):
+        exe = prefs.image_editor(context)
+        if exe and os.path.exists(exe):
+            return self.execute(context)
+        # no editor yet (or it moved): ask for it once, then remember it in the preferences
+        self.filepath = (os.path.dirname(exe) + os.sep) if exe else ""
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
+
+    def draw(self, context):
+        self.layout.label(text="Choose your image editor's program", icon="IMAGE")
+
+    def execute(self, context):
+        if self.filepath:
+            chosen = os.path.normpath(bpy.path.abspath(self.filepath))
+            if not os.path.exists(chosen):
+                self.report({"ERROR"}, "%s wasn't found" % chosen)
+                return {"CANCELLED"}
+            prefs.set_image_editor(context, chosen)
+        exe = prefs.image_editor(context)
+        if not exe or not os.path.exists(exe):
+            self.report({"ERROR"}, "No image editor set (Foundry preferences → Texture Painting)")
+            return {"CANCELLED"}
+        img, path = self._texture()
+        if img is None or not path or not os.path.isfile(path):
+            self.report({"ERROR"}, "%s has no file on disk to open" % (self.image or "This texture"))
+            return {"CANCELLED"}
+        err = _launch_editor(exe, path)
+        if err:
+            self.report({"ERROR"}, "Couldn't start %s: %s" % (os.path.basename(exe), err))
+            return {"CANCELLED"}
+        t = session.targets.get(img.name)
+        if t is not None and t.unsaved:
+            self.report({"WARNING"}, "Opened %s in %s; its unsaved painting isn't in the file yet (Export "
+                                     "saves it)" % (os.path.basename(path), os.path.basename(exe)))
+        else:
+            self.report({"INFO"}, "Opened %s in %s. After saving there, Revert to File loads the changes" % (
+                os.path.basename(path), os.path.basename(exe)))
+        return {"FINISHED"}
+
+
+classes = (HBP_OT_need_texture, HBP_OT_pick_bitmaps, HBP_OT_open_in_editor,
     HBP_OT_paint,
     HBP_OT_export,
     HBP_OT_create_blend_map,

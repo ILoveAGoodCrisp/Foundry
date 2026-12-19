@@ -354,8 +354,11 @@ def border_distance(x0, y0, mask, segs, budget=3e7):
 
 
 def fill_islands(buf, islands, opacity_percent, channel, kind="CONSTANT", hardness=0.0, lut=None,
-                 width_mode="RELATIVE", width=16.0):
+                 width_mode="RELATIVE", width=16.0, value=None):
     """Fill selection islands with one click; falloff runs in from each island's border.
+
+    value None: the Sapien rule on `channel` (a blend map layer).  value 0-255: move `channel`
+    toward that value instead, by the fill strength (a Halo 2 base map's alpha level).
 
     islands: list of (polygons, border_segments). polygons: [N, 2] texel-coordinate
              arrays of the island's faces; border_segments: [M, 4] array of the
@@ -395,8 +398,23 @@ def fill_islands(buf, islands, opacity_percent, channel, kind="CONSTANT", hardne
     if rows.size == 0:
         return None
     cols = np.nonzero(tmax.any(axis=0))[0]
-    apply_paint(buf, rows, cols, tmax[np.ix_(rows, cols)], channel)
+    if value is None:
+        apply_paint(buf, rows, cols, tmax[np.ix_(rows, cols)], channel)
+    else:
+        move_toward(buf, rows, cols, tmax[np.ix_(rows, cols)], channel, value)
     return rows
+
+
+def move_toward(buf, rows, cols, t, channel, value):
+    """Move one channel of buf[rows][:, cols] toward `value` (0-255) by t/255 (uint8 array);
+    texels where t == 0 are left alone."""
+    ix = np.ix_(rows, cols)
+    block = buf[ix]
+    old = block[..., channel].astype(np.float64)
+    a = t.astype(np.float64) / 255.0
+    new = np.clip(np.round(old + (float(value) - old) * a), 0, 255).astype(np.uint8)
+    block[..., channel] = np.where(t > 0, new, block[..., channel])
+    buf[ix] = block
 
 
 # ----------------------------------------------------------------------------

@@ -5,7 +5,11 @@ Pick a terrain material on the active object and edit it in place: the terrain n
 .bitmap tag, adjust its tiling) and every parameter, including the specular set for layers that use
 diffuse_plus_specular.  Everything is drawn straight from the material's Foundry terrain node, so
 materials imported from tags and ones made by New Terrain Material both work, for Reach, H3 and ODST.
+Halo 2 detail blend shaders are edited the same way through Foundry's H2 template node: their
+bitmaps (base map, detail maps, bump, overlay) with tiling, and their colour / value parameters.
 """
+
+import json
 
 import os
 import re
@@ -35,7 +39,8 @@ def terrain_materials(obj):
     if obj is None or obj.type != "MESH":
         return out
     for m in obj.data.materials:
-        if m is not None and m not in out and session.foundry_group(m, "terrain") is not None:
+        if m is not None and m not in out and (session.foundry_group(m, "terrain") is not None
+                                                or session.h2_blend(m) is not None):
             out.append(m)
     return out
 
@@ -291,6 +296,8 @@ class HBP_OT_terrain_set_texture(_NodeTarget, bpy.types.Operator):
         if sock is None:
             self.report({"ERROR"}, "That terrain input is gone")
             return {"CANCELLED"}
+        if session.h2_blend(mat) is not None:
+            return self.execute_h2(context, mat, node, sock)
         base = texture_base(sock.name) or sock.name
         usage, colour = usage_for(base)
         try:
@@ -316,6 +323,48 @@ class HBP_OT_terrain_set_texture(_NodeTarget, bpy.types.Operator):
         return {"FINISHED"}
 
 
+    def execute_h2(self, context, mat, node, sock):
+        """Halo 2: the image node of parameter `param` (Foundry names it after the parameter)."""
+        param = h2_param(sock.name)
+        if param == "base_map":
+            usage, colour = "usage:default", True
+        else:
+            usage, colour = tm.H2_USAGE.get(param, tm.H2_DETAIL_USAGE)
+        try:
+            img = tm.load_texture(context, self.filepath, usage, colour)
+        except Exception as ex:  # noqa: BLE001
+            self.report({"ERROR"}, str(ex))
+            return {"CANCELLED"}
+        tree = mat.node_tree
+        h2 = session.h2_blend(mat)
+        tex = session.h2_param_image(mat, h2, param)
+        if tex is None:
+            tex = tree.nodes.new("ShaderNodeTexImage")
+            tex.name = tex.label = param
+            tex.location = (node.location.x - 700.0, node.location.y)
+            if param != "base_map":
+                tm.h2_tiling(tree, tex, param, 1.0, 1.0)
+        # Foundry's detail mip-fade preview samples the old bitmap's own mips: plug the image straight
+        # into the shader node instead (its export reads the image either way)
+        for suffix, output in (("", "Color"), (".rgb", "Color"), (".a", "Alpha"), (".alpha", "Alpha")):
+            target = node.inputs.get(param + suffix)
+            if target is not None:
+                tree.links.new(tex.outputs[output], target)
+        tex.image = img
+        if param == "base_map":
+            session.find_blend_image(mat)       # registers the new base map for painting
+        self.report({"INFO"}, "%s now uses %s" % (param, img.name))
+        session.redraw_views()
+        return {"FINISHED"}
+
+
+def h2_param(name):
+    for suffix in (".rgb", ".a", ".alpha"):
+        if name.endswith(suffix):
+            return name[:-len(suffix)]
+    return name
+
+
 class HBP_OT_terrain_add_tiling(_NodeTarget, bpy.types.Operator):
     """Add a Texture Tiling node in front of this texture"""
     bl_idname = "hbp.terrain_add_tiling"
@@ -324,6 +373,13 @@ class HBP_OT_terrain_add_tiling(_NodeTarget, bpy.types.Operator):
 
     def execute(self, context):
         mat, _node, sock = self.target()
+        h2 = session.h2_blend(mat) if mat is not None else None
+        if h2 is not None and sock is not None:
+            tex = session.h2_param_image(mat, h2, h2_param(sock.name))
+            if tex is None:
+                return {"CANCELLED"}
+            tm.h2_tiling(mat.node_tree, tex, h2_param(sock.name), 1.0, 1.0)
+            return {"FINISHED"}
         tex = image_node_for(sock) if sock is not None else None
         if tex is None:
             return {"CANCELLED"}
@@ -353,16 +409,17 @@ class HBP_OT_terrain_write_tag(bpy.types.Operator):
         if mat is None or u is None or sb is None:
             self.report({"ERROR"}, "Foundry's shader writer isn't available")
             return {"CANCELLED"}
+        ext = ".shader" if session.h2_blend(mat) is not None else ".shader_terrain"
         rel = (mat.nwo.shader_path or "").strip()
         if rel and not os.path.splitext(rel)[1]:
-            rel += ".shader_terrain"
-        if not rel.lower().endswith(".shader_terrain"):
+            rel += ext
+        if not rel.lower().endswith(ext):
             asset = ""
             try:
                 asset = u.get_asset_path() or ""
             except Exception:  # noqa: BLE001
                 pass
-            rel = os.path.join(asset, "shaders", re.sub(r"[^A-Za-z0-9_]+", "_", mat.name) + ".shader_terrain")
+            rel = os.path.join(asset, "shaders", re.sub(r"[^A-Za-z0-9_]+", "_", mat.name) + ext)
         images = [n.image for n in session.live_nodes(mat.node_tree) if n.type == "TEX_IMAGE" and n.image is not None]
         from . import tagjobs
         note, err = tagjobs.start(context, mat, rel, images)
@@ -417,9 +474,100 @@ def _param_row(layout, sock):
         r.prop(sock, "default_value", text=pretty(sock.name))
 
 
+def _h2_tiling(tex):
+    """Where an H2 texture's tiling is set -> ((x socket, y socket) or None, animated).
+    A Mapping node's Scale, or for shaders imported from tags (whose scale is stored as a constant
+    function) the X / Y of the Combine XYZ feeding it, which Foundry writes back as the scale."""
+    vec = tex.inputs.get("Vector")
+    n = session.linked_from(vec) if vec is not None and vec.is_linked else None
+    seen = 0
+    while n is not None and seen < 6:
+        seen += 1
+        if n.type == "MAPPING":
+            sc = n.inputs.get("Scale")
+            if sc is None:
+                return None, False
+            if not sc.is_linked:
+                return (sc, sc), False
+            src = session.linked_from(sc)
+            if src is not None and src.type == "COMBXYZ":
+                x, y = src.inputs.get("X"), src.inputs.get("Y")
+                if x is not None and y is not None and not x.is_linked and not y.is_linked:
+                    return (x, y), False
+            return None, True
+        nxt = next((i for i in n.inputs if i.is_linked and i.type == "VECTOR"), None)
+        n = session.linked_from(nxt) if nxt is not None else None
+    return None, False
+
+
+H2_SKIP = {"Active Camo amount", "Primary Color", "Secondary Color", "Tertiary Color", "Quaternary Color"}
+
+
+def draw_h2_material(layout, mat, h2):
+    node = session.h2_node(mat, h2)
+    meta = {}
+    try:
+        meta = json.loads(node.node_tree.get("h2_parameter_metadata", "{}"))
+    except (TypeError, ValueError, AttributeError):
+        pass
+    r = layout.row()
+    r.scale_y = 0.7
+    r.label(text="Halo 2 · %s" % h2.template, icon="NODE")
+
+    bitmaps = [n for n, m in meta.items() if m.get("type") == "bitmap"]
+    order = ["base_map"] + list(h2.details) + sorted(n for n in bitmaps if n not in h2.details and n != "base_map")
+    hdr, body = layout.panel("hbp_tm_h2_textures", default_closed=False)
+    hdr.label(text="Textures", icon="TEXTURE")
+    if body:
+        for param in order:
+            sock = node.inputs.get(param + ".rgb") or node.inputs.get(param)
+            if sock is None:
+                continue
+            label = param.replace("_", " ")
+            if param in h2.details:
+                label += "  (alpha %d)" % h2.levels[h2.details.index(param)]
+            tex = session.h2_param_image(mat, h2, param)
+            col = body.column(align=True)
+            row = col.row(align=True)
+            row.label(text=label)
+            row.label(text=tex.image.name if tex is not None else "- (template default)",
+                      icon="IMAGE_DATA" if tex is not None else "BLANK1")
+            for source, icon in (("DATA", "FILE_IMAGE"), ("TAGS", "FILE_BLANK")):
+                op = row.operator("hbp.terrain_set_texture", text="", icon=icon)
+                op.material, op.node, op.socket, op.source = mat.name, node.name, sock.identifier, source
+            if tex is not None and param != "base_map":
+                tile, animated = _h2_tiling(tex)
+                t = col.row(align=True)
+                if animated:
+                    t.label(text="Tiling is animated (edit it in the node editor)", icon="NODE")
+                elif tile is None:
+                    op = t.operator("hbp.terrain_add_tiling", text="Add Tiling", icon="ADD")
+                    op.material, op.node, op.socket = mat.name, node.name, sock.identifier
+                elif tile[0] is tile[1] or tile[0] == tile[1]:     # a Mapping node's Scale vector
+                    t.prop(tile[0], "default_value", index=0, text="Tiling X")
+                    t.prop(tile[0], "default_value", index=1, text="Y")
+                else:
+                    t.prop(tile[0], "default_value", text="Tiling X")
+                    t.prop(tile[1], "default_value", text="Y")
+            col.separator(factor=0.4)
+
+    params = [s for s in node.inputs
+              if s.name not in H2_SKIP and meta.get(s.name, {}).get("type") in {"value", "color"}]
+    if params:
+        hdr, body = layout.panel("hbp_tm_h2_params", default_closed=False)
+        hdr.label(text="Parameters", icon="PROPERTIES")
+        if body:
+            for s in params:
+                _param_row(body, s)
+
+
 def draw_material(layout, context, mat):
     node = session.foundry_group(mat, "terrain")
     if node is None:
+        h2 = session.h2_blend(mat)
+        if h2 is not None:
+            draw_h2_material(layout, mat, h2)
+            return
         layout.label(text="%s has no Foundry terrain node" % mat.name, icon="ERROR")
         return
     opts = option_values(node)

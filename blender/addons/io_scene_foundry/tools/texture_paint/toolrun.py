@@ -66,7 +66,28 @@ def stop_timer():
         bpy.app.timers.unregister(_tick)
 
 
-def _write_log(lines):
+_RED, _YELLOW, _RESET = "\033[91m", "\033[93m", "\033[0m"
+
+
+def foundry_output():
+    """True when Foundry's Output window is capturing Blender's console (it swaps sys.stdout)."""
+    import sys
+    return bool(getattr(sys.stdout, "_foundry_output_proxy", False))
+
+
+def log_target():
+    """Where _write_log's lines end up, for status messages."""
+    return "Foundry Output" if foundry_output() else "Text '%s'" % LOG_TEXT
+
+
+def _write_log(lines, level="info"):
+    """Log to Foundry's Output window (red for errors, yellow for warnings), or to a Blender Text
+    when Foundry's output capture isn't running."""
+    if foundry_output():
+        color = {"error": _RED, "warning": _YELLOW}.get(level, "")
+        for line in lines:
+            print(color + line + _RESET if color else line)
+        return
     import bpy
     txt = bpy.data.texts.get(LOG_TEXT) or bpy.data.texts.new(LOG_TEXT)
     txt.write("\n".join(lines) + "\n\n")
@@ -99,10 +120,10 @@ def _tick():
         elif ex is not None:
             msg = str(ex)
         line = "%s: %s (%.1fs)" % (j["label"], msg or "imported", time.time() - j["start"])
-        _write_log([line])
+        _write_log(["Tool import: " + line], "error" if msg else "info")
         if msg:
             _failed += 1
-            status, status_error = "Tool had a problem importing %s (see Text '%s')" % (j["label"], LOG_TEXT), True
+            status, status_error = "Tool had a problem importing %s (see %s)" % (j["label"], log_target()), True
         else:
             _done += 1
             if not status_error:

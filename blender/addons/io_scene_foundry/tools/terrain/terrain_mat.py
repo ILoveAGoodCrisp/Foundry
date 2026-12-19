@@ -67,8 +67,12 @@ def foundry_game(context=None):
     return prefs.kit(context).foundry_game
 
 
-def check(context):
-    """-> '' when a terrain material can be made for the active object, else the reason."""
+H2_GAME = "halo2"
+
+
+def check(context, new_shader=False):
+    """-> '' when a terrain material can be made for the active object, else the reason.
+    Halo 2 detail blend shaders can be used from their tags, not made new (new_shader)."""
     obj = context.active_object
     if obj is None or obj.type != "MESH":
         return "Select a mesh"
@@ -77,8 +81,10 @@ def check(context):
     k = prefs.kit(context)
     if not k:
         return k.error
-    if k.foundry_game not in SUPPORTED_GAMES:
-        return "Terrain shaders are for Halo 3, ODST and Reach projects"
+    if k.foundry_game == H2_GAME:
+        pass
+    elif k.foundry_game not in SUPPORTED_GAMES:
+        return "Terrain shaders are for Halo 2, Halo 3, ODST and Reach projects"
     if fmod("utils") is None:
         return "Foundry isn't installed or enabled"
     return ""
@@ -246,6 +252,51 @@ class HBP_NewTerrainSettings(bpy.types.PropertyGroup):
     ])
 
 
+# ---- Halo 2: detail blend shaders (one template group from Foundry's h2_nodes library) ----
+H2_TEMPLATES = [
+    ("tex_bump_three_detail_blend", "Three Detail Blend",
+     "Three detail maps, shown where the base map's alpha is 0, 128 and 255, plus a bump map "
+     "(05a_deltaapproach's ground)"),
+    ("tex_bump_detail_blend", "Two Detail Blend",
+     "Two detail maps, shown where the base map's alpha is 0 and 255, plus a bump map"),
+    ("tex_bump_detail_blend_detail", "Two Detail Blend + Overlay",
+     "Two detail maps blended by the base map's alpha, an overlay detail over both, and a bump map "
+     "(coagulation's ground)"),
+    ("tex_detail_blend", "Two Detail Blend (No Bump)",
+     "Two detail maps blended by the base map's alpha, without a bump map"),
+]
+# every bitmap parameter those templates have besides base_map (the form keeps one slot each)
+H2_PARAMS = ("detail_map_a", "detail_map_b", "detail_map_c", "detail_map", "secondary_detail_map",
+             "blend_detail_map_1", "blend_detail_map_2", "overlay_detail_map", "bump_map")
+H2_PARAM_LABELS = {"bump_map": "Bump", "overlay_detail_map": "Overlay Detail"}
+# Foundry usage for a new TIFF (it maps them to Halo 2's classic usages), colour data?
+H2_USAGE = {"bump_map": ("Bump Map (from Height Map)", False)}
+H2_DETAIL_USAGE = ("Detail Map", True)
+
+HBP_NewTerrainSettings.__annotations__["h2_template"] = EnumProperty(
+    name="Template", items=H2_TEMPLATES, default="tex_bump_three_detail_blend",
+    description="Halo 2 shader template: how many detail maps the base map's alpha blends")
+HBP_NewTerrainSettings.__annotations__["h2_base_color"] = bpy.props.FloatVectorProperty(
+    name="Base Colour", subtype="COLOR_GAMMA", size=3, min=0.0, max=1.0, default=(0.5, 0.5, 0.5),
+    description="Starting colour of the new base map. The shader shows 2 x base colour x detail, so 50% "
+                "grey leaves the detail maps as they are")
+HBP_NewTerrainSettings.__annotations__["h2_base_fill"] = EnumProperty(
+    name="Base Map Starts As", default="0", items=[
+        ("0", "Detail 1", "Start with alpha 0 everywhere: the first detail map"),
+        ("1", "Detail 2", "Start with the second detail map (alpha 128 for three details, 255 for two)"),
+        ("2", "Detail 3", "Start with alpha 255: the third detail map (three-detail templates)"),
+    ])
+for _param in H2_PARAMS:
+    HBP_NewTerrainSettings.__annotations__["h2tex_" + _param] = StringProperty(
+        name=_param, subtype="FILE_PATH",
+        description="A .tif/.tiff in the data folder, or a .bitmap tag in the tags folder")
+    for _axis in ("x", "y"):
+        HBP_NewTerrainSettings.__annotations__["h2t%s_%s" % (_axis, _param)] = FloatProperty(
+            name="Tiling " + _axis.upper(), default=8.0 if _param != "bump_map" else 1.0, min=0.0,
+            soft_max=200.0, step=10, precision=2,
+            description="How many times the texture repeats across the UV space along %s "
+                        "(written as the bitmap's scale %s)" % (_axis.upper(), _axis))
+
 HBP_NewTerrainSettings.__annotations__[ENV_SLOT] = StringProperty(
     name="Environment Map", subtype="FILE_PATH",
     description="Cube map for the per_pixel environment map: a .bitmap tag, or a .tif cross in the data folder")
@@ -288,6 +339,16 @@ def _prepare(context, obj):
     return group
 
 
+def _prepare_h2(context, obj):
+    h2_load_templates()
+    s = context.scene.hbp_newmat
+    if s.target != obj.name:
+        s.target = obj.name
+        s.name = re.sub(r"[^a-z0-9_]+", "_", (obj.name + "_terrain").lower()).strip("_")
+        for param in H2_PARAMS:
+            setattr(s, "h2tex_" + param, "")
+
+
 def chosen_categories(s):
     out = {}
     for i, (cat, opts, default) in enumerate(_CATS):
@@ -313,7 +374,7 @@ def shader_tag_relpath(context, s):
         except Exception:  # noqa: BLE001
             asset = ""
         folder = os.path.join(asset or "", "shaders")
-    return os.path.join(folder, name + ".shader_terrain")
+    return os.path.join(folder, name + (".shader" if is_h2(context) else ".shader_terrain"))
 
 
 # ----------------------------------------------------------------------------
@@ -430,6 +491,8 @@ def unique_path(path):
 
 def build(context, s, obj):
     """Create the material from the form. -> (material, notes, errors)."""
+    if is_h2(context):
+        return build_h2(context, s, obj)
     notes, errors = [], []
     group_tpl = template_group(context)
     mat = bpy.data.materials.new(s.name.strip() or obj.name + "_terrain")
@@ -533,6 +596,220 @@ def build(context, s, obj):
     return mat, notes, errors
 
 
+# ----------------------------------------------------------------------------
+# Halo 2 detail blend shaders
+# ----------------------------------------------------------------------------
+
+def is_h2(context=None):
+    return foundry_game(context) == H2_GAME
+
+
+_h2_groups = {}
+
+
+def h2_template_group(name):
+    """Foundry's node group for an H2 shader template (as its shader importer loads it), or None."""
+    g = _h2_groups.get(name)
+    if g is not None:
+        try:
+            g.name
+            return g
+        except ReferenceError:
+            pass
+    hp = fmod("rendering.halo2_preview")
+    if hp is None:     # Foundry imports it on its first H2 shader import
+        name_pkg = prefs._foundry_pkg_name()
+        try:
+            import importlib
+            hp = importlib.import_module(name_pkg + ".rendering.halo2_preview") if name_pkg else None
+        except Exception:  # noqa: BLE001
+            hp = None
+    g = None
+    if hp is not None and hasattr(hp, "import_resource"):
+        try:
+            g = hp.import_resource("h2_nodes", name)
+        except Exception:  # noqa: BLE001
+            g = None
+    if g is not None:
+        _h2_groups[name] = g
+    return g
+
+
+def h2_metadata(group):
+    try:
+        return json.loads(group.get("h2_parameter_metadata", "{}")) if group is not None else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+_h2_form_cache = {}     # template -> (slots, levels): the form's panel only reads these
+
+
+def h2_load_templates():
+    """Load Foundry's groups for the form's templates and remember their slots.  Loading a library
+    isn't allowed while a panel draws, so operators call this (opening the form, creating)."""
+    for name, _label, _desc in H2_TEMPLATES:
+        if name not in _h2_form_cache and h2_template_group(name) is not None:
+            _h2_form_cache[name] = (h2_slots(name), h2_levels_for(name))
+
+
+def h2_form_info(template):
+    """(slots, levels) for the form's panel, or None until h2_load_templates() has run."""
+    return _h2_form_cache.get(template)
+
+
+def h2_slots(template, group=None):
+    """The template's bitmap parameters the form offers (not base_map, which is made new), details
+    first in base-map-alpha order.  -> [(parameter, label)]"""
+    meta = h2_metadata(group if group is not None else h2_template_group(template))
+    bitmaps = [n for n, m in meta.items() if m.get("type") == "bitmap" and n in H2_PARAMS]
+    details = session.h2_details(template, set(meta) | {"base_map"}) or ()
+    out = []
+    for i, n in enumerate(details):
+        if n in bitmaps:
+            out.append((n, "Detail %d" % (i + 1)))
+    for n in bitmaps:
+        if n not in details:
+            out.append((n, H2_PARAM_LABELS.get(n, n.replace("_", " ").title())))
+    return out
+
+
+def h2_levels_for(template, group=None):
+    meta = h2_metadata(group if group is not None else h2_template_group(template))
+    details = session.h2_details(template, set(meta) | {"base_map"}) or ()
+    return session.H2_LEVELS.get(len(details), (0, 255))
+
+
+def make_h2_base_map(context, s, mat, path, size, level):
+    """New base map .tif: the chosen colour in RGB and the starting detail's alpha level.  -> image"""
+    import numpy as np
+    from ..texture_paint import tiff_io
+    w, h = (int(size), int(size)) if isinstance(size, (int, str)) else (int(size[0]), int(size[1]))
+    rgba = np.empty((h, w, 4), dtype=np.uint8)
+    rgba[..., :3] = [int(round(c * 255)) for c in s.h2_base_color]
+    rgba[..., 3] = int(level)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tiff_io.write_tiff_rgba(path, rgba)
+    img = bpy.data.images.load(path, check_existing=False)
+    try:
+        img.colorspace_settings.name = "sRGB"
+        img.alpha_mode = "CHANNEL_PACKED"
+    except TypeError:
+        pass
+    set_usage(img, "usage:default")     # Halo 2's plain colour usage (DXT5 keeps the alpha)
+    return img
+
+
+def h2_tiling(tree, tex, param, sx, sy):
+    """A Mapping node that Foundry's H2 shader writer reads as the parameter's bitmap scale."""
+    m = tree.nodes.new("ShaderNodeMapping")
+    m.inputs["Scale"].default_value = (sx, sy, 1.0)
+    m.label = "Tiling"
+    m["h2_static_transform"] = json.dumps({"parameter": param})
+    uv = tree.nodes.new("ShaderNodeUVMap")
+    x, y = tex.location.x, tex.location.y
+    m.location = (x - 220.0, y)
+    uv.location = (x - 420.0, y)
+    tree.links.new(uv.outputs[0], m.inputs["Vector"])
+    tree.links.new(m.outputs[0], tex.inputs["Vector"])
+    return m
+
+
+def build_h2(context, s, obj):
+    """Create a Halo 2 detail blend material from the form. -> (material, notes, errors)."""
+    notes, errors = [], []
+    template = s.h2_template
+    group_tree = h2_template_group(template)
+    if group_tree is None:
+        raise RuntimeError("Foundry's node group for %s wasn't found" % template)
+    mat = bpy.data.materials.new(s.name.strip() or obj.name + "_terrain")
+    if bpy.app.version < (5, 0, 0):
+        mat.use_nodes = True
+    tree = mat.node_tree
+    for n in list(tree.nodes):
+        tree.nodes.remove(n)
+    out = tree.nodes.new("ShaderNodeOutputMaterial")
+    out.location = (400.0, 0.0)
+    node = tree.nodes.new("ShaderNodeGroup")
+    node.node_tree = group_tree
+    node.location = (0.0, 0.0)
+    shader_out = node.outputs.get("Shader") or node.outputs[0]
+    tree.links.new(shader_out, out.inputs["Surface"])
+    if node.inputs.get("Active Camo amount") is not None:
+        node.inputs["Active Camo amount"].default_value = 0.0
+
+    def plug(tex, param):
+        for suffix, output in (("", "Color"), (".rgb", "Color"), (".a", "Alpha"), (".alpha", "Alpha")):
+            sock = node.inputs.get(param + suffix)
+            if sock is not None:
+                tree.links.new(tex.outputs[output], sock)
+
+    images = []
+    x0, y = -700.0, 300.0
+    wired = 0
+    for param, label in h2_slots(template):
+        path = getattr(s, "h2tex_" + param, "").strip()
+        if not path:
+            continue            # the template's default bitmap is used
+        usage, colour = H2_USAGE.get(param, H2_DETAIL_USAGE)
+        try:
+            img = load_texture(context, path, usage, colour)
+        except Exception as ex:  # noqa: BLE001
+            errors.append("%s: %s" % (label, ex))
+            continue
+        tex = tree.nodes.new("ShaderNodeTexImage")
+        tex.image = img
+        tex.name = tex.label = param          # Foundry names H2 image nodes by parameter
+        tex.location = (x0, y)
+        y -= 300.0
+        h2_tiling(tree, tex, param, getattr(s, "h2tx_" + param, 1.0), getattr(s, "h2ty_" + param, 1.0))
+        plug(tex, param)
+        images.append(img)
+        wired += 1
+    notes.append("wired %d texture(s)" % wired)
+
+    # base map: new .tif (colour + starting detail level in alpha)
+    from ..texture_paint.operators import default_texture_folder, _safe_name
+    levels = h2_levels_for(template)
+    level = levels[min(int(s.h2_base_fill), len(levels) - 1)]
+    custom = bpy.path.abspath(s.blend_custom_path) if s.blend_path_mode == "CUSTOM" else ""
+    if custom:
+        if custom.endswith(("/", "\\")) or os.path.isdir(custom):
+            custom = os.path.join(custom, _safe_name(mat.name) + "_base.tif")
+        path = os.path.normpath(custom)
+        if os.path.splitext(path)[1].lower() not in session.TIFF_EXTS:
+            path += ".tif"
+        path = unique_path(path)
+    else:
+        path = unique_path(os.path.join(default_texture_folder(context, "BLEND"), _safe_name(mat.name) + "_base.tif"))
+    try:
+        base = make_h2_base_map(context, s, mat, path, prefs.texture_size(s.blend_resolution, s.blend_resolution_y),
+                                level)
+    except Exception as ex:  # noqa: BLE001
+        raise RuntimeError("couldn't write the base map: %s" % ex)
+    tex = tree.nodes.new("ShaderNodeTexImage")
+    tex.image = base
+    tex.name = tex.label = "base_map"
+    tex.location = (x0, 600.0)
+    plug(tex, "base_map")
+    session.h2_levels[base.name] = levels
+    images.append(base)
+    notes.append("created %s" % os.path.basename(path))
+    k = prefs.kit(context)
+    if k.data and not prefs.inside(path, k.data):
+        errors.append("%s is outside the %s data folder, so Tool can't import it" % (os.path.basename(path), k.game))
+
+    notes.append("assigned to %s of %s" % (assign_material(obj, mat), obj.name))
+    if s.write_tag:
+        from . import tagjobs
+        note, err = tagjobs.start(context, mat, shader_tag_relpath(context, s), images)
+        if note:
+            notes.append(note)
+        if err:
+            errors.append(err)
+    return mat, notes, errors
+
+
 def bitmap_tag_for(context, img):
     """Tags path of the .bitmap a data-folder TIFF imports to ('' if the TIFF isn't in data)."""
     k = prefs.kit(context)
@@ -561,7 +838,7 @@ def _copy_nwo(a, b):
 # ----------------------------------------------------------------------------
 
 class HBP_OT_terrain_from_tag(bpy.types.Operator):
-    """Import a .shader_terrain tag as a material and put it on the active object"""
+    """Import a terrain shader tag (.shader_terrain, or a Halo 2 detail blend .shader) as a material and put it on the active object"""
     bl_idname = "hbp.terrain_from_tag"
     bl_label = "Use Shader Terrain Tag"
     bl_options = {"REGISTER", "UNDO"}
@@ -589,16 +866,19 @@ class HBP_OT_terrain_from_tag(bpy.types.Operator):
         except Exception:  # noqa: BLE001
             pass
         self.filepath = start + os.sep
+        if k.foundry_game == H2_GAME:
+            self.filter_glob = "*.shader"
         context.window_manager.fileselect_add(self)
         return {"RUNNING_MODAL"}
 
     def execute(self, context):
         obj = context.active_object
         path = os.path.normpath(bpy.path.abspath(self.filepath))
-        if os.path.splitext(path)[1].lower() != ".shader_terrain" or not os.path.isfile(path):
-            self.report({"ERROR"}, "Pick a .shader_terrain tag")
-            return {"CANCELLED"}
         k = prefs.kit(context)
+        ext = ".shader" if k.foundry_game == H2_GAME else ".shader_terrain"
+        if os.path.splitext(path)[1].lower() != ext or not os.path.isfile(path):
+            self.report({"ERROR"}, "Pick a %s tag" % ext)
+            return {"CANCELLED"}
         if k.tags and not prefs.inside(path, k.tags):
             self.report({"ERROR"}, "That tag isn't in %s's tags folder" % k.project)
             return {"CANCELLED"}
@@ -615,9 +895,14 @@ class HBP_OT_terrain_from_tag(bpy.types.Operator):
             return {"CANCELLED"}
         mat = new[-1]
         where = assign_material(obj, mat)
-        has_blend = session.find_blend_image(mat)[0] is not None
-        self.report({"INFO"}, "Imported %s and assigned it to %s of %s%s" % (
-            mat.name, where, obj.name, "" if has_blend else " (it has no blend map yet: Create one in Terrain Painter)"))
+        if k.foundry_game == H2_GAME:
+            h2 = session.h2_blend(mat)
+            extra = (" (a %d-detail blend)" % len(h2.details) if h2 is not None else
+                     " (but it isn't a detail blend shader, so there's nothing to paint)")
+        else:
+            has_blend = session.find_blend_image(mat)[0] is not None
+            extra = "" if has_blend else " (it has no blend map yet: Create one in Terrain Painter)"
+        self.report({"INFO"}, "Imported %s and assigned it to %s of %s%s" % (mat.name, where, obj.name, extra))
         session.redraw_views()
         return {"FINISHED"}
 
@@ -629,7 +914,7 @@ class HBP_OT_terrain_new_shader(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        reason = check(context)
+        reason = check(context, new_shader=True)
         if reason:
             cls.poll_message_set(reason)
         return not reason
@@ -638,6 +923,13 @@ class HBP_OT_terrain_new_shader(bpy.types.Operator):
         return self.execute(context)
 
     def execute(self, context):
+        if is_h2(context):
+            _prepare_h2(context, context.active_object)
+            space = context.space_data
+            if space is not None and space.type == "VIEW_3D":
+                space.show_region_ui = True
+            session.redraw_views()
+            return {"FINISHED"}
         group = _prepare(context, context.active_object)
         if group is None:
             context.scene.hbp_newmat.target = ""
@@ -797,6 +1089,9 @@ def draw_button(layout, context):
 
 
 def draw_form(layout, context):
+    if is_h2(context):
+        draw_h2_form(layout, context)
+        return
     s = context.scene.hbp_newmat
     outer = layout.box()
     head = outer.row()
@@ -872,6 +1167,88 @@ def draw_form(layout, context):
                   icon="FILE_FOLDER")
     prefs.draw_size(box, s, "blend_resolution", "blend_resolution_y")
     box.prop(s, "blend_fill", text="Starts As")
+    outer.prop(s, "write_tag")
+    row = outer.row(align=True)
+    row.scale_y = 1.4
+    row.operator("hbp.terrain_create", icon="CHECKMARK")
+    row.operator("hbp.terrain_cancel", text="", icon="X")
+    hint = outer.column(align=True)
+    hint.scale_y = 0.7
+    hint.label(text="Image icon: .tif from data", icon="FILE_IMAGE")
+    hint.label(text="Page icon: .bitmap tag from tags", icon="FILE_BLANK")
+
+
+def _texture_row(body, s, slot, label):
+    path = getattr(s, slot)
+    r = body.row(align=True)
+    r.label(text=label)
+    r.label(text=os.path.basename(path) if path else "-", icon="IMAGE_DATA" if path else "BLANK1")
+    op = r.operator("hbp.terrain_pick_texture", text="", icon="FILE_IMAGE")
+    op.slot, op.source = slot, "DATA"
+    op = r.operator("hbp.terrain_pick_texture", text="", icon="FILE_BLANK")
+    op.slot, op.source = slot, "TAGS"
+    if path:
+        r.operator("hbp.terrain_clear_texture", text="", icon="X").slot = slot
+    return bool(path)
+
+
+def draw_h2_form(layout, context):
+    s = context.scene.hbp_newmat
+    outer = layout.box()
+    head = outer.row()
+    head.label(text="New Halo 2 Shader: %s" % s.target, icon="MATERIAL")
+    head.operator("hbp.terrain_cancel", text="", icon="X", emboss=False)
+    col = outer.column(align=True)
+    col.prop(s, "name")
+    col.prop(s, "shader_folder", text="Folder")
+    hint = col.row()
+    hint.scale_y = 0.7
+    hint.label(text=shader_tag_relpath(context, s), icon="FILE")
+    outer.prop(s, "h2_template", text="")
+
+    info = h2_form_info(s.h2_template)
+    box = outer.box()
+    box.label(text="Textures", icon="TEXTURE")
+    if info is None:   # add-on reloaded / file reopened since the form was opened
+        box.label(text="Template slots need loading", icon="INFO")
+        box.operator("hbp.terrain_new_shader", text="Load Templates", icon="FILE_REFRESH")
+        slots, levels = [], (0, 255)
+    else:
+        slots, levels = info
+        if not slots:
+            box.label(text="Foundry's node group for this template wasn't found", icon="ERROR")
+    body = box.column(align=True)
+    for i, (param, label) in enumerate(slots):
+        text = label
+        if label.startswith("Detail ") and i < len(levels):
+            text = "%s (alpha %d)" % (label, levels[i])
+        if _texture_row(body, s, "h2tex_" + param, text):
+            t = body.row(align=True)
+            t.prop(s, "h2tx_" + param, text="Tiling X")
+            t.prop(s, "h2ty_" + param, text="Y")
+            body.separator(factor=0.5)
+    note = box.row()
+    note.scale_y = 0.7
+    note.label(text="Empty slots use the template's default bitmap", icon="INFO")
+
+    box = outer.box()
+    box.label(text="Base Map", icon="IMAGE_RGB_ALPHA")
+    box.row(align=True).prop(s, "blend_path_mode", expand=True)
+    if s.blend_path_mode == "CUSTOM":
+        box.prop(s, "blend_custom_path", text="")
+        if not s.blend_custom_path:
+            box.label(text="Choose a file, or it goes to the default path", icon="INFO")
+    else:
+        from ..texture_paint.pathchoice import short
+        folder = prefs.export_folder(context, "BLEND")
+        box.label(text="In %s" % short(folder) if folder else "In the .blend's folder (no bitmaps folder yet)",
+                  icon="FILE_FOLDER")
+    prefs.draw_size(box, s, "blend_resolution", "blend_resolution_y")
+    box.prop(s, "h2_base_color")
+    r = box.row(align=True)
+    r.label(text="Starts As")
+    for i in range(len(levels)):
+        r.prop_enum(s, "h2_base_fill", str(i))
     outer.prop(s, "write_tag")
     row = outer.row(align=True)
     row.scale_y = 1.4
