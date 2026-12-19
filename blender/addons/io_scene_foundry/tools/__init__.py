@@ -65,13 +65,16 @@ from .scene_scaler import NWO_ScaleScene, NWO_TransformSelected
 from .append_foundry_materials import NWO_AppendFoundryMaterials
 from .find_foundry_shader_nodes import NWO_OT_FindFoundryShaderNodes
 from .auto_seam import NWO_AutoSeam
+from .stitch_instance_geometry import NWO_OT_StitchInstanceGeometry
 from .clear_duplicate_materials import NWO_ClearShaderPaths, NWO_StompMaterials
 from .export_bitmaps import NWO_ExportBitmapsSingle, NWO_OT_ReloadImages
 from .importer import NWO_FH_Import, NWO_FH_ImportCollision, NWO_FH_ImportGR2, NWO_FH_ImportSidecar, NWO_FH_ImportAI, NWO_FH_ImportCinematic, NWO_FH_ImportBitmapAsImage, NWO_FH_ImportBitmapAsNode, NWO_FH_ImportShaderAsMaterial, NWO_Import, NWO_ImportGameInstanceTag, NWO_OT_ConvertScene, NWO_OT_ImportBitmap, NWO_OT_ImportFromDrop, NWO_OT_ImportShader, NWO_OT_InstancerToInstance
 from .first_person_weapon import NWO_OT_AddFirstPersonWeapon, NWO_OT_ChangeFirstPersonWeapon
 from .import_mesh import NWO_OT_MakeMeshesEditable
 from .wrinkle_tension import NWO_OT_SetupWrinkleTension
-from .physics_preview import NWO_OT_PreviewPhysics, NWO_OT_ClearPhysicsPreview
+from .physics_preview import (
+    NWO_OT_PreviewPhysics, NWO_OT_ResetPhysicsJoint, NWO_OT_RestartPhysicsPreview, NWO_OT_ClearPhysicsPreview,
+)
 from .mesh_to_marker import NWO_MeshToMarker
 from .set_sky_permutation_index import (NWO_ScenarioSkyAdd, NWO_ScenarioSkyImport, NWO_ScenarioSkyMove,
                                         NWO_ScenarioSkyRemove, NWO_ScenarioSkyRemoveImported, NWO_ScenarioSkiesUpdate,
@@ -118,6 +121,8 @@ from .halo_join import NWO_JoinHalo
 
 classes = (
     NWO_OT_PreviewPhysics,
+    NWO_OT_ResetPhysicsJoint,
+    NWO_OT_RestartPhysicsPreview,
     NWO_OT_ClearPhysicsPreview,
     NWO_OT_SetupWrinkleTension,
     NWO_OT_SetAssetType,
@@ -177,6 +182,7 @@ classes = (
     NWO_CollectionManager_CreateMove,
     NWO_CollectionManager_Create,
     NWO_AutoSeam,
+    NWO_OT_StitchInstanceGeometry,
     NWO_ShaderFinder_FindSingle,
     NWO_ShaderFinder_Find,
     NWO_OT_AddRig,
