@@ -64,9 +64,10 @@ def resolve_settings(scene, game, name):
         return _validated(scene.single_animation_settings, game, name)
     from . import utils
     from .tags.animation import AnimationTag
+    from .tags.animation_names import compiled_animation_name_key
     from .tags.backend import read_only_tags
 
-    key = name.replace(':', ' ').casefold()
+    key = compiled_animation_name_key(name, game)
     seen = set()
     try:
         for path in _graph_candidates(scene, game, utils.get_tags_path(), utils.get_data_path()):
@@ -76,7 +77,7 @@ def resolve_settings(scene, game, name):
             seen.add(path)
             with read_only_tags(), AnimationTag(path=path) as graph:
                 matches = [a for a in graph.get_animations()
-                           if a.name.tag_name.replace(':', ' ').casefold() == key]
+                           if compiled_animation_name_key(a.name.tag_name, game) == key]
                 if len(matches) != 1:
                     continue
                 animation = matches[0]
@@ -86,7 +87,8 @@ def resolve_settings(scene, game, name):
                 movement = {0: 'none', 1: 'xy', 2: 'xyyaw', 3: 'xyzyaw', 4: 'full', 5: 'full'}.get(int(animation.frame_info_type))
                 if kind not in {'base', 'overlay', 'replacement', 'world'} or movement is None:
                     raise ValueError(f'{name}: unsupported animation settings in {path}')
-                compression = graph.animation_compressions().get(key, 'Medium')
+                compression_key = animation.name.tag_name.replace(':', ' ').casefold()
+                compression = graph.animation_compressions().get(compression_key, 'Medium')
                 screen = graph.blend_screens().get(animation.name.tag_name)
                 space = 'object'
                 if kind == 'replacement' and game in {'halo2', 'halo3', 'halo3odst'}:
