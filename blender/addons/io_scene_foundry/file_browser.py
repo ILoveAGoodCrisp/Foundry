@@ -1,6 +1,9 @@
 """File browser filters for Halo tag extensions."""
 
 
+MAX_FILTER_LENGTH = 255
+
+
 def tag_file_filter(*extensions):
     """Build a Blender-compatible glob from exact tag extensions.
 
@@ -22,4 +25,4 @@ def tag_file_filter(*extensions):
         patterns.append(pattern)
     glob = ';'.join(dict.fromkeys(patterns))
     # A truncated filter silently hides tags from the end of the list.
-    return glob if len(glob) <= 255 else '*'
+    return glob if len(glob) <= MAX_FILTER_LENGTH else '*'
