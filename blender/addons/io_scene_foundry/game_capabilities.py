@@ -17,6 +17,7 @@ FEATURE_GAMES = {
     'megalo': GAMES - LEGACY_GAMES,
     'airprobes': LIGHTING_GAMES,
     'structure_metadata': frozenset({'halo4'}),
+    'prefabs': GAMES - {'halo1'},
     'lighting_info': LIGHTING_GAMES,
     'lightmap_region': LIGHTING_GAMES,
     'lightmap_tag_regions': frozenset({'halo3', 'halo3odst', 'reach'}),
