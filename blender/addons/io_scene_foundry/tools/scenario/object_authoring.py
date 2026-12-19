@@ -83,7 +83,7 @@ class NWO_OT_BrowseScenarioPlacement(bpy.types.Operator, ImportHelper):
     filter_glob: bpy.props.StringProperty(default=tag_file_filter(
         'scenery', 'biped', 'vehicle', 'weapon', 'equipment', 'crate', 'device_machine',
         'device_control', 'device_terminal', 'device_light_fixture', 'sound_scenery',
-        'effect_scenery', 'creature', 'giant'), options={'HIDDEN'})
+        'effect_scenery', 'creature', 'giant'), options={'HIDDEN', 'SKIP_SAVE'})
     replace_selected: bpy.props.BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
     target: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
 
