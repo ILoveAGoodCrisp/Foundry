@@ -56,6 +56,8 @@ class NWO_OT_FileAggregate(bpy.types.Operator):
         for coll in collections.keys():
             if coll.nwo.type != bsp_or_layer or not coll.library:
                 continue
+            if _in_exclude(coll, collections):
+                continue  # e.g. Reference Layers: never pull neighbours' geometry in
             to_remove_collections.add(coll)
             to_remove_collections.update(coll.children_recursive)
             coll_name = coll.name
@@ -66,12 +68,13 @@ class NWO_OT_FileAggregate(bpy.types.Operator):
                 for parent in collections[coll]:
                     bsp_collection_parents[path].add((coll_name, parent))
 
+        if not to_remove_collections:
+            self.report({'INFO'}, "Nothing to aggregate: no linked BSP/layer collections found")
+            return {'CANCELLED'}
+
         # Unlink old collection
         print(f"Unlinking collections")
         bpy.data.batch_remove(to_remove_collections)
-        
-        with bpy.data.libraries.load(path) as (data_from, data_to):
-            data_to.collections = [coll_names]
 
         print("Appending collections to file")
         for path, coll_info in bsp_collection_parents.items():
@@ -142,6 +145,7 @@ class NWO_OT_FileSplit(bpy.types.Operator):
         bsp_or_layer = 'permutation' if self.use_layers else 'region'
         
         file_map = defaultdict(set)
+        unnamed = []
 
         for coll in collections.keys():
             if coll.nwo.type != bsp_or_layer or coll.library:
@@ -153,11 +157,16 @@ class NWO_OT_FileSplit(bpy.types.Operator):
             coll_names.append(coll_name)
             print(f"Exporting collection: {coll_name}")
             
-            if self.use_layers:
-                # region = get_parent_region(collections, parent)
-                path = Path(dir, coll.nwo.permutation).with_suffix(".blend")
-            else:
-                path = Path(dir, coll.nwo.region).with_suffix(".blend")
+            # A blank permutation/region name would make the path the folder itself
+            # (written as "layers.blend"/"bsps.blend" beside it). Name the file after
+            # the collection instead; the collection's own settings stay as they are,
+            # so export is unchanged.
+            name = (coll.nwo.permutation if self.use_layers else coll.nwo.region).strip()
+            if not name:
+                name = coll.name
+                unnamed.append(coll.name)
+            # Append rather than with_suffix(): names like "Collection.001" would lose ".001"
+            path = Path(dir, utils.valid_filename(name) + ".blend")
                 
             if path.exists():
                 path.unlink()
@@ -168,8 +177,11 @@ class NWO_OT_FileSplit(bpy.types.Operator):
 
         for path, colls in file_map.items():
             temp_scene = context.scene.copy()
-            for c in temp_scene.collection.children:
+            for c in list(temp_scene.collection.children):
                 temp_scene.collection.children.unlink(c)
+            # Objects directly in the scene collection would otherwise be copied into every file
+            for ob in list(temp_scene.collection.objects):
+                temp_scene.collection.objects.unlink(ob)
                 
             for coll in colls:
                 temp_scene.collection.children.link(coll)
@@ -204,7 +216,11 @@ class NWO_OT_FileSplit(bpy.types.Operator):
         # bpy.ops.wm.save_mainfile()
         print("Purging old data")
         bpy.data.orphans_purge(do_recursive=True)
-        self.report({'INFO'}, "File Split Complete")
+        if unnamed:
+            kind = "permutation" if self.use_layers else "region"
+            self.report({'WARNING'}, f"File Split Complete. Named by collection (no {kind} set): {', '.join(unnamed)}")
+        else:
+            self.report({'INFO'}, "File Split Complete")
         return {"FINISHED"}
     
     def invoke(self, context, _):
@@ -214,6 +230,19 @@ class NWO_OT_FileSplit(bpy.types.Operator):
     def draw(self, context):
         self.layout.prop(self, "use_layers")
     
+def _in_exclude(collection, collection_map) -> bool:
+    """True if the collection sits inside an Exclude collection (such as Reference Layers)."""
+    seen, stack = set(), list(collection_map.get(collection, ()))
+    while stack:
+        coll = stack.pop()
+        if coll is None or coll in seen:
+            continue
+        seen.add(coll)
+        if coll.nwo.type == 'exclude':
+            return True
+        stack.extend(collection_map.get(coll, ()))
+    return False
+
 def create_parent_mapping(context):
     collection_map: dict[bpy.types.Collection, set[bpy.types.Collection | None]] = defaultdict(set)
     for collection in context.scene.collection.children:

@@ -23,6 +23,7 @@ from ...tools.animation.current_preview import draw_current_preview
 from ...tools.animation.preview import animation_panel_companions
 from ...tools.physics_preview import PREVIEW_SOURCE
 from .physics import draw_constraint, draw_physics_preview
+from ...tools.linked_files import is_split_parent
 
 FOUNDRY_DOCS = r"https://halomods.com/Tools/Foundry"
 FOUNDRY_GITHUB = r"https://github.com/ILoveAGoodCrisp/Foundry"
@@ -614,10 +615,22 @@ class NWO_FoundryPanelProps(bpy.types.Panel):
         
         if utils.nwo_asset_type() in ('model', 'scenario', 'sky'):
             col.label(text="File Collections")
+            is_parent = is_split_parent(self.context.scene)
             row = col.row()
             row.scale_y = 1.1
-            row.operator("nwo.file_split", icon='LINKED')
+            sub = row.row(align=True)
+            sub.operator("nwo.file_split", icon='LINKED')
+            if is_parent:
+                sub.operator("nwo.add_linked_file", text="", icon='ADD')
+                sub.operator("nwo.reload_linked_files", text="", icon='FILE_REFRESH')
             row.operator("nwo.file_aggregate", icon='UNLINKED')
+            # Reference Layers only make sense in a file File Split made (or linked as a child)
+            if not is_parent and getattr(self.scene_nwo, "is_child_asset", False):
+                row = col.row(align=True)
+                row.scale_y = 1.1
+                row.operator("nwo.reference_layers", icon='LINK_BLEND')
+                row.operator("nwo.reload_reference_layers", text="", icon='FILE_REFRESH')
+                row.operator("nwo.clear_reference_layers", text="", icon='X')
 
 
     def draw_asset_editor(self):

@@ -89,6 +89,12 @@ class HBP_Settings(bpy.types.PropertyGroup):
     bitmaps_dir: StringProperty(name="Bitmaps Folder", default="", subtype="DIR_PATH",
                                 description="Export folder, used only when there's no 'bitmaps' folder "
                                             "next to the .blend")
+    export_dir_blend: StringProperty(name="Blend Map Export Folder", default="", subtype="DIR_PATH",
+                                     description="Folder chosen for exporting blend maps (and Halo 2 base "
+                                                 "maps); empty uses the default")
+    export_dir_water: StringProperty(name="Water Export Folder", default="", subtype="DIR_PATH",
+                                     description="Folder chosen for exporting water textures; empty uses "
+                                                 "the bitmaps folder next to the .blend")
     tool: EnumProperty(name="Tool", default="PAINT", items=[
         ("PAINT", "Paint", "Left-drag paints", "BRUSH_DATA", 0),
         ("SMEAR", "Smear", "Left-drag smears the texture along the stroke, like Blender's Smear",
@@ -318,6 +324,7 @@ class HBP_PT_main(bpy.types.Panel):
         else:
             row.label(text="No bitmaps folder next to the .blend", icon="ERROR")
             row.operator("hbp.pick_bitmaps", text="Choose...", icon="FILE_FOLDER")
+        draw_export_folder_buttons(row, layout, context, ("BLEND",))
         col = layout.column(align=True)
         unsaved = session.unsaved_targets("BLEND")
         col.alert = bool(unsaved)
@@ -342,6 +349,27 @@ class HBP_PT_main(bpy.types.Panel):
         if toolrun.status:
             layout.label(text=toolrun.status, icon="ERROR" if toolrun.status_error else
                          ("SORTTIME" if toolrun.busy() else "CHECKMARK"))
+
+
+def draw_export_folder_buttons(row, layout, context, modes):
+    """The folder button (and reset button, once a folder is chosen) at the end of an "Exports to"
+    row, plus a warning line naming files the export would replace in that folder."""
+    mode = modes[0]
+    op = row.operator("hbp.export_folder", text="", icon="FILE_FOLDER")
+    if op is not None:
+        op.mode = mode
+    if prefs.custom_export_folder(context, mode):
+        op = row.operator("hbp.export_folder", text="", icon="X")
+        if op is not None:
+            op.mode, op.reset = mode, True
+    clashes = []
+    for m in modes:
+        clashes += [n for n in operators.export_clashes(context, m) if n not in clashes]
+    if clashes:
+        warn = layout.row()
+        warn.alert = True
+        shown = ", ".join(clashes[:3]) + (" +%d more" % (len(clashes) - 3) if len(clashes) > 3 else "")
+        warn.label(text="Already in this folder: %s" % shown, icon="ERROR")
 
 
 def _short(path, keep=40):
