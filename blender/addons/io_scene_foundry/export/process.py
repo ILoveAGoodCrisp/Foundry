@@ -1914,7 +1914,9 @@ class ExportScene:
         if is_mesh and mesh.nwo.face_props:
             if utils.face_attributes.has_legacy(mesh):
                 if not mesh.is_editable:
-                    raise ExportCancelled(f'Mesh [{mesh.name}]: make linked mesh data local before converting face attributes')
+                    source = bpy.path.basename(mesh.library.filepath) if mesh.library else 'its source file'
+                    raise ExportCancelled(f'Mesh [{mesh.name}] uses legacy face attributes and is linked from {source}. '
+                                          f'Open {source} and use Convert Legacy Attributes, then export again')
                 try:
                     utils.face_attributes.convert(mesh)
                 except ValueError as error:

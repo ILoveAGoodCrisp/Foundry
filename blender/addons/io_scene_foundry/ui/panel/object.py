@@ -440,23 +440,33 @@ class NWO_OT_ConvertFaceAttributes(bpy.types.Operator):
     @classmethod
     def poll(cls, context):
         return (context.mode == 'OBJECT' and any(
-            ob.type == 'MESH' and face_attributes.has_legacy(ob.data)
+            ob.type == 'MESH' and ob.data.is_editable and face_attributes.has_legacy(ob.data)
             for ob in context.scene.objects))
 
     def execute(self, context):
-        meshes = list(dict.fromkeys(ob.data for ob in context.scene.objects
-                                   if ob.type == 'MESH' and face_attributes.has_legacy(ob.data)))
+        legacy = list(dict.fromkeys(ob.data for ob in context.scene.objects
+                                    if ob.type == 'MESH' and face_attributes.has_legacy(ob.data)))
+        # Linked meshes (e.g. from split layer files or Reference Layers) can only be
+        # converted in the file they come from, so convert this file's meshes and
+        # report the rest instead of refusing to convert anything.
+        meshes = [mesh for mesh in legacy if mesh.is_editable]
+        linked = [mesh for mesh in legacy if not mesh.is_editable]
         try:
-            # Validate all scene meshes before converting the first mesh.
-            if any(not mesh.is_editable for mesh in meshes):
-                raise ValueError('Make linked mesh data local before converting')
+            # Validate all meshes before converting the first one.
             plans = [(mesh, face_attributes.conversion_plan(mesh)) for mesh in meshes]
             records = sum(face_attributes.convert(mesh, plan=plan,
                           remove_legacy_masks=self.remove_legacy_masks) for mesh, plan in plans)
         except ValueError as error:
             self.report({'ERROR'}, str(error))
             return {'CANCELLED'}
-        self.report({'INFO'}, f"Converted {records} face properties on {len(meshes)} meshes")
+        message = f"Converted {records} face properties on {len(meshes)} meshes"
+        if linked:
+            files = sorted({bpy.path.basename(mesh.library.filepath) if mesh.library else mesh.name
+                            for mesh in linked})
+            message += f". Skipped {len(linked)} linked meshes; convert them in: {', '.join(files)}"
+            self.report({'WARNING'}, message)
+        else:
+            self.report({'INFO'}, message)
         return {'FINISHED'}
 
 

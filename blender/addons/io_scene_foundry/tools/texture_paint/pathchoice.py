@@ -1,5 +1,5 @@
-"""Where a new texture goes: a small dialog that offers the default path (bitmaps/terrain or
-bitmaps/water next to the .blend) or a custom one picked in the file browser."""
+"""Where a new texture goes: a small dialog that offers the default path (the export folder) or a
+custom one picked in the file browser."""
 
 import os
 
@@ -9,7 +9,7 @@ from bpy.props import BoolProperty, EnumProperty
 from . import prefs, toolrun
 
 PATH_MODES = [
-    ("DEFAULT", "Default Path", "Save it in the default bitmaps folder next to the .blend"),
+    ("DEFAULT", "Default Path", "Save it in the export folder (the one set in Export & Paths, else bitmaps next to the .blend)"),
     ("CUSTOM", "Custom Path", "Choose the folder and file name in the file browser"),
 ]
 

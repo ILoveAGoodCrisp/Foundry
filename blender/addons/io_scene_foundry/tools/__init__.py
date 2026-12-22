@@ -95,6 +95,8 @@ from .imposter_farm import NWO_ImposterBSP, NWO_OT_InstanceImposterGenerate
 from .object_imposter import NWO_OT_ObjectImposterGenerate
 from .report_missing_sounds import NWO_OT_ReportMissingSounds
 from .file_split import NWO_OT_FileAggregate, NWO_OT_FileSplit, NWO_OT_OpenLinkedCollection
+from .reference_layers import classes as reference_layer_classes
+from .linked_files import classes as linked_file_classes
 from .barebones_model_format import NWO_OT_ExportBMF
 from .new_user_debug import NWO_OT_DebugNewUserExperience, restore_new_user_debug
 
@@ -336,6 +338,8 @@ classes = (
     NWO_OT_FileSplit,
     NWO_OT_OpenLinkedCollection,
     NWO_OT_FileAggregate,
+    *reference_layer_classes,
+    *linked_file_classes,
     NWO_OT_GenerateWetnessData,
     NWO_OT_ExportHalo1DecalPlacements,
     NWO_OT_ExportDecorators,

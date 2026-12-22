@@ -949,6 +949,9 @@ def own_folder_path(context, img, mode="BLEND", kit=None):
     cur = _current_path(img)
     if not cur or not p or toolrun.data_relative(cur, prefs.data_dir(p)) is None:
         return ""
+    custom = prefs.custom_export_folder(context, mode)
+    if custom and not prefs.directly_in(cur, custom):
+        return ""       # a folder was chosen with the folder button: it's copied there instead
     return cur if os.path.splitext(cur)[1].lower() in session.TIFF_EXTS else ""
 
 
@@ -960,13 +963,14 @@ def needs_export_folder(context, mode="BLEND"):
 
 def _copy_conflicts(context, mode, folder):
     """File names an export would copy over: textures stored outside the export folder whose name is
-    already taken there."""
+    already taken there, by a .tif or by a bitmap tag of that name."""
     out = []
+    p = prefs.get(context)
     for img in _export_candidates(context, mode):
         cur = _current_path(img)
         if own_folder_path(context, img, mode):
             continue
-        if not folder or (cur and prefs.inside(cur, folder)):
+        if not folder or (cur and prefs.directly_in(cur, folder)):
             continue
         name = os.path.basename(cur) if cur else img.name
         dest = os.path.normpath(os.path.join(folder, name))
@@ -974,9 +978,30 @@ def _copy_conflicts(context, mode, folder):
         if ext.lower() not in session.TIFF_EXTS:
             ext = os.path.splitext(cur)[1] if cur and os.path.splitext(cur)[1].lower() in session.TIFF_EXTS else ".tif"
             dest = stem + ext
-        if os.path.exists(dest) and not (cur and os.path.normcase(cur) == os.path.normcase(dest)):
+        if cur and os.path.normcase(cur) == os.path.normcase(dest):
+            continue
+        if os.path.exists(dest):
             out.append(os.path.basename(dest))
+            continue
+        # no .tif there, but a bitmap tag of that name (made from a texture since moved or deleted)
+        rel = toolrun.data_relative(dest, prefs.data_dir(p)) if p else None
+        tags = getattr(p, "tags", "") if p else ""
+        if rel and tags:
+            tag = os.path.join(tags, os.path.splitext(rel)[0] + ".bitmap")
+            if os.path.isfile(tag):
+                out.append(os.path.basename(tag))
     return out
+
+
+def export_clashes(context, mode):
+    """_copy_conflicts for the panels: looked up on disk at most every few seconds."""
+    folder = prefs.export_folder(context, mode)
+    if not folder:
+        return []
+    imgs = _export_candidates(context, mode)
+    key = ("clashes", mode, folder, tuple((i.name, _current_path(i)) for i in imgs),
+           prefs.custom_export_folder(context, mode))
+    return prefs._cached_disk(key, lambda: _copy_conflicts(context, mode, folder))
 
 
 def _export_candidates(context, mode="BLEND"):
@@ -1181,7 +1206,7 @@ def _layered_overwrites(context, mode, folder):
         if t is None or not t.unsaved:
             continue
         cur = t.filepath
-        if not (own_folder_path(context, img, mode) or (folder and prefs.inside(cur, folder))):
+        if not (own_folder_path(context, img, mode) or (folder and prefs.directly_in(cur, folder))):
             continue
         if cur and os.path.isfile(cur) and tiff_io.has_photoshop_layers(cur):
             out.append(os.path.basename(cur))
@@ -1209,7 +1234,7 @@ class HBP_OT_export(bpy.types.Operator):
 
     def invoke(self, context, event):
         prefs.invalidate()  # export decisions use a fresh look at the disk
-        if not prefs.bitmaps_root(context) and needs_export_folder(context, self.mode):
+        if not prefs.export_folder(context, self.mode) and needs_export_folder(context, self.mode):
             # a texture outside the data folder and no bitmaps folder next to the .blend: ask where
             # it is, then export (textures already in the data folder export where they are)
             bpy.ops.hbp.pick_bitmaps("INVOKE_DEFAULT", mode=self.mode)
@@ -1268,7 +1293,7 @@ class HBP_OT_export(bpy.types.Operator):
         if not all(own.values()):
             folder = prefs.export_folder(context, self.mode, create=True)
             if not folder:
-                self.report({"ERROR"}, "No bitmaps folder next to the .blend; choose one in Export & Paths")
+                self.report({"ERROR"}, "No export folder (the chosen one is missing, or there's no bitmaps folder next to the .blend): set one with the folder button")
                 return {"CANCELLED"}
 
         written, files, path_images = [], [], {}
@@ -1279,7 +1304,7 @@ class HBP_OT_export(bpy.types.Operator):
             dest = own.get(img.name, "")
             if dest:
                 pass    # a .tif already in the data folder: export where it is
-            elif not prefs.inside(cur, folder):
+            elif not prefs.directly_in(cur, folder):
                 name = os.path.basename(cur) if cur else img.name
                 ok, msg = session.relocate_image(img, os.path.join(folder, name), keep_original=True,
                                                  overwrite=self.overwrite)
@@ -1336,6 +1361,78 @@ class HBP_OT_export(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class HBP_OT_export_folder(bpy.types.Operator):
+    """Choose the folder these textures export to.  Textures from elsewhere are copied into it on the
+    next export (the originals stay where they are)"""
+    bl_idname = "hbp.export_folder"
+    bl_label = "Change Export Folder"
+    bl_options = {"REGISTER"}
+
+    directory: StringProperty(subtype="DIR_PATH", options={"SKIP_SAVE"})
+    mode: StringProperty(default="BLEND", options={"HIDDEN", "SKIP_SAVE"})
+    reset: BoolProperty(default=False, options={"HIDDEN", "SKIP_SAVE"})
+
+    @classmethod
+    def description(cls, context, props):
+        if props.reset:
+            return "Go back to the default export folder (the bitmaps folder next to the .blend)"
+        return cls.__doc__
+
+    def _prop(self):
+        return prefs.CUSTOM_FOLDER_PROPS.get(self.mode, "export_dir_water")
+
+    def invoke(self, context, event):
+        if self.reset:
+            return self.execute(context)
+        # start where these textures export now
+        start = ""
+        for img in _export_candidates(context, self.mode):
+            own = own_folder_path(context, img, self.mode)
+            if own:
+                start = os.path.dirname(own)
+                break
+        start = start or prefs.export_folder(context, self.mode)
+        if not start:
+            folders = prefs.blend_folders(context)
+            start = folders[-1] if folders else prefs.data_dir(prefs.get(context))
+        if start:
+            self.directory = start + os.sep
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
+
+    def execute(self, context):
+        prefs.invalidate()
+        if self.reset:
+            setattr(context.scene.hbp, self._prop(), "")
+            session.redraw_views()
+            self.report({"INFO"}, "Exports go to the default folder again")
+            return {"FINISHED"}
+        d = os.path.normpath(bpy.path.abspath(self.directory)) if self.directory else ""
+        if not d or not os.path.isdir(d):
+            self.report({"ERROR"}, "Pick an existing folder")
+            return {"CANCELLED"}
+        try:
+            value = bpy.path.relpath(d) if bpy.data.filepath else d
+        except ValueError:  # other drive than the .blend
+            value = d
+        setattr(context.scene.hbp, self._prop(), value)
+        prefs.invalidate()
+        p = prefs.get(context)
+        if p and toolrun.data_relative(os.path.join(d, "x.tif"), p.data) is None:
+            self.report({"WARNING"}, "%s is outside the %s data folder, so Tool can't import from it" % (d, p.game))
+        modes = ("WATER", "COLOR") if self.mode in {"WATER", "COLOR"} else (self.mode,)
+        clashes = []
+        for m in modes:
+            clashes += [n for n in _copy_conflicts(context, m, d) if n not in clashes]
+        if clashes:
+            self.report({"WARNING"}, "Already in %s: %s. Export will ask before replacing them" % (
+                os.path.basename(d), ", ".join(clashes)))
+        else:
+            self.report({"INFO"}, "Textures now export to %s" % d)
+        session.redraw_views()
+        return {"FINISHED"}
+
+
 class HBP_OT_pick_bitmaps(bpy.types.Operator):
     """Choose the export folder for this .blend (used when there's no 'bitmaps' folder next to it)"""
     bl_idname = "hbp.pick_bitmaps"
@@ -1351,7 +1448,8 @@ class HBP_OT_pick_bitmaps(bpy.types.Operator):
         self.report({"INFO"}, ("No 'bitmaps' folder next to %s: choose where bitmaps go" % os.path.basename(blend))
                     if blend else "This .blend isn't saved yet: choose where bitmaps go")
         p = prefs.get(context)
-        start = os.path.dirname(blend) if blend else (prefs.data_dir(p) if p else "")
+        folders = prefs.blend_folders(context)
+        start = folders[-1] if folders else (prefs.data_dir(p) if p else "")
         if start:
             self.directory = start + os.sep
         context.window_manager.fileselect_add(self)
@@ -1377,13 +1475,14 @@ class HBP_OT_pick_bitmaps(bpy.types.Operator):
 
 
 def default_texture_folder(context, kind):
-    """Where Create suggests saving: bitmaps/terrain or bitmaps/water next to the .blend (made if
-    needed), else the .blend's folder, else the project's data folder, else home."""
-    folder = prefs.export_folder(context, kind, create=True)
+    """Where Create suggests saving: the export folder (the one set with the folder button, else
+    bitmaps next to the .blend), else the .blend's folder, else the project's data folder, else home."""
+    folder = prefs.export_folder(context, kind)
     if folder:
         return folder
-    if bpy.data.filepath:
-        return os.path.dirname(bpy.data.filepath)
+    folders = prefs.blend_folders(context)
+    if folders:
+        return folders[-1]
     p = prefs.get(context)
     if p.data and os.path.isdir(p.data):
         return p.data
@@ -1978,7 +2077,7 @@ class HBP_OT_open_in_editor(bpy.types.Operator):
         return {"FINISHED"}
 
 
-classes = (HBP_OT_need_texture, HBP_OT_pick_bitmaps, HBP_OT_open_in_editor,
+classes = (HBP_OT_need_texture, HBP_OT_pick_bitmaps, HBP_OT_export_folder, HBP_OT_open_in_editor,
     HBP_OT_paint,
     HBP_OT_export,
     HBP_OT_create_blend_map,

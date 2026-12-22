@@ -219,25 +219,65 @@ def draw_kit(layout, context):
 
 
 # ----------------------------------------------------------------------------
-# where exports go: <blend folder>/bitmaps/terrain or /water
+# where exports go: the folder set with the folder button, else <blend folder>/bitmaps
 # ----------------------------------------------------------------------------
 
-SUBFOLDERS = {"BLEND": "terrain", "WATER": "water", "COLOR": "water"}
+
+# folders Foundry's File Split puts the split-off .blends in, one level under the asset folder
+SPLIT_FOLDERS = {"layers", "bsps", "regions", "permutations"}
+
+
+def parent_blend(context=None):
+    """The main .blend this one was split from by Foundry's File Split ('' if it wasn't)."""
+    context = context or bpy.context
+    nwo = getattr(context.scene, "nwo", None)
+    if nwo is None or not getattr(nwo, "is_child_asset", False):
+        return ""
+    rel = (getattr(nwo, "parent_asset", "") or "").strip()
+    if not rel:
+        return ""
+    if os.path.isabs(rel):
+        return os.path.normpath(rel)
+    p = get(context)
+    return os.path.normpath(os.path.join(p.data, rel)) if p.data else ""
+
+
+def blend_folders(context=None):
+    """Folders a bitmaps folder may sit beside: the .blend's own, then (for a .blend split off by
+    File Split) the main .blend's, then the asset folder above layers/bsps/regions/permutations."""
+    blend = bpy.data.filepath
+    if not blend:
+        return []
+    here = os.path.dirname(blend)
+    out = [here]
+    parent = parent_blend(context)
+    if parent:
+        out.append(os.path.dirname(parent))
+    if os.path.basename(here).lower() in SPLIT_FOLDERS:
+        out.append(os.path.dirname(here))
+    seen, folders = set(), []
+    for f in out:
+        k = os.path.normcase(os.path.normpath(f))
+        if k not in seen:
+            seen.add(k)
+            folders.append(os.path.normpath(f))
+    return folders
 
 
 def bitmaps_root(context=None):
-    """The 'bitmaps' folder next to the .blend, else the folder picked for this file ('' if none)."""
+    """The 'bitmaps' folder next to the .blend (or next to the main .blend for one split off by
+    File Split), else the folder picked for this file ('' if none)."""
     context = context or bpy.context
-    blend = bpy.data.filepath
+    folders = tuple(blend_folders(context))
     hbp = getattr(context.scene, "hbp", None)
     chosen = getattr(hbp, "bitmaps_dir", "") if hbp is not None else ""
     chosen = os.path.normpath(bpy.path.abspath(chosen)) if chosen else ""
-    return _cached_disk(("bitmaps", blend, chosen), lambda: _find_bitmaps(blend, chosen))
+    return _cached_disk(("bitmaps", folders, chosen), lambda: _find_bitmaps(folders, chosen))
 
 
-def _find_bitmaps(blend, chosen):
-    if blend:
-        d = os.path.join(os.path.dirname(blend), "bitmaps")
+def _find_bitmaps(folders, chosen):
+    for f in folders:
+        d = os.path.join(f, "bitmaps")
         if os.path.isdir(d):
             return os.path.normpath(d)
     if chosen and os.path.isdir(chosen):
@@ -245,15 +285,33 @@ def _find_bitmaps(blend, chosen):
     return ""
 
 
+CUSTOM_FOLDER_PROPS = {"BLEND": "export_dir_blend", "WATER": "export_dir_water", "COLOR": "export_dir_water"}
+
+
+def custom_export_folder(context=None, kind="BLEND"):
+    """The export folder chosen with the folder button for this kind of texture ('' if none)."""
+    context = context or bpy.context
+    hbp = getattr(context.scene, "hbp", None)
+    d = getattr(hbp, CUSTOM_FOLDER_PROPS.get(kind, "export_dir_water"), "") if hbp is not None else ""
+    return os.path.normpath(bpy.path.abspath(d)) if d else ""
+
+
 def export_folder(context=None, kind="BLEND", create=False):
-    """bitmaps/terrain for blend maps, bitmaps/water for water textures ('' without a bitmaps folder)."""
-    root = bitmaps_root(context)
-    if not root:
-        return ""
-    d = os.path.join(root, SUBFOLDERS.get(kind, "water"))
-    if create:
-        os.makedirs(d, exist_ok=True)
-    return d
+    """Exactly the folder chosen with the folder button, else the bitmaps folder next to the .blend
+    (or the one picked for this file); '' without either.  No subfolders are added or created."""
+    custom = custom_export_folder(context, kind)
+    if custom:
+        return custom if (not create or os.path.isdir(custom)) else ""
+    return bitmaps_root(context)
+
+
+def directly_in(path, folder):
+    """Is `path` a file right in `folder` (not in a subfolder of it)?  Exports use exactly the
+    folder that was set, so a texture in a subfolder is copied up into it."""
+    if not path or not folder:
+        return False
+    return os.path.normcase(os.path.dirname(os.path.abspath(path))) == \
+        os.path.normcase(os.path.abspath(folder))
 
 
 def inside(path, folder):

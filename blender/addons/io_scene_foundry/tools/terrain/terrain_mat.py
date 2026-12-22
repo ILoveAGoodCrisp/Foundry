@@ -239,7 +239,7 @@ class HBP_NewTerrainSettings(bpy.types.PropertyGroup):
     blend_resolution: EnumProperty(name="Blend Map Width", items=RESOLUTIONS, default="1024")
     blend_resolution_y: EnumProperty(name="Blend Map Height", items=prefs.height_items(SIZES), default="SAME")
     blend_path_mode: EnumProperty(name="Blend Map Path", items=[
-        ("DEFAULT", "Default Path", "Save the blend map in bitmaps/terrain next to the .blend"),
+        ("DEFAULT", "Default Path", "Save the blend map in the export folder (the one set in the painter, else bitmaps next to the .blend)"),
         ("CUSTOM", "Custom Path", "Save the blend map where you choose"),
     ], default="DEFAULT")
     blend_custom_path: StringProperty(name="Blend Map File", subtype="FILE_PATH", default="",
@@ -558,7 +558,7 @@ def build(context, s, obj):
                 errors.append("environment map: %s" % ex)
     notes.append("wired %d texture(s)" % wired)
 
-    # blend map: new .tif in bitmaps/terrain, plugged into blend_map.rgb / .a
+    # blend map: new .tif in the export folder, plugged into blend_map.rgb / .a
     from ..texture_paint.operators import default_texture_folder, make_blend_map, _safe_name
     custom = bpy.path.abspath(s.blend_custom_path) if s.blend_path_mode == "CUSTOM" else ""
     if custom:

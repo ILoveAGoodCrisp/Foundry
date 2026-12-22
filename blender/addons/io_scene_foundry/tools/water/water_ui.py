@@ -1322,7 +1322,7 @@ def scene_textures(context):
 
 
 def texture_folder(context, material=None, kind="WATER"):
-    """Folder for new water textures: bitmaps/water next to the .blend (made if needed)."""
+    """Folder for new water textures: the water export folder."""
     from ..texture_paint.operators import default_texture_folder
     return default_texture_folder(context, kind)
 
@@ -1551,6 +1551,8 @@ class HWT_PT_export(_ObjectModeOnly, _WaterPanel, bpy.types.Panel):
             row.alert = True
             row.label(text="No bitmaps folder next to the .blend", icon="ERROR")
             row.operator("hbp.pick_bitmaps", text="Choose...", icon="FILE_FOLDER")
+        from ..texture_paint.ui import draw_export_folder_buttons
+        draw_export_folder_buttons(row, layout, context, ("WATER", "COLOR"))
         # one group per texture kind, side by side: Export above its Revert
         groups = layout.split(factor=0.5)
         for kind in ("WATER", "COLOR"):
@@ -1588,10 +1590,10 @@ def _draw_texture_name(layout, img, mat, kind, folder):
     row.prop(img, "hwt_file_name", text="")
     path = session.image_abspath(img)
     col.label(text=_short_dir(path) or "(not saved yet)", icon="FILE_FOLDER")
-    if folder and path and not prefs.inside(path, folder):
+    if folder and path and not prefs.directly_in(path, folder):
         hint = col.row()
         hint.scale_y = 0.7
-        hint.label(text="Export saves a copy in bitmaps/water", icon="INFO")
+        hint.label(text="Export saves a copy in %s" % os.path.basename(os.path.normpath(folder)), icon="INFO")
 
 
 class HWT_PT_texture_settings(_WaterPanel, bpy.types.Panel):

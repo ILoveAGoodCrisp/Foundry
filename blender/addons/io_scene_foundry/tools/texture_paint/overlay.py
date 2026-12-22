@@ -35,6 +35,27 @@ def enabled(context):
     return bool(_layers(context))
 
 
+def _face_tris(face):
+    """Triangles of one face as vertex triples, without touching the BMesh's data
+    (bm.calc_loop_triangles() can add data layers, which is unsafe while drawing)."""
+    verts = face.verts
+    n = len(verts)
+    if n == 3:
+        yield verts[0], verts[1], verts[2]
+    elif n == 4:
+        a, b, c, d = verts
+        if (a.co - c.co).length_squared <= (b.co - d.co).length_squared:
+            yield a, b, c
+            yield a, c, d
+        else:
+            yield a, b, d
+            yield b, c, d
+    elif n > 4:
+        from mathutils.geometry import tessellate_polygon
+        for i, j, k in tessellate_polygon([[v.co for v in verts]]):
+            yield verts[i], verts[j], verts[k]
+
+
 def marked_tris(obj, bm, local=False, attr=None, value=None):
     """Triangles (flat list of xyz) of the marked faces (attr, default the straighten mask; value
     None = any non-zero), lifted a little off the surface so they don't z-fight.  World space, or
@@ -42,7 +63,7 @@ def marked_tris(obj, bm, local=False, attr=None, value=None):
     lay = bm.faces.layers.int.get(attr or water.MASK_ATTR)
     if lay is None:
         return []
-    faces = {f for f in bm.faces if (f[lay] if value is None else f[lay] == value)}
+    faces = [f for f in bm.faces if (f[lay] if value is None else f[lay] == value)]
     if not faces:
         return []
     mw = obj.matrix_world
@@ -55,20 +76,16 @@ def marked_tris(obj, bm, local=False, attr=None, value=None):
         except AttributeError:
             s = 1.0
         eps_l = eps / s
-        for tri in bm.calc_loop_triangles():
-            f = tri[0].face
-            if f in faces:
-                lift = f.normal * eps_l
-                out.extend(loop.vert.co + lift for loop in tri)
+        for f in faces:
+            lift = f.normal * eps_l
+            for tri in _face_tris(f):
+                out.extend(v.co + lift for v in tri)
         return out
     n3 = mw.to_3x3().inverted_safe().transposed()  # normals in world space
-    for tri in bm.calc_loop_triangles():
-        f = tri[0].face
-        if f not in faces:
-            continue
+    for f in faces:
         lift = (n3 @ f.normal).normalized() * eps
-        for loop in tri:
-            out.append((mw @ loop.vert.co) + lift)
+        for tri in _face_tris(f):
+            out.extend((mw @ v.co) + lift for v in tri)
     return out
 
 
@@ -86,14 +103,14 @@ def _edit_objects(context):
     return [o for o in objs if o.type == "MESH"]
 
 
-def _batch_for(obj, layers):
-    """-> [(colour, batch)] for the object's marked faces (cached until the mesh changes)."""
+def _key(obj, layers):
+    return (obj.data.as_pointer(), _version[0], tuple((a, v) for a, v, _c in layers))
+
+
+def _build(obj, layers):
+    """-> [(colour, batch)] for the object's marked faces."""
     import bmesh
     from gpu_extras.batch import batch_for_shader
-    key = (obj.data.as_pointer(), _version[0], tuple((a, v) for a, v, _c in layers))
-    hit = _cache.get(obj.name)
-    if hit is not None and hit[0] == key:
-        return hit[1]
     out = []
     if water.is_water_object(obj):
         try:
@@ -102,10 +119,48 @@ def _batch_for(obj, layers):
                 coords = marked_tris(obj, bm, local=True, attr=attr, value=value)
                 if coords:
                     out.append((colour, batch_for_shader(_get_shader(), "TRIS", {"pos": coords})))
-        except (ValueError, RuntimeError):
+        except (ValueError, RuntimeError, ReferenceError):
             pass
-    _cache[obj.name] = (key, out)
     return out
+
+
+def _rebuild():
+    """Timer: rebuild out-of-date batches between events, while nothing is drawing,
+    then redraw the 3D views."""
+    try:
+        context = bpy.context
+        layers = _layers(context)
+        objs = [o for o in bpy.data.objects if o.type == "MESH" and o.mode == "EDIT"]
+    except (AttributeError, ReferenceError):
+        return None
+    if not layers or not objs:
+        return None
+    changed = False
+    for obj in objs:
+        key = _key(obj, layers)
+        hit = _cache.get(obj.name)
+        if hit is None or hit[0] != key:
+            _cache[obj.name] = (key, _build(obj, layers))
+            changed = True
+    if changed:
+        try:
+            for window in context.window_manager.windows:
+                for area in window.screen.areas:
+                    if area.type == "VIEW_3D":
+                        area.tag_redraw()
+        except (AttributeError, ReferenceError):
+            pass
+    return None
+
+
+def _batch_for(obj, layers):
+    """-> [(colour, batch)] from the cache.  Never builds here (this runs while drawing):
+    when the cache is out of date, the last batches are drawn and a rebuild is scheduled."""
+    hit = _cache.get(obj.name)
+    if hit is None or hit[0] != _key(obj, layers):
+        if not bpy.app.timers.is_registered(_rebuild):
+            bpy.app.timers.register(_rebuild, first_interval=0.0)
+    return hit[1] if hit is not None else []
 
 
 def _get_shader():
@@ -175,4 +230,6 @@ def unregister():
         _handle = None
     if _on_depsgraph in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.remove(_on_depsgraph)
+    if bpy.app.timers.is_registered(_rebuild):
+        bpy.app.timers.unregister(_rebuild)
     _cache.clear()
